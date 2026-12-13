@@ -360,7 +360,10 @@ test('Apache Kafka Connect source and sink workers use the TypeScript broker', {
   await connect.stopConnector(sourceName);
   const stopped = await waitUntilConnectorStopped(worker, connect, sourceName);
   assert.equal(stopped.connector.state, 'STOPPED');
-  assert.deepEqual(await connect.resetConnectorOffsets(sourceName), []);
+  assert.equal(
+    (await connect.resetConnectorOffsets(sourceName)).message,
+    'The offsets for this connector have been reset successfully',
+  );
 
   const metadata = await client.fetchMetadata();
   const topicNames = new Set(metadata.topics.map(({ name }) => name));
