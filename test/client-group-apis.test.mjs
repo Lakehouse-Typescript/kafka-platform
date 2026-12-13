@@ -364,13 +364,16 @@ test('Kafka client and consumer constructors validate configuration', async () =
   assert.throws(() => new KafkaClient({ brokers: ['broker:9092'], enable2Pc: true }), /requires a transactional ID/u);
 
   const client = new KafkaClient({ brokers: ['broker:9092'] });
-  assert.throws(() => client.consumer({ groupId: '' }), /consumer group ID must not be empty/u);
+  assert.equal(client.idempotent, true);
+  const nonIdempotentClient = new KafkaClient({ brokers: ['broker:9092'], idempotent: false });
+  assert.equal(nonIdempotentClient.idempotent, false);
+  assert.throws(() => client.consumer({ groupId: '' }), /consumer group ID must not be blank/u);
   assert.throws(() => client.consumer({ groupId: 'g', groupProtocol: 'invalid' }), /groupProtocol must be classic or consumer/u);
   assert.throws(() => client.consumer({ groupId: 'g', groupProtocol: 'consumer', sessionTimeoutMs: 1 }), /broker-controlled/u);
   assert.throws(() => client.consumer({ groupId: 'g', groupRemoteAssignor: 'remote' }), /requires groupProtocol consumer/u);
   assert.throws(() => client.consumer({ groupId: 'g', rackId: 'rack-a' }), /rackId requires groupProtocol consumer/u);
   assert.throws(() => client.consumer({ groupId: 'g', sessionTimeoutMs: 1000, heartbeatIntervalMs: 1000 }), /must be less than sessionTimeoutMs/u);
-  assert.throws(() => client.consumer({ groupId: 'g', autoOffsetReset: 'invalid' }), /autoOffsetReset must be earliest or latest/u);
+  assert.throws(() => client.consumer({ groupId: 'g', autoOffsetReset: 'invalid' }), /autoOffsetReset must be earliest, latest, none/u);
   assert.throws(() => client.consumer({ groupId: 'g', isolationLevel: 'invalid' }), /isolationLevel must be read_uncommitted or read_committed/u);
   assert.throws(() => client.beginTransaction(), /Configure transactionalId/u);
   assert.throws(() => client.sendOffsetsToTransaction('g', []), /Configure transactionalId/u);

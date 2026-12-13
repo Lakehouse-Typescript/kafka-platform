@@ -9,19 +9,25 @@ import { type KafkaAddRaftVoterRequest, type KafkaRemoveRaftVoterRequest } from 
 import { type KafkaConsumerGroupHeartbeatRequest } from '../protocol/consumer-group.js';
 import { type KafkaShareGroupDescribeRequest, type KafkaShareGroupHeartbeatRequest } from '../protocol/share.js';
 import { type KafkaStreamsGroupHeartbeatRequest, type KafkaStreamsGroupTopologyDescriptionUpdateRequest } from '../protocol/streams-group.js';
-import { type KafkaAlterShareGroupOffsetsRequest, type KafkaDeleteShareGroupOffsetsRequest } from '../protocol/share-offsets.js';
+import { type KafkaAlterShareGroupOffsetsRequest, type KafkaDeleteShareGroupOffsetsRequest, type KafkaDescribeShareGroupOffsetsRequest } from '../protocol/share-offsets.js';
 import { type KafkaListConfigResourcesRequest } from '../protocol/config-resources.js';
 import { type KafkaGetTelemetrySubscriptionsRequest, type KafkaPushTelemetryRequest } from '../protocol/telemetry.js';
 import { type KafkaAclFilter } from '../protocol/acl.js';
 import { type KafkaAlterClientQuotasRequest, type KafkaDescribeClientQuotasRequest } from '../protocol/client-quotas.js';
 import { KafkaConsumer, type KafkaConsumerOptions } from './kafka-consumer.js';
+import { KafkaShareConsumer, type KafkaShareConsumerOptions } from './kafka-share-consumer.js';
 import { KafkaAdminApi } from './kafka-admin-api.js';
 import { kafkaErrorNames as brokerErrorNames } from '../protocol/error-codes.js';
-import { defaultConnectionTimeoutMs, defaultDeliveryTimeoutMs, defaultMaxFrameBytes, defaultMetadataRefreshIntervalMs, defaultProducerBatchSizeBytes, defaultProducerLingerMs, defaultRequestTimeoutMs, deriveScramSaltedPassword, metadataApiKey, metadataRequestBody, parseBrokerAddress, positiveInteger, scramMechanismId, validateScramCredentialInput } from './kafka-client-shared.js';
-import type { KafkaAlterConfigsOptions, KafkaAlterPartitionReassignmentsOptions, KafkaAlterReplicaLogDirsOptions, KafkaAlterUserScramCredentialsOptions, KafkaClientOptions, KafkaCreateAclsOptions, KafkaCreatePartitionsOptions, KafkaCreateTopicsOptions, KafkaDeleteAclsOptions, KafkaDeleteGroupsOptions, KafkaDeleteOffsetsOptions, KafkaDeleteRecordsOptions, KafkaDeleteTopicsOptions, KafkaDescribeConfigsOptions, KafkaDescribeConsumerGroupsOptions, KafkaDescribeGroupsOptions, KafkaDescribeLogDirsOptions, KafkaDescribeStreamsGroupsOptions, KafkaDescribeTransactionsOptions, KafkaElectLeadersOptions, KafkaIncrementalAlterConfigsOptions, KafkaListGroupsOptions, KafkaListPartitionReassignmentsOptions, KafkaListTransactionsOptions } from './kafka-client-shared.js';
+import { defaultConnectionTimeoutMs, defaultDeliveryTimeoutMs, defaultMaxFrameBytes, defaultMetadataRefreshIntervalMs, defaultProducerBatchSizeBytes, defaultProducerLingerMs, defaultRequestTimeoutMs, defaultTransactionTimeoutMs, deriveScramSaltedPassword, metadataApiKey, metadataRequestBody, parseBrokerAddress, positiveInteger, scramMechanismId, validateScramCredentialInput } from './kafka-client-shared.js';
+import type { KafkaAlterConfigsOptions, KafkaAlterGroupOffsetsOptions, KafkaAlterPartitionReassignmentsOptions, KafkaAlterReplicaLogDirsOptions, KafkaAlterUserScramCredentialsOptions, KafkaClientConnectionRole, KafkaClientOptions, KafkaCreateAclsOptions, KafkaCreatePartitionsOptions, KafkaCreateTopicsOptions, KafkaDeleteAclsOptions, KafkaDeleteGroupsOptions, KafkaDeleteOffsetsOptions, KafkaDeleteRecordsOptions, KafkaDeleteTopicsOptions, KafkaDescribeConfigsOptions, KafkaDescribeConsumerGroupsOptions, KafkaDescribeFeaturesOptions, KafkaDescribeGroupsOptions, KafkaDescribeLogDirsOptions, KafkaDescribeStreamsGroupsOptions, KafkaDescribeTransactionsOptions, KafkaElectLeadersOptions, KafkaFetchGroupOffsetsOptions, KafkaIncrementalAlterConfigsOptions, KafkaListGroupsOptions, KafkaListOffsetsOptions, KafkaListPartitionReassignmentsOptions, KafkaListTransactionsOptions, KafkaRemoveGroupMembersOptions } from './kafka-client-shared.js';
 import { KafkaClientTransactions } from './kafka-client-transactions.js';
+import { KafkaClientTelemetryReporter, type KafkaClientTelemetryMetric } from './kafka-client-telemetry.js';
+import { getTelemetrySubscriptionsApiKey, pushTelemetryApiKey } from '../protocol/telemetry.js';
 export { parseBrokerAddress } from './kafka-client-shared.js';
-export type { KafkaBrokerAddress, KafkaClientOptions, KafkaSendOptions, KafkaDeleteRecordsOptions, KafkaDescribeLogDirsOptions, KafkaDescribeLogDirsBrokerResponse, KafkaAlterReplicaLogDirsOptions, KafkaAlterReplicaLogDirsBrokerResponse, KafkaElectLeadersOptions, KafkaAlterPartitionReassignmentsOptions, KafkaListPartitionReassignmentsOptions, KafkaDescribeTransactionsOptions, KafkaListTransactionsOptions, KafkaCreateTopicsOptions, KafkaCreatePartitionsOptions, KafkaDeleteTopicsOptions, KafkaCreateAclsOptions, KafkaDeleteAclsOptions, KafkaListGroupsOptions, KafkaDescribeGroupsOptions, KafkaDescribeConsumerGroupsOptions, KafkaDescribeStreamsGroupsOptions, KafkaDeleteGroupsOptions, KafkaDeleteOffsetsOptions, KafkaDescribeConfigsOptions, KafkaIncrementalAlterConfigsOptions, KafkaAlterConfigsOptions, KafkaAlterUserScramCredentialsOptions, KafkaTransactionalOffset, KafkaTransactionalGroupMetadata, KafkaRecordMetadata, KafkaDeleteRecordsResult, KafkaOffsetBounds } from './kafka-client-shared.js';
+export type { KafkaBrokerAddress, KafkaClientOptions, KafkaSendOptions, KafkaDeleteRecordsOptions, KafkaDescribeFeaturesOptions, KafkaDescribeLogDirsOptions, KafkaDescribeLogDirsBrokerResponse, KafkaAlterReplicaLogDirsOptions, KafkaAlterReplicaLogDirsBrokerResponse, KafkaElectLeadersOptions, KafkaAlterPartitionReassignmentsOptions, KafkaListPartitionReassignmentsOptions, KafkaDescribeTransactionsOptions, KafkaListTransactionsOptions, KafkaCreateTopicsOptions, KafkaCreatePartitionsOptions, KafkaDeleteTopicsOptions, KafkaCreateAclsOptions, KafkaDeleteAclsOptions, KafkaListGroupsOptions, KafkaDescribeGroupsOptions, KafkaDescribeConsumerGroupsOptions, KafkaDescribeStreamsGroupsOptions, KafkaDeleteGroupsOptions, KafkaRemoveGroupMembersOptions, KafkaDeleteOffsetsOptions, KafkaFetchGroupOffsetsOptions, KafkaFetchGroupOffsetsResponse, KafkaAlterGroupOffsetsOptions, KafkaAlterGroupOffsetsResponse, KafkaDescribeConfigsOptions, KafkaIncrementalAlterConfigsOptions, KafkaAlterConfigsOptions, KafkaAlterUserScramCredentialsOptions, KafkaTransactionalOffset, KafkaTransactionalGroupMetadata, KafkaRecordMetadata, KafkaDeleteRecordsResult, KafkaOffsetAtTimestamp, KafkaOffsetBounds, KafkaListOffsetsOptions, KafkaListOffsetsResult } from './kafka-client-shared.js';
+export type { KafkaApiVersionsResponse } from '../protocol/api-versions.js';
+export type { KafkaDescribeShareGroupOffsetsRequest, KafkaDescribeShareGroupOffsetsResponse } from '../protocol/share-offsets.js';
+export type { KafkaClientTelemetryMetric } from './kafka-client-telemetry.js';
 
 function normalizeBootstrapOptions(options: KafkaClientOptions) {
   const brokerAddresses = options.brokers ?? [];
@@ -31,7 +37,7 @@ function normalizeBootstrapOptions(options: KafkaClientOptions) {
   }
   const brokers = brokerAddresses.map(parseBrokerAddress);
   const controllers = controllerAddresses.map(parseBrokerAddress);
-  const clientId = options.clientId ?? 'kafka-typescript';
+  const clientId = options.clientId ?? 'kafka-platform';
   const onLog = options.onLog;
   const onRequest = options.onRequest;
   if (clientId.length === 0) {
@@ -41,6 +47,10 @@ function normalizeBootstrapOptions(options: KafkaClientOptions) {
 }
 
 function normalizeTimeoutOptions(options: KafkaClientOptions) {
+  const bootstrapResolveTimeoutMs = options.bootstrapResolveTimeoutMs ?? 0;
+  if (!Number.isSafeInteger(bootstrapResolveTimeoutMs) || bootstrapResolveTimeoutMs < 0) {
+    throw new KafkaProtocolError('bootstrapResolveTimeoutMs must be a non-negative safe integer');
+  }
   const connectionTimeoutMs = positiveInteger(
     options.connectionTimeoutMs ?? defaultConnectionTimeoutMs,
     'connectionTimeoutMs',
@@ -59,17 +69,23 @@ function normalizeTimeoutOptions(options: KafkaClientOptions) {
     throw new KafkaProtocolError('metadataRefreshIntervalMs must be a non-negative INT32');
   }
   const maxFrameBytes = positiveInteger(options.maxFrameBytes ?? defaultMaxFrameBytes, 'maxFrameBytes');
+  const enableMetricsPush = options.enableMetricsPush ?? true;
+  if (typeof enableMetricsPush !== 'boolean') {
+    throw new KafkaProtocolError('enableMetricsPush must be a boolean');
+  }
   const batchSizeBytes = positiveInteger(
     options.batchSizeBytes ?? defaultProducerBatchSizeBytes,
     'batchSizeBytes',
   );
   return {
+    bootstrapResolveTimeoutMs,
     connectionTimeoutMs,
     requestTimeoutMs,
     deliveryTimeoutMs,
     metadataRefreshIntervalMs,
     maxFrameBytes,
     batchSizeBytes,
+    enableMetricsPush,
   };
 }
 
@@ -83,18 +99,41 @@ function normalizeProducerOptions(options: KafkaClientOptions) {
   if (!Number.isSafeInteger(lingerMs) || lingerMs < 0 || lingerMs > 0x7fff_ffff) {
     throw new KafkaProtocolError('Kafka producer linger time must be a non-negative INT32');
   }
-  const idempotent = options.idempotent ?? false;
+  const idempotentOption = options.idempotent;
+  if (idempotentOption !== undefined && typeof idempotentOption !== 'boolean') {
+    throw new KafkaProtocolError('Kafka producer idempotence setting must be a boolean');
+  }
+  const idempotent = idempotentOption ?? true;
+  const idempotentExplicitlyEnabled = idempotentOption === true;
   const transactionalId = options.transactionalId;
+  const transactionTimeoutMs = options.transactionTimeoutMs ?? defaultTransactionTimeoutMs;
   const enable2Pc = options.enable2Pc ?? false;
+  if (!Number.isSafeInteger(transactionTimeoutMs) || transactionTimeoutMs < 1 ||
+    transactionTimeoutMs > 0x7fff_ffff) {
+    throw new KafkaProtocolError('transactionTimeoutMs must be a positive INT32');
+  }
   if (transactionalId !== undefined && transactionalId.length === 0) {
     throw new KafkaProtocolError('Kafka transactional ID must not be empty');
+  }
+  if (transactionalId !== undefined && idempotentOption === false) {
+    throw new KafkaProtocolError('Kafka transactions require producer idempotence');
   }
   if (enable2Pc && transactionalId === undefined) {
     throw new KafkaProtocolError('Kafka two-phase commit requires a transactional ID');
   }
   const tlsOptions = normalizeTlsOptions(options.tls);
   const saslOptions = options.sasl;
-  return { compression, lingerMs, idempotent, transactionalId, enable2Pc, tlsOptions, saslOptions };
+  return {
+    compression,
+    lingerMs,
+    idempotent,
+    idempotentExplicitlyEnabled,
+    transactionalId,
+    transactionTimeoutMs,
+    enable2Pc,
+    tlsOptions,
+    saslOptions,
+  };
 }
 
 function normalizeTlsOptions(tls: KafkaClientOptions['tls']) {
@@ -116,9 +155,19 @@ function normalizeKafkaClientOptions(options: KafkaClientOptions) {
 }
 
 export class KafkaClient extends KafkaClientTransactions {
+  private telemetryReporter!: KafkaClientTelemetryReporter;
+
+  readonly telemetry = Object.freeze({
+    clientInstanceId: (timeoutMs?: number) => this.getClientTelemetryInstanceId(timeoutMs),
+    registerMetric: (metric: KafkaClientTelemetryMetric) => this.telemetryReporter.registerMetric(metric),
+  });
+
   readonly admin = Object.freeze({
     topics: Object.freeze({
       fetchOffsetBounds: (topic: string) => this.fetchOffsetBounds(topic),
+      fetchOffsetsAtTimestamp: (topic: string, timestamp: bigint) =>
+        this.fetchOffsetsAtTimestamp(topic, timestamp),
+      listOffsets: (options: KafkaListOffsetsOptions) => this.listOffsets(options),
       describeTopicPartitions: (request?: KafkaDescribeTopicPartitionsRequest) =>
         this.describeTopicPartitions(request),
       describeProducers: (request: KafkaDescribeProducersRequest) => this.describeProducers(request),
@@ -137,9 +186,18 @@ export class KafkaClient extends KafkaClientTransactions {
     transactions: Object.freeze({
       describeTransactions: (request: KafkaDescribeTransactionsOptions) => this.describeTransactions(request),
       listTransactions: (request?: KafkaListTransactionsOptions) => this.listTransactions(request),
+      abortTransaction: (options: {
+        readonly topic: string;
+        readonly partition: number;
+        readonly producerId: bigint;
+        readonly producerEpoch: number;
+        readonly coordinatorEpoch: number;
+      }) => this.abortAdminTransaction(options),
+      forceTerminateTransaction: (transactionalId: string) => this.forceTerminateTransaction(transactionalId),
     }),
     cluster: Object.freeze({
       describeMetadataQuorum: () => this.describeMetadataQuorum(),
+      describeFeatures: (options?: KafkaDescribeFeaturesOptions) => this.describeFeatures(options),
       addRaftVoter: (request: KafkaAddRaftVoterRequest) => this.addRaftVoter(request),
       removeRaftVoter: (request: KafkaRemoveRaftVoterRequest) => this.removeRaftVoter(request),
       unregisterBroker: (brokerId: number) => this.unregisterBroker(brokerId),
@@ -147,6 +205,7 @@ export class KafkaClient extends KafkaClientTransactions {
       unregisterController: (controllerId: number) => this.unregisterController(controllerId),
       describeCluster: (request?: KafkaDescribeClusterRequest) => this.describeCluster(request),
       updateFeatures: (options: KafkaUpdateFeaturesOptions) => this.updateFeatures(options),
+      updateFeaturesWithResults: (options: KafkaUpdateFeaturesOptions) => this.updateFeaturesWithResults(options),
     }),
     security: Object.freeze({
       describeAcls: (filter: KafkaAclFilter) => this.describeAcls(filter),
@@ -174,6 +233,8 @@ export class KafkaClient extends KafkaClientTransactions {
       streamsGroupTopologyDescriptionUpdate: (request: KafkaStreamsGroupTopologyDescriptionUpdateRequest) =>
         this.streamsGroupTopologyDescriptionUpdate(request),
       describeShareGroups: (options: KafkaShareGroupDescribeRequest) => this.describeShareGroups(options),
+      describeShareGroupOffsets: (request: KafkaDescribeShareGroupOffsetsRequest) =>
+        this.describeShareGroupOffsets(request),
       alterShareGroupOffsets: (request: KafkaAlterShareGroupOffsetsRequest) => this.alterShareGroupOffsets(request),
       deleteShareGroupOffsets: (request: KafkaDeleteShareGroupOffsetsRequest) =>
         this.deleteShareGroupOffsets(request),
@@ -181,7 +242,12 @@ export class KafkaClient extends KafkaClientTransactions {
       describeConsumerGroups: (options: KafkaDescribeConsumerGroupsOptions) => this.describeConsumerGroups(options),
       describeStreamsGroups: (options: KafkaDescribeStreamsGroupsOptions) => this.describeStreamsGroups(options),
       deleteGroups: (options: KafkaDeleteGroupsOptions) => this.deleteGroups(options),
+      removeMembersFromConsumerGroup: (options: KafkaRemoveGroupMembersOptions) =>
+        this.removeMembersFromConsumerGroup(options),
+      deleteShareGroups: (options: KafkaDeleteGroupsOptions) => this.deleteShareGroups(options),
       deleteOffsets: (options: KafkaDeleteOffsetsOptions) => this.deleteOffsets(options),
+      fetchOffsets: (options: KafkaFetchGroupOffsetsOptions) => this.fetchGroupOffsets(options),
+      alterOffsets: (options: KafkaAlterGroupOffsetsOptions) => this.alterGroupOffsets(options),
     }),
     configs: Object.freeze({
       listConfigResources: (request?: KafkaListConfigResourcesRequest) => this.listConfigResources(request),
@@ -199,6 +265,23 @@ export class KafkaClient extends KafkaClientTransactions {
   constructor(options: KafkaClientOptions) {
     super();
     Object.assign(this, normalizeKafkaClientOptions(options));
+    this.telemetryReporter = new KafkaClientTelemetryReporter({
+      getSubscriptions: (clientInstanceId) => this.getTelemetrySubscriptions({ clientInstanceId }),
+      push: (request) => this.pushTelemetry(request),
+      ...(this.onLog === undefined ? {} : { onLog: this.onLog }),
+    });
+    this.onProducerQueueTime = (durationMs) => this.telemetryReporter.observeProducerQueueTime(durationMs);
+    this.onProducerThrottleTime = (durationMs) => this.telemetryReporter.observeProducerThrottleTime(durationMs);
+    this.onConnectionCreation = (role) => this.telemetryReporter.observeConnectionCreation(role);
+    const requestObserver = this.onRequest;
+    if (this.enableMetricsPush || requestObserver) {
+      this.onRequest = (event) => {
+        if (this.enableMetricsPush) {
+          this.telemetryReporter.observeRequest(event);
+        }
+        return requestObserver?.(event);
+      };
+    }
     this.adminApi = new KafkaAdminApi({
       requestTimeoutMs: this.requestTimeoutMs,
       metadataApiKey,
@@ -224,8 +307,69 @@ export class KafkaClient extends KafkaClientTransactions {
     });
   }
 
+  override async connect(): Promise<void> {
+    await super.connect();
+    this.startTelemetry();
+  }
+
+  /** @internal */
+  async connectWithRole(role: KafkaClientConnectionRole): Promise<void> {
+    await this.connectInternal(undefined, role);
+    this.startTelemetry();
+  }
+
+  private startTelemetry(): void {
+    if (this.enableMetricsPush && this.supportsClientTelemetry()) {
+      this.telemetryReporter.start();
+    }
+  }
+
+  override disconnect(): void {
+    this.telemetryReporter.stop();
+    super.disconnect();
+  }
+
+  async disconnectAsync(): Promise<void> {
+    await this.telemetryReporter.terminate();
+    this.disconnect();
+  }
+
+  /** @internal */
+  registerBuiltinTelemetryMetric(metric: KafkaClientTelemetryMetric): () => void {
+    return this.telemetryReporter.registerBuiltinMetric(metric);
+  }
+
+  /** @internal */
+  observeConsumerRebalanceLatency(durationMs: number): void {
+    this.telemetryReporter.observeConsumerRebalanceLatency(durationMs);
+  }
+
+  private async getClientTelemetryInstanceId(timeoutMs = this.requestTimeoutMs): Promise<string | null> {
+    if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 0 || timeoutMs > 0x7fff_ffff) {
+      throw new KafkaProtocolError('Kafka client telemetry timeout must be a non-negative INT32');
+    }
+    if (!this.enableMetricsPush) {
+      return null;
+    }
+    await this.connect();
+    if (!this.supportsClientTelemetry()) {
+      return null;
+    }
+    return this.telemetryReporter.clientInstanceId(timeoutMs);
+  }
+
+  private supportsClientTelemetry(): boolean {
+    const supportedApiKeys = new Set(this.apiVersionList.map(({ apiKey }) => apiKey));
+    return supportedApiKeys.has(getTelemetrySubscriptionsApiKey) &&
+      supportedApiKeys.has(pushTelemetryApiKey);
+  }
+
   consumer(options: KafkaConsumerOptions): KafkaConsumer {
-    return new KafkaConsumer(this, options);
+    return new KafkaConsumer(this, options, this.onLog);
+  }
+
+  shareConsumer(options: KafkaShareConsumerOptions): KafkaShareConsumer {
+    return new KafkaShareConsumer(this, options);
   }
 }
 

@@ -6,7 +6,7 @@ import type { KafkaConnection, KafkaResponse, KafkaTLSOptions } from '../network
 import { type KafkaClientRequestObserver, type KafkaLogHandler } from '../observability.js';
 import type { KafkaAdminApi } from './kafka-admin-api.js';
 import { type KafkaSASLOptions } from './sasl.js';
-import type { KafkaBrokerAddress, KafkaBrokerConnection, PendingBufferedProduceBatch, PendingIdempotentBatch } from './kafka-client-shared.js';
+import type { KafkaBrokerAddress, KafkaBrokerConnection, KafkaClientConnectionRole, PendingBufferedProduceBatch, PendingIdempotentBatch } from './kafka-client-shared.js';
 
 export abstract class KafkaClientBase {
   protected abstract requestTransactionCoordinator(
@@ -45,9 +45,20 @@ export abstract class KafkaClientBase {
 
   protected clientId!: string;
 
+  protected bootstrapResolveTimeoutMs!: number;
+
   protected onLog!: KafkaLogHandler | undefined;
 
   protected onRequest!: KafkaClientRequestObserver | undefined;
+
+  /** @internal */
+  protected onProducerQueueTime: (durationMs: number) => void = () => undefined;
+
+  /** @internal */
+  protected onProducerThrottleTime: (durationMs: number) => void = () => undefined;
+
+  /** @internal */
+  protected onConnectionCreation: (role: KafkaClientConnectionRole) => void = () => undefined;
 
   protected connectionTimeoutMs!: number;
 
@@ -57,7 +68,14 @@ export abstract class KafkaClientBase {
 
   protected metadataRefreshIntervalMs!: number;
 
+  /** @internal */
+  getMetadataRefreshIntervalMs(): number {
+    return this.metadataRefreshIntervalMs;
+  }
+
   protected maxFrameBytes!: number;
+
+  protected enableMetricsPush!: boolean;
 
   protected compression!: KafkaCompressionCodec;
 
@@ -67,7 +85,11 @@ export abstract class KafkaClientBase {
 
   protected idempotent!: boolean;
 
+  protected idempotentExplicitlyEnabled!: boolean;
+
   protected transactionalId!: string | undefined;
+
+  protected transactionTimeoutMs!: number;
 
   protected enable2Pc!: boolean;
 
@@ -112,6 +134,18 @@ export abstract class KafkaClientBase {
   protected transactionPartitions = new Set<string>();
 
   protected transactionActive = false;
+
+  protected transactionPreparing = false;
+
+  protected transactionPrepared = false;
+
+  protected transactionV2Enabled = false;
+
+  protected transactionV2ForCurrentTransaction = false;
+
+  protected transactionV2UpgradePending = false;
+
+  protected transactionHasOperations = false;
 
   protected transactionProducerIdentity!: { readonly producerId: bigint; readonly producerEpoch: number } | undefined;
 

@@ -2,11 +2,12 @@ import { duplicateSequenceNumber, kafkaErrorNames as brokerErrorNames, unknownTo
 import { KafkaBrokerError, KafkaProtocolError, KafkaTransportError } from '../errors.js';
 import { negotiateApiVersion } from '../protocol/api-versions.js';
 import { type KafkaBroker, type KafkaMetadata, type KafkaPartitionMetadata } from '../protocol/metadata.js';
-import { decodeProduceResponse, encodeProduceRequest, encodeRecordBatch, produceApiKey, produceApiMaxVersion, produceApiVersion, type KafkaProduceMessage } from '../protocol/produce.js';
+import { decodeProduceResponse, encodeProduceRequest, encodeRecordBatch, produceApiKey, produceApiMaxVersion, produceApiMaxVersionBeforeTransactionV2, produceApiVersion, type KafkaProduceMessage } from '../protocol/produce.js';
 import { decodeInitProducerIdResponse, encodeInitProducerIdRequest, initProducerIdApiKey, initProducerIdApiMaxVersion, initProducerIdApiMinVersion } from '../protocol/producer-id.js';
 import { KafkaBrokerConnectionError, estimateProduceMessagePayloadBytes, estimatedProduceBatchHeaderBytes, estimatedProduceRecordOverheadBytes, estimatedProduceRequestOverheadBytes, isRetriableIdempotentError, retryableProduceErrors, snapshotProduceMessage } from './kafka-client-shared.js';
 import type { BufferedProduceCall, KafkaRecordMetadata, KafkaSendOptions, PendingIdempotentBatch } from './kafka-client-shared.js';
 import { KafkaClientConnection } from './kafka-client-connection.js';
+import { performance } from 'node:perf_hooks';
 
 type ProduceTopicMetadata = KafkaMetadata['topics'][number];
 
@@ -53,6 +54,7 @@ export abstract class KafkaClientProducer extends KafkaClientConnection {
       return this.sendBuffered(options, timeoutMs, deliveryDeadlineMs);
     }
     await this.connectForDeliveryDeadline(deliveryDeadlineMs);
+    this.onProducerQueueTime(0);
     return this.sendImmediately(options, timeoutMs, false, deliveryDeadlineMs);
   }
 
@@ -72,22 +74,39 @@ export abstract class KafkaClientProducer extends KafkaClientConnection {
       throw new KafkaProtocolError('At least one Kafka record is required');
     }
     const acks = options.acks ?? -1;
+    if (acks !== 0 && acks !== 1 && acks !== -1) {
+      throw new KafkaProtocolError('Kafka producer acknowledgements must be 0, 1, or -1');
+    }
     const timeoutMs = options.timeoutMs ?? this.requestTimeoutMs;
     if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 0 || timeoutMs > 0x7fff_ffff) {
       throw new KafkaProtocolError('Produce timeout must be a non-negative INT32');
     }
-    if (this.idempotent || this.transactionalId !== undefined) {
+    if (this.usesIdempotentProduce(options)) {
       if (acks !== -1) {
         throw new KafkaProtocolError('Idempotent Kafka produce requires acks=-1');
       }
       if (this.transactionalId !== undefined && !this.transactionActive) {
         throw new KafkaProtocolError('Begin a Kafka transaction before sending transactional records');
       }
+      if (this.transactionPreparing) {
+        throw new KafkaProtocolError('A Kafka transaction is being prepared');
+      }
+      if (this.transactionPrepared) {
+        throw new KafkaProtocolError('A prepared Kafka transaction only allows commit, abort, or completion');
+      }
       if (this.transactionFailure) {
         throw this.transactionFailure;
       }
     }
     return timeoutMs;
+  }
+
+  private usesIdempotentProduce(options: KafkaSendOptions): boolean {
+    if (this.transactionalId !== undefined) {
+      return true;
+    }
+    const acks = options.acks ?? -1;
+    return this.idempotent && (acks === -1 || this.idempotentExplicitlyEnabled);
   }
 
   protected async sendIdempotentImmediately(
@@ -102,6 +121,9 @@ export abstract class KafkaClientProducer extends KafkaClientConnection {
     }
     if (this.transactionalId !== undefined && !this.transactionActive) {
       throw new KafkaProtocolError('Begin a Kafka transaction before sending transactional records');
+    }
+    if (this.transactionPrepared) {
+      throw new KafkaProtocolError('A prepared Kafka transaction only allows commit, abort, or completion');
     }
     if (this.transactionFailure) {
       throw this.transactionFailure;
@@ -173,8 +195,12 @@ export abstract class KafkaClientProducer extends KafkaClientConnection {
     timeoutMs: number,
     alreadySerialized = false,
     deliveryDeadlineMs = Date.now() + this.deliveryTimeoutMs,
+    allowTransactionPreparing = false,
   ): Promise<readonly KafkaRecordMetadata[]> {
-    if (this.idempotent || this.transactionalId !== undefined) {
+    if (this.transactionPreparing && !allowTransactionPreparing) {
+      throw new KafkaProtocolError('A Kafka transaction is being prepared');
+    }
+    if (this.usesIdempotentProduce(options)) {
       return this.sendIdempotentImmediately(options, timeoutMs, alreadySerialized, deliveryDeadlineMs);
     }
     const acks = options.acks ?? -1;
@@ -352,6 +378,7 @@ export abstract class KafkaClientProducer extends KafkaClientConnection {
         }, this.maxFrameBytes),
         acks !== 0,
         {
+          connectionRole: 'producer',
           connectionTimeoutMs: Math.min(this.connectionTimeoutMs, remainingMs),
           timeoutMs: Math.min(this.requestTimeoutMs, remainingMs),
         },
@@ -387,6 +414,7 @@ export abstract class KafkaClientProducer extends KafkaClientConnection {
     responseBody: Uint8Array,
   ): ProducePartitionResult[] {
     const decoded = decodeProduceResponse(apiVersion, responseBody);
+    this.onProducerThrottleTime(decoded.throttleTimeMs);
     const topicResponse = decoded.topics.find(({ name, topicId }) =>
       topic.topicId !== undefined && topicId !== undefined
         ? topicId === topic.topicId
@@ -468,6 +496,7 @@ export abstract class KafkaClientProducer extends KafkaClientConnection {
       const selectedPartition = this.selectPartition(message, partitions, options.topic);
       return snapshotProduceMessage({ ...message, partition: selectedPartition.partitionIndex });
     });
+    const enqueuedAt = performance.now();
     const estimatedBytesByPartition = new Map<number, number>();
     let estimatedBytes = 0;
     for (const message of messages) {
@@ -496,7 +525,7 @@ export abstract class KafkaClientProducer extends KafkaClientConnection {
       resolveCall = resolve;
       rejectCall = reject;
     });
-    const call: BufferedProduceCall = { messages, resolve: resolveCall, reject: rejectCall };
+    const call: BufferedProduceCall = { messages, enqueuedAt, resolve: resolveCall, reject: rejectCall };
 
     if (!batch) {
       let release!: () => void;
@@ -524,11 +553,15 @@ export abstract class KafkaClientProducer extends KafkaClientConnection {
           }
           const calls = [...scheduledBatch.calls];
           const combinedMessages = calls.flatMap((pendingCall) => pendingCall.messages);
+          const sendStartedAt = performance.now();
+          for (const pendingCall of calls) {
+            this.onProducerQueueTime(Math.max(0, sendStartedAt - pendingCall.enqueuedAt));
+          }
           const produced = await this.sendImmediately({
             topic: scheduledBatch.topic,
             acks: scheduledBatch.acks,
             messages: combinedMessages,
-          }, scheduledBatch.timeoutMs, true, scheduledBatch.deliveryDeadlineMs);
+          }, scheduledBatch.timeoutMs, true, scheduledBatch.deliveryDeadlineMs, true);
           const producedByPartition = new Map(produced.map((entry) => [entry.partition, entry]));
           const recordsBeforeCall = new Map<number, number>();
           for (const pendingCall of calls) {
@@ -686,6 +719,7 @@ export abstract class KafkaClientProducer extends KafkaClientConnection {
       if (this.transactionActive && this.transactionProducerIdentity === undefined) {
         this.transactionProducerIdentity = { producerId: this.producerId, producerEpoch: this.producerEpoch };
       }
+      await this.prepareTransactionProtocol(deliveryDeadlineMs);
       return;
     }
     if (this.transactionActive && this.transactionProducerIdentity !== undefined) {
@@ -693,33 +727,36 @@ export abstract class KafkaClientProducer extends KafkaClientConnection {
         'Kafka transaction producer identity was reset and cannot be reinitialized while the transaction is active',
       );
     }
-    const apiVersion = negotiateApiVersion(this.apiVersionList, initProducerIdApiKey, {
-      minimum: initProducerIdApiMinVersion,
+    const supportedVersions = {
+      minimum: this.enable2Pc ? 6 : initProducerIdApiMinVersion,
       maximum: initProducerIdApiMaxVersion,
-    });
-    if (this.enable2Pc && apiVersion < 6) {
-      throw new KafkaProtocolError('Kafka broker does not support InitProducerId v6 two-phase commit');
-    }
+    };
     const requestBody = (requestApiVersion: number) => encodeInitProducerIdRequest(requestApiVersion, {
         transactionalId: this.transactionalId ?? null,
-        transactionTimeoutMs: 60_000,
+        transactionTimeoutMs: this.transactionTimeoutMs,
         enable2Pc: this.enable2Pc,
       });
-    const { response } = this.transactionalId === undefined
-      ? { response: await this.requestBootstrapBroker(
+    let response: Awaited<ReturnType<KafkaClientProducer['requestBootstrapBroker']>>;
+    let responseApiVersion: number;
+    if (this.transactionalId === undefined) {
+      responseApiVersion = negotiateApiVersion(this.apiVersionList, initProducerIdApiKey, supportedVersions);
+      response = await this.requestBootstrapBroker(
         initProducerIdApiKey,
-        { minimum: apiVersion, maximum: apiVersion },
-        requestBody(apiVersion),
-      ) }
-      : await this.requestTransactionCoordinator(
+        { minimum: responseApiVersion, maximum: responseApiVersion },
+        requestBody(responseApiVersion),
+        { connectionRole: 'producer' },
+      );
+    } else {
+      ({ response, apiVersion: responseApiVersion } = await this.requestTransactionCoordinator(
         this.transactionalId,
         initProducerIdApiKey,
-        { minimum: apiVersion, maximum: apiVersion },
+        supportedVersions,
         requestBody,
         (body, responseApiVersion) => decodeInitProducerIdResponse(responseApiVersion, body).errorCode,
         deliveryDeadlineMs,
-      );
-    const result = decodeInitProducerIdResponse(apiVersion, response.body);
+      ));
+    }
+    const result = decodeInitProducerIdResponse(responseApiVersion, response.body);
     if (result.errorCode !== 0 || result.producerId < 0n || result.producerEpoch < 0) {
       const errorName = brokerErrorNames.get(result.errorCode) ?? `Kafka error ${result.errorCode}`;
       throw new KafkaBrokerError(
@@ -731,6 +768,82 @@ export abstract class KafkaClientProducer extends KafkaClientConnection {
     this.producerEpoch = result.producerEpoch;
     if (this.transactionActive && this.transactionProducerIdentity === undefined) {
       this.transactionProducerIdentity = { producerId: result.producerId, producerEpoch: result.producerEpoch };
+      this.transactionV2Enabled = this.isTransactionV2Finalized();
+      this.transactionV2ForCurrentTransaction = this.transactionV2Enabled;
+      this.transactionV2UpgradePending = false;
+    }
+    await this.prepareTransactionProtocol(deliveryDeadlineMs);
+  }
+
+  protected async prepareTransactionProtocol(deliveryDeadlineMs: number): Promise<void> {
+    if (!this.transactionActive) {
+      return;
+    }
+    if (this.transactionV2ForCurrentTransaction && !this.isTransactionV2Finalized()) {
+      const error = new KafkaProtocolError(
+        'Kafka transaction.version was downgraded during an active transaction; abort the transaction',
+      );
+      this.transactionFailure ??= error;
+      throw this.transactionFailure;
+    }
+    if (!this.transactionV2ForCurrentTransaction && !this.transactionHasOperations &&
+      this.isTransactionV2Finalized()) {
+      this.transactionV2UpgradePending = true;
+    }
+    if (!this.transactionV2UpgradePending) {
+      return;
+    }
+    await this.bumpTransactionalProducerEpoch(deliveryDeadlineMs);
+    this.transactionV2Enabled = true;
+    this.transactionV2ForCurrentTransaction = true;
+    this.transactionV2UpgradePending = false;
+  }
+
+  protected async bumpTransactionalProducerEpoch(
+    deliveryDeadlineMs = Date.now() + this.deliveryTimeoutMs,
+  ): Promise<void> {
+    const transactionalId = this.transactionalId;
+    if (transactionalId === undefined || this.producerId === undefined || this.producerEpoch < 0) {
+      throw new KafkaProtocolError('Kafka transaction producer identity is not initialized for an epoch bump');
+    }
+    const producerId = this.producerId;
+    const producerEpoch = this.producerEpoch;
+    try {
+      const { response, apiVersion: responseApiVersion } = await this.requestTransactionCoordinator(
+        transactionalId,
+        initProducerIdApiKey,
+        { minimum: 3, maximum: initProducerIdApiMaxVersion },
+        (requestApiVersion) => encodeInitProducerIdRequest(requestApiVersion, {
+          transactionalId,
+          transactionTimeoutMs: this.transactionTimeoutMs,
+          producerId,
+          producerEpoch,
+        }),
+        (body, requestApiVersion) => decodeInitProducerIdResponse(requestApiVersion, body).errorCode,
+        deliveryDeadlineMs,
+      );
+      const result = decodeInitProducerIdResponse(responseApiVersion, response.body);
+      if (result.errorCode !== 0 || result.producerId < 0n || result.producerEpoch < 0) {
+        const errorName = brokerErrorNames.get(result.errorCode) ?? `Kafka error ${result.errorCode}`;
+        throw new KafkaBrokerError(
+          result.errorCode,
+          `Kafka could not bump the transaction producer epoch: ${errorName}`,
+        );
+      }
+      this.producerId = result.producerId;
+      this.producerEpoch = result.producerEpoch;
+      if (this.transactionActive) {
+        this.transactionProducerIdentity = { producerId: result.producerId, producerEpoch: result.producerEpoch };
+      }
+      this.producerSequences.clear();
+    } catch (cause) {
+      this.producerId = undefined;
+      this.producerEpoch = -1;
+      this.producerSequences.clear();
+      if (this.transactionActive) {
+        this.transactionFailure = cause instanceof Error ? cause : new Error(String(cause));
+      }
+      throw cause;
     }
   }
 
@@ -777,6 +890,12 @@ export abstract class KafkaClientProducer extends KafkaClientConnection {
     }
   }
 
+  private maxProduceApiVersion(transactionalId: string | null): number {
+    return transactionalId !== null && !this.transactionV2ForCurrentTransaction
+      ? produceApiMaxVersionBeforeTransactionV2
+      : produceApiMaxVersion;
+  }
+
   protected async flushIdempotentBatch(pending: PendingIdempotentBatch): Promise<KafkaRecordMetadata> {
     let lastError: Error | undefined;
     const deliveryDeadlineMs = Number.isSafeInteger(pending.deliveryDeadlineMs)
@@ -804,7 +923,7 @@ export abstract class KafkaClientProducer extends KafkaClientConnection {
             partition: pending.partition,
           });
         }
-        const maxProduceVersion = pending.transactionalId === null ? produceApiMaxVersion : 11;
+        const maxProduceVersion = this.maxProduceApiVersion(pending.transactionalId);
         const remainingMs = deliveryDeadlineMs - Date.now();
         if (remainingMs <= 0) {
           break;
@@ -829,6 +948,7 @@ export abstract class KafkaClientProducer extends KafkaClientConnection {
           }, this.maxFrameBytes),
           true,
           {
+            connectionRole: 'producer',
             connectionTimeoutMs: Math.min(this.connectionTimeoutMs, remainingMs),
             timeoutMs: Math.min(this.requestTimeoutMs, remainingMs),
           },
@@ -837,6 +957,7 @@ export abstract class KafkaClientProducer extends KafkaClientConnection {
           throw new KafkaProtocolError('Kafka broker returned no Produce response');
         }
         const decoded = decodeProduceResponse(apiVersion, response.body);
+        this.onProducerThrottleTime(decoded.throttleTimeMs);
         const partitionResponse = decoded.topics
           .find((entry) => metadata.topicId !== undefined && entry.topicId !== undefined
             ? entry.topicId === metadata.topicId
@@ -908,6 +1029,7 @@ export abstract class KafkaClientProducer extends KafkaClientConnection {
     if (this.state === 'closed') {
       return;
     }
+    this.abortBootstrapResolution();
     this.state = 'closed';
     if (this.metadataRefreshTimer !== undefined) {
       clearInterval(this.metadataRefreshTimer);

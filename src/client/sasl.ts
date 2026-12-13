@@ -17,6 +17,7 @@ import {
 import { negotiateApiVersion, type KafkaApiVersion } from '../protocol/api-versions.js';
 import { requestHeaderVersionForApi, responseHeaderVersionForApi } from '../protocol/frame.js';
 import type { KafkaConnection } from '../network/kafka-connection.js';
+import { createKafkaGssapiClientContext, type KafkaGssapiOptions } from '../security/gssapi.js';
 
 export type KafkaSASLOptions =
   | {
@@ -27,10 +28,16 @@ export type KafkaSASLOptions =
   | {
     readonly mechanism: 'oauthbearer';
     readonly token?: string;
-    readonly tokenProvider?: () => string | Promise<string>;
+    readonly tokenProvider?: () =>
+      string | { readonly token: string; readonly expiresInMs?: number } |
+      Promise<string | { readonly token: string; readonly expiresInMs?: number }>;
     readonly authorizationId?: string;
     readonly extensions?: Readonly<Record<string, string>>;
   }
+  | ({
+    readonly mechanism: 'gssapi';
+    readonly authorizationId?: string;
+  } & KafkaGssapiOptions)
   | {
     readonly mechanism: 'scram-sha-256' | 'scram-sha-512';
     readonly username: string;
@@ -84,15 +91,8 @@ async function authenticateSaslSession(
 ): Promise<number> {
   if (options.mechanism === 'oauthbearer') {
     validateOAuthBearerOptions(options);
-  } else {
-    if (typeof options.username !== 'string' || options.username.length === 0 ||
-      typeof options.password !== 'string' || options.username.includes('\0') ||
-      options.password.includes('\0')) {
-      throw new KafkaProtocolError('Kafka SASL credentials must contain a username and no NUL characters');
-    }
-    if ('tokenAuth' in options && options.tokenAuth !== undefined && typeof options.tokenAuth !== 'boolean') {
-      throw new KafkaProtocolError('Kafka SCRAM tokenAuth must be a boolean');
-    }
+  } else if (options.mechanism !== 'gssapi') {
+    validateSaslCredentials(options);
   }
 
   const mechanism = mechanismName(options);
@@ -125,6 +125,9 @@ async function authenticateSaslSession(
     minimum: 0,
     maximum: 2,
   });
+  if (options.mechanism === 'gssapi') {
+    return authenticateGssapiSession(connection, authenticateVersion, options);
+  }
   if (options.mechanism === 'plain') {
     const authBytes = Buffer.concat([
       Buffer.from([0]),
@@ -140,8 +143,8 @@ async function authenticateSaslSession(
     }
   }
   if (options.mechanism === 'oauthbearer') {
-    const token = await getOAuthBearerToken(options);
-    const authBytes = encodeOAuthBearerClientResponse(options, token);
+    const credentials = await getOAuthBearerToken(options);
+    const authBytes = encodeOAuthBearerClientResponse(options, credentials.token);
     let response: Awaited<ReturnType<typeof authenticate>>;
     try {
       response = await authenticate(connection, authenticateVersion, authBytes);
@@ -149,7 +152,7 @@ async function authenticateSaslSession(
       authBytes.fill(0);
     }
     if (response.authBytes.byteLength === 0) {
-      return numberSessionLifetime(response.sessionLifetimeMs);
+      return oauthSessionLifetime(response.sessionLifetimeMs, credentials.expiresInMs);
     }
     await authenticate(connection, authenticateVersion, Uint8Array.of(1));
     throw new KafkaProtocolError('Kafka OAUTHBEARER authentication returned an unexpected final response');
@@ -211,6 +214,21 @@ async function authenticateSaslSession(
   return numberSessionLifetime(serverFinalResponse.sessionLifetimeMs);
 }
 
+function validateSaslCredentials(
+  options: Extract<KafkaSASLOptions, {
+    readonly mechanism: 'plain' | 'scram-sha-256' | 'scram-sha-512';
+  }>,
+): void {
+  if (typeof options.username !== 'string' || options.username.length === 0 ||
+    typeof options.password !== 'string' || options.username.includes('\0') ||
+    options.password.includes('\0')) {
+    throw new KafkaProtocolError('Kafka SASL credentials must contain a username and no NUL characters');
+  }
+  if ('tokenAuth' in options && options.tokenAuth !== undefined && typeof options.tokenAuth !== 'boolean') {
+    throw new KafkaProtocolError('Kafka SCRAM tokenAuth must be a boolean');
+  }
+}
+
 async function authenticate(
   connection: KafkaConnection,
   apiVersion: number,
@@ -245,6 +263,14 @@ function numberSessionLifetime(sessionLifetimeMs: bigint | undefined): number {
   return Number(sessionLifetimeMs > maximum ? maximum : sessionLifetimeMs);
 }
 
+function oauthSessionLifetime(sessionLifetimeMs: bigint | undefined, tokenExpiresInMs: number | undefined): number {
+  const brokerLifetimeMs = numberSessionLifetime(sessionLifetimeMs);
+  if (brokerLifetimeMs === 0 || tokenExpiresInMs === undefined) {
+    return brokerLifetimeMs;
+  }
+  return Math.min(brokerLifetimeMs, Math.max(1, tokenExpiresInMs - 10_000));
+}
+
 function mechanismName(options: KafkaSASLOptions): string {
   if (options.mechanism === 'plain') {
     return plainMechanism;
@@ -252,7 +278,56 @@ function mechanismName(options: KafkaSASLOptions): string {
   if (options.mechanism === 'oauthbearer') {
     return oauthBearerMechanism;
   }
+  if (options.mechanism === 'gssapi') {
+    return 'GSSAPI';
+  }
   return options.mechanism === 'scram-sha-256' ? 'SCRAM-SHA-256' : 'SCRAM-SHA-512';
+}
+
+async function authenticateGssapiSession(
+  connection: KafkaConnection,
+  authenticateVersion: number,
+  options: Extract<KafkaSASLOptions, { mechanism: 'gssapi' }>,
+): Promise<number> {
+  if (options.authorizationId !== undefined &&
+    (typeof options.authorizationId !== 'string' || options.authorizationId.includes('\0'))) {
+    throw new KafkaProtocolError('Kafka SASL/GSSAPI authorizationId must be a string without NUL characters');
+  }
+  const context = await createKafkaGssapiClientContext({
+    serviceHost: options.serviceHost ?? connection.host,
+    ...(options.serviceName === undefined ? {} : { serviceName: options.serviceName }),
+    ...(options.principal === undefined ? {} : { principal: options.principal }),
+    ...(options.credentialCache === undefined ? {} : { credentialCache: options.credentialCache }),
+    ...(options.keytabPath === undefined ? {} : { keytabPath: options.keytabPath }),
+  });
+  try {
+    let clientToken = await context.step(new Uint8Array(0));
+    let response = await authenticate(connection, authenticateVersion, clientToken);
+    while (!context.complete) {
+      clientToken = await context.step(response.authBytes);
+      response = await authenticate(connection, authenticateVersion, clientToken);
+    }
+    if (clientToken.byteLength > 0) {
+      response = await authenticate(connection, authenticateVersion, new Uint8Array(0));
+    }
+    const offer = await context.unwrap(response.authBytes);
+    if (offer.byteLength !== 4 || ((offer[0] ?? 0) & 0x01) === 0 || ((offer[0] ?? 0) & 0xf8) !== 0) {
+      throw new KafkaProtocolError('Kafka SASL/GSSAPI server offered no supported authentication security layer');
+    }
+    const authorizationId = options.authorizationId === undefined
+      ? new Uint8Array(0)
+      : new TextEncoder().encode(options.authorizationId);
+    const selection = new Uint8Array(4 + authorizationId.byteLength);
+    selection[0] = 0x01;
+    selection.set(authorizationId, 4);
+    const finalResponse = await authenticate(connection, authenticateVersion, await context.wrap(selection));
+    if (finalResponse.authBytes.byteLength !== 0) {
+      throw new KafkaProtocolError('Kafka SASL/GSSAPI server returned an unexpected final response');
+    }
+    return numberSessionLifetime(finalResponse.sessionLifetimeMs);
+  } finally {
+    await context.close();
+  }
 }
 
 function validateOAuthBearerOptions(options: Extract<KafkaSASLOptions, { mechanism: 'oauthbearer' }>): void {
@@ -274,7 +349,7 @@ function validateOAuthBearerOptions(options: Extract<KafkaSASLOptions, { mechani
   }
   for (const [name, value] of Object.entries(options.extensions ?? {})) {
     if (!/^[A-Za-z]+$/u.test(name) || name === 'auth' || typeof value !== 'string' ||
-      !/^[\x21-\x7e\t\r\n]+$/u.test(value)) {
+      !/^[\x20-\x7e\t\r\n]+$/u.test(value)) {
       throw new KafkaProtocolError('Kafka OAUTHBEARER extensions contain an invalid name or value');
     }
   }
@@ -286,19 +361,32 @@ function isOAuthBearerToken(token: unknown): token is string {
 
 async function getOAuthBearerToken(
   options: Extract<KafkaSASLOptions, { mechanism: 'oauthbearer' }>,
-): Promise<string> {
-  let token: unknown;
+): Promise<{ readonly token: string; readonly expiresInMs?: number }> {
+  let provided: unknown;
   try {
-    token = options.tokenProvider === undefined
+    provided = options.tokenProvider === undefined
       ? options.token
       : await options.tokenProvider();
   } catch (cause) {
     throw new KafkaProtocolError('Kafka OAUTHBEARER token provider failed', { cause });
   }
+  let token: unknown = provided;
+  let expiresInMs: unknown;
+  if (typeof provided === 'object' && provided !== null) {
+    token = (provided as { token?: unknown }).token;
+    expiresInMs = (provided as { expiresInMs?: unknown }).expiresInMs;
+  }
   if (!isOAuthBearerToken(token)) {
     throw new KafkaProtocolError('Kafka OAUTHBEARER token must use the bearer token character set');
   }
-  return token;
+  if (expiresInMs !== undefined &&
+    (!Number.isSafeInteger(expiresInMs) || typeof expiresInMs !== 'number' || expiresInMs < 1)) {
+    throw new KafkaProtocolError('Kafka OAUTHBEARER token expiry must be a positive safe integer');
+  }
+  return {
+    token,
+    ...(expiresInMs === undefined ? {} : { expiresInMs }),
+  };
 }
 
 function isOAuthSaslName(value: string): boolean {

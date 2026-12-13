@@ -7,7 +7,12 @@ export {
   type KafkaCreatePartitionsOptions,
   type KafkaCreateTopicsOptions,
   type KafkaDeleteGroupsOptions,
+  type KafkaRemoveGroupMembersOptions,
   type KafkaDeleteOffsetsOptions,
+  type KafkaFetchGroupOffsetsOptions,
+  type KafkaFetchGroupOffsetsResponse,
+  type KafkaAlterGroupOffsetsOptions,
+  type KafkaAlterGroupOffsetsResponse,
   type KafkaCreateAclsOptions,
   type KafkaDeleteAclsOptions,
   type KafkaDescribeConsumerGroupsOptions,
@@ -15,7 +20,11 @@ export {
   type KafkaDescribeGroupsOptions,
   type KafkaDeleteTopicsOptions,
   type KafkaDeleteRecordsOptions,
+  type KafkaDescribeFeaturesOptions,
   type KafkaDeleteRecordsResult,
+  type KafkaOffsetAtTimestamp,
+  type KafkaListOffsetsOptions,
+  type KafkaListOffsetsResult,
   type KafkaDescribeLogDirsBrokerResponse,
   type KafkaDescribeLogDirsOptions,
   type KafkaAlterReplicaLogDirsBrokerResponse,
@@ -26,6 +35,8 @@ export {
   type KafkaDescribeTransactionsOptions,
   type KafkaListTransactionsOptions,
   type KafkaListGroupsOptions,
+  type KafkaDescribeShareGroupOffsetsRequest,
+  type KafkaDescribeShareGroupOffsetsResponse,
   type KafkaAlterConfigsOptions,
   type KafkaAlterUserScramCredentialsOptions,
   type KafkaDescribeConfigsOptions,
@@ -35,18 +46,39 @@ export {
   type KafkaTransactionalOffset,
   type KafkaTransactionalGroupMetadata,
 } from './kafka-client.js';
+export type { KafkaClientTelemetryMetric } from './kafka-client-telemetry.js';
+export { KafkaPreparedTxnState } from './prepared-txn-state.js';
 export {
   KafkaConsumer,
+  type KafkaAutoOffsetReset,
   type KafkaConsumerHeader,
   type KafkaConsumerOptions,
+  type KafkaConsumerPartitionAssignmentStrategy,
   type KafkaConsumerPollOptions,
+  type KafkaConsumerMetadataOptions,
+  type KafkaConsumerGroupMetadata,
   type KafkaConsumerOffsetCommit,
+  type KafkaConsumerOffset,
+  type KafkaConsumerCommittedOffset,
+  type KafkaConsumerOffsetTimestampQuery,
+  type KafkaConsumerOffsetTimestamp,
   type KafkaConsumerPartition,
   type KafkaConsumerRebalanceCallback,
   type KafkaConsumerRebalanceListener,
   type KafkaConsumerRecord,
 } from './kafka-consumer.js';
+export {
+  KafkaShareConsumer,
+  type KafkaShareAcknowledgement,
+  type KafkaShareAcquireMode,
+  type KafkaShareAcknowledgementMode,
+  type KafkaShareConsumerOptions,
+  type KafkaShareConsumerPollOptions,
+  type KafkaShareConsumerRecord,
+} from './kafka-share-consumer.js';
 export type { KafkaSASLOptions } from './sasl.js';
+export type { KafkaGssapiOptions } from '../security/gssapi.js';
+export type { KafkaApiVersionsResponse } from '../protocol/api-versions.js';
 export type {
   KafkaClientRequestEvent,
   KafkaClientRequestObserver,
@@ -55,6 +87,7 @@ export type {
 } from '../observability.js';
 export {
   KafkaBrokerError,
+  KafkaBootstrapResolutionError,
   KafkaProtocolError,
   KafkaTransportError,
   type KafkaBrokerErrorOptions,

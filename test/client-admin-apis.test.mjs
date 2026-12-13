@@ -209,12 +209,13 @@ test('transaction admin APIs route descriptions and merge lists across coordinat
     return { body: encodeFindCoordinatorResponseV1(0,
       transactionalId === 'txn-a' ? broker : { nodeId: 2, host: 'broker-b', port: 9093 }) };
   };
-  client.requestBroker = async (target, apiKey, _versions, body) => {
+  client.requestBrokerWithVersion = async (target, apiKey, _versions, bodyForVersion) => {
     assert.equal(apiKey, 65);
+    const apiVersion = 0;
     describeTargets.push(target.nodeId);
-    const transactionalId = decodeDescribeTransactionsRequest(body).transactionalIds[0];
+    const transactionalId = decodeDescribeTransactionsRequest(bodyForVersion(apiVersion)).transactionalIds[0];
     assert.ok(transactionalId);
-    return { body: encodeDescribeTransactionsResponse({
+    return { apiVersion, response: { body: encodeDescribeTransactionsResponse({
       throttleTimeMs: target.nodeId,
       transactionStates: [{
         errorCode: 0,
@@ -226,7 +227,7 @@ test('transaction admin APIs route descriptions and merge lists across coordinat
         producerEpoch: 0,
         topics: [],
       }],
-    }) };
+    }) } };
   };
   const descriptions = await client.describeTransactions({ transactionalIds: ['txn-a', 'txn-b'] });
   assert.deepEqual(findRequests, ['txn-a', 'txn-b']);

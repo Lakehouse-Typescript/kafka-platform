@@ -5,8 +5,23 @@ import { decodeRecordSetWithPosition } from '../protocol/record-batch.js';
 import { appendFetchedBatchRecords, compareKafkaConsumerRecords, groupAssignedFetchPartitions, partitionKey, retriableFetchErrorCodes, throwIfAborted, waitForAbort } from './kafka-consumer-shared.js';
 import type { AssignedFetchPartition, KafkaConsumerBrokerFetchResult, KafkaConsumerFetchRecordCursor, KafkaConsumerPartition, KafkaConsumerPollOptions, KafkaConsumerRecord, KafkaDecodedFetchPartitionResponse, KafkaDecodedRecordSet, NamedKafkaMetadataTopic } from './kafka-consumer-shared.js';
 import { KafkaConsumerOffsets } from './kafka-consumer-offsets.js';
+import { performance } from 'node:perf_hooks';
 
 export abstract class KafkaConsumerFetch extends KafkaConsumerOffsets {
+  private lastPollStartedAt: number | undefined;
+  private pollIdleObservations = 0;
+  private pollIdleRatioAverage = 0;
+
+  constructor(...args: ConstructorParameters<typeof KafkaConsumerOffsets>) {
+    super(...args);
+    this.registerTelemetryMetric({
+      name: 'org.apache.kafka.consumer.poll.idle.ratio.avg',
+      type: 'gauge',
+      description: 'Average fraction of each poll cycle spent inside poll() rather than waiting for application code between calls.',
+      value: () => this.pollIdleRatioAverage,
+    });
+  }
+
   poll(options: KafkaConsumerPollOptions = {}): Promise<readonly KafkaConsumerRecord[]> {
     const { signal } = options;
     this.assertOpen();
@@ -14,40 +29,42 @@ export abstract class KafkaConsumerFetch extends KafkaConsumerOffsets {
       throw new KafkaTransportError('Cannot poll while a rebalance callback is running');
     }
     const operation = this.pollQueue.then(async () => {
-      throwIfAborted(signal);
-      this.assertOpen();
-      await waitForAbort(this.client.connect(), signal);
-      throwIfAborted(signal);
-      if (this.subscribedTopics.length === 0 && this.subscribedTopicRegex === null) {
-        throw new KafkaProtocolError('Subscribe to Kafka topics before polling');
-      }
-      await waitForAbort(this.heartbeatTask ?? Promise.resolve(), signal);
-      throwIfAborted(signal);
-      await this.drainPendingRebalanceCallbacks();
-      throwIfAborted(signal);
-      if (this.heartbeatError) {
-        const error = this.heartbeatError;
-        this.heartbeatError = undefined;
-        throw error;
-      }
-      if (this.needsRejoin) {
-        if (this.groupProtocol === 'consumer') {
-          await this.synchronizeConsumerGroup(signal);
-        } else {
-          await this.joinAndSync(signal);
+      const startedAt = performance.now();
+      const previousPollStartedAt = this.lastPollStartedAt;
+      this.lastPollStartedAt = startedAt;
+      try {
+        throwIfAborted(signal);
+        this.assertOpen();
+        await waitForAbort(this.client.connectWithRole('consumer'), signal);
+        throwIfAborted(signal);
+        await this.refreshLocalTopicPattern(signal);
+        if (!this.manualAssignmentActive && this.subscribedTopics.length === 0 &&
+          this.subscribedTopicRegex === null && this.localTopicPattern === undefined) {
+          throw new KafkaProtocolError('Subscribe to Kafka topics or assign partitions before polling');
         }
-      }
-      while (this.currentAssignment.some(({ topic, partition }) =>
-        !this.positions.has(partitionKey(topic, partition)))) {
-        const assignmentRevision = this.assignmentRevision;
-        await this.loadPositions(true, signal);
-        if (assignmentRevision === this.assignmentRevision && this.currentAssignment.some(({ topic, partition }) =>
+        await this.ensureGroupAssignment(signal);
+        while (this.currentAssignment.some(({ topic, partition }) =>
           !this.positions.has(partitionKey(topic, partition)))) {
-          throw new KafkaTransportError('Kafka consumer could not load positions for its assigned partitions');
+          const assignmentRevision = this.assignmentRevision;
+          await this.loadPositions(true, signal);
+          if (assignmentRevision === this.assignmentRevision && this.currentAssignment.some(({ topic, partition }) =>
+            !this.positions.has(partitionKey(topic, partition)))) {
+            throw new KafkaTransportError('Kafka consumer could not load positions for its assigned partitions');
+          }
         }
+        await this.maybeAutoCommit(signal);
+        return await this.fetchAssignedPartitions(signal);
+      } finally {
+        const finishedAt = performance.now();
+        const pollTimeMs = Math.max(0, finishedAt - startedAt);
+        const timeSinceLastPollMs = previousPollStartedAt === undefined
+          ? 0
+          : Math.max(0, startedAt - previousPollStartedAt);
+        const pollCycleTimeMs = pollTimeMs + timeSinceLastPollMs;
+        const ratio = pollCycleTimeMs === 0 ? 0 : pollTimeMs / pollCycleTimeMs;
+        this.pollIdleObservations += 1;
+        this.pollIdleRatioAverage += (ratio - this.pollIdleRatioAverage) / this.pollIdleObservations;
       }
-      await this.maybeAutoCommit(signal);
-      return this.fetchAssignedPartitions(signal);
     });
     this.pollQueue = operation.then(() => undefined, () => undefined);
     return operation;
@@ -263,6 +280,12 @@ export abstract class KafkaConsumerFetch extends KafkaConsumerOffsets {
         partitionResponse.errorCode,
         `Fetch for ${requested.topic} partition ${requested.partition}`,
       );
+    }
+    const endOffset = this.isolationLevel === 'read_committed'
+      ? partitionResponse.lastStableOffset
+      : partitionResponse.highWatermark;
+    if (endOffset >= 0n) {
+      this.endOffsetsByPartition.set(requestedKey, endOffset);
     }
     if (partitionResponse.divergingEpoch) {
       result.nextOffsets.set(requestedKey, partitionResponse.divergingEpoch.endOffset);

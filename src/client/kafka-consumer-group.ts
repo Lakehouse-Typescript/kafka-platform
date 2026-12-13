@@ -1,39 +1,173 @@
-import { memberIdRequired } from '../protocol/error-codes.js';
+import { memberIdRequired, unknownMemberId } from '../protocol/error-codes.js';
 import { KafkaProtocolError, KafkaTransportError } from '../errors.js';
 import type { KafkaMetadata } from '../protocol/metadata.js';
 import { consumerGroupHeartbeatApiKey, decodeConsumerGroupHeartbeatResponse, encodeConsumerGroupHeartbeatRequest, type KafkaConsumerGroupTopicPartitions, type KafkaConsumerGroupHeartbeatResponse } from '../protocol/consumer-group.js';
-import { brokerError, decodeConsumerAssignment, decodeConsumerSubscription, decodeHeartbeatResponse, decodeHeartbeatResponseV0, decodeJoinGroupResponse, decodeLeaveGroupResponse, decodeSyncGroupResponse, decodeSyncGroupResponseV0, encodeConsumerAssignmentV0, encodeConsumerSubscriptionV0, encodeHeartbeatRequest, encodeHeartbeatRequestV0, encodeJoinGroupRequest, encodeLeaveGroupRequest, encodeSyncGroupRequest, encodeSyncGroupRequestV0, heartbeatApiKey, joinGroupApiKey, leaveGroupApiKey, syncGroupApiKey, type KafkaCoordinator } from '../protocol/consumer.js';
-import { assignRangePartitions, consumerAssignmentsEqual, consumerGroupAssignmentsEqual, coordinatorErrorCodes, deduplicateConsumerAssignments, isKafkaTransportFailure, mergeConsumerGroupAssignments, partitionDifference, partitionKey, protocolName, throwIfAborted, waitForAbort } from './kafka-consumer-shared.js';
+import { emitKafkaLog } from '../observability.js';
+import { brokerError, decodeConsumerAssignment, decodeConsumerSubscriptionDetails, decodeHeartbeatResponse, decodeHeartbeatResponseV0, decodeJoinGroupResponse, decodeLeaveGroupResponse, decodeSyncGroupResponse, decodeSyncGroupResponseV0, encodeConsumerAssignmentV0, encodeConsumerSubscriptionV0, encodeConsumerSubscriptionV1, encodeHeartbeatRequest, encodeHeartbeatRequestV0, encodeJoinGroupRequest, encodeLeaveGroupRequest, encodeSyncGroupRequest, encodeSyncGroupRequestV0, heartbeatApiKey, joinGroupApiKey, leaveGroupApiKey, syncGroupApiKey, type KafkaCoordinator } from '../protocol/consumer.js';
+import { KafkaDecoder, KafkaEncoder } from '../protocol/codec.js';
+import { assignRangePartitions, assignRoundRobinPartitions, assignStickyPartitions, decodeStickyAssignorUserData, encodeStickyAssignorUserData, consumerAssignmentsEqual, consumerGroupAssignmentsEqual, coordinatorErrorCodes, deduplicateConsumerAssignments, isKafkaTransportFailure, mergeConsumerGroupAssignments, partitionDifference, partitionKey, throwIfAborted, waitForAbort } from './kafka-consumer-shared.js';
 import type { KafkaConsumerPartition, KafkaConsumerRebalanceListener } from './kafka-consumer-shared.js';
 import { KafkaConsumerBase } from './kafka-consumer-base.js';
+import { performance } from 'node:perf_hooks';
 
 type KafkaConsumerCloseOutcome = { readonly failed: false } | { readonly failed: true; readonly error: unknown };
 
+function groupConsumerPartitions(partitions: readonly KafkaConsumerPartition[]) {
+  const grouped = new Map<string, number[]>();
+  for (const { topic, partition } of partitions) {
+    const topicPartitions = grouped.get(topic) ?? [];
+    topicPartitions.push(partition);
+    grouped.set(topic, topicPartitions);
+  }
+  return [...grouped].map(([topic, topicPartitions]) => ({ topic, partitions: topicPartitions }));
+}
+
+function cooperativeStickyGeneration(userData: Uint8Array | null): number {
+  if (userData === null || userData.byteLength !== 4) {
+    return -1;
+  }
+  const generationId = new KafkaDecoder(userData).readInt32();
+  return generationId < -1 ? -1 : generationId;
+}
+
+function deferCooperativeStickyTransfers(
+  assignments: ReadonlyMap<string, readonly { readonly topic: string; readonly partitions: readonly number[] }[]>,
+  previousAssignments: ReadonlyMap<string, ReturnType<typeof decodeStickyAssignorUserData>>,
+): Map<string, { topic: string; partitions: number[] }[]> {
+  const previousOwners = new Map<string, Set<string>>();
+  for (const [memberId, assignment] of previousAssignments) {
+    for (const partition of assignment.partitions) {
+      const key = partitionKey(partition.topic, partition.partition);
+      const owners = previousOwners.get(key) ?? new Set<string>();
+      owners.add(memberId);
+      previousOwners.set(key, owners);
+    }
+  }
+
+  const targetOwners = new Map<string, string>();
+  for (const [memberId, topics] of assignments) {
+    for (const { topic, partitions } of topics) {
+      for (const partition of partitions) {
+        targetOwners.set(partitionKey(topic, partition), memberId);
+      }
+    }
+  }
+
+  const deferred = new Set<string>();
+  for (const [key, targetOwner] of targetOwners) {
+    const owners = previousOwners.get(key) ?? new Set<string>();
+    const hasRevocation = [...owners].some((owner) => owner !== targetOwner);
+    if (hasRevocation && !owners.has(targetOwner)) {
+      deferred.add(key);
+    }
+  }
+
+  return new Map([...assignments].map(([memberId, topics]) => [
+    memberId,
+    topics.map(({ topic, partitions }) => ({
+      topic,
+      partitions: partitions.filter((partition) => !deferred.has(partitionKey(topic, partition))),
+    })),
+  ]));
+}
+
 export abstract class KafkaConsumerGroup extends KafkaConsumerBase {
+  private unsubscribeOperation: Promise<void> | undefined;
+
+  private stickyAssignorUserData: Uint8Array | null = null;
+
+  private cooperativeStickyGenerationId = -1;
+
+  unsubscribe(): Promise<void> {
+    this.assertOpen();
+    if (this.rebalanceCallbackDepth > 0) {
+      throw new KafkaTransportError('Cannot unsubscribe while a rebalance callback is running');
+    }
+    if (this.unsubscribeOperation) {
+      return this.unsubscribeOperation;
+    }
+    this.unsubscribePending = true;
+    const operation = this.pollQueue.then(async () => {
+      if (this.closed) {
+        return;
+      }
+      this.stopHeartbeats();
+      await this.heartbeatTask;
+      this.heartbeatTask = undefined;
+      let callbackError: unknown;
+      let leaveError: unknown;
+      try {
+        await this.drainPendingRebalanceCallbacks();
+        if (!this.manualAssignmentActive && this.currentAssignment.length > 0) {
+          await this.notifyRebalanceListener('onPartitionsRevoked', this.currentAssignment);
+        }
+      } catch (error) {
+        callbackError = error;
+      }
+      try {
+        await this.leaveGroup(false);
+      } catch (error) {
+        leaveError = error;
+      }
+      this.replaceConsumerGroupNameAssignment([]);
+      this.positions.clear();
+      this.positionLeaderEpochs.clear();
+      this.seekRevisions.clear();
+      this.pausedPartitions.clear();
+      this.abortedProducerOffsets.clear();
+      this.subscribedTopics = [];
+      this.subscribedTopicRegex = null;
+      this.localTopicPattern = undefined;
+      this.lastReportedConsumerGroupTopicRegex = undefined;
+      this.manualAssignmentActive = false;
+      this.consumerGroupAssignment = [];
+      this.unresolvedConsumerGroupAssignment = [];
+      this.pendingConsumerGroupAssignment = undefined;
+      this.pendingLostPartitions = [];
+      this.memberEpoch = 0;
+      this.consumerGroupJoined = false;
+      this.rejoinReason = null;
+      if (this.groupProtocol === 'classic') {
+        this.generationId = -1;
+        this.memberId = '';
+      }
+      this.needsRejoin = true;
+      this.heartbeatError = undefined;
+      if (callbackError !== undefined) {
+        throw callbackError;
+      }
+      if (leaveError !== undefined) {
+        throw leaveError;
+      }
+    });
+    const trackedOperation = operation.finally(() => {
+      this.unsubscribePending = false;
+      if (this.unsubscribeOperation === trackedOperation) {
+        this.unsubscribeOperation = undefined;
+      }
+    });
+    this.unsubscribeOperation = trackedOperation;
+    this.pollQueue = trackedOperation.then(() => undefined, () => undefined);
+    return trackedOperation;
+  }
+
   protected async joinAndSync(signal?: AbortSignal): Promise<void> {
+    const rebalanceStartedAt = performance.now();
     this.stopHeartbeats();
     await waitForAbort(this.heartbeatTask ?? Promise.resolve(), signal);
     throwIfAborted(signal);
     this.heartbeatTask = undefined;
     let callbackFailed = false;
     let callbackError: unknown;
-    const previouslyAssigned = this.currentAssignment;
-    if (previouslyAssigned.length > 0) {
-      try {
-        await this.notifyRebalanceListener('onPartitionsRevoked', previouslyAssigned);
-        throwIfAborted(signal);
-      } catch (error) {
-        callbackFailed = true;
-        callbackError = error;
-      }
-    }
-    this.assignmentRevision += 1;
-    this.currentAssignment = [];
-    this.positions.clear();
-    this.positionLeaderEpochs.clear();
-    this.seekRevisions.clear();
-    this.pausedPartitions.clear();
-    this.abortedProducerOffsets.clear();
+    const cooperative = this.cooperativeClassicGroupProtocol;
+    const previouslyAssigned = [...this.currentAssignment];
+    const previousCallbacks = await this.prepareClassicGroupRebalance(
+      cooperative,
+      previouslyAssigned,
+      signal,
+    );
+    callbackFailed = previousCallbacks.failed;
+    callbackError = previousCallbacks.error;
     const retryDeadline = Date.now() + this.sessionTimeoutMs;
     let retryBackoffMs = 25;
     let lastCoordinatorError: Error | undefined;
@@ -50,7 +184,7 @@ export abstract class KafkaConsumerGroup extends KafkaConsumerBase {
       const requestJoinGroup = () => this.requestBrokerWithVersion(
         coordinator,
         joinGroupApiKey,
-        { minimum: this.groupInstanceId === null ? 1 : 5, maximum: 5 },
+        { minimum: this.groupInstanceId === null ? 1 : 5, maximum: 8 },
         (apiVersion) => encodeJoinGroupRequest(apiVersion, {
           groupId: this.groupId,
           sessionTimeoutMs: this.sessionTimeoutMs,
@@ -58,10 +192,20 @@ export abstract class KafkaConsumerGroup extends KafkaConsumerBase {
           memberId: this.memberId,
           groupInstanceId: this.groupInstanceId,
           protocolType: 'consumer',
-          protocols: [{
-            name: protocolName,
-            metadata: encodeConsumerSubscriptionV0(this.subscribedTopics),
-          }],
+          protocols: this.partitionAssignmentStrategies.map((strategy) => ({
+            name: strategy,
+            metadata: strategy === 'cooperative-sticky'
+              ? encodeConsumerSubscriptionV1(
+                this.subscribedTopics,
+                new KafkaEncoder().writeInt32(this.cooperativeStickyGenerationId).toUint8Array(),
+                cooperative ? groupConsumerPartitions(previouslyAssigned) : [],
+              )
+              : encodeConsumerSubscriptionV0(
+                this.subscribedTopics,
+                strategy === 'sticky' ? this.stickyAssignorUserData : null,
+              ),
+          })),
+          reason: this.rejoinReason,
         }),
         this.joinGroupMinimumTimeoutMs,
         signal,
@@ -99,7 +243,7 @@ export abstract class KafkaConsumerGroup extends KafkaConsumerBase {
         this.memberId = joined.memberId;
         continue;
       }
-      if (coordinatorErrorCodes.has(joined.errorCode)) {
+      if (coordinatorErrorCodes.has(joined.errorCode) || joined.errorCode === unknownMemberId) {
         lastCoordinatorError = brokerError(joined.errorCode, 'JoinGroup');
         await this.handleCoordinatorError(joined.errorCode);
         joined = undefined;
@@ -122,25 +266,110 @@ export abstract class KafkaConsumerGroup extends KafkaConsumerBase {
       }
       throw new KafkaProtocolError('Kafka JoinGroup did not return a response');
     }
+    if (joined.errorCode === 0) {
+      this.rejoinReason = null;
+    }
     const assignment = await this.syncJoinedConsumerGroup(joined, signal);
-    this.currentAssignment = decodeConsumerAssignment(assignment)
+    const assignmentCallbacks = await this.applyClassicGroupAssignment(
+      assignment,
+      previouslyAssigned,
+      signal,
+    );
+    if (!callbackFailed && assignmentCallbacks.failed) {
+      callbackFailed = true;
+      callbackError = assignmentCallbacks.error;
+    }
+    await this.loadPositions(true, signal);
+    this.client.observeConsumerRebalanceLatency(Math.max(0, performance.now() - rebalanceStartedAt));
+    if (callbackFailed) {
+      throw callbackError;
+    }
+  }
+
+  protected async applyClassicGroupAssignment(
+    assignment: Uint8Array,
+    previouslyAssigned: readonly KafkaConsumerPartition[],
+    signal?: AbortSignal,
+  ): Promise<{ readonly failed: boolean; readonly error?: unknown }> {
+    const cooperative = this.cooperativeClassicGroupProtocol;
+    let callbackFailed = false;
+    let callbackError: unknown;
+    const nextAssignment = decodeConsumerAssignment(assignment)
       .flatMap(({ topic, partitions }) => partitions.map((partition) => ({ topic, partition })));
-    this.assignmentRevision += 1;
-    this.needsRejoin = false;
+    if (this.partitionAssignmentStrategy === 'sticky') {
+      this.stickyAssignorUserData = encodeStickyAssignorUserData(nextAssignment, this.generationId);
+    } else if (this.partitionAssignmentStrategy === 'cooperative-sticky') {
+      this.cooperativeStickyGenerationId = this.generationId;
+    }
+    const addedPartitions = cooperative
+      ? partitionDifference(nextAssignment, previouslyAssigned)
+      : nextAssignment;
+    if (cooperative) {
+      const revokedPartitions = partitionDifference(previouslyAssigned, nextAssignment);
+      if (revokedPartitions.length > 0) {
+        try {
+          await this.notifyRebalanceListener('onPartitionsRevoked', revokedPartitions);
+          throwIfAborted(signal);
+        } catch (error) {
+          callbackFailed = true;
+          callbackError = error;
+        }
+      }
+      this.replaceConsumerGroupNameAssignment(nextAssignment);
+      this.needsRejoin = revokedPartitions.length > 0;
+      if (revokedPartitions.length > 0) {
+        this.rejoinReason = 'cooperative assignment revoked partitions';
+      }
+    } else {
+      this.currentAssignment = nextAssignment;
+      this.assignmentRevision += 1;
+      this.needsRejoin = false;
+    }
     this.startHeartbeats();
-    try {
-      await this.notifyRebalanceListener('onPartitionsAssigned', this.currentAssignment);
-      throwIfAborted(signal);
-    } catch (error) {
-      if (!callbackFailed) {
+    if (!cooperative || addedPartitions.length > 0) {
+      try {
+        await this.notifyRebalanceListener(
+          'onPartitionsAssigned',
+          cooperative ? addedPartitions : this.currentAssignment,
+        );
+        throwIfAborted(signal);
+      } catch (error) {
+        if (!callbackFailed) {
+          callbackFailed = true;
+          callbackError = error;
+        }
+      }
+    }
+    return callbackFailed ? { failed: true, error: callbackError } : { failed: false };
+  }
+
+  protected async prepareClassicGroupRebalance(
+    cooperative: boolean,
+    previouslyAssigned: readonly KafkaConsumerPartition[],
+    signal?: AbortSignal,
+  ): Promise<{ readonly failed: boolean; readonly error?: unknown }> {
+    if (cooperative) {
+      return { failed: false };
+    }
+    let callbackFailed = false;
+    let callbackError: unknown;
+    if (previouslyAssigned.length > 0) {
+      try {
+        await this.notifyRebalanceListener('onPartitionsRevoked', previouslyAssigned);
+        throwIfAborted(signal);
+      } catch (error) {
         callbackFailed = true;
         callbackError = error;
       }
     }
-    await this.loadPositions(true, signal);
-    if (callbackFailed) {
-      throw callbackError;
-    }
+    this.assignmentRevision += 1;
+    this.currentAssignment = [];
+    this.positions.clear();
+    this.positionLeaderEpochs.clear();
+    this.seekRevisions.clear();
+    this.pausedPartitions.clear();
+    this.abortedProducerOffsets.clear();
+    return callbackFailed ? { failed: true, error: callbackError } : { failed: false };
   }
 
   protected async syncJoinedConsumerGroup(
@@ -151,9 +380,13 @@ export abstract class KafkaConsumerGroup extends KafkaConsumerBase {
       await this.handleCoordinatorError(joined.errorCode);
       throw brokerError(joined.errorCode, 'JoinGroup');
     }
-    if (joined.protocolName !== protocolName) {
+    const selectedStrategy = this.partitionAssignmentStrategies.find(
+      (strategy) => strategy === joined.protocolName,
+    );
+    if (selectedStrategy === undefined) {
       throw new KafkaProtocolError(`Kafka selected unsupported consumer protocol ${joined.protocolName}`);
     }
+    this.partitionAssignmentStrategy = selectedStrategy;
     this.memberId = joined.memberId;
     this.generationId = joined.generationId;
     const coordinator = this.currentCoordinator;
@@ -177,12 +410,37 @@ export abstract class KafkaConsumerGroup extends KafkaConsumerBase {
       return [];
     }
     const subscriptions = new Map<string, readonly string[]>();
+    const previousAssignments = new Map<string, ReturnType<typeof decodeStickyAssignorUserData>>();
     for (const member of joined.members) {
-      subscriptions.set(member.memberId, decodeConsumerSubscription(member.metadata).topics);
+      const subscription = decodeConsumerSubscriptionDetails(member.metadata);
+      subscriptions.set(member.memberId, subscription.topics);
+      if (this.partitionAssignmentStrategy === 'sticky') {
+        previousAssignments.set(member.memberId, subscription.userData === null
+          ? { partitions: [], generationId: -1 }
+          : decodeStickyAssignorUserData(subscription.userData));
+      } else if (this.partitionAssignmentStrategy === 'cooperative-sticky') {
+        previousAssignments.set(member.memberId, {
+          partitions: subscription.ownedPartitions.flatMap(({ topic, partitions }) =>
+            partitions.map((partition) => ({ topic, partition }))),
+          generationId: subscription.generationId ?? cooperativeStickyGeneration(subscription.userData),
+        });
+      }
     }
     const topics = [...new Set([...subscriptions.values()].flat())];
     const metadata = await waitForAbort(this.client.fetchMetadata(topics), signal);
-    const planned = assignRangePartitions(metadata, subscriptions);
+    let planned: ReturnType<typeof assignRangePartitions>;
+    if (this.partitionAssignmentStrategy === 'roundrobin') {
+      planned = assignRoundRobinPartitions(metadata, subscriptions);
+    } else if (this.partitionAssignmentStrategy === 'sticky') {
+      planned = assignStickyPartitions(metadata, subscriptions, previousAssignments);
+    } else if (this.partitionAssignmentStrategy === 'cooperative-sticky') {
+      planned = deferCooperativeStickyTransfers(
+        assignStickyPartitions(metadata, subscriptions, previousAssignments),
+        previousAssignments,
+      );
+    } else {
+      planned = assignRangePartitions(metadata, subscriptions);
+    }
     return [...planned.entries()].map(([memberId, memberTopics]) => ({
       memberId,
       assignment: encodeConsumerAssignmentV0(memberTopics),
@@ -231,6 +489,7 @@ export abstract class KafkaConsumerGroup extends KafkaConsumerBase {
     if (!allowCallbacks && this.pendingConsumerGroupAssignment !== undefined) {
       return;
     }
+    let rebalanceStartedAt = this.getRebalanceStartedAt();
     for (let attempt = 0; attempt < 5; attempt += 1) {
       if (allowCallbacks && this.unresolvedConsumerGroupAssignment.length > 0) {
         await this.refreshConsumerGroupAssignment();
@@ -275,6 +534,7 @@ export abstract class KafkaConsumerGroup extends KafkaConsumerBase {
       this.consumerGroupJoined = true;
       this.lastReportedConsumerGroupTopicRegex = subscribedTopicRegex;
       if (response.assignment !== null) {
+        rebalanceStartedAt = this.ensureRebalanceStartedAt(rebalanceStartedAt);
         if (!allowCallbacks) {
           this.pendingConsumerGroupAssignment = response.assignment.topicPartitions.map(({ topicId, partitions }) => ({
             topicId,
@@ -296,10 +556,26 @@ export abstract class KafkaConsumerGroup extends KafkaConsumerBase {
         this.startHeartbeats(this.consumerHeartbeatIntervalMs);
       }
       if (!this.needsRejoin) {
+        this.recordRebalanceLatency(rebalanceStartedAt);
         return;
       }
     }
     throw new KafkaProtocolError('Consumer group assignment did not converge after five heartbeats');
+  }
+
+  private getRebalanceStartedAt(): number | undefined {
+    return this.needsRejoin ? performance.now() : undefined;
+  }
+
+  private ensureRebalanceStartedAt(startedAt: number | undefined): number {
+    return startedAt ?? performance.now();
+  }
+
+  private recordRebalanceLatency(startedAt: number | undefined): void {
+    if (startedAt === undefined) {
+      return;
+    }
+    this.client.observeConsumerRebalanceLatency(Math.max(0, performance.now() - startedAt));
   }
 
   protected async handleConsumerGroupHeartbeatError(
@@ -611,6 +887,31 @@ export abstract class KafkaConsumerGroup extends KafkaConsumerBase {
     this.consumerGroupJoined = false;
   }
 
+  protected async leaveGroup(retainsClassicStaticMembership = false): Promise<void> {
+    if (this.groupProtocol === 'consumer') {
+      await this.leaveConsumerGroup();
+      return;
+    }
+    if (retainsClassicStaticMembership || !this.currentCoordinator ||
+      this.memberId.length === 0 || this.generationId < 0) {
+      return;
+    }
+    const { response, apiVersion } = await this.requestBrokerWithVersion(
+      this.currentCoordinator,
+      leaveGroupApiKey,
+      { minimum: this.groupInstanceId === null ? 0 : 3, maximum: 5 },
+      (version) => encodeLeaveGroupRequest(version, {
+        groupId: this.groupId,
+        members: [{ memberId: this.memberId, groupInstanceId: this.groupInstanceId }],
+      }),
+    );
+    const leaveGroupResponse = decodeLeaveGroupResponse(apiVersion, response.body);
+    const errorCode = leaveGroupResponse.errorCode || leaveGroupResponse.members[0]?.errorCode || 0;
+    if (errorCode !== 0 && errorCode !== 25) {
+      throw brokerError(errorCode, 'LeaveGroup');
+    }
+  }
+
   async close(): Promise<void> {
     if (this.closed || this.closing) {
       return;
@@ -627,6 +928,18 @@ export abstract class KafkaConsumerGroup extends KafkaConsumerBase {
       operationOutcome = await this.waitForCloseOperations();
       if (!operationOutcome.failed) {
         callbackOutcome = await this.runCloseCallbacks(retainsClassicStaticMembership);
+      }
+      if (!operationOutcome.failed && this.hasGroupId && this.autoCommitEnabled) {
+        try {
+          await this.commitOffsetsForClose();
+        } catch (cause) {
+          emitKafkaLog(this.logHandler, {
+            level: 'warn',
+            component: 'client',
+            message: 'Kafka consumer auto-commit failed during close; group leave will continue',
+            cause,
+          });
+        }
       }
       leaveOutcome = await this.leaveGroupOnClose(retainsClassicStaticMembership);
     } finally {
@@ -653,7 +966,7 @@ export abstract class KafkaConsumerGroup extends KafkaConsumerBase {
   private async runCloseCallbacks(retainsClassicStaticMembership: boolean): Promise<KafkaConsumerCloseOutcome> {
     try {
       await this.drainPendingRebalanceCallbacks();
-      if (!retainsClassicStaticMembership && this.currentAssignment.length > 0) {
+      if (!this.manualAssignmentActive && !retainsClassicStaticMembership && this.currentAssignment.length > 0) {
         await this.notifyRebalanceListener('onPartitionsRevoked', this.currentAssignment);
       }
       return { failed: false };
@@ -664,25 +977,7 @@ export abstract class KafkaConsumerGroup extends KafkaConsumerBase {
 
   private async leaveGroupOnClose(retainsClassicStaticMembership: boolean): Promise<KafkaConsumerCloseOutcome> {
     try {
-      if (this.groupProtocol === 'consumer') {
-        await this.leaveConsumerGroup();
-      } else if (!retainsClassicStaticMembership && this.currentCoordinator &&
-        this.memberId.length > 0 && this.generationId >= 0) {
-        const { response, apiVersion } = await this.requestBrokerWithVersion(
-          this.currentCoordinator,
-          leaveGroupApiKey,
-          { minimum: 0, maximum: 5 },
-          (version) => encodeLeaveGroupRequest(version, {
-            groupId: this.groupId,
-            members: [{ memberId: this.memberId }],
-          }),
-        );
-        const leaveGroupResponse = decodeLeaveGroupResponse(apiVersion, response.body);
-        const errorCode = leaveGroupResponse.errorCode || leaveGroupResponse.members[0]?.errorCode || 0;
-        if (errorCode !== 0 && errorCode !== 25) {
-          throw brokerError(errorCode, 'LeaveGroup');
-        }
-      }
+      await this.leaveGroup(retainsClassicStaticMembership);
       return { failed: false };
     } catch (error) {
       return { failed: true, error };
@@ -692,6 +987,7 @@ export abstract class KafkaConsumerGroup extends KafkaConsumerBase {
   private finishClose(): void {
     this.closed = true;
     this.closing = false;
+    this.releaseTelemetryMetrics();
     this.client.releaseConsumerConnections?.(this.connectionScope);
     this.currentAssignment = [];
     this.consumerGroupAssignment = [];
@@ -703,6 +999,9 @@ export abstract class KafkaConsumerGroup extends KafkaConsumerBase {
     this.seekRevisions.clear();
     this.pausedPartitions.clear();
     this.abortedProducerOffsets.clear();
+    this.manualAssignmentActive = false;
+    this.manualAssignmentPendingCount = 0;
+    this.unsubscribePending = false;
   }
 
   protected startHeartbeats(intervalMs = this.heartbeatIntervalMs): void {

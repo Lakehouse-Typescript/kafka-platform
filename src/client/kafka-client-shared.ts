@@ -1,9 +1,9 @@
-import { concurrentTransactions, fencedLeaderEpoch, kafkaErrorNames as brokerErrorNames, kafkaStorageError, leaderNotAvailable, networkException, notEnoughReplicas, notEnoughReplicasAfterAppend, notLeaderOrFollower, replicaNotAvailable, requestTimedOut, unknownLeaderEpoch, unknownTopicId, unknownTopicOrPartition } from '../protocol/error-codes.js';
+import { concurrentTransactions, fencedLeaderEpoch, kafkaErrorNames as brokerErrorNames, kafkaStorageError, leaderNotAvailable, networkException, notEnoughReplicas, notEnoughReplicasAfterAppend, notLeaderOrFollower, rebootstrapRequired, replicaNotAvailable, requestTimedOut, unknownLeaderEpoch, unknownTopicId, unknownTopicOrPartition } from '../protocol/error-codes.js';
 import { pbkdf2 } from 'node:crypto';
 import { debuglog } from 'node:util';
 import { KafkaBrokerError, KafkaProtocolError, KafkaTransportError } from '../errors.js';
 import { requestHeaderVersionForApi as requestHeaderVersion, responseHeaderVersionForApi as responseHeaderVersion } from '../protocol/frame.js';
-import { apiVersionsKey, decodeApiVersionsBody, decodeApiVersionsResponseBody, encodeApiVersionsRequestBodyV3, negotiateApiVersion, type KafkaApiVersion } from '../protocol/api-versions.js';
+import { apiVersionsKey, decodeApiVersionsBody, decodeApiVersionsResponseBody, encodeApiVersionsRequestBodyV3, encodeApiVersionsRequestBodyV5, negotiateApiVersion, type ApiVersionRange, type KafkaApiVersionsNodeIdentity, type KafkaApiVersionsResponse, type KafkaApiVersion } from '../protocol/api-versions.js';
 import { encodeMetadataRequest, type KafkaMetadata, type KafkaMetadataTopicInput } from '../protocol/metadata.js';
 import { type KafkaDescribeLogDirsRequestTopic, type KafkaDescribeLogDirsResponse } from '../protocol/log-dirs.js';
 import { type KafkaAlterReplicaLogDirsResponse } from '../protocol/alter-replica-log-dirs.js';
@@ -12,12 +12,18 @@ import { type KafkaDescribeTransactionsRequest, type KafkaDescribeTransactionSta
 import { type KafkaCompressionCodec, type KafkaProduceMessage } from '../protocol/produce.js';
 import { type KafkaTxnOffsetCommitTopicV0 } from '../protocol/transaction.js';
 import { type KafkaCreatePartitionsRequestTopic, type KafkaCreateTopicsRequestTopic } from '../protocol/admin.js';
-import type { KafkaConnection, KafkaTLSOptions } from '../network/kafka-connection.js';
+import type { KafkaConnection, KafkaResponse, KafkaTLSOptions } from '../network/kafka-connection.js';
 import { type KafkaClientRequestObserver, type KafkaLogHandler } from '../observability.js';
 import { type KafkaAlterConfigsRequest, type KafkaIncrementalAlterConfigsRequest } from '../protocol/configs.js';
 import { type KafkaScramCredentialDeletionInput, type KafkaScramCredentialUpsertionInput, type KafkaScramMechanismName } from '../protocol/scram-admin.js';
 import { type KafkaAclBinding, type KafkaAclFilter } from '../protocol/acl.js';
 import { type KafkaOffsetDeleteRequestTopic } from '../protocol/offset-admin.js';
+import type { KafkaListOffsetsResponse } from '../protocol/list-offsets.js';
+import type {
+  KafkaOffsetCommitRequestTopic,
+  KafkaOffsetCommitResponse,
+  KafkaOffsetFetchResponse,
+} from '../protocol/offset.js';
 import { type KafkaSASLOptions } from './sasl.js';
 
 export const metadataApiKey = 3;
@@ -27,6 +33,8 @@ export const defaultConnectionTimeoutMs = 10_000;
 export const defaultRequestTimeoutMs = 30_000;
 
 export const defaultDeliveryTimeoutMs = 120_000;
+
+export const defaultTransactionTimeoutMs = 60_000;
 
 export const defaultMetadataRefreshIntervalMs = 30_000;
 
@@ -125,6 +133,7 @@ export interface KafkaClientOptions {
   readonly brokers?: readonly string[];
   readonly controllers?: readonly string[];
   readonly clientId?: string;
+  readonly bootstrapResolveTimeoutMs?: number;
   readonly connectionTimeoutMs?: number;
   readonly requestTimeoutMs?: number;
   readonly deliveryTimeoutMs?: number;
@@ -135,15 +144,18 @@ export interface KafkaClientOptions {
   readonly lingerMs?: number;
   readonly idempotent?: boolean;
   readonly transactionalId?: string;
+  readonly transactionTimeoutMs?: number;
   readonly enable2Pc?: boolean;
   readonly tls?: boolean | KafkaTLSOptions;
   readonly sasl?: KafkaSASLOptions;
+  readonly enableMetricsPush?: boolean;
   readonly onLog?: KafkaLogHandler;
   readonly onRequest?: KafkaClientRequestObserver;
 }
 
 /** @internal */
 export interface KafkaBrokerRequestOptions {
+  readonly connectionRole?: KafkaClientConnectionRole;
   readonly connectionScope?: object;
   readonly connectionTimeoutMs?: number;
   readonly minimumTimeoutMs?: number;
@@ -238,6 +250,10 @@ export interface KafkaListGroupsOptions {
   readonly typesFilter?: readonly string[];
 }
 
+export interface KafkaDescribeFeaturesOptions {
+  readonly endpointType?: 1 | 2;
+}
+
 export interface KafkaDescribeGroupsOptions {
   readonly groupIds: readonly string[];
   readonly includeAuthorizedOperations?: boolean;
@@ -258,10 +274,31 @@ export interface KafkaDeleteGroupsOptions {
   readonly groupIds: readonly string[];
 }
 
+export interface KafkaRemoveGroupMembersOptions {
+  readonly groupId: string;
+  readonly members: readonly {
+    readonly memberId: string;
+    readonly groupInstanceId?: string | null;
+    readonly reason?: string | null;
+  }[];
+}
+
 export interface KafkaDeleteOffsetsOptions {
   readonly groupId: string;
   readonly topics: readonly KafkaOffsetDeleteRequestTopic[];
 }
+
+export interface KafkaFetchGroupOffsetsOptions {
+  readonly groupId: string;
+}
+
+export interface KafkaAlterGroupOffsetsOptions {
+  readonly groupId: string;
+  readonly topics: readonly KafkaOffsetCommitRequestTopic[];
+}
+
+export type KafkaFetchGroupOffsetsResponse = KafkaOffsetFetchResponse;
+export type KafkaAlterGroupOffsetsResponse = KafkaOffsetCommitResponse;
 
 export interface KafkaDescribeConfigsOptions {
   readonly resources: readonly {
@@ -320,10 +357,29 @@ export interface KafkaOffsetBounds {
   readonly high: bigint;
 }
 
+export interface KafkaOffsetAtTimestamp {
+  readonly partition: number;
+  readonly offset: bigint;
+}
+
+export interface KafkaListOffsetsOptions {
+  readonly partitions: readonly {
+    readonly topic: string;
+    readonly partition: number;
+    readonly timestamp: bigint;
+  }[];
+  readonly isolationLevel?: 'read_uncommitted' | 'read_committed';
+}
+
+export type KafkaListOffsetsResult = KafkaListOffsetsResponse;
+
 export interface KafkaBrokerConnection {
   readonly connection: KafkaConnection;
   readonly apiVersions: readonly KafkaApiVersion[];
+  readonly apiVersionsResponse: KafkaApiVersionsResponse;
 }
+
+export type KafkaClientConnectionRole = 'producer' | 'consumer';
 
 export interface PendingIdempotentBatch {
   readonly key: string;
@@ -339,6 +395,7 @@ export interface PendingIdempotentBatch {
 
 export interface BufferedProduceCall {
   readonly messages: readonly KafkaProduceMessage[];
+  readonly enqueuedAt: number;
   readonly resolve: (metadata: readonly KafkaRecordMetadata[]) => void;
   readonly reject: (cause: unknown) => void;
 }
@@ -555,10 +612,14 @@ export function mergeKafkaMetadata(
 }
 
 export function canRefreshMetadataFromAnotherBroker(cause: unknown): boolean {
-  return cause instanceof KafkaTransportError || cause instanceof AggregateError;
+  return cause instanceof KafkaTransportError || cause instanceof AggregateError ||
+    (cause instanceof KafkaBrokerError && cause.errorCode === rebootstrapRequired);
 }
 
-export async function requestApiVersions(connection: KafkaConnection): Promise<readonly KafkaApiVersion[]> {
+export async function requestApiVersions(
+  connection: KafkaConnection,
+  identity?: KafkaApiVersionsNodeIdentity,
+): Promise<KafkaApiVersionsResponse> {
   const legacyResponse = await connection.request({
     apiKey: apiVersionsKey,
     apiVersion: 0,
@@ -568,27 +629,59 @@ export async function requestApiVersions(connection: KafkaConnection): Promise<r
   });
   const legacyVersions = decodeApiVersionsBody(legacyResponse.body);
   negotiateApiVersion(legacyVersions, apiVersionsKey, { minimum: 0, maximum: 0 });
+  const legacyApiVersions: KafkaApiVersionsResponse = {
+    errorCode: 0,
+    versions: legacyVersions,
+    supportedFeatures: [],
+    finalizedFeaturesEpoch: -1n,
+    finalizedFeatures: [],
+    zkMigrationReady: false,
+  };
   const supportedRange = legacyVersions.find(({ apiKey }) => apiKey === apiVersionsKey);
   if (!supportedRange || supportedRange.maxVersion < 3) {
-    return legacyVersions;
+    return legacyApiVersions;
   }
+  const apiVersion = identity && supportedRange.maxVersion >= 5 ? 5 : 3;
   try {
     const response = await connection.request({
       apiKey: apiVersionsKey,
-      apiVersion: 3,
-      body: encodeApiVersionsRequestBodyV3(),
-      requestHeaderVersion: requestHeaderVersion(apiVersionsKey, 3),
-      responseHeaderVersion: responseHeaderVersion(apiVersionsKey, 3),
+      apiVersion,
+      body: apiVersion === 5 && identity
+        ? encodeApiVersionsRequestBodyV5(identity)
+        : encodeApiVersionsRequestBodyV3(),
+      requestHeaderVersion: requestHeaderVersion(apiVersionsKey, apiVersion),
+      responseHeaderVersion: responseHeaderVersion(apiVersionsKey, apiVersion),
     });
-    const versions = decodeApiVersionsResponseBody(3, response.body).versions;
-    negotiateApiVersion(versions, apiVersionsKey, { minimum: 0, maximum: 0 });
-    return versions;
+    const apiVersions = decodeApiVersionsResponseBody(apiVersion, response.body);
+    negotiateApiVersion(apiVersions.versions, apiVersionsKey, { minimum: 0, maximum: 0 });
+    return apiVersions;
   } catch (cause) {
+    if (cause instanceof KafkaBrokerError && cause.errorCode === rebootstrapRequired) {
+      throw cause;
+    }
     if (connection.connected) {
-      return legacyVersions;
+      return legacyApiVersions;
     }
     throw cause;
   }
+}
+
+export async function requestKafkaAdminOnController(
+  connection: KafkaConnection,
+  apiVersions: readonly KafkaApiVersion[],
+  apiKey: number,
+  supportedVersions: ApiVersionRange,
+  bodyForVersion: (apiVersion: number) => Uint8Array,
+): Promise<{ readonly response: KafkaResponse; readonly apiVersion: number }> {
+  const apiVersion = negotiateApiVersion(apiVersions, apiKey, supportedVersions);
+  const response = await connection.request({
+    apiKey,
+    apiVersion,
+    body: bodyForVersion(apiVersion),
+    requestHeaderVersion: requestHeaderVersion(apiKey, apiVersion),
+    responseHeaderVersion: responseHeaderVersion(apiKey, apiVersion),
+  });
+  return { response, apiVersion };
 }
 
 export function emptyTransactionDescription(

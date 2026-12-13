@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { KafkaConsumer } from '../dist/client/kafka-consumer.js';
+import { KafkaConsumer as KafkaConsumerImplementation } from '../dist/client/kafka-consumer.js';
 import { KafkaBrokerError, KafkaProtocolError, KafkaTransportError } from '../dist/errors.js';
 import {
   decodeHeartbeatRequest,
@@ -34,6 +34,16 @@ import {
 const topicId = 'AQEBAQEBAQEBAQEBAQEBAQ';
 const broker = { nodeId: 1, host: 'broker-a', port: 9092 };
 
+class KafkaConsumer extends KafkaConsumerImplementation {
+  constructor(client, ...args) {
+    client.registerBuiltinTelemetryMetric ??= () => () => {};
+    client.connectWithRole ??= (...connectArgs) => client.connect?.(...connectArgs);
+    client.getMetadataRefreshIntervalMs ??= () => 0;
+    client.observeConsumerRebalanceLatency ??= () => {};
+    super(client, ...args);
+  }
+}
+
 function metadata(partitionCount = 3) {
   return {
     brokers: [broker],
@@ -61,6 +71,7 @@ function makeConsumer({
   coordinatorErrors = 0,
   groupInstanceId,
   autoCommitIntervalMs,
+  enableAutoCommit,
 } = {}) {
   const requests = [];
   const metadataValue = metadata(partitionCount);
@@ -206,6 +217,7 @@ function makeConsumer({
     groupId: 'group-a',
     ...(groupInstanceId === undefined ? {} : { groupInstanceId }),
     ...(autoCommitIntervalMs === undefined ? {} : { autoCommitIntervalMs }),
+    ...(enableAutoCommit === undefined ? {} : { enableAutoCommit }),
     autoOffsetReset: 'earliest',
     fetchMaxWaitMs: 0,
   });
@@ -272,6 +284,10 @@ function makePositionLoader({
       onMetadataFetch?.(consumer);
       return metadataValue;
     },
+    async requestBootstrapBroker(apiKey) {
+      assert.equal(apiKey, 10);
+      return { body: encodeFindCoordinatorResponseV0(broker, 0) };
+    },
     async requestBrokerWithVersion(coordinator, apiKey, versions, bodyForVersion) {
       assert.equal(apiKey, 9);
       const apiVersion = versions.maximum;
@@ -302,11 +318,11 @@ function offsetFetchGroupResponse(topics, errorCode = 0, groupId = 'group-a') {
 
 test('consumer validates options, subscription changes, poll state, and closure', async () => {
   const client = { async connect() {} };
-  assert.throws(() => new KafkaConsumer(client, { groupId: '' }), /group ID must not be empty/);
+  assert.throws(() => new KafkaConsumer(client, { groupId: '' }), /group ID must not be blank/);
   for (const [option, value] of [
-    ['sessionTimeoutMs', 0], ['rebalanceTimeoutMs', -1], ['heartbeatIntervalMs', 30_000],
+    ['sessionTimeoutMs', 0], ['rebalanceTimeoutMs', -1], ['heartbeatIntervalMs', 45_000],
     ['fetchMaxWaitMs', -1], ['fetchMinBytes', -1], ['fetchMaxBytes', -1], ['partitionFetchMaxBytes', -1],
-    ['autoCommitIntervalMs', 0],
+    ['autoCommitIntervalMs', -1],
   ]) {
     assert.throws(() => new KafkaConsumer(client, { groupId: 'g', [option]: value }));
   }
@@ -319,9 +335,11 @@ test('consumer validates options, subscription changes, poll state, and closure'
   assert.throws(() => new KafkaConsumer(client, { groupId: 'g', rackId: 'rack' }), /rackId requires groupProtocol consumer/);
 
   const consumer = new KafkaConsumer(client, { groupId: 'g' });
-  assert.throws(() => consumer.subscribe([]), /at least one/);
-  assert.throws(() => consumer.subscribe(['orders', '']), /at least one/);
-  assert.throws(() => consumer.subscribePattern('orders'), /requires groupProtocol consumer/);
+  consumer.subscribe(['orders']);
+  await consumer.subscribe([]);
+  assert.deepEqual(consumer.subscription(), []);
+  assert.throws(() => consumer.subscribe(['orders', '']), /must not be blank/);
+  assert.doesNotThrow(() => consumer.subscribePattern('orders'));
   consumer.subscribe(['orders', 'orders']);
   assert.deepEqual(consumer.assignment, []);
   await assert.rejects(consumer.commit(), /Join a Kafka consumer group/);
@@ -406,11 +424,12 @@ test('consumer records iterator yields records and respects abort without droppi
   await assert.rejects(deliveredIterator.next(), (cause) => cause?.name === 'AbortError');
 });
 
-test('consumer auto-commit is opt-in and commits on a later poll after its interval', async () => {
+test('consumer uses automatic offset commits after the configured interval', async () => {
   const { consumer, requests } = makeConsumer({
     assignedPartitions: [0, 1],
     autoCommitIntervalMs: 60_000,
   });
+  assert.equal(consumer.autoCommitEnabled, true);
   consumer.subscribe(['orders']);
   await consumer.poll();
   assert.equal(requests.some(({ apiKey }) => apiKey === 8), false);
@@ -513,6 +532,7 @@ test('consumer protocol heartbeat timer defers rebalance callbacks until poll', 
   const consumer = new KafkaConsumer(client, {
     groupId: 'poll-owned-rebalance',
     groupProtocol: 'consumer',
+    enableAutoCommit: false,
     rebalanceListener: {
       onPartitionsAssigned(partitions) {
         events.push({ type: 'assigned', partitions, polling });
@@ -571,6 +591,7 @@ test('classic heartbeat timer defers lost callbacks until poll', async () => {
   const consumer = new KafkaConsumer(client, {
     groupId: 'poll-owned-loss',
     groupInstanceId: 'member-instance',
+    enableAutoCommit: false,
     rebalanceListener: {
       onPartitionsLost(partitions) {
         events.push({ partitions, polling });
@@ -657,7 +678,7 @@ test('classic static membership sends instance identity and survives close', asy
   await consumer.poll();
   const join = requests.find(({ apiKey }) => apiKey === 11);
   assert.ok(join);
-  assert.equal(join.apiVersion, 5);
+  assert.equal(join.apiVersion, 8);
   assert.equal(decodeJoinGroupRequest(join.apiVersion, join.body).groupInstanceId, 'orders-reader-a');
   const sync = requests.find(({ apiKey }) => apiKey === 14);
   assert.ok(sync);
@@ -1137,6 +1158,7 @@ test('consumer loads committed positions across topic ID, retry, assignment, and
 
   const idle = makePositionLoader({ responses: [] });
   idle.consumer.currentCoordinator = undefined;
+  idle.consumer.currentAssignment = [];
   await idle.consumer.loadPositions();
   idle.consumer.currentCoordinator = broker;
   idle.consumer.currentAssignment = [];
@@ -1600,7 +1622,7 @@ test('consumer surfaces group join, sync, commit, and leave protocol errors', as
   const unsupportedProtocol = makeJoinConsumer({ joinResponse: encodeJoinGroupResponseV1({
     errorCode: 0,
     generationId: 4,
-    protocolName: 'cooperative-sticky',
+    protocolName: 'unsupported-strategy',
     leader: 'member-a',
     memberId: 'member-a',
     members: [],
@@ -1646,7 +1668,7 @@ test('consumer surfaces group join, sync, commit, and leave protocol errors', as
   failedCommit.positions.set('orders\u00000', 11n);
   await assert.rejects(failedCommit.commit(), (error) => error instanceof KafkaBrokerError && error.errorCode === 5);
 
-  const failedLeave = makeConsumer();
+  const failedLeave = makeConsumer({ enableAutoCommit: false });
   failedLeave.consumer.subscribe(['orders']);
   await failedLeave.consumer.poll();
   failedLeave.client.requestBrokerWithVersion = async (_coordinator, apiKey) => {
