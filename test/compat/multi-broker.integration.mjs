@@ -195,8 +195,17 @@ test('three brokers replicate acks=all writes and reassign a stopped leader', {
       ? metadata
       : undefined;
   }, 'transaction partitions to have leaders on three brokers and open replicas', 60_000);
-  const transactionProgressCoordinator = servers[0].findGroupCoordinator('transactional-progress');
-  const visibilityCoordinator = servers[0].findGroupCoordinator('transactional-visibility');
+  const transactionalProgressGroupId = 'transactional-progress';
+  const transactionProgressCoordinator = servers[0].findGroupCoordinator(transactionalProgressGroupId);
+  const transactionalVisibilityGroupId = Array.from({ length: 100 }, (_, index) =>
+    index === 0 ? 'transactional-visibility' : `transactional-visibility-${index}`)
+    .find((groupId) => {
+      const coordinator = servers[0].findGroupCoordinator(groupId);
+      return coordinator.errorCode === 0 &&
+        coordinator.broker.nodeId !== transactionProgressCoordinator.broker.nodeId;
+    });
+  assert.ok(transactionalVisibilityGroupId, 'expected a group ID routed to a different broker');
+  const visibilityCoordinator = servers[0].findGroupCoordinator(transactionalVisibilityGroupId);
   assert.equal(transactionProgressCoordinator.errorCode, 0);
   assert.equal(visibilityCoordinator.errorCode, 0);
   assert.notEqual(transactionProgressCoordinator.broker.nodeId, visibilityCoordinator.broker.nodeId);
@@ -237,7 +246,7 @@ test('three brokers replicate acks=all writes and reassign a stopped leader', {
   }, 'committed and aborted transaction markers to reach all replicas', 60_000);
 
   const offsetConsumer = client.consumer({
-    groupId: 'transactional-progress',
+    groupId: transactionalProgressGroupId,
     groupProtocol: 'consumer',
     autoOffsetReset: 'earliest',
     isolationLevel: 'read_committed',
@@ -253,7 +262,7 @@ test('three brokers replicate acks=all writes and reassign a stopped leader', {
   await offsetConsumer.close();
 
   const committedConsumer = client.consumer({
-    groupId: 'transactional-visibility',
+    groupId: transactionalVisibilityGroupId,
     groupProtocol: 'consumer',
     autoOffsetReset: 'earliest',
     isolationLevel: 'read_committed',
