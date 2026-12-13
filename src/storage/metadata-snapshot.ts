@@ -20,7 +20,6 @@ const kraftVersionRecordType = 5;
 const kraftVotersRecordType = 6;
 const featureLevelRecordType = 12;
 const metadataFrameVersion = 1;
-const kraftVersion = 1;
 const maxRaftSnapshotBatchBytes = 8 * 1024 * 1024;
 const maxMetadataSnapshotBatchBytes = 100 * 1024 * 1024;
 const featureLevels44 = kafka44SnapshotFeatureLevels;
@@ -36,6 +35,7 @@ export interface KafkaMetadataSnapshot {
 
 export interface KafkaMetadataSnapshotOptions {
   readonly controllerVoters: readonly KafkaBootstrapVoter[];
+  readonly kraftVersion?: number;
   readonly records: Iterable<KafkaMetadataRecord>;
   readonly featureLevels?: ReadonlyMap<string, number>;
   readonly leaderEpoch: number;
@@ -66,7 +66,12 @@ export function* encodeKafkaMetadataSnapshotBatches(
   options: KafkaMetadataSnapshotOptions,
 ): Generator<Uint8Array> {
   validateOptions(options);
-  validateKafkaBootstrapVoters(options.controllerVoters);
+  const kraftVersion = options.kraftVersion ?? 1;
+  if (kraftVersion === 1) {
+    validateKafkaBootstrapVoters(options.controllerVoters);
+  } else if (kraftVersion !== 0) {
+    throw new KafkaProtocolError(`Kafka metadata snapshot uses unsupported KRaft version ${kraftVersion}`);
+  }
   const maxBatchBytes = Math.min(options.maxBatchBytes, maxRaftSnapshotBatchBytes);
 
   const controlRecords: KafkaProduceMessage[] = [
@@ -86,10 +91,10 @@ export function* encodeKafkaMetadataSnapshotBatches(
         .writeTaggedFields()
         .toUint8Array(),
     },
-    {
+    ...(kraftVersion === 1 ? [{
       key: encodeKafkaControlRecordKey(kraftVotersRecordType),
       value: encodeKafkaVotersRecord(options.controllerVoters),
-    },
+    }] : []),
   ];
   const featureLevels = options.featureLevels ?? new Map(featureLevels44);
   if ((featureLevels.get('metadata.version') ?? 0) < 1) {
@@ -285,7 +290,8 @@ export class KafkaMetadataSnapshotDecoder {
   }
 
   finish(): KafkaMetadataSnapshot {
-    if (this.recordIndex < 5 || !this.featureLevelsValue.has('metadata.version') || !this.footerSeen ||
+    const minimumRecordCount = this.kraftVersionValue === 0 ? 4 : 5;
+    if (this.recordIndex < minimumRecordCount || !this.featureLevelsValue.has('metadata.version') || !this.footerSeen ||
       this.leaderEpochValue === undefined ||
       this.lastContainedLogTimestampValue === undefined || this.kraftVersionValue === undefined ||
       this.controllerVotersValue === undefined) {
@@ -312,10 +318,13 @@ export class KafkaMetadataSnapshotDecoder {
         throw new KafkaProtocolError('Kafka metadata snapshot is missing its KRaft version');
       }
       this.kraftVersionValue = decodeKRaftVersionRecord(record.value);
-      if (this.kraftVersionValue !== kraftVersion) {
-        throw new KafkaProtocolError('Kafka metadata snapshot uses an unsupported KRaft version');
+      if (this.kraftVersionValue !== 0 && this.kraftVersionValue !== 1) {
+        throw new KafkaProtocolError(`Kafka metadata snapshot uses unsupported KRaft version ${this.kraftVersionValue}`);
       }
-    } else if (this.recordIndex === 2) {
+      if (this.kraftVersionValue === 0) {
+        this.controllerVotersValue = [];
+      }
+    } else if (this.kraftVersionValue === 1 && this.recordIndex === 2) {
       if (!record.isControlBatch || controlRecordType(record) !== kraftVotersRecordType) {
         throw new KafkaProtocolError('Kafka metadata snapshot is missing its voter state');
       }

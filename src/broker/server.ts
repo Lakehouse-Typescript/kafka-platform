@@ -7,6 +7,12 @@ import { createServer as createTlsServer, TLSSocket, type PeerCertificate, type 
 
 
 import { KafkaProtocolError } from '../errors.js';
+import {
+  createKafkaGssapiServerProvider,
+  type KafkaGssapiAuthenticator,
+  type KafkaGssapiServerOptions,
+  type KafkaGssapiServerProvider,
+} from '../security/gssapi.js';
 import { KafkaSecurityApiHandler } from './security-api-handler.js';
 import type { KafkaConsumerGroupMigrationPolicy } from './consumer-group-migration.js';
 import { clusterResourceName } from './security-constants.js';
@@ -35,15 +41,21 @@ import type { KafkaFetchApiHandlerContext } from './fetch-api-handler.js';
 
 
 import { KafkaLogManager } from '../storage/log-manager.js';
+import type { KafkaRemoteLogStorageProvider } from '../storage/remote-log-storage.js';
+import type { KafkaControllerEndpoint, KafkaStaticControllerVoter } from '../storage/bootstrap-snapshot.js';
 
-import { emitKafkaLog, type KafkaLogHandler } from '../observability.js';
+import { emitKafkaLog, type KafkaBrokerMetricObserver, type KafkaLogHandler } from '../observability.js';
 import type { KafkaTLSOptions } from '../network/kafka-connection.js';
+import { isWildcardNetworkHost } from '../utils/network-address.js';
 
 import { KafkaProducerIdManager } from '../storage/producer-id-manager.js';
 import { KafkaTransactionManager } from '../storage/transaction-manager.js';
 
 import { KafkaShareStateManager } from './share-state-manager.js';
 import { KafkaShareFetchManager } from './share-fetch-manager.js';
+import { KafkaShareDeadLetterQueue } from './share-dead-letter-queue.js';
+import { KafkaLinuxIoMetricsReporter } from './linux-io-metrics.js';
+import { KafkaBrokerLoggerManager } from './runtime-logger-manager.js';
 import type { KafkaShareGroupApiContext } from './share-group-api-handler.js';
 import type { KafkaConsumerGroupApiContext } from './consumer-group-api-handler.js';
 import type { KafkaClassicGroupApiContext } from './classic-group-api-handler.js';
@@ -74,7 +86,7 @@ import { KafkaClientTelemetryManager, type KafkaClientTelemetryExporter } from '
 
 import { KafkaRaftController } from '../raft/controller.js';
 
-import { KafkaGroupCoordinator, type KafkaGroupCoordinatorOptions, type KafkaStreamsGroupTopologyDescriptionPlugin } from './group-coordinator.js';
+import { KafkaGroupCoordinator, type KafkaGroupCoordinatorOptions, type KafkaStreamsGroupTaskAssignor, type KafkaStreamsGroupTopologyDescriptionPlugin } from './group-coordinator.js';
 import { KafkaReplicaManager } from './replica-manager.js';
 import { KafkaReplicaProgressTracker } from './replica-progress-tracker.js';
 import { KafkaBrokerLifecycleManager } from './broker-lifecycle-manager.js';
@@ -187,16 +199,24 @@ import { createKafkaBrokerServerSettings, validateKafkaBrokerAddress, validateKa
 
 
 export interface KafkaBrokerServerOptions {
+  readonly processRoles?: readonly ('broker' | 'controller')[];
+  readonly listeners?: readonly KafkaBrokerListenerOptions[];
+  readonly controllerListeners?: readonly KafkaBrokerListenerOptions[];
+  readonly interBrokerListenerName?: string;
   readonly host?: string;
   readonly port?: number;
   readonly controllerBindHost?: string;
   readonly advertisedHost?: string;
+  readonly advertisedPort?: number;
   readonly nodeId?: number;
   readonly logDirectory: string;
   readonly logDirectories?: readonly string[];
+  readonly staticControllerVoters?: readonly KafkaStaticControllerVoter[];
+  readonly bootstrapControllerEndpoints?: readonly KafkaControllerEndpoint[];
   readonly autoCreateTopics?: boolean;
   readonly defaultPartitions?: number;
   readonly defaultReplicationFactor?: number;
+  readonly offsetsTopicReplicationFactor?: number;
   readonly minInSyncReplicas?: number;
   readonly replicaLagTimeMaxMs?: number;
   readonly brokers?: readonly (KafkaBrokerServerAddress & { readonly nodeId: number })[];
@@ -217,12 +237,18 @@ export interface KafkaBrokerServerOptions {
   readonly producerIdExpirationMs?: number;
   readonly maxTransactionTimeoutMs?: number;
   readonly transaction2PcEnabled?: boolean;
+  readonly transactionPartitionVerificationEnabled?: boolean;
   readonly logSegmentBytes?: number;
   readonly logSegmentMs?: bigint;
   readonly logRetentionMs?: bigint;
   readonly logRetentionBytes?: bigint;
+  readonly logLocalRetentionMs?: bigint;
+  readonly logLocalRetentionBytes?: bigint;
+  readonly logRemoteCopyLagMs?: bigint;
+  readonly logRemoteCopyLagBytes?: bigint;
   readonly logRetentionCheckIntervalMs?: number;
   readonly logAppendSyncIntervalMs?: number;
+  readonly remoteLogStorageProvider?: KafkaRemoteLogStorageProvider;
   readonly metadataSnapshotMaxRecordBytesBetweenSnapshots?: bigint;
   readonly metadataSnapshotMaxIntervalMs?: bigint;
   readonly shareCoordinatorSnapshotUpdateRecordsPerSnapshot?: number;
@@ -239,20 +265,32 @@ export interface KafkaBrokerServerOptions {
   readonly groupShareHeartbeatIntervalMs?: number;
   readonly groupShareSessionTimeoutMs?: number;
   readonly groupShareMaxSize?: number;
+  readonly groupShareDeliveryCountLimit?: number;
+  readonly groupShareRecordLockDurationMs?: number;
+  readonly groupSharePartitionMaxRecordLocks?: number;
+  readonly groupShareMaxSessions?: number;
   readonly groupStreamsHeartbeatIntervalMs?: number;
   readonly groupStreamsSessionTimeoutMs?: number;
   readonly groupStreamsMaxSize?: number;
   readonly groupStreamsInternalTopicCreationTimeoutMs?: number;
+  readonly groupStreamsAssignors?: readonly KafkaStreamsGroupTaskAssignor[];
+  readonly groupStreamsNumStandbyReplicas?: number;
+  readonly groupStreamsMaxStandbyReplicas?: number;
+  readonly groupStreamsRackAwareAssignmentTags?: readonly string[];
   readonly streamsGroupTopologyDescriptionPlugin?: KafkaStreamsGroupTopologyDescriptionPlugin;
   readonly clientTelemetryMaxBytes?: number;
   readonly clientTelemetryExporter?: KafkaClientTelemetryExporter;
   readonly onRequest?: (event: KafkaBrokerRequestEvent) => void;
   readonly onLog?: KafkaLogHandler;
+  readonly onMetric?: KafkaBrokerMetricObserver;
   readonly tls?: KafkaBrokerTlsOptions;
   readonly controllerTls?: KafkaBrokerTlsOptions;
+  readonly controllerSasl?: KafkaSASLOptions;
   readonly tlsClientPrincipalMapper?: KafkaTlsClientPrincipalMapper;
   readonly controllerTlsClientPrincipalMapper?: KafkaTlsClientPrincipalMapper;
   readonly saslMechanisms?: readonly KafkaSaslMechanismName[];
+  readonly saslGssapi?: KafkaGssapiServerOptions;
+  readonly gssapiAuthenticator?: KafkaGssapiAuthenticator;
   readonly plainSaslAuthenticator?: KafkaPlainSaslAuthenticator;
   readonly oauthBearerAuthenticator?: KafkaOAuthBearerAuthenticator;
   readonly interBrokerSasl?: KafkaSASLOptions;
@@ -265,6 +303,42 @@ export interface KafkaBrokerServerOptions {
 }
 export type KafkaBrokerTlsOptions = TlsOptions;
 
+export type KafkaBrokerListenerSecurityProtocol = 'PLAINTEXT' | 'SSL' | 'SASL_PLAINTEXT' | 'SASL_SSL';
+
+export interface KafkaBrokerListenerOptions {
+  readonly name: string;
+  readonly host?: string;
+  readonly port?: number;
+  readonly advertisedHost?: string;
+  readonly advertisedPort?: number;
+  readonly securityProtocol?: KafkaBrokerListenerSecurityProtocol;
+  readonly tls?: KafkaBrokerTlsOptions;
+  readonly saslMechanisms?: readonly KafkaSaslMechanismName[];
+  readonly tlsClientPrincipalMapper?: KafkaTlsClientPrincipalMapper;
+}
+
+export interface KafkaBrokerListenerEndpoint {
+  readonly name: string;
+  readonly host: string;
+  readonly port: number;
+  readonly securityProtocol: number;
+}
+
+export type KafkaControllerListenerEndpoint = KafkaBrokerListenerEndpoint;
+
+export interface KafkaBrokerListenerSettings {
+  readonly name: string;
+  readonly bindHost: string;
+  readonly bindPort: number;
+  readonly advertisedHost: string;
+  readonly advertisedPort?: number;
+  readonly securityProtocolName: KafkaBrokerListenerSecurityProtocol;
+  readonly securityProtocol: number;
+  readonly tls?: KafkaBrokerTlsOptions;
+  readonly saslMechanisms: readonly KafkaSaslMechanismName[];
+  readonly tlsClientPrincipalMapper?: KafkaTlsClientPrincipalMapper;
+}
+
 export type { KafkaBrokerRequestEvent } from './connection-manager.js';
 
 export type KafkaTlsClientPrincipalMapper = (
@@ -276,6 +350,7 @@ export interface KafkaBrokerServerAddress {
   readonly host: string;
   readonly port: number;
   readonly rack?: string | null;
+  readonly listeners?: readonly KafkaBrokerListenerEndpoint[];
 }
 
 
@@ -289,13 +364,18 @@ interface BrokerStartupResources {
 }
 
 export class KafkaBrokerServer {
+  private readonly brokerLoggerManager = new KafkaBrokerLoggerManager();
+  private readonly options: KafkaBrokerServerOptions;
   private readonly runtime: KafkaBrokerServerRuntime;
   private readonly settings: KafkaBrokerServerSettings;
   private readonly apiDispatcher: KafkaBrokerApiDispatcher;
 
   private readonly connectionManager: KafkaBrokerConnectionManager;
   private server: Server | undefined;
-  private controllerServer: Server | undefined;
+  private readonly brokerServers = new Map<string, Server>();
+  private readonly controllerServers = new Map<string, Server>();
+  private controllerListenerSettings: readonly KafkaBrokerListenerSettings[] = [];
+  private gssapiServerProvider: KafkaGssapiServerProvider | undefined;
   private logManager: KafkaLogManager | undefined;
   private readonly clientQuotaManager = new KafkaClientQuotaManager(() =>
     this.logManager?.getClientQuotaRecords() ?? []);
@@ -319,8 +399,11 @@ export class KafkaBrokerServer {
       this.runtime.isAuthorized(principal, clientHost, resourceType, resourceName, operation),
     requireLogManager: () => this.runtime.requireLogManager(),
     requireTransactionManager: () => this.runtime.requireTransactionManager(),
-    ensureTransactionPartition: (transactionalId, producerId, producerEpoch, topic, partition) =>
-      this.runtime.ensureTransactionPartition(transactionalId, producerId, producerEpoch, topic, partition),
+    transactionPartitionVerificationEnabled: () => this.transactionPartitionVerificationEnabled,
+    ensureTransactionPartition: (transactionalId, producerId, producerEpoch, topic, partition, verifyOnly) =>
+      this.runtime.ensureTransactionPartition(
+        transactionalId, producerId, producerEpoch, topic, partition, verifyOnly,
+      ),
     refreshInSyncReplicas: (topic, partition, metadata, partitionLog, logManager) =>
       this.runtime.refreshInSyncReplicas(topic, partition, metadata, partitionLog, logManager),
     waitForHighWatermark: (logManager, partitionLog, offset, timeoutMs, signal) =>
@@ -427,26 +510,38 @@ export class KafkaBrokerServer {
     requireShareStateManager: () => this.runtime.requireShareStateManager(),
     fetchResponseDataBytesLimit: () => this.runtime.fetchResponseDataBytesLimit(),
     fetchResponseReservationBytes: () => this.runtime.fetchResponseReservationBytes(),
-    alterShareGroupOffsetsResponse: (apiVersion, body, principal, clientHost) =>
-      this.runtime.alterShareGroupOffsetsResponse(apiVersion, body, principal, clientHost),
-    deleteShareGroupOffsetsResponse: (apiVersion, body, principal, clientHost) =>
-      this.runtime.deleteShareGroupOffsetsResponse(apiVersion, body, principal, clientHost),
-    describeShareGroupOffsetsResponse: (apiVersion, groups, principal, clientHost) =>
-      this.runtime.describeShareGroupOffsetsResponse(apiVersion, groups, principal, clientHost),
+    alterShareGroupOffsetsResponse: (apiVersion, body, principal, clientHost, listenerName) =>
+      this.runtime.alterShareGroupOffsetsResponse(apiVersion, body, principal, clientHost, listenerName),
+    deleteShareGroupOffsetsResponse: (apiVersion, body, principal, clientHost, listenerName) =>
+      this.runtime.deleteShareGroupOffsetsResponse(apiVersion, body, principal, clientHost, listenerName),
+    describeShareGroupOffsetsResponse: (apiVersion, groups, principal, clientHost, listenerName) =>
+      this.runtime.describeShareGroupOffsetsResponse(apiVersion, groups, principal, clientHost, listenerName),
   };
   private replicaManager: KafkaReplicaManager | undefined;
   private readonly replicaProgressTracker: KafkaReplicaProgressTracker;
   private startTask: Promise<void> | undefined;
+  private started = false;
   private controllerForwardCorrelationId = 0;
   private get host(): string { return this.settings.host; }
   private get port(): number { return this.settings.port; }
   private get controllerBindHost(): string { return this.settings.controllerBindHost; }
   private get advertisedHost(): string { return this.settings.advertisedHost; }
+  get brokerListeners(): readonly KafkaBrokerListenerSettings[] { return this.settings.brokerListeners; }
+  get controllerListeners(): readonly KafkaBrokerListenerSettings[] { return this.settings.controllerListeners; }
+  get interBrokerListenerName(): string { return this.settings.interBrokerListenerName; }
+
+  brokerServerForListener(name: string): Server | undefined {
+    return this.brokerServers.get(name);
+  }
   private get nodeId(): number { return this.settings.nodeId; }
+  private get processRoles(): readonly ('broker' | 'controller')[] { return this.settings.processRoles; }
+  private get hasBrokerRole(): boolean { return this.processRoles.includes('broker'); }
+  private get hasControllerRole(): boolean { return this.processRoles.includes('controller'); }
   private get logDirectories(): readonly string[] { return this.settings.logDirectories; }
   private get autoCreateTopics(): boolean { return this.settings.autoCreateTopics; }
   private get defaultPartitions(): number { return this.settings.defaultPartitions; }
   private get defaultReplicationFactor(): number { return this.settings.defaultReplicationFactor; }
+  private get offsetsTopicReplicationFactor(): number { return this.settings.offsetsTopicReplicationFactor; }
   private get minInSyncReplicas(): number { return this.settings.minInSyncReplicas; }
   private get replicaLagTimeMaxMs(): number { return this.settings.replicaLagTimeMaxMs; }
   private get brokers(): readonly (KafkaBrokerServerAddress & { readonly nodeId: number })[] { return this.settings.brokers; }
@@ -467,10 +562,17 @@ export class KafkaBrokerServer {
   private get producerIdExpirationMs(): number { return this.settings.producerIdExpirationMs; }
   private get maxTransactionTimeoutMs(): number { return this.settings.maxTransactionTimeoutMs; }
   private get transaction2PcEnabled(): boolean { return this.settings.transaction2PcEnabled; }
+  private get transactionPartitionVerificationEnabled(): boolean {
+    return this.settings.transactionPartitionVerificationEnabled;
+  }
   private get logSegmentBytes(): number { return this.settings.logSegmentBytes; }
   private get logSegmentMs(): bigint { return this.settings.logSegmentMs; }
   private get logRetentionMs(): bigint { return this.settings.logRetentionMs; }
   private get logRetentionBytes(): bigint { return this.settings.logRetentionBytes; }
+  private get logLocalRetentionMs(): bigint { return this.settings.logLocalRetentionMs; }
+  private get logLocalRetentionBytes(): bigint { return this.settings.logLocalRetentionBytes; }
+  private get logRemoteCopyLagMs(): bigint { return this.settings.logRemoteCopyLagMs; }
+  private get logRemoteCopyLagBytes(): bigint { return this.settings.logRemoteCopyLagBytes; }
   private get logRetentionCheckIntervalMs(): number { return this.settings.logRetentionCheckIntervalMs; }
   private get logAppendSyncIntervalMs(): number { return this.settings.logAppendSyncIntervalMs; }
   private get shareCoordinatorSnapshotUpdateRecordsPerSnapshot(): number { return this.settings.shareCoordinatorSnapshotUpdateRecordsPerSnapshot; }
@@ -479,6 +581,7 @@ export class KafkaBrokerServer {
   private get shareCoordinatorWriteTimeoutMs(): number { return this.settings.shareCoordinatorWriteTimeoutMs; }
   private get brokerTls(): KafkaTLSOptions | undefined { return this.settings.brokerTls; }
   private get controllerTls(): KafkaTLSOptions | undefined { return this.settings.controllerTls; }
+  private get controllerSasl(): KafkaSASLOptions | undefined { return this.options.controllerSasl; }
   private get saslMechanisms(): readonly KafkaSaslMechanismName[] { return this.settings.saslMechanisms; }
   private readonly aclAuthorizer: KafkaAclAuthorizer | undefined;
   private get delegationTokenSecretKey(): string | undefined { return this.settings.delegationTokenSecretKey; }
@@ -487,6 +590,7 @@ export class KafkaBrokerServer {
   private get delegationTokenExpiryCheckIntervalMs(): number { return this.settings.delegationTokenExpiryCheckIntervalMs; }
   private delegationTokenExpiryTimer: ReturnType<typeof setInterval> | undefined;
   private delegationTokenExpiryTask: Promise<void> | undefined;
+  private linuxIoMetricsReporter: KafkaLinuxIoMetricsReporter | undefined;
   private closing = false;
   private closeTask: Promise<void> | undefined;
   private readonly brokerLifecycle: KafkaBrokerLifecycleManager;
@@ -533,11 +637,21 @@ export class KafkaBrokerServer {
     return this.replicaProgressTracker.refreshTask;
   }
 
-  constructor(private readonly options: KafkaBrokerServerOptions) {
+  constructor(options: KafkaBrokerServerOptions) {
+    this.options = {
+      ...options,
+      onLog: (event) => {
+        const loggerName = this.brokerLoggerManager.eventLoggerName(event);
+        const normalizedEvent = { ...event, loggerName };
+        if (this.brokerLoggerManager.shouldLog(normalizedEvent)) {
+          emitKafkaLog(options.onLog, normalizedEvent);
+        }
+      },
+    };
     this.runtime = createKafkaBrokerServerRuntime(this as unknown as BrokerServerRuntimeHost);
     this.clientTelemetryManager = new KafkaClientTelemetryManager({
-      ...(options.clientTelemetryMaxBytes === undefined ? {} : { maxBytes: options.clientTelemetryMaxBytes }),
-      ...(options.clientTelemetryExporter === undefined ? {} : { exporter: options.clientTelemetryExporter }),
+      ...(this.options.clientTelemetryMaxBytes === undefined ? {} : { maxBytes: this.options.clientTelemetryMaxBytes }),
+      ...(this.options.clientTelemetryExporter === undefined ? {} : { exporter: this.options.clientTelemetryExporter }),
     });
     this.settings = createKafkaBrokerServerSettings(options);
 
@@ -591,14 +705,9 @@ export class KafkaBrokerServer {
       nodeId: () => this.nodeId,
       address: () => this.address,
       brokers: () => this.brokers,
-      securityProtocol: () => {
-        const secure = this.brokerTls !== undefined;
-        if (this.saslMechanisms.length > 0) {
-          return secure ? 3 : 2;
-        }
-        return secure ? 1 : 0;
-      },
+      listeners: () => this.brokerListenerAddresses,
       controllerTls: () => this.controllerTls,
+      controllerSasl: () => this.controllerSasl,
       isClosing: () => this.closing,
       getControllerEndpoints: (controller, logManager) => this.runtime.brokerLifecycleEndpoints(controller, logManager),
       sendHeartbeat: (logManager, controller, wantFence, wantShutDown) =>
@@ -631,7 +740,7 @@ export class KafkaBrokerServer {
       zeroTopicId: ZERO_TOPIC_ID,
       requireLogManager: () => this.runtime.requireLogManager(),
       controllerLeaderId: () => this.runtime.requireController().leaderId,
-      brokerAddresses: () => this.runtime.brokerAddresses(),
+      brokerAddresses: (listenerName) => this.runtime.brokerAddresses(listenerName),
       getAclAuthorizer: () => this.aclAuthorizer,
       isAuthorized: (principal, clientHost, resourceType, resourceName, operation) =>
         this.runtime.isAuthorized(principal, clientHost, resourceType, resourceName, operation),
@@ -678,25 +787,43 @@ export class KafkaBrokerServer {
       connectionsMaxIdleMs: this.connectionsMaxIdleMs,
       requestReceiveTimeoutMs: this.requestReceiveTimeoutMs,
       responseWriteTimeoutMs: this.responseWriteTimeoutMs,
-      saslMechanisms: this.saslMechanisms,
+      saslMechanismsForListener: (listener, listenerName) => (listener === 'controller'
+        ? this.controllerListeners
+        : this.brokerListeners).find(({ name }) => name === listenerName)?.saslMechanisms ?? [],
       clientQuotaManager: this.clientQuotaManager,
       clientTelemetryManager: this.clientTelemetryManager,
       ...(options.onRequest === undefined ? {} : { onRequest: options.onRequest }),
+      shouldLogRequest: () => this.brokerLoggerManager.isLevelEnabled('kafka.request.logger', 'debug'),
+      onRequestLog: (event) => emitKafkaLog(this.options.onLog, {
+        level: 'debug',
+        component: 'broker',
+        loggerName: 'kafka.request.logger',
+        message: 'Kafka request client=' + (event.clientId ?? '<unknown>') + ' correlation=' +
+          event.correlationId + ' API ' + event.apiKey + ' v' + event.apiVersion + ' on ' + event.listener +
+          ' listener ' + event.listenerName + ' ' + (event.succeeded ? 'completed' : 'failed') + ' in ' +
+          Math.round(event.durationMs) + ' ms; request ' + event.requestBytes + ' B, response ' +
+          event.responseBytes + ' B, throttle ' + event.throttleTimeMs + ' ms',
+        cause: event.failure,
+      }),
       canAcceptConnection: (listener) => Boolean(
         this.controller && this.logManager &&
         (listener === 'controller' || (this.groupCoordinator && !this.brokerFenced)),
       ),
       isClosing: () => this.closing,
-      applyTlsClientPrincipal: (socket, saslSession, listener) =>
-        this.applyTlsClientPrincipal(socket, saslSession, listener),
+      applyTlsClientPrincipal: (socket, saslSession, listener, listenerName) =>
+        this.applyTlsClientPrincipal(socket, saslSession, listener, listenerName),
       getShareFetchManager: () => this.shareFetchManager,
-      dispatch: (request, signal, listener, clientHost, connectionId, saslSession, quotaContext) =>
-        this.apiDispatcher.dispatch(request, signal, listener, clientHost, connectionId, saslSession, quotaContext),
-      acceptWithQuota: (socket, listener) => this.acceptWithQuota(socket, listener),
+      dispatch: (request, signal, listener, listenerName, clientHost, connectionId, saslSession, quotaContext) =>
+        this.apiDispatcher.dispatch(
+          request, signal, listener, listenerName, clientHost, connectionId, saslSession, quotaContext,
+        ),
+      acceptWithQuota: (socket, listener, listenerName) => this.acceptWithQuota(socket, listener, listenerName),
     });
     this.securityApiHandler = new KafkaSecurityApiHandler({
       plainSaslAuthenticator: options.plainSaslAuthenticator,
       oauthBearerAuthenticator: options.oauthBearerAuthenticator,
+      gssapiAuthenticator: options.gssapiAuthenticator,
+      gssapiServerProvider: () => this.gssapiServerProvider,
       connectionsMaxReauthMs: this.connectionsMaxReauthMs,
       delegationTokenSecretKey: () => this.delegationTokenSecretKey,
       delegationTokenMaxLifetimeMs: this.delegationTokenMaxLifetimeMs,
@@ -708,9 +835,11 @@ export class KafkaBrokerServer {
       forwardControllerRequest: (apiKey, apiVersion, body, endpoint, forwardContext) =>
         this.apiDispatcher.forwardControllerRequest(apiKey, apiVersion, body, endpoint, forwardContext),
       forwardScramAlterRequest: (body, broker) => this.apiDispatcher.forwardScramAlterRequest(body, broker),
-      brokerAddresses: () => this.runtime.brokerAddresses(),
-      dispatch: (request, signal, listener, clientHost, connectionId, saslSession, quotaContext) =>
-        this.apiDispatcher.dispatch(request, signal, listener, clientHost, connectionId, saslSession, quotaContext),
+      brokerAddresses: (listenerName) => this.runtime.brokerAddresses(listenerName),
+      dispatch: (request, signal, listener, listenerName, clientHost, connectionId, saslSession, quotaContext) =>
+        this.apiDispatcher.dispatch(
+          request, signal, listener, listenerName, clientHost, connectionId, saslSession, quotaContext,
+        ),
     });
     this.transactionMarkerManager = new KafkaTransactionMarkerManager({
       nodeId: this.nodeId,
@@ -748,27 +877,73 @@ export class KafkaBrokerServer {
   }
 
   get address(): KafkaBrokerServerAddress | undefined {
-    const address = this.server?.address();
+    const listener = this.brokerListeners.find(({ name }) => name === this.interBrokerListenerName);
+    const address = this.brokerServers.get(this.interBrokerListenerName)?.address() ?? this.server?.address();
     if (!address || typeof address === 'string') {
       return undefined;
     }
-    return { host: this.advertisedHost, port: address.port };
+    return {
+      host: listener?.advertisedHost ?? this.advertisedHost,
+      port: listener?.advertisedPort ?? address.port,
+    };
+  }
+
+  get brokerListenerAddresses(): readonly KafkaBrokerListenerEndpoint[] {
+    return this.brokerListeners.flatMap((listener) => {
+      const address = this.brokerServers.get(listener.name)?.address();
+      if (!address || typeof address === 'string') {
+        return [];
+      }
+      return [{
+        name: listener.name,
+        host: listener.advertisedHost,
+        port: listener.advertisedPort ?? address.port,
+        securityProtocol: listener.securityProtocol,
+      }];
+    });
+  }
+
+  get controllerListenerAddresses(): readonly KafkaControllerListenerEndpoint[] {
+    return this.controllerListenerSettings.flatMap((listener) => {
+      const address = this.controllerServers.get(listener.name)?.address();
+      if (!address || typeof address === 'string') {
+        return [];
+      }
+      return [{
+        name: listener.name,
+        host: listener.advertisedHost,
+        port: listener.advertisedPort ?? address.port,
+        securityProtocol: listener.securityProtocol,
+      }];
+    });
   }
 
   get controllerAddress(): KafkaBrokerServerAddress | undefined {
-    const address = this.controllerServer?.address();
-    const endpoint = this.logManager?.storageIdentity.controllerEndpoint;
-    if (!address || typeof address === 'string' || !endpoint) {
-      return undefined;
-    }
-    return { host: endpoint.host, port: address.port };
+    const [endpoint] = this.controllerListenerAddresses;
+    return endpoint ? { host: endpoint.host, port: endpoint.port } : undefined;
+  }
+
+  controllerServerForListener(name: string): Server | undefined {
+    return this.controllerServers.get(name.toUpperCase());
   }
 
   start(): Promise<KafkaBrokerServerAddress> {
-    if (this.server || this.startTask || this.closing) {
+    if (this.started || this.server || this.brokerServers.size > 0 || this.startTask || this.closing) {
       return Promise.reject(new KafkaProtocolError('Kafka broker server is already started or starting'));
     }
-    const operation = this.startServer();
+    const operation = this.startServer().then((address) => {
+      this.started = true;
+      return address;
+    }).catch((cause: unknown) => {
+      emitKafkaLog(this.options.onLog, {
+        level: 'error',
+        component: 'broker',
+        loggerName: 'kafka.server',
+        message: 'Kafka node ' + this.nodeId + ' failed to start',
+        cause,
+      });
+      throw cause;
+    });
     const startTask = operation.then(() => undefined, () => undefined);
     this.startTask = startTask;
     void startTask.then(() => {
@@ -784,105 +959,102 @@ export class KafkaBrokerServer {
     if (this.closing) {
       throw new KafkaProtocolError('Kafka broker server is already started');
     }
-    const controllerTlsOptions = this.options.controllerTls ?? this.options.tls;
-    if (controllerTlsOptions?.requestCert !== true || controllerTlsOptions.rejectUnauthorized === false ||
-      controllerTlsOptions.ca === undefined) {
-      throw new KafkaProtocolError(
-        'Kafka controller listeners require mutual TLS with a trusted CA on every bind address',
-      );
-    }
     this.brokerLifecycle.reset();
-    const logManagerStartedAt = Date.now();
-    brokerStartupDebug('opening log manager for broker %d', this.nodeId);
-    let logManager: KafkaLogManager;
-    try {
-      logManager = await KafkaLogManager.open({
-        logDirectory: this.options.logDirectory,
-        logDirectories: this.logDirectories.slice(1),
-        nodeId: this.nodeId,
-        maxBatchBytes: this.maxBatchBytes,
-        producerIdExpirationMs: this.producerIdExpirationMs,
-        logSegmentBytes: this.logSegmentBytes,
-        logSegmentMs: this.logSegmentMs,
-        logRetentionMs: this.logRetentionMs,
-        logRetentionBytes: this.logRetentionBytes,
-        minInSyncReplicas: this.minInSyncReplicas,
-        logRetentionCheckIntervalMs: this.logRetentionCheckIntervalMs,
-        logAppendSyncIntervalMs: this.logAppendSyncIntervalMs,
-        ...(this.options.metadataSnapshotMaxRecordBytesBetweenSnapshots === undefined ? {} : {
-          metadataSnapshotMaxRecordBytesBetweenSnapshots:
-            this.options.metadataSnapshotMaxRecordBytesBetweenSnapshots,
-        }),
-        ...(this.options.metadataSnapshotMaxIntervalMs === undefined ? {} : {
-          metadataSnapshotMaxIntervalMs: this.options.metadataSnapshotMaxIntervalMs,
-        }),
-        ...(this.options.onLog === undefined ? {} : { onLog: this.options.onLog }),
-        brokerIds: this.brokers.map(({ nodeId }) => nodeId),
-        defaultReplicationFactor: this.defaultReplicationFactor,
-        defaultPartitions: this.defaultPartitions,
-      });
-    } catch (cause) {
-      brokerStartupDebug('log manager open failed after %d ms: %O', Date.now() - logManagerStartedAt, cause);
-      throw cause;
-    }
-    brokerStartupDebug('log manager opened in %d ms', Date.now() - logManagerStartedAt);
+    const logManager = await this.openLogManagerForStartup();
     const resources: BrokerStartupResources = {};
-    const brokerServerTls = this.options.tlsClientPrincipalMapper === undefined
-      ? this.options.tls
-      : { ...this.options.tls!, rejectUnauthorized: true };
-    const server = brokerServerTls
-      ? createTlsServer(brokerServerTls, (socket) => this.accept(socket, 'broker'))
-      : createServer((socket) => this.accept(socket, 'broker'));
-    const controllerTls = this.options.controllerTls ?? this.options.tls;
-    const controllerServerTls = controllerTls?.requestCert === true
-      ? { ...controllerTls, rejectUnauthorized: controllerTls.rejectUnauthorized ?? true }
-      : controllerTls;
-    const controllerServer = controllerServerTls
-      ? createTlsServer(controllerServerTls, (socket) => this.accept(socket, 'controller'))
-      : createServer((socket) => this.accept(socket, 'controller'));
+    let server: Server | undefined;
     this.logManager = logManager;
-    this.server = server;
-    this.controllerServer = controllerServer;
     try {
+      for (const listener of this.brokerListeners) {
+        const listenerServer = this.createBrokerListener(listener);
+        if (listenerServer) {
+          this.brokerServers.set(listener.name, listenerServer);
+        }
+      }
+      server = this.brokerServers.get(this.interBrokerListenerName);
+      this.server = server;
+      this.controllerListenerSettings = this.controllerListenerSettingsFor(
+        logManager.storageIdentity.controllerEndpoint,
+      );
+      for (const listener of this.controllerListenerSettings) {
+        const listenerServer = this.createControllerListener(listener);
+        if (listenerServer) {
+          this.controllerServers.set(listener.name, listenerServer);
+        }
+      }
+      const hasGssapiListener = this.brokerListeners.some(({ saslMechanisms }) => saslMechanisms.includes('GSSAPI')) ||
+        (this.hasControllerRole && this.controllerListenerSettings.some(({ saslMechanisms }) =>
+          saslMechanisms.includes('GSSAPI')));
+      if (hasGssapiListener) {
+        this.gssapiServerProvider = await createKafkaGssapiServerProvider({
+          ...this.options.saslGssapi,
+          serviceHost: this.options.saslGssapi?.serviceHost ??
+            this.controllerListenerSettings[0]?.advertisedHost ?? this.advertisedHost,
+        });
+      }
       const listenersStartedAt = Date.now();
-      await listen(server, this.port, this.host);
-      await listen(controllerServer, logManager.storageIdentity.controllerEndpoint.port, this.controllerBindHost);
+      for (const listener of this.brokerListeners) {
+        const listenerServer = this.brokerServers.get(listener.name);
+        if (listenerServer) {
+          await listen(listenerServer, listener.bindPort, listener.bindHost);
+        }
+      }
+      for (const listener of this.controllerListenerSettings) {
+        const listenerServer = this.controllerServers.get(listener.name);
+        if (listenerServer) {
+          await listen(listenerServer, listener.bindPort, listener.bindHost);
+        }
+      }
       brokerStartupDebug('listeners opened in %d ms', Date.now() - listenersStartedAt);
       const controller = await this.openAndRegisterController(logManager, resources);
-      await this.openTransactionAndShareStateManagers(logManager, controller, resources);
-      const address = this.address;
-      if (!address) {
-        throw new KafkaProtocolError('Kafka broker failed to acquire a listening address');
+      this.runtime.startDelegationTokenExpirySweep(logManager, controller);
+      if (this.hasBrokerRole) {
+        await this.startBrokerServices(logManager, controller, resources);
       }
-      await this.openGroupCoordinator(logManager, controller, address, resources);
-      this.shareFetchManager = new KafkaShareFetchManager(
-        this.nodeId,
-        logManager,
-        () => this.runtime.createShareStateClient(),
-        () => this.runtime.brokerAddresses(),
-      );
-      this.createAndStartReplicaManager(logManager, resources);
-      await this.activateBroker(logManager, controller);
       brokerStartupDebug('broker %d startup completed in %d ms', this.nodeId, Date.now() - startupStartedAt);
+      const address = this.address ?? this.controllerAddress;
+      if (!address) {
+        throw new KafkaProtocolError('Kafka server failed to acquire a listening address');
+      }
+      emitKafkaLog(this.options.onLog, {
+        level: 'info',
+        component: 'broker',
+        loggerName: 'kafka.server',
+        message: 'Kafka node ' + this.nodeId + ' started at ' + address.host + ':' + address.port,
+        cause: undefined,
+      });
       return address;
     } catch (cause) {
       brokerStartupDebug('broker %d startup failed after %d ms: %O', this.nodeId, Date.now() - startupStartedAt, cause);
+      this.linuxIoMetricsReporter?.stop();
+      this.linuxIoMetricsReporter = undefined;
       await this.runtime.stopReplicaIsrRefresh();
       await this.runtime.stopDelegationTokenExpirySweep();
       await this.runtime.stopBrokerLifecycle().catch(() => undefined);
+      const brokerListenerServers = [...this.brokerServers.values()];
+      const controllerListenerServers = [...this.controllerServers.values()];
       this.server = undefined;
-      this.controllerServer = undefined;
+      this.brokerServers.clear();
+      this.controllerServers.clear();
+      this.controllerListenerSettings = [];
       this.controller = undefined;
       this.groupCoordinator = undefined;
       const shareFetchManager = this.shareFetchManager;
+      const gssapiServerProvider = this.gssapiServerProvider;
+      this.gssapiServerProvider = undefined;
       this.shareStateManager = undefined;
       this.shareFetchManager = undefined;
       this.replicaManager = undefined;
       this.producerIdManager = undefined;
       this.transactionManager = undefined;
       this.logManager = undefined;
-      await Promise.all([closeListeningServer(server), closeListeningServer(controllerServer)]);
+      this.connectionManager.closeConnections();
+      await Promise.all([
+        ...brokerListenerServers.map((listenerServer) => closeListeningServer(listenerServer)),
+        ...controllerListenerServers.map((listenerServer) => closeListeningServer(listenerServer)),
+      ]);
       await closeResourcesInOrder([
+        () => gssapiServerProvider?.close(),
         () => resources.groupCoordinator?.close(),
         () => shareFetchManager?.close(),
         () => resources.shareStateManager?.close(),
@@ -896,6 +1068,177 @@ export class KafkaBrokerServer {
     }
   }
 
+  private createBrokerListener(listener: KafkaBrokerListenerSettings): Server | undefined {
+    if (!this.hasBrokerRole) {
+      return undefined;
+    }
+    const principalMapper = listener.tlsClientPrincipalMapper ?? this.options.tlsClientPrincipalMapper;
+    const verifiedClientCertificateRequired = principalMapper !== undefined ||
+      (listener.tls?.requestCert === true && listener.tls.rejectUnauthorized !== false);
+    const tls = listener.tls === undefined || !verifiedClientCertificateRequired
+      ? listener.tls
+      : { ...listener.tls, rejectUnauthorized: true };
+    return tls
+      ? createTlsServer(tls, (socket) => this.accept(socket, 'broker', listener.name))
+      : createServer((socket) => this.accept(socket, 'broker', listener.name));
+  }
+
+  private createControllerListener(listener: KafkaBrokerListenerSettings): Server | undefined {
+    if (!this.hasControllerRole) {
+      return undefined;
+    }
+    const name = listener.name;
+    const configuredTls = listener.tls;
+    const tls = configuredTls?.requestCert === true
+      ? { ...configuredTls, rejectUnauthorized: configuredTls.rejectUnauthorized ?? true }
+      : configuredTls;
+    return tls
+      ? createTlsServer(tls, (socket) => this.accept(socket, 'controller', name))
+      : createServer((socket) => this.accept(socket, 'controller', name));
+  }
+
+  private controllerListenerSettingsFor(
+    endpoint: KafkaControllerEndpoint,
+  ): readonly KafkaBrokerListenerSettings[] {
+    if (!this.hasControllerRole) {
+      return [];
+    }
+    if (this.controllerListeners.length === 0) {
+      const tls = this.options.controllerTls ?? this.options.tls;
+      return [{
+        name: endpoint.name,
+        bindHost: this.controllerBindHost,
+        bindPort: endpoint.port,
+        advertisedHost: endpoint.host,
+        advertisedPort: endpoint.port,
+        securityProtocolName: tls ? 'SSL' : 'PLAINTEXT',
+        securityProtocol: tls ? 1 : 0,
+        ...(tls === undefined ? {} : { tls }),
+        saslMechanisms: [],
+      }];
+    }
+    const [primary] = this.controllerListeners;
+    if (!primary || primary.name !== endpoint.name) {
+      throw new KafkaProtocolError(
+        `The first controller listener ${primary?.name ?? '<missing>'} must match the stored quorum listener ${endpoint.name}`,
+      );
+    }
+    return this.controllerListeners.map((listener, index) => {
+      return {
+        ...listener,
+        bindPort: index === 0 && listener.bindPort === 0 ? endpoint.port : listener.bindPort,
+        advertisedHost: index === 0 || isWildcardNetworkHost(listener.bindHost)
+          ? endpoint.host
+          : listener.advertisedHost,
+        ...(listener.advertisedPort === undefined && index === 0 ? { advertisedPort: endpoint.port } : {}),
+      };
+    });
+  }
+
+  private async startBrokerServices(
+    logManager: KafkaLogManager,
+    controller: KafkaRaftController,
+    resources: BrokerStartupResources,
+  ): Promise<void> {
+    await this.openTransactionAndShareStateManagers(logManager, controller, resources);
+    const address = this.address;
+    if (!address) {
+      throw new KafkaProtocolError('Kafka broker failed to acquire a listening address');
+    }
+    await this.openGroupCoordinator(logManager, controller, address, resources);
+    const shareDeadLetterQueue = new KafkaShareDeadLetterQueue({
+      logManager,
+      brokers: this.runtime.brokerAddresses(),
+      clientId: `kafka-platform-share-dlq-${this.nodeId}`,
+      defaultPartitions: this.defaultPartitions,
+      defaultReplicationFactor: this.defaultReplicationFactor,
+      ...(this.brokerTls === undefined ? {} : { tls: this.brokerTls }),
+      ...(this.options.interBrokerSasl === undefined ? {} : { sasl: this.options.interBrokerSasl }),
+      ...(this.options.onLog === undefined ? {} : { onLog: this.options.onLog }),
+      ...(this.options.onMetric === undefined ? {} : { onMetric: this.options.onMetric }),
+    });
+    this.shareFetchManager = new KafkaShareFetchManager(
+      this.nodeId,
+      logManager,
+      () => this.runtime.createShareStateClient(),
+      (listenerName) => this.runtime.brokerAddresses(listenerName),
+      this.settings.groupShareRecordLockDurationMs,
+      this.settings.groupShareDeliveryCountLimit,
+      this.settings.groupSharePartitionMaxRecordLocks,
+      shareDeadLetterQueue,
+      this.settings.groupShareMaxSessions,
+    );
+    this.createAndStartReplicaManager(logManager, resources);
+    await this.activateBroker(logManager, controller);
+    if (this.options.onMetric !== undefined) {
+      this.linuxIoMetricsReporter = new KafkaLinuxIoMetricsReporter(this.options.onMetric, this.nodeId);
+      this.linuxIoMetricsReporter.start();
+    }
+  }
+
+  private async openLogManagerForStartup(): Promise<KafkaLogManager> {
+    const startedAt = Date.now();
+    brokerStartupDebug('opening log manager for broker %d', this.nodeId);
+    try {
+      const logManager = await KafkaLogManager.open(this.logManagerOptions());
+      brokerStartupDebug('log manager opened in %d ms', Date.now() - startedAt);
+      return logManager;
+    } catch (cause) {
+      brokerStartupDebug('log manager open failed after %d ms: %O', Date.now() - startedAt, cause);
+      throw cause;
+    }
+  }
+
+  private logManagerOptions(): Parameters<typeof KafkaLogManager.open>[0] {
+    return {
+      logDirectory: this.options.logDirectory,
+      logDirectories: this.logDirectories.slice(1),
+      nodeId: this.nodeId,
+      ...(this.options.staticControllerVoters === undefined ? {} : {
+        staticControllerVoters: this.options.staticControllerVoters,
+      }),
+      maxBatchBytes: this.maxBatchBytes,
+      producerIdExpirationMs: this.producerIdExpirationMs,
+      logSegmentBytes: this.logSegmentBytes,
+      logSegmentMs: this.logSegmentMs,
+      logRetentionMs: this.logRetentionMs,
+      logRetentionBytes: this.logRetentionBytes,
+      ...(this.options.logLocalRetentionMs === undefined ? {} : {
+        logLocalRetentionMs: this.options.logLocalRetentionMs,
+      }),
+      ...(this.options.logLocalRetentionBytes === undefined ? {} : {
+        logLocalRetentionBytes: this.options.logLocalRetentionBytes,
+      }),
+      ...(this.options.logRemoteCopyLagMs === undefined ? {} : {
+        logRemoteCopyLagMs: this.options.logRemoteCopyLagMs,
+      }),
+      ...(this.options.logRemoteCopyLagBytes === undefined ? {} : {
+        logRemoteCopyLagBytes: this.options.logRemoteCopyLagBytes,
+      }),
+      minInSyncReplicas: this.minInSyncReplicas,
+      logRetentionCheckIntervalMs: this.logRetentionCheckIntervalMs,
+      logAppendSyncIntervalMs: this.logAppendSyncIntervalMs,
+      ...(this.options.remoteLogStorageProvider === undefined ? {} : {
+        remoteLogStorageProvider: this.options.remoteLogStorageProvider,
+      }),
+      isMetadataLeader: () => {
+        const controller = this.controller;
+        return controller?.isLeader === true && controller.hasCurrentMetadataLeader;
+      },
+      ...(this.options.metadataSnapshotMaxRecordBytesBetweenSnapshots === undefined ? {} : {
+        metadataSnapshotMaxRecordBytesBetweenSnapshots:
+          this.options.metadataSnapshotMaxRecordBytesBetweenSnapshots,
+      }),
+      ...(this.options.metadataSnapshotMaxIntervalMs === undefined ? {} : {
+        metadataSnapshotMaxIntervalMs: this.options.metadataSnapshotMaxIntervalMs,
+      }),
+      ...(this.options.onLog === undefined ? {} : { onLog: this.options.onLog }),
+      brokerIds: this.hasBrokerRole ? this.brokers.map(({ nodeId }) => nodeId) : [this.nodeId],
+      defaultReplicationFactor: this.hasBrokerRole ? this.defaultReplicationFactor : 1,
+      defaultPartitions: this.defaultPartitions,
+    };
+  }
+
   private async openAndRegisterController(
     logManager: KafkaLogManager,
     resources: BrokerStartupResources,
@@ -904,12 +1247,19 @@ export class KafkaBrokerServer {
     const controller = await KafkaRaftController.open({
       logDirectory: this.options.logDirectory,
       identity: logManager.storageIdentity,
+      ...(this.options.bootstrapControllerEndpoints === undefined ? {} : {
+        bootstrapEndpoints: this.options.bootstrapControllerEndpoints,
+      }),
       ...(this.controllerTls === undefined ? {} : { tls: this.controllerTls }),
+      ...(this.controllerSasl === undefined ? {} : { sasl: this.controllerSasl }),
     });
     resources.controller = controller;
     await controller.start(logManager);
     brokerStartupDebug('controller started in %d ms', Date.now() - startedAt);
     this.controller = controller;
+    if (!this.hasBrokerRole) {
+      return controller;
+    }
     const registrationStartedAt = Date.now();
     brokerStartupDebug('registering broker %d with the controller', this.nodeId);
     const registration = await this.runtime.registerBrokerWithController(logManager, controller);
@@ -1013,7 +1363,20 @@ export class KafkaBrokerServer {
       ...(this.options.groupStreamsInternalTopicCreationTimeoutMs === undefined ? {} : {
         streamsGroupInternalTopicCreationTimeoutMs: this.options.groupStreamsInternalTopicCreationTimeoutMs,
       }),
+      ...(this.options.groupStreamsAssignors === undefined ? {} : {
+        streamsGroupAssignors: this.options.groupStreamsAssignors,
+      }),
+      ...(this.options.groupStreamsNumStandbyReplicas === undefined ? {} : {
+        streamsGroupNumStandbyReplicas: this.options.groupStreamsNumStandbyReplicas,
+      }),
+      ...(this.options.groupStreamsMaxStandbyReplicas === undefined ? {} : {
+        streamsGroupMaxStandbyReplicas: this.options.groupStreamsMaxStandbyReplicas,
+      }),
+      ...(this.options.groupStreamsRackAwareAssignmentTags === undefined ? {} : {
+        streamsGroupRackAwareAssignmentTags: this.options.groupStreamsRackAwareAssignmentTags,
+      }),
       streamsGroupDefaultReplicationFactor: this.options.defaultReplicationFactor ?? 1,
+      offsetsTopicReplicationFactor: this.offsetsTopicReplicationFactor,
       ...(this.options.streamsGroupTopologyDescriptionPlugin === undefined ? {} : {
         streamsGroupTopologyDescriptionPlugin: this.options.streamsGroupTopologyDescriptionPlugin,
       }),
@@ -1065,7 +1428,6 @@ export class KafkaBrokerServer {
     brokerStartupDebug('broker %d became active in %d ms', this.nodeId, Date.now() - unfenceStartedAt);
     this.runtime.startBrokerHeartbeats(logManager, controller);
     this.runtime.startReplicaIsrRefresh(logManager);
-    this.runtime.startDelegationTokenExpirySweep(logManager, controller);
   }
 
   close(): Promise<void> {
@@ -1083,19 +1445,28 @@ export class KafkaBrokerServer {
     if (startTask) {
       await startTask;
     }
+    this.linuxIoMetricsReporter?.stop();
+    this.linuxIoMetricsReporter = undefined;
     await this.runtime.stopReplicaIsrRefresh();
     await this.runtime.stopDelegationTokenExpirySweep();
     await this.runtime.stopBrokerLifecycle();
     const server = this.server;
-    const controllerServer = this.controllerServer;
+    const brokerListenerServers = [...this.brokerServers.values()];
+    const controllerListenerServers = [...this.controllerServers.values()];
     const replicaManager = this.replicaManager;
     this.replicaManager = undefined;
     await replicaManager?.close();
     this.server = undefined;
-    this.controllerServer = undefined;
+    this.brokerServers.clear();
+    this.controllerServers.clear();
+    this.controllerListenerSettings = [];
     this.connectionManager.closeConnections();
     try {
-      await Promise.all([closeListeningServer(server), closeListeningServer(controllerServer)]);
+      await Promise.all([
+        ...brokerListenerServers.map((listenerServer) => closeListeningServer(listenerServer)),
+        ...(!brokerListenerServers.includes(server as Server) ? [closeListeningServer(server)] : []),
+        ...controllerListenerServers.map((listenerServer) => closeListeningServer(listenerServer)),
+      ]);
     } finally {
       try {
         await Promise.all(this.requestTasks);
@@ -1107,6 +1478,8 @@ export class KafkaBrokerServer {
         const shareFetchManager = this.shareFetchManager;
         const controller = this.controller;
         const groupCoordinator = this.groupCoordinator;
+        const gssapiServerProvider = this.gssapiServerProvider;
+        this.gssapiServerProvider = undefined;
         this.controller = undefined;
         this.groupCoordinator = undefined;
         this.shareStateManager = undefined;
@@ -1115,6 +1488,7 @@ export class KafkaBrokerServer {
         this.transactionManager = undefined;
         this.logManager = undefined;
         await closeResourcesInOrder([
+          () => gssapiServerProvider?.close(),
           () => groupCoordinator?.close(),
           () => shareFetchManager?.close(),
           () => shareStateManager?.close(),
@@ -1123,6 +1497,7 @@ export class KafkaBrokerServer {
           () => controller?.close(),
           () => logManager?.close(),
           () => {
+            this.started = false;
             this.closing = false;
             this.closeTask = undefined;
           },
@@ -1131,12 +1506,12 @@ export class KafkaBrokerServer {
     }
   }
 
-  private accept(socket: Socket, listener: 'broker' | 'controller'): void {
-    this.connectionManager.accept(socket, listener);
+  private accept(socket: Socket, listener: 'broker' | 'controller', listenerName: string): void {
+    this.connectionManager.accept(socket, listener, listenerName);
   }
 
-  private acceptWithQuota(socket: Socket, listener: 'broker' | 'controller'): Promise<void> {
-    return this.connectionManager.acceptWithQuota(socket, listener);
+  private acceptWithQuota(socket: Socket, listener: 'broker' | 'controller', listenerName: string): Promise<void> {
+    return this.connectionManager.acceptWithQuota(socket, listener, listenerName);
   }
 
   private get requestTasks(): Set<Promise<void>> {
@@ -1151,25 +1526,40 @@ export class KafkaBrokerServer {
     return this.connectionManager.writeResponse(socket, frame);
   }
 
+  private tlsClientPrincipalConfiguration(listener: KafkaBrokerListener, listenerName: string) {
+    const isController = listener === 'controller';
+    const controllerListenerOptions = this.controllerListenerSettings.find(({ name }) => name === listenerName);
+    const brokerListener = this.brokerListeners.find(({ name }) => name === listenerName);
+    return {
+      tlsOptions: isController
+        ? controllerListenerOptions?.tls ?? this.options.controllerTls ?? this.options.tls
+        : brokerListener?.tls,
+      mapper: isController
+        ? controllerListenerOptions?.tlsClientPrincipalMapper ?? this.options.controllerTlsClientPrincipalMapper
+        : brokerListener?.tlsClientPrincipalMapper ?? this.options.tlsClientPrincipalMapper,
+    };
+  }
+
   private async applyTlsClientPrincipal(
     socket: Socket,
     saslSession: KafkaSaslSession,
     listener: KafkaBrokerListener,
+    listenerName: string,
   ): Promise<boolean> {
-    const isController = listener === 'controller';
-    const controllerTlsOptions = this.options.controllerTls ?? this.options.tls;
-    const mapper = isController
-      ? this.options.controllerTlsClientPrincipalMapper
-      : this.options.tlsClientPrincipalMapper;
-    if (mapper === undefined && (!isController || controllerTlsOptions?.requestCert !== true)) {
+    const { tlsOptions, mapper } = this.tlsClientPrincipalConfiguration(listener, listenerName);
+    if (mapper === undefined && tlsOptions?.requestCert !== true) {
       return true;
     }
-    if (!(socket instanceof TLSSocket) || !socket.authorized) {
+    const optionalCertificate = mapper === undefined && tlsOptions?.rejectUnauthorized === false;
+    if (!(socket instanceof TLSSocket)) {
       return false;
+    }
+    if (!socket.authorized) {
+      return optionalCertificate;
     }
     const certificate = socket.getPeerCertificate();
     if (Object.keys(certificate).length === 0) {
-      return false;
+      return optionalCertificate;
     }
     const commonName = certificate.subject?.CN;
     let principal: string | null | undefined;
@@ -1180,10 +1570,14 @@ export class KafkaBrokerServer {
     } else {
       principal = await mapper(certificate, socket.remoteAddress ?? '');
     }
+    if (optionalCertificate && principal === undefined) {
+      return true;
+    }
     if (typeof principal !== 'string' || principal.length === 0) {
       return false;
     }
     saslSession.principal = principal;
+    saslSession.tlsAuthenticated = true;
     return true;
   }
 

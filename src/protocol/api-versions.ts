@@ -1,4 +1,6 @@
-import { KafkaProtocolError } from '../errors.js';
+import { KafkaBrokerError, KafkaProtocolError } from '../errors.js';
+import { kafkaPlatformVersion } from '../version.js';
+import { rebootstrapRequired } from './error-codes.js';
 import { KafkaDecoder, KafkaEncoder } from './codec.js';
 import { decodeResponseBody, encodeRequestFrame } from './frame.js';
 
@@ -21,6 +23,11 @@ export interface KafkaSupportedFeature {
   readonly maxVersion: number;
 }
 
+export interface KafkaApiVersionsNodeIdentity {
+  readonly clusterId: string;
+  readonly nodeId: number;
+}
+
 export interface KafkaFinalizedFeature {
   readonly name: string;
   readonly maxVersionLevel: number;
@@ -38,7 +45,7 @@ export interface KafkaApiVersionsResponse {
 
 export function encodeApiVersionsRequest(
   correlationId: number,
-  clientId: string | null = 'kafka-typescript',
+  clientId: string | null = 'kafka-platform',
 ): Uint8Array {
   return encodeRequestFrame({
     apiKey: apiVersionsKey,
@@ -87,8 +94,21 @@ export function decodeApiVersionsBody(body: Uint8Array): readonly KafkaApiVersio
 
 export function encodeApiVersionsRequestBodyV3(): Uint8Array {
   return new KafkaEncoder()
-    .writeCompactString('kafka-typescript')
-    .writeCompactString('0.1.0')
+    .writeCompactString('kafka-platform')
+    .writeCompactString(kafkaPlatformVersion)
+    .writeTaggedFields()
+    .toUint8Array();
+}
+
+export function encodeApiVersionsRequestBodyV5(identity: KafkaApiVersionsNodeIdentity): Uint8Array {
+  if (identity.clusterId.length === 0 || !Number.isSafeInteger(identity.nodeId) || identity.nodeId < 0) {
+    throw new KafkaProtocolError('ApiVersions v5 request requires a cluster ID and non-negative node ID');
+  }
+  return new KafkaEncoder()
+    .writeCompactString('kafka-platform')
+    .writeCompactString(kafkaPlatformVersion)
+    .writeCompactNullableString(identity.clusterId)
+    .writeInt32(identity.nodeId)
     .writeTaggedFields()
     .toUint8Array();
 }
@@ -223,6 +243,9 @@ export function decodeApiVersionsResponseBody(
   }
   decoder.expectEnd(`ApiVersions v${apiVersion} response`);
   if (errorCode !== 0) {
+    if (errorCode === rebootstrapRequired) {
+      throw new KafkaBrokerError(errorCode, 'Kafka broker requires the client to rebootstrap');
+    }
     throw new KafkaProtocolError(`Kafka ApiVersions request failed with error code ${errorCode}`);
   }
   validateApiVersionRanges(versions);

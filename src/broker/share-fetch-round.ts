@@ -13,15 +13,22 @@ import {
 export function remainingFetchRecords(
   maxRecords: number,
   prior: KafkaShareFetchPartitionResponse | undefined,
+  responses?: Iterable<KafkaShareFetchPartitionResponse>,
 ): number {
   if (maxRecords === 0x7fff_ffff) {
     return maxRecords;
   }
-  const acquired = prior?.acquiredRecords.reduce(
-    (total, record) => total + Number(record.lastOffset - record.firstOffset + 1n),
-    0,
-  ) ?? 0;
-  return Math.max(0, maxRecords - acquired);
+  let remaining = maxRecords;
+  for (const response of responses ?? (prior === undefined ? [] : [prior])) {
+    for (const record of response.acquiredRecords) {
+      const count = record.lastOffset - record.firstOffset + 1n;
+      if (count >= BigInt(remaining)) {
+        return 0;
+      }
+      remaining -= Number(count);
+    }
+  }
+  return remaining;
 }
 
 export function addAcknowledgementToFetchResponse(

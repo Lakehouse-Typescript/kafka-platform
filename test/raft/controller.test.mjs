@@ -412,7 +412,7 @@ test('Raft controller serves quorum, feature, broker, producer ID, and directory
       0, allocationRequest, true)).errorCode, 47);
     logManager.allocateProducerIdBlock = async () => { throw new Error('producer ID storage failed'); };
     assert.equal(decodeAllocateProducerIdsResponse(await controller.handleAllocateProducerIdsRequest(
-      0, allocationRequest, true)).errorCode, 7);
+      0, allocationRequest, true)).errorCode, -1);
   } finally {
     logManager.allocateProducerIdBlock = originalAllocateProducerIdBlock;
   }

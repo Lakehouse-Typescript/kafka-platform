@@ -544,11 +544,12 @@ export abstract class KafkaLogManagerMetadataLog extends KafkaLogManagerMetadata
   }
 
   override async waitForMetadataHighWatermark(offset: bigint, timeoutMs: number): Promise<boolean> {
-    if (this.metadataLogHighWatermarkValue >= offset) {
-      return true;
-    }
     const deadline = Date.now() + timeoutMs;
-    while (!this.closed && this.metadataLogHighWatermarkValue < offset) {
+    while (!this.closed) {
+      const generation = this.dataGenerationValue;
+      if (this.metadataLogHighWatermarkValue >= offset) {
+        return true;
+      }
       if (this.metadataLogEndOffset < offset) {
         return false;
       }
@@ -556,7 +557,6 @@ export abstract class KafkaLogManagerMetadataLog extends KafkaLogManagerMetadata
       if (remainingMs <= 0) {
         return false;
       }
-      const generation = this.dataGenerationValue;
       await this.waitForDataAfter(generation, remainingMs);
     }
     return this.metadataLogHighWatermarkValue >= offset;

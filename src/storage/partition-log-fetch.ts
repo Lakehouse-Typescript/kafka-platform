@@ -1,5 +1,45 @@
-import { type FetchBatchSelection, type KafkaFetchedBatches, KafkaProtocolError, type OversizedFetchSelection, type SelectedFetchBatch, type StoredBatch, decodeRecordSetWithPosition, filterRecordBatchFromOffset } from './partition-log-internal.js';
+import { createHash } from 'node:crypto';
+import { advanceProducerState, type FetchBatchSelection, type FileHandle, type KafkaFetchedBatches, type KafkaPartitionLogRemoteSegmentSnapshot, KafkaProtocolError, type LeaderEpochEndOffset, type OversizedFetchSelection, type SelectedFetchBatch, type StoredBatch, decodeRecordSetWithPosition, encodeOffsetIndex, encodePartitionStateSnapshot, encodeTimeIndex, encodeTransactionIndex, filterRecordBatchFromOffset, open } from './partition-log-internal.js';
 import { PartitionLogRecovery } from './partition-log-recovery.js';
+import type { KafkaRemoteLogSegmentFileSource } from './remote-log-storage.js';
+
+function remoteLogBufferSource(contents: Uint8Array): KafkaRemoteLogSegmentFileSource {
+  const bytes = Buffer.from(contents);
+  const sizeBytes = BigInt(bytes.byteLength);
+  return {
+    sizeBytes,
+    async read(position, length) {
+      if (typeof position !== 'bigint' || position < 0n || !Number.isSafeInteger(length) || length < 0 ||
+        position + BigInt(length) > sizeBytes) {
+        throw new KafkaProtocolError('Kafka remote log index read range is invalid');
+      }
+      const start = Number(position);
+      return bytes.subarray(start, start + length);
+    },
+  };
+}
+
+function remoteLogFileHandleSource(file: FileHandle, sizeBytes: bigint): KafkaRemoteLogSegmentFileSource {
+  return {
+    sizeBytes,
+    async read(position, length) {
+      if (typeof position !== 'bigint' || position < 0n || !Number.isSafeInteger(length) || length < 0 ||
+        position + BigInt(length) > sizeBytes) {
+        throw new KafkaProtocolError('Kafka remote log file read range is invalid');
+      }
+      const buffer = Buffer.allocUnsafe(length);
+      let bytesRead = 0;
+      while (bytesRead < length) {
+        const result = await file.read(buffer, bytesRead, length - bytesRead, Number(position) + bytesRead);
+        if (result.bytesRead === 0) {
+          throw new KafkaProtocolError('Kafka remote log file ended before the requested range');
+        }
+        bytesRead += result.bytesRead;
+      }
+      return buffer;
+    },
+  };
+}
 
 export class PartitionLogFetch extends PartitionLogRecovery {
   fetch(
@@ -72,6 +112,231 @@ export class PartitionLogFetch extends PartitionLogRecovery {
       return Promise.reject(new KafkaProtocolError('Kafka partition log is closed'));
     }
     return this.trackRead(this.searchOffsetByMaxTimestamp(maxOffset));
+  }
+
+  /** @internal */
+  withCompletedRemoteLogSegments(
+    callback: (segment: KafkaPartitionLogRemoteSegmentSnapshot) => Promise<void>,
+  ): Promise<number> {
+    const redirect = this.redirectTargetOrWait();
+    if (redirect) {
+      return redirect.then((log) => log.withCompletedRemoteLogSegments(callback));
+    }
+    if (this.isClosed) {
+      return Promise.reject(new KafkaProtocolError('Kafka partition log is closed'));
+    }
+    if (typeof callback !== 'function') {
+      return Promise.reject(new KafkaProtocolError('Kafka remote log segment callback must be a function'));
+    }
+    const operation = Promise.resolve().then(() => this.withCompletedRemoteLogSegmentsInOrder(callback));
+    return this.trackRead(operation);
+  }
+
+  /** @internal */
+  private async withCompletedRemoteLogSegmentsInOrder(
+    callback: (segment: KafkaPartitionLogRemoteSegmentSnapshot) => Promise<void>,
+  ): Promise<number> {
+    this.sealPendingAppendGroup();
+    await this.appendTail;
+    await this.highWatermarkTail;
+    if (this.isClosed) {
+      throw new KafkaProtocolError('Kafka partition log is closed');
+    }
+
+    const stableOffset = this.lastStableOffset;
+    const inactiveSegments = this.segments.slice(0, -1);
+    const newerLogSizeBytesBySegment = this.newerLogSizeBytesBySegment();
+    let exportedSegments = 0;
+    for (let segmentIndex = 0; segmentIndex < inactiveSegments.length; segmentIndex += 1) {
+      if (segmentIndex > 0 && segmentIndex % 64 === 0) {
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      }
+      const result = await this.exportCompletedRemoteLogSegment(
+        segmentIndex,
+        stableOffset,
+        newerLogSizeBytesBySegment,
+        callback,
+      );
+      if (result === 'blocked') {
+        break;
+      }
+      if (result === 'exported') {
+        exportedSegments += 1;
+      }
+    }
+    return exportedSegments;
+  }
+
+  private newerLogSizeBytesBySegment(): bigint[] {
+    const sizes = new Array<bigint>(this.segments.length);
+    let newerLogSizeBytes = 0n;
+    for (let index = this.segments.length - 1; index >= 0; index -= 1) {
+      sizes[index] = newerLogSizeBytes;
+      const segment = this.segments[index];
+      if (segment) {
+        newerLogSizeBytes += BigInt(segment.size);
+      }
+    }
+    return sizes;
+  }
+
+  private remoteSegmentLeaderEpochs(
+    segmentIndex: number,
+  ): Array<{ readonly epoch: number; readonly startOffset: bigint }> | null {
+    const segment = this.segments[segmentIndex];
+    if (!segment) {
+      return null;
+    }
+    const range = this.findBatchRangeForSegment(segment.baseOffset);
+    const leaderEpochs: Array<{ readonly epoch: number; readonly startOffset: bigint }> = [];
+    for (let batchIndex = range.start; batchIndex < range.end; batchIndex += 1) {
+      const batch = this.batches.get(batchIndex);
+      if (!batch) {
+        throw new KafkaProtocolError(`Kafka log segment ${segment.path} has an incomplete batch index`);
+      }
+      const leaderEpoch = batch.leaderEpoch >= 0
+        ? batch.leaderEpoch
+        : this.leaderEpochForOffset(batch.baseOffset) ?? -1;
+      if (leaderEpoch < 0) {
+        continue;
+      }
+      const previous = leaderEpochs.at(-1);
+      if (!previous) {
+        leaderEpochs.push({ epoch: leaderEpoch, startOffset: segment.baseOffset });
+      } else if (leaderEpoch === previous.epoch) {
+        continue;
+      } else if (leaderEpoch > previous.epoch && batch.baseOffset >= previous.startOffset) {
+        leaderEpochs.push({ epoch: leaderEpoch, startOffset: batch.baseOffset });
+      } else {
+        return null;
+      }
+    }
+    return leaderEpochs.length === 0 ? null : leaderEpochs;
+  }
+
+  private remotePartitionStateSnapshots(
+    range: { readonly start: number; readonly end: number },
+    lastOffset: bigint,
+  ): { readonly producerSnapshot: Buffer; readonly leaderEpochIndex: Buffer } {
+    const producerStates = new Map(this.producerStateBase);
+    const leaderEpochSnapshot: LeaderEpochEndOffset[] = this.leaderEpochBaseEntries.map((entry) => ({ ...entry }));
+    for (let batchIndex = range.start; batchIndex < range.end; batchIndex += 1) {
+      const batch = this.batches.get(batchIndex);
+      if (!batch || batch.endOffset <= this.stateSnapshotOffset || batch.endOffset > lastOffset) {
+        continue;
+      }
+      if (batch.producerId >= 0n) {
+        producerStates.set(batch.producerId, advanceProducerState(
+          producerStates.get(batch.producerId),
+          batch.producerEpoch,
+          batch.baseSequence,
+          batch.lastOffsetDelta,
+          batch.baseOffset,
+          batch.maxTimestamp,
+          batch.coordinatorEpoch,
+        ));
+      }
+      this.recordLeaderEpoch(leaderEpochSnapshot, batch);
+    }
+    return {
+      producerSnapshot: encodePartitionStateSnapshot(lastOffset, producerStates, leaderEpochSnapshot),
+      leaderEpochIndex: encodePartitionStateSnapshot(lastOffset, new Map(), leaderEpochSnapshot),
+    };
+  }
+
+  private async exportCompletedRemoteLogSegment(
+    segmentIndex: number,
+    stableOffset: bigint,
+    newerLogSizeBytesBySegment: readonly bigint[],
+    callback: (segment: KafkaPartitionLogRemoteSegmentSnapshot) => Promise<void>,
+  ): Promise<'blocked' | 'skipped' | 'exported'> {
+    const segment = this.segments[segmentIndex];
+    if (!segment) {
+      return 'skipped';
+    }
+    const range = this.findBatchRangeForSegment(segment.baseOffset);
+    const lastBatch = this.batches.get(range.end - 1);
+    if (!lastBatch || lastBatch.endOffset > stableOffset) {
+      return 'blocked';
+    }
+    if (segment.size === 0 || lastBatch.endOffset <= segment.baseOffset || segment.size > 0x7fff_ffff) {
+      return 'skipped';
+    }
+    if (segment.indexDirty || segment.indexFailed) {
+      await this.persistSegmentIndexes(segment);
+      segment.indexDirty = false;
+      segment.indexFailed = false;
+    }
+    const fileStat = await segment.file.stat({ bigint: true });
+    if (!fileStat.isFile() || fileStat.size !== BigInt(segment.size) || segment.batchIndexChecksum === undefined) {
+      throw new KafkaProtocolError(`Kafka log segment ${segment.path} is not ready for remote storage`);
+    }
+    const segmentLeaderEpochs = this.remoteSegmentLeaderEpochs(segmentIndex);
+    if (!segmentLeaderEpochs) {
+      return 'skipped';
+    }
+    const { producerSnapshot, leaderEpochIndex } = this.remotePartitionStateSnapshots(range, lastBatch.endOffset);
+    const fileFingerprint = createHash('sha256')
+      .update([
+        segment.baseOffset.toString(),
+        fileStat.dev.toString(),
+        fileStat.ino.toString(),
+        fileStat.size.toString(),
+        fileStat.mtimeNs.toString(),
+        fileStat.ctimeNs.toString(),
+        segment.batchIndexChecksum.toString(),
+      ].join('\0'))
+      .digest();
+    const batchIndexFile = await open(this.batchIndexPath(segment), 'r');
+    try {
+      const batchIndexStat = await batchIndexFile.stat({ bigint: true });
+      if (!batchIndexStat.isFile() || batchIndexStat.size > BigInt(Number.MAX_SAFE_INTEGER)) {
+        throw new KafkaProtocolError(`Kafka batch index for ${segment.path} is not ready for remote storage`);
+      }
+      const offsetIndex = encodeOffsetIndex(segment);
+      const timeIndex = encodeTimeIndex(segment);
+      const transactionIndex = encodeTransactionIndex(segment);
+      const totalSegmentSize = BigInt(segment.size) + BigInt(offsetIndex.byteLength) +
+        BigInt(timeIndex.byteLength) + BigInt(transactionIndex.byteLength) + batchIndexStat.size +
+        BigInt(producerSnapshot.byteLength) + BigInt(leaderEpochIndex.byteLength);
+      if (totalSegmentSize > 0x7fff_ffffn) {
+        return 'skipped';
+      }
+      const sizeBytes = BigInt(segment.size);
+      const files = {
+        log: {
+          sizeBytes,
+          read: async (position: bigint, length: number): Promise<Uint8Array> => {
+            if (typeof position !== 'bigint' || position < 0n || !Number.isSafeInteger(length) || length < 0 ||
+              position + BigInt(length) > sizeBytes) {
+              throw new KafkaProtocolError('Kafka remote log segment read range is invalid');
+            }
+            return this.readAt(segment, Number(position), length);
+          },
+        },
+        'offset-index': remoteLogBufferSource(offsetIndex),
+        'time-index': remoteLogBufferSource(timeIndex),
+        'transaction-index': remoteLogBufferSource(transactionIndex),
+        'batch-index': remoteLogFileHandleSource(batchIndexFile, batchIndexStat.size),
+        'producer-snapshot': remoteLogBufferSource(producerSnapshot),
+        'leader-epoch-index': remoteLogBufferSource(leaderEpochIndex),
+      } as const;
+      await callback({
+        baseOffset: segment.baseOffset,
+        endOffset: lastBatch.endOffset - 1n,
+        maxTimestampMs: segment.maxTimestampSoFar,
+        lastModifiedMs: fileStat.mtimeMs,
+        newerLogSizeBytes: newerLogSizeBytesBySegment[segmentIndex] ?? 0n,
+        segmentSizeBytes: Number(totalSegmentSize),
+        segmentLeaderEpochs,
+        transactionIndexEmpty: segment.transactionIndexEntries.length === 0,
+        customMetadata: fileFingerprint,
+        files,
+      });
+      return 'exported';
+    } finally {
+      await batchIndexFile.close();
+    }
   }
 
   leaderEpochForOffset(offset: bigint): number | undefined {

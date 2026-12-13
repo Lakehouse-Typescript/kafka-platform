@@ -1,16 +1,24 @@
+import { debuglog } from 'node:util';
 import { KafkaCorruptMessageError, KafkaMetadataCommitTimeoutError, KafkaProduceError, KafkaProtocolError } from '../errors.js';
 import { kafkaAclOperations, kafkaAclResourceTypes } from './acl-authorizer.js';
 import {
+  concurrentTransactions,
+  coordinatorLoadInProgress,
+  coordinatorNotAvailable,
   corruptMessage,
   invalidRecord,
+  invalidTransactionState,
   invalidTopic,
   kafkaStorageError,
   leaderNotAvailable,
+  networkException,
   notEnoughReplicas,
   notEnoughReplicasAfterAppend,
+  notCoordinator,
   notLeaderOrFollower,
   requestTimedOut,
   topicAuthorizationFailed,
+  transactionAbortable,
   transactionalIdAuthorizationFailed,
   unknownTopicId,
   unknownTopicOrPartition,
@@ -29,6 +37,7 @@ import type { KafkaPartitionLog } from '../storage/partition-log.js';
 import type { KafkaTransactionManager } from '../storage/transaction-manager.js';
 import { decodeRecordSetWithPosition } from '../protocol/record-batch.js';
 
+const producerIdDebug = debuglog('kafka:producer-id');
 const maxConcurrentProducePartitions = 16;
 export const internalOffsetsTopic = '__consumer_offsets';
 
@@ -54,12 +63,14 @@ export interface KafkaProduceApiHandlerContext {
   ) => boolean;
   readonly requireLogManager: () => KafkaLogManager;
   readonly requireTransactionManager: () => KafkaTransactionManager;
+  readonly transactionPartitionVerificationEnabled: () => boolean;
   readonly ensureTransactionPartition?: (
     transactionalId: string,
     producerId: bigint,
     producerEpoch: number,
     topic: string,
     partition: number,
+    verifyOnly?: boolean,
   ) => Promise<number>;
   readonly refreshInSyncReplicas: (
     topic: string,
@@ -174,7 +185,12 @@ function createImplicitTransactionPartitionRegistration(
   topicName: string,
   partitionIndex: number,
 ): ((producerId: bigint, producerEpoch: number) => Promise<void>) | undefined {
-  if (transactionalId === null || apiVersion < 12 || logManager.getFeatureLevel('transaction.version') < 2) {
+  if (transactionalId === null) {
+    return undefined;
+  }
+  const implicitAdd = apiVersion >= 12 && logManager.getFeatureLevel('transaction.version') >= 2;
+  const verifyOnly = !implicitAdd;
+  if (verifyOnly && !context.transactionPartitionVerificationEnabled()) {
     return undefined;
   }
   return (producerId, producerEpoch) => registerImplicitTransactionPartition(
@@ -184,6 +200,7 @@ function createImplicitTransactionPartitionRegistration(
     partitionIndex,
     producerId,
     producerEpoch,
+    verifyOnly,
   );
 }
 
@@ -199,6 +216,7 @@ async function registerImplicitTransactionPartition(
   partitionIndex: number,
   producerId: bigint,
   producerEpoch: number,
+  verifyOnly: boolean,
 ): Promise<void> {
   let errorCode: number;
   if (context.ensureTransactionPartition) {
@@ -208,18 +226,45 @@ async function registerImplicitTransactionPartition(
       producerEpoch,
       topicName,
       partitionIndex,
+      verifyOnly,
     );
   } else {
-    errorCode = await context.requireTransactionManager().addPartitions(
-      transactionalId,
-      producerId,
-      producerEpoch,
-      [{ topic: topicName, partition: partitionIndex }],
-    );
+    const transactionManager = context.requireTransactionManager();
+    if (verifyOnly) {
+      errorCode = (await transactionManager.verifyPartitions(
+        transactionalId,
+        producerId,
+        producerEpoch,
+        [{ topic: topicName, partition: partitionIndex }],
+        transactionAbortable,
+      ))[0] ?? coordinatorNotAvailable;
+    } else {
+      errorCode = await transactionManager.addPartitions(
+        transactionalId,
+        producerId,
+        producerEpoch,
+        [{ topic: topicName, partition: partitionIndex }],
+      );
+    }
+  }
+  if (verifyOnly) {
+    errorCode = mapLegacyTransactionVerificationError(errorCode);
   }
   if (errorCode !== 0) {
     throw new KafkaProduceError(errorCode, `Kafka transaction could not add ${topicName}-${partitionIndex}`);
   }
+}
+
+function mapLegacyTransactionVerificationError(errorCode: number): number {
+  if (errorCode === transactionAbortable) {
+    return invalidTransactionState;
+  }
+  if (errorCode === networkException || errorCode === coordinatorLoadInProgress ||
+    errorCode === coordinatorNotAvailable || errorCode === notCoordinator ||
+    errorCode === concurrentTransactions) {
+    return notEnoughReplicas;
+  }
+  return errorCode;
 }
 
 async function appendProduceRecordSet(
@@ -372,6 +417,15 @@ async function producePartitionResponse(
     } else if (!replicated) {
       errorCode = requestTimedOut;
     }
+    producerIdDebug(
+      'Produce %s-%d acks=%d returned error %d base offset %s replicated=%s',
+      topicName,
+      requested.partitionIndex,
+      request.acks,
+      errorCode,
+      errorCode === 0 ? baseOffset : -1n,
+      replicated,
+    );
     return {
       partitionIndex: requested.partitionIndex,
       errorCode,
@@ -421,6 +475,13 @@ async function handleProducePartitionError(
   partitionLog: KafkaPartitionLog,
 ): Promise<KafkaProducePartitionResponse> {
   const { context, request, signal, quotaContext, logManager, deadline, leaderIds, apiVersion } = processing;
+  producerIdDebug(
+    'Produce %s-%d acks=%d failed: %O',
+    processing.topicName,
+    requested.partitionIndex,
+    request.acks,
+    cause,
+  );
   if (cause instanceof KafkaProduceError) {
     if (cause.errorCode === duplicateSequenceNumber && request.acks === -1 &&
       cause.baseOffset !== undefined && cause.endOffset !== undefined) {

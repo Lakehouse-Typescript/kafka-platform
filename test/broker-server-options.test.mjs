@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { TLSSocket } from 'node:tls';
 import test from 'node:test';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { createTestBrokerServer } from './fixtures/broker-test-harness.mjs';
 import { KafkaBrokerError } from '../dist/errors.js';
 import { createKafkaSaslSession } from '../dist/broker/scram-authenticator.js';
@@ -36,21 +38,21 @@ import {
 import { decodeProduceResponse, encodeProduceRequest } from '../dist/protocol/produce.js';
 import { kafkaAclOperations, kafkaAclResourceTypes } from '../dist/broker/acl-authorizer.js';
 
-const base = { logDirectory: '/tmp/kafka-server-options' };
+const base = { logDirectory: join(tmpdir(), 'kafka-server-options') };
 
 test('broker server rejects invalid listener, storage, broker, and feature settings', () => {
   const invalidOptions = [
-    [{ logDirectories: ['/tmp/kafka-server-options'] }, /must not repeat a path/u],
+    [{ logDirectories: [base.logDirectory] }, /must not repeat a path/u],
     [{ logDirectories: 'not-a-list' }, /must be a list of non-empty paths/u],
     [{ logDirectories: Array(1000).fill('/tmp/kafka-server-options-extra') }, /must be a list of non-empty paths/u],
     [{ logDirectories: [null] }, /must be a list of non-empty paths/u],
     [{ logDirectory: '' }, /log directories must be a list of non-empty paths/u],
-    [{ host: '' }, /listener host names must not be empty/u],
-    [{ host: '0.0.0.0' }, /require SASL or verified client certificate identity/u],
-    [{ advertisedHost: '' }, /listener host names must not be empty/u],
+    [{ host: '' }, /Kafka listener BROKER has an invalid address/u],
+    [{ host: '0.0.0.0' }, /SASL or verified client certificate identity/u],
+    [{ advertisedHost: '' }, /Kafka listener BROKER has an invalid address/u],
     [{ controllerBindHost: '' }, /listener host names must not be empty/u],
-    [{ port: -1 }, /port must be between 0 and 65535/u],
-    [{ port: 65_536 }, /port must be between 0 and 65535/u],
+    [{ port: -1 }, /Kafka listener BROKER has an invalid address/u],
+    [{ port: 65_536 }, /Kafka listener BROKER has an invalid address/u],
     [{ nodeId: -1 }, /node ID must be a non-negative INT32/u],
     [{ defaultPartitions: 0 }, /partition count must be a positive INT32/u],
     [{ minInSyncReplicas: 0 }, /minimum in-sync replica count must be a positive INT32/u],
@@ -64,9 +66,12 @@ test('broker server rejects invalid listener, storage, broker, and feature setti
       /membership must contain unique IDs and include this node/u],
     [{
       advertisedHost: '127.0.0.1',
-      brokers: [{ nodeId: 1, host: '', port: 9092 }],
+      brokers: [
+        { nodeId: 1, host: '127.0.0.1', port: 9092 },
+        { nodeId: 2, host: '', port: 9093 },
+      ],
     }, /invalid node address/u],
-    [{ brokers: [{ nodeId: 1, host: 'broker', port: -1 }] }, /invalid node address/u],
+    [{ brokers: [{ nodeId: 1, host: 'broker', port: -1 }] }, /Kafka listener BROKER has an invalid address/u],
     [{ brokers: [
       { nodeId: 1, host: 'broker-a', port: 9092 },
       { nodeId: 2, host: 'broker-b', port: 0 },
@@ -86,10 +91,9 @@ test('broker server rejects invalid listener, storage, broker, and feature setti
     [{ delegationTokenExpiryCheckIntervalMs: 0 }, /delegation token settings contain invalid values/u],
     [{ saslMechanisms: ['PLAIN'] }, /requires a plainSaslAuthenticator/u],
     [{ saslMechanisms: ['SCRAM-SHA-256'] }, /authenticated broker configurations/u],
-    [{ saslMechanisms: ['PLAIN'], plainSaslAuthenticator: () => 'User:alice' }, /requires broker TLS/u],
+    [{ saslMechanisms: ['PLAIN'], plainSaslAuthenticator: () => 'User:alice' }, /requires TLS/u],
     [{ saslMechanisms: ['OAUTHBEARER'] }, /requires an oauthBearerAuthenticator/u],
-    [{ saslMechanisms: ['OAUTHBEARER'], oauthBearerAuthenticator: () => 'User:alice' }, /requires broker TLS/u],
-    [{ saslMechanisms: ['GSSAPI'] }, /must be unique SCRAM.*OAUTHBEARER/u],
+    [{ saslMechanisms: ['OAUTHBEARER'], oauthBearerAuthenticator: () => 'User:alice' }, /requires TLS/u],
     [{ tlsClientPrincipalMapper: () => 'User:alice' }, /requires broker TLS with verified client certificates/u],
     [{
       tls: { key: 'test-private-key', cert: 'test-certificate' },
@@ -160,7 +164,9 @@ test('broker server rejects invalid listener, storage, broker, and feature setti
   ];
 
   for (const [options, message] of invalidOptions) {
-    assert.throws(() => createTestBrokerServer({ ...base, ...options }), message);
+    assert.throws(() => createTestBrokerServer({ ...base, ...options }), message,
+      `expected invalid broker options to be rejected: ${JSON.stringify(options, (_key, value) =>
+        typeof value === 'bigint' ? `${value}n` : value)}`);
   }
 });
 
@@ -198,10 +204,11 @@ test('broker server defaults to loopback and allows authenticated remote listene
   assert.equal(mutualTls.host, '::');
 });
 
-test('broker startup requires controller mutual TLS on loopback', async () => {
-  const broker = createTestBrokerServer(base);
-  await assert.rejects(broker.start(), /controller listeners require mutual TLS with a trusted CA/u);
-  await broker.close();
+test('broker configuration requires controller mutual TLS for remote access', () => {
+  assert.throws(
+    () => createTestBrokerServer({ ...base, controllerBindHost: '0.0.0.0' }),
+    /requires mutual TLS with a trusted CA for remote access/u,
+  );
 });
 
 test('broker server accepts PLAIN with a callback and broker TLS', () => {
@@ -369,8 +376,9 @@ test('broker lifecycle endpoint discovery skips missing controller endpoints', (
       controllerEndpoint: { name: 'CONTROLLER' },
       controllerVoters: [],
     },
+    bootstrapControllerEndpoints: [],
   };
-  assert.deepEqual(server.brokerLifecycleEndpoints({}, logManager), []);
+  assert.deepEqual(server.brokerLifecycleEndpoints({ bootstrapControllerEndpoints: [] }, logManager), []);
 });
 
 test('broker dispatch rejects unsupported APIs, versions, listeners, and unauthenticated requests', async () => {
@@ -388,14 +396,15 @@ test('broker dispatch rejects unsupported APIs, versions, listeners, and unauthe
     });
 
   await assert.rejects(run(999), /API key 999 is not supported/u);
-  await assert.rejects(run(19, 2, 'controller'), /not supported on the controller listener/u);
+  await assert.rejects(run(0, 0, 'controller'), /not supported on the controller listener/u);
   await assert.rejects(run(56, 2), /not supported on the broker listener/u);
   await assert.rejects(run(3, 0, 'broker', createKafkaSaslSession(['SCRAM-SHA-256'])),
     /SASL authentication is required/u);
   await assert.rejects(run(17, 2), /SaslHandshake API version 2 is not supported/u);
   await assert.rejects(run(0, 2), /Produce API version 2 is not supported/u);
-  for (const apiKey of [38, 39, 40, 41, 82, 27]) {
-    await assert.rejects(run(apiKey, 0, 'other'), /listener/u);
+  for (const [apiKey, apiVersion] of [[52, 0], [53, 0], [54, 0], [56, 2], [67, 0]]) {
+    await assert.rejects(run(apiKey, apiVersion), /not supported on the broker listener/u,
+      `API ${apiKey} v${apiVersion} should be restricted to the controller listener`);
   }
 
   const unsupportedApiVersions = await run(18, 6);

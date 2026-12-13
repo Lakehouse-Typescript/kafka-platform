@@ -1,5 +1,6 @@
-import { type KafkaAclHistoryEntry, KafkaAppendSyncCoordinator, type KafkaBootstrapVoter, type KafkaBrokerRegistrationHistoryEntry, type KafkaBrokerRegistrationRecord, type KafkaClientMetricsConfigHistoryEntry, type KafkaClientQuotaHistoryEntry, type KafkaClientQuotaRecord, type KafkaControllerRegistrationHistoryEntry, type KafkaDelegationTokenHistoryEntry, type KafkaDirectoryMoveWorker, type KafkaFeatureLevelHistoryEntry, type KafkaLocalDirectoryAssignment, type KafkaPartitionLog, type KafkaPartitionRecord, type KafkaPendingDirectoryMove, type KafkaScramCredentialHistoryEntry, KafkaTopicPartitionMetadataHistory, kafka44SnapshotFeatureLevels, type KafkaLogManagerOptions, type KafkaStorageIdentity, type KafkaStorageDirectoryIdentity } from './log-manager-internal.js';
+import { type KafkaAclHistoryEntry, KafkaAppendSyncCoordinator, type KafkaBootstrapVoter, type KafkaBrokerRegistrationHistoryEntry, type KafkaBrokerRegistrationRecord, type KafkaClientMetricsConfigHistoryEntry, type KafkaClientQuotaHistoryEntry, type KafkaClientQuotaRecord, type KafkaControllerRegistrationHistoryEntry, type KafkaDelegationTokenHistoryEntry, type KafkaDirectoryMoveWorker, type KafkaDynamicConfigHistoryEntry, type KafkaFeatureLevelHistoryEntry, type KafkaLocalDirectoryAssignment, type KafkaPartitionLog, type KafkaPartitionRecord, type KafkaPendingDirectoryMove, type KafkaScramCredentialHistoryEntry, KafkaTopicPartitionMetadataHistory, kafka44SnapshotFeatureLevels, type KafkaLogManagerOptions, type KafkaStorageIdentity, type KafkaStorageDirectoryIdentity } from './log-manager-internal.js';
 import { KafkaLogManagerContract } from './log-manager-contract.js';
+import type { KafkaRemoteLogSegmentMetadata } from './remote-log-metadata.js';
 
 export abstract class KafkaLogManagerState extends KafkaLogManagerContract {
   /** @internal */
@@ -23,11 +24,23 @@ export abstract class KafkaLogManagerState extends KafkaLogManagerContract {
   /** @internal */
   protected readonly topicConfigs = new Map<string, Map<string, string>>();
   /** @internal */
+  protected readonly remoteLogSegmentHistory = new Map<
+    string,
+    Array<{ readonly metadata: KafkaRemoteLogSegmentMetadata; readonly endOffset: bigint }>
+  >();
+  /** @internal */
+  protected readonly remoteLogSegmentKeysByPartition = new Map<string, Set<string>>();
+  /** @internal */
   protected readonly topicPartitionMetadataHistory = new KafkaTopicPartitionMetadataHistory();
   /** @internal */
   protected readonly clientMetricsConfigHistory = new Map<
     string,
     Map<string, KafkaClientMetricsConfigHistoryEntry[]>
+  >();
+  /** @internal */
+  protected readonly dynamicConfigHistory = new Map<
+    4 | 32,
+    Map<string, Map<string, KafkaDynamicConfigHistoryEntry[]>>
   >();
   /** @internal */
   protected readonly scramCredentialHistory = new Map<string, KafkaScramCredentialHistoryEntry[]>();
@@ -72,6 +85,8 @@ export abstract class KafkaLogManagerState extends KafkaLogManagerContract {
   protected topicCreationTail: Promise<void> = Promise.resolve();
   /** @internal */
   protected producerIdAllocationTail: Promise<void> = Promise.resolve();
+  /** @internal */
+  protected remoteLogMetadataTail: Promise<void> = Promise.resolve();
   /** @internal */
   protected topicDeletionCleanupTail: Promise<void> = Promise.resolve();
   /** @internal */

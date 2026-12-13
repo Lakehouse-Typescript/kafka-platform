@@ -1,5 +1,8 @@
+import { debuglog } from 'node:util';
 import { type FileHandle, KafkaBrokerError, type KafkaBrokerRegistrationChangeRecord, type KafkaBrokerRegistrationRecord, type KafkaControllerRegistrationRecord, type KafkaFeatureLevelRecord, KafkaMetadataCommitTimeoutError, type KafkaMetadataRecord, type KafkaMetadataSnapshotChunkReader, type KafkaPartitionRecord, KafkaProtocolError, type KafkaUnregisterControllerRecord, decodeKafkaMetadataSnapshotFile, dirname, maxProducerId, open, producerIdBlockSize, randomBytes, rename, staleBrokerEpoch, unlink } from './log-manager-internal.js';
 import { KafkaLogManagerDirectory } from './log-manager-directory.js';
+
+const producerIdDebug = debuglog('kafka:producer-id');
 
 function brokerPartitionUnregistrationChange(
   partition: KafkaPartitionRecord,
@@ -518,6 +521,7 @@ export abstract class KafkaLogManagerMetadata extends KafkaLogManagerDirectory {
         );
       }
       const start = this.nextProducerIdValue;
+      producerIdDebug('Allocating producer ID range of %d IDs for broker %d from %s', producerIdBlockSize, brokerId, start);
       if (start > maxProducerId - BigInt(producerIdBlockSize)) {
         throw new KafkaProtocolError('Kafka producer ID space is exhausted');
       }
@@ -539,13 +543,22 @@ export abstract class KafkaLogManagerMetadata extends KafkaLogManagerDirectory {
         }
         await this.appendMetadataRecords([record]);
         this.applyMetadataRecord(record);
+        this.notifyRecordsAppended();
+        producerIdDebug('Appended producer ID range ending at %s in the metadata log for broker %d', nextProducerId, brokerId);
         return this.metadataLogEndOffset;
       });
       this.topicCreationTail = preparation.then(() => undefined, () => undefined);
       const endOffset = await preparation;
       if (!await this.waitForMetadataHighWatermark(endOffset, 30_000)) {
-        throw new KafkaProtocolError('Timed out waiting for the Kafka producer ID range to commit');
+        producerIdDebug(
+          'Producer ID range for broker %d at metadata offset %s did not commit before timeout; high watermark is %s',
+          brokerId,
+          endOffset,
+          this.metadataLogHighWatermarkValue,
+        );
+        throw new KafkaMetadataCommitTimeoutError('__cluster_metadata');
       }
+      producerIdDebug('Producer ID range %s..%s committed for broker %d', start, nextProducerId - 1n, brokerId);
       return { producerIdStart: start, producerIdLen: producerIdBlockSize };
     });
     this.producerIdAllocationTail = operation.then(() => undefined, () => undefined);

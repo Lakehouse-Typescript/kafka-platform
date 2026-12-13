@@ -26,6 +26,10 @@ test('producer ID allocation and initialization codecs round trip supported vers
   assert.deepEqual(decodeInitProducerIdRequestV0(encodeInitProducerIdRequestV0(defaultRequest)), {
     ...defaultRequest, producerId: -1n, producerEpoch: -1, enable2Pc: false, keepPreparedTxn: false,
   });
+  const idempotentRequest = { transactionalId: null, transactionTimeoutMs: -1 };
+  assert.deepEqual(decodeInitProducerIdRequest(4, encodeInitProducerIdRequest(4, idempotentRequest)), {
+    ...idempotentRequest, producerId: -1n, producerEpoch: -1, enable2Pc: false, keepPreparedTxn: false,
+  });
   for (const version of [0, 1, 2, 3, 5, 6]) {
     const request = {
       transactionalId: 'txn-a', transactionTimeoutMs: 30_000,

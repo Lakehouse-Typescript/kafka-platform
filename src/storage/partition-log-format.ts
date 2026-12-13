@@ -376,6 +376,10 @@ export function decodeMetadataSnapshotInstallMarker(bytes: Buffer): { readonly o
 }
 
 export function segmentOwnerName(entry: string, legacyName: string): string | undefined {
+  const localStartCheckpoint = `${legacyName}.localstart`;
+  if (entry === localStartCheckpoint || entry.startsWith(`${localStartCheckpoint}.`)) {
+    return legacyName;
+  }
   const segmentPrefix = `${legacyName}.segment.`;
   const isSegmentName = (name: string): boolean => name === legacyName ||
     (name.startsWith(segmentPrefix) && /^\d{20}(?:\.deleted\.[0-9a-f]{16}|\.cleaning\.[0-9a-f]{16})?$/u

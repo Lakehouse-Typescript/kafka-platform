@@ -469,15 +469,19 @@ export class PartitionLogAppend extends PartitionLogFetch {
     target.sealPendingAppendGroup();
     const operation = this.appendTail.then(async () => {
       await target.appendTail;
+      const localStartOffset = this.localLogStartOffset;
       if (target.isClosed || target.batches.length > 0 ||
-        target.logStartOffsetValue !== this.logStartOffsetValue ||
-        target.nextOffsetValue !== this.logStartOffsetValue ||
-        this.stateSnapshotOffset !== this.logStartOffsetValue) {
+        target.logStartOffsetValue !== localStartOffset ||
+        target.nextOffsetValue !== localStartOffset ||
+        target.stateSnapshotOffset !== this.stateSnapshotOffset ||
+        this.stateSnapshotOffset !== localStartOffset) {
         return;
       }
       const producers = new Map(this.producerStateBase);
       const leaderEpochs = [...this.leaderEpochBaseEntries];
       await target.writePartitionStateSnapshot(this.stateSnapshotOffset, producers, leaderEpochs);
+      await target.writeLocalLogStartOffset(localStartOffset);
+      await target.writeLogStartOffset(this.logStartOffsetValue);
       target.producerStateBase.clear();
       target.producerStates.clear();
       for (const [producerId, state] of producers) {
@@ -488,6 +492,8 @@ export class PartitionLogAppend extends PartitionLogFetch {
       replaceArrayContents(target.leaderEpochBaseEntries, leaderEpochs);
       replaceArrayContents(target.leaderEpochEndOffsets, leaderEpochs);
       target.stateSnapshotOffset = this.stateSnapshotOffset;
+      target.logStartOffsetValue = this.logStartOffsetValue;
+      target.localLogStartOffsetValue = localStartOffset;
     });
     this.appendTail = operation.then(() => undefined, () => undefined);
     return operation;

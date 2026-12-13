@@ -38,6 +38,64 @@ export function shareSessionKey(groupId: string, memberId: string): string {
   return groupId + '\u0000' + memberId;
 }
 
+export function waitForGenerationChange(
+  generation: number,
+  currentGeneration: () => number,
+  timeoutMs: number,
+  signal: AbortSignal,
+  waiters: Set<() => void>,
+): Promise<void> {
+  if (generation !== currentGeneration() || timeoutMs <= 0 || signal.aborted) {
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const finish = (): void => {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+      waiters.delete(finish);
+      signal.removeEventListener('abort', finish);
+      resolve();
+    };
+    waiters.add(finish);
+    signal.addEventListener('abort', finish, { once: true });
+    timer = setTimeout(finish, timeoutMs);
+    if (generation !== currentGeneration() || signal.aborted) {
+      finish();
+    }
+  });
+}
+
+export function notifyGenerationChange(waiters: Set<() => void>, generation: number): number {
+  const nextGeneration = generation + 1;
+  for (const waiter of waiters) {
+    waiter();
+  }
+  waiters.clear();
+  return nextGeneration;
+}
+
+export function computeShareNextOffset(
+  startOffset: bigint,
+  stateBatches: readonly KafkaShareStateRpcBatch[],
+): bigint {
+  let offset = startOffset;
+  const batches = [...stateBatches].sort((left, right) =>
+    compareOrderedScalars(left.firstOffset, right.firstOffset));
+  for (const batch of batches) {
+    if (batch.lastOffset < offset) {
+      continue;
+    }
+    if (batch.firstOffset > offset || batch.deliveryState === 0) {
+      return offset;
+    }
+    offset = batch.lastOffset + 1n;
+  }
+  return offset;
+}
+
 export function nextShareSessionEpoch(epoch: number): number {
   if (epoch < 0) {
     return finalSessionEpoch;
@@ -282,7 +340,7 @@ export function replaceStateRange(
   batches: readonly KafkaShareStateRpcBatch[],
   firstOffset: bigint,
   lastOffset: bigint,
-  deliveryState: 0 | 2 | 4,
+  deliveryState: 0 | 2 | 3 | 4,
   deliveryCount: number,
 ): KafkaShareStateRpcBatch[] {
   const result: KafkaShareStateRpcBatch[] = [];

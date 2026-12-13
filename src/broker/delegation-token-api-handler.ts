@@ -415,7 +415,8 @@ export class KafkaDelegationTokenApiHandler {
   }
 
   delegationTokenChannelAllowed(session: KafkaSaslSession): boolean {
-    return session.authenticated && session.selectedMechanism !== undefined && !session.tokenAuthenticated;
+    return !session.tokenAuthenticated && (session.tlsAuthenticated ||
+      (session.authenticated && session.selectedMechanism !== undefined && session.tlsEncrypted));
   }
 
 }

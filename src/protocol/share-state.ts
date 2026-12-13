@@ -13,7 +13,7 @@ export const readShareGroupStateSummaryMaxVersion = 1;
 export interface KafkaShareStateRpcBatch {
   readonly firstOffset: bigint;
   readonly lastOffset: bigint;
-  readonly deliveryState: 0 | 2 | 4;
+  readonly deliveryState: 0 | 2 | 3 | 4;
   readonly deliveryCount: number;
 }
 
@@ -424,7 +424,7 @@ function decodePartitionResults(
 
 function writeStateBatch(batch: KafkaShareStateRpcBatch, output: KafkaEncoder): void {
   if (batch.firstOffset < 0n || batch.lastOffset < batch.firstOffset ||
-    (batch.deliveryState !== 0 && batch.deliveryState !== 2 && batch.deliveryState !== 4) ||
+    (batch.deliveryState !== 0 && batch.deliveryState !== 2 && batch.deliveryState !== 3 && batch.deliveryState !== 4) ||
     !Number.isInteger(batch.deliveryCount) || batch.deliveryCount < 0 || batch.deliveryCount > 0x7fff) {
     throw new KafkaProtocolError('Kafka share state batch contains invalid values');
   }
@@ -445,7 +445,7 @@ function readStateBatches(input: KafkaDecoder): KafkaShareStateRpcBatch[] {
     };
     batchInput.readTaggedFields();
     if (batch.firstOffset < 0n || batch.lastOffset < batch.firstOffset ||
-      (batch.deliveryState !== 0 && batch.deliveryState !== 2 && batch.deliveryState !== 4) ||
+      (batch.deliveryState !== 0 && batch.deliveryState !== 2 && batch.deliveryState !== 3 && batch.deliveryState !== 4) ||
       batch.deliveryCount < 0) {
       throw new KafkaProtocolError('Kafka share state batch contains invalid values');
     }

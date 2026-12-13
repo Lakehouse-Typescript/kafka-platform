@@ -9,6 +9,8 @@ import type {
   KafkaStreamsGroupHeartbeatResponse,
   KafkaStreamsGroupKeyValue,
   KafkaStreamsGroupTaskIds,
+  KafkaStreamsGroupTaskOffset,
+  KafkaStreamsGroupStatus,
   KafkaStreamsGroupTopology,
 } from '../protocol/streams-group.js';
 import type {
@@ -17,6 +19,13 @@ import type {
   KafkaStreamsGroupRecordTaskIds,
   KafkaStreamsGroupRecordValue,
 } from '../protocol/streams-group-record.js';
+import type {
+  KafkaStreamsGroupAssignment,
+  KafkaStreamsGroupAssignmentConfigs,
+  KafkaStreamsGroupSpec,
+  KafkaStreamsGroupTaskAssignor,
+  KafkaStreamsGroupTopologyDescriber,
+} from './streams-group-assignor.js';
 import type { KafkaLogManager } from '../storage/log-manager.js';
 
 export type StreamsGroupMemberAssignment = Extract<
@@ -31,6 +40,8 @@ export type StreamsGroupTargetAssignment = Extract<
 export interface StreamsGroupMemberState {
   metadata: KafkaStreamsGroupMemberMetadataRecord | null;
   currentAssignment: StreamsGroupMemberAssignment | null;
+  taskOffsets: readonly KafkaStreamsGroupTaskOffset[];
+  taskEndOffsets: readonly KafkaStreamsGroupTaskOffset[];
   heartbeatTimer: ReturnType<typeof setTimeout> | undefined;
   lastHeartbeatAt: number;
 }
@@ -73,13 +84,24 @@ export function newStreamsGroupState(groupId: string): StreamsGroupState {
 }
 
 export function newStreamsGroupMemberState(): StreamsGroupMemberState {
-  return { metadata: null, currentAssignment: null, heartbeatTimer: undefined, lastHeartbeatAt: 0 };
+  return {
+    metadata: null,
+    currentAssignment: null,
+    taskOffsets: [],
+    taskEndOffsets: [],
+    heartbeatTimer: undefined,
+    lastHeartbeatAt: 0,
+  };
 }
 
 export function cloneStreamsGroupState(group: StreamsGroupState): StreamsGroupState {
   return {
     ...group,
-    members: new Map([...group.members].map(([memberId, member]) => [memberId, { ...member }])),
+    members: new Map([...group.members].map(([memberId, member]) => [memberId, {
+      ...member,
+      taskOffsets: [...member.taskOffsets],
+      taskEndOffsets: [...member.taskEndOffsets],
+    }])),
     targetAssignments: new Map([...group.targetAssignments].map(([memberId, assignment]) => [
       memberId,
       {
@@ -594,6 +616,7 @@ export function streamsHeartbeatSuccess(
   apiVersion: number,
   includeAssignment: boolean,
   memberEpochOverride?: number,
+  status: readonly KafkaStreamsGroupStatus[] = [],
 ): KafkaStreamsGroupHeartbeatResponse {
   const toTasks = (tasks: readonly KafkaStreamsGroupRecordTaskIds[]) => tasks.map(({ subtopologyId, partitions }) => ({
     subtopologyId,
@@ -608,7 +631,7 @@ export function streamsHeartbeatSuccess(
     heartbeatIntervalMs,
     ...(apiVersion === 0 ? { acceptableRecoveryLagLegacy: 10 } : { acceptableRecoveryLag: 10n }),
     taskOffsetIntervalMs: heartbeatIntervalMs > 0 ? 1_000 : 0,
-    status: [],
+    status: [...status],
     activeTasks: includeAssignment && assignment ? toTasks(assignment.activeTasks) : null,
     standbyTasks: includeAssignment && assignment ? toTasks(assignment.standbyTasks) : null,
     warmupTasks: includeAssignment && assignment ? toTasks(assignment.warmupTasks) : null,
@@ -687,6 +710,9 @@ export function validateStreamsGroupTopology(topology: KafkaStreamsGroupTopology
 export function computeStreamsGroupTargetAssignments(
   group: StreamsGroupState,
   logManager: KafkaLogManager,
+  assignor: KafkaStreamsGroupTaskAssignor,
+  assignmentConfigs: KafkaStreamsGroupAssignmentConfigs,
+  lastAssignmentConfigs: readonly KafkaStreamsGroupKeyValue[],
 ): {
   readonly assignments: Map<string, {
     readonly activeTasks: readonly KafkaStreamsGroupTaskIds[];
@@ -695,13 +721,13 @@ export function computeStreamsGroupTargetAssignments(
   }>;
   readonly validatedTopologyEpoch: number;
   readonly metadataHash: bigint;
+  readonly assignorName: string;
+  readonly lastAssignmentConfigs: readonly KafkaStreamsGroupKeyValue[];
 } {
-  const members = [...group.members.values()]
-    .filter((member) => member.metadata !== null)
-    .map((member) => member.metadata?.memberId ?? '')
-    .filter(Boolean)
+  const members = [...group.members.entries()]
+    .filter(([, member]) => member.metadata !== null)
+    .map(([memberId]) => memberId)
     .sort(compareKafkaStrings);
-  const tasksByMember = new Map(members.map((memberId) => [memberId, new Map<string, number[]>()]));
   const topology = group.topology;
   let ready = topology !== null;
   const metadataHash = computeGroupMetadataHash(topology?.subtopologies.flatMap((subtopology) => [
@@ -713,12 +739,32 @@ export function computeStreamsGroupTargetAssignments(
     const topicNames = logManager.listTopics().map(({ name }) => name);
     ready = streamsInternalTopicsReady(topology, logManager);
     if (ready && members.length > 0) {
-      ready = assignStreamsGroupTasks(topology, members, topicNames, tasksByMember, logManager);
-    }
-  }
-  if (!ready) {
-    for (const tasks of tasksByMember.values()) {
-      tasks.clear();
+      const taskMetadata = describeStreamsGroupTasks(topology, topicNames, logManager);
+      ready = taskMetadata !== null;
+      if (taskMetadata) {
+        const topologyDescriber = createStreamsGroupTopologyDescriber(taskMetadata);
+        const memberIds = members;
+        const groupSpec = createStreamsGroupSpec(group, memberIds, assignmentConfigs);
+        const assignment = assignor.assign(groupSpec, topologyDescriber);
+        validateStreamsGroupTaskAssignment(assignment, memberIds, taskMetadata, groupSpec);
+        return {
+          assignments: new Map(memberIds.map((memberId) => {
+            const memberAssignment = assignment.members.get(memberId);
+            if (!memberAssignment) {
+              throw new Error(`Streams task assignor '${assignor.name}' omitted member '${memberId}'`);
+            }
+            return [memberId, {
+              activeTasks: memberAssignment.activeTasks.map(cloneStreamsTaskIds),
+              standbyTasks: memberAssignment.standbyTasks.map(cloneStreamsTaskIds),
+              warmupTasks: [],
+            }];
+          })),
+          validatedTopologyEpoch: topology.epoch,
+          metadataHash,
+          assignorName: assignor.name,
+          lastAssignmentConfigs: lastAssignmentConfigs.map(({ key, value }) => ({ key, value })),
+        };
+      }
     }
   }
   const assignments = new Map<string, {
@@ -726,10 +772,9 @@ export function computeStreamsGroupTargetAssignments(
     readonly standbyTasks: readonly KafkaStreamsGroupTaskIds[];
     readonly warmupTasks: readonly KafkaStreamsGroupTaskIds[];
   }>();
-  for (const [memberId, tasks] of tasksByMember) {
+  for (const memberId of members) {
     assignments.set(memberId, {
-      activeTasks: [...tasks].sort(([left], [right]) => compareKafkaStrings(left, right))
-        .map(([subtopologyId, partitions]) => ({ subtopologyId, partitions })),
+      activeTasks: [],
       standbyTasks: [],
       warmupTasks: [],
     });
@@ -738,10 +783,16 @@ export function computeStreamsGroupTargetAssignments(
     assignments,
     validatedTopologyEpoch: ready && topology ? topology.epoch : -1,
     metadataHash,
+    assignorName: assignor.name,
+    lastAssignmentConfigs: lastAssignmentConfigs.map(({ key, value }) => ({ key, value })),
   };
 }
 
-type StreamsGroupTaskBuckets = Map<string, Map<string, number[]>>;
+interface StreamsGroupTaskMetadata {
+  readonly subtopologyId: string;
+  readonly partitionCount: number;
+  readonly stateful: boolean;
+}
 
 function streamsInternalTopicsReady(
   topology: KafkaStreamsGroupTopology,
@@ -760,13 +811,12 @@ function streamsInternalTopicsReady(
   return ready;
 }
 
-function assignStreamsGroupTasks(
+function describeStreamsGroupTasks(
   topology: KafkaStreamsGroupTopology,
-  members: readonly string[],
   topicNames: readonly string[],
-  tasksByMember: StreamsGroupTaskBuckets,
   logManager: KafkaLogManager,
-): boolean {
+): readonly StreamsGroupTaskMetadata[] | null {
+  const taskMetadata: StreamsGroupTaskMetadata[] = [];
   for (const subtopology of topology.subtopologies) {
     const sourceNames = new Set(subtopology.sourceTopics);
     let ready = true;
@@ -794,30 +844,223 @@ function assignStreamsGroupTasks(
       taskCount = Math.max(taskCount, count);
     }
     if (!ready) {
-      return false;
+      return null;
     }
-    assignSubtopologyTasks(subtopology.subtopologyId, taskCount, members, tasksByMember);
+    taskMetadata.push({
+      subtopologyId: subtopology.subtopologyId,
+      partitionCount: taskCount,
+      stateful: subtopology.stateChangelogTopics.length > 0,
+    });
   }
-  return true;
+  return taskMetadata;
 }
 
-function assignSubtopologyTasks(
-  subtopologyId: string,
-  taskCount: number,
+function createStreamsGroupTopologyDescriber(
+  metadata: readonly StreamsGroupTaskMetadata[],
+): KafkaStreamsGroupTopologyDescriber {
+  const subtopologies = new Map(metadata.map((entry) => [entry.subtopologyId, entry]));
+  return {
+    subtopologies: () => [...subtopologies.keys()].sort(compareKafkaStrings),
+    maxNumInputPartitions: (subtopologyId) => subtopologies.get(subtopologyId)?.partitionCount ?? 0,
+    isStateful: (subtopologyId) => subtopologies.get(subtopologyId)?.stateful ?? false,
+  };
+}
+
+function createStreamsGroupSpec(
+  group: StreamsGroupState,
   members: readonly string[],
-  tasksByMember: StreamsGroupTaskBuckets,
+  configs: KafkaStreamsGroupAssignmentConfigs,
+): KafkaStreamsGroupSpec {
+  const memberIds = new Set(members);
+  return {
+    memberIds: () => [...members],
+    memberMetadata: (memberId) => {
+      const metadata = group.members.get(memberId)?.metadata;
+      if (!memberIds.has(memberId) || !metadata) {
+        throw new Error(`Unknown Streams group member '${memberId}'`);
+      }
+      return {
+        memberId,
+        instanceId: metadata.instanceId,
+        rackId: metadata.rackId,
+        processId: metadata.processId,
+        clientTags: metadata.clientTags.map(({ key, value }) => ({ key, value })),
+      };
+    },
+    memberAssignmentState: (memberId) => {
+      const member = group.members.get(memberId);
+      if (!memberIds.has(memberId) || !member?.metadata) {
+        throw new Error(`Unknown Streams group member '${memberId}'`);
+      }
+      const targetAssignment = group.targetAssignments.get(memberId);
+      const currentAssignment = member.currentAssignment;
+      const activeTasks = targetAssignment?.activeTasks ?? currentAssignment?.activeTasks ?? [];
+      const standbyTasks = targetAssignment?.standbyTasks ?? currentAssignment?.standbyTasks ?? [];
+      return {
+        activeTasks: activeTasks.map(({ subtopologyId, partitions }) => ({ subtopologyId, partitions: [...partitions] })),
+        standbyTasks: standbyTasks.map(({ subtopologyId, partitions }) => ({ subtopologyId, partitions: [...partitions] })),
+        taskOffsets: member.taskOffsets.map((offset) => ({ ...offset })),
+        taskEndOffsets: member.taskEndOffsets.map((offset) => ({ ...offset })),
+      };
+    },
+    configs: () => ({
+      numStandbyReplicas: configs.numStandbyReplicas,
+      rackAwareAssignmentTags: [...configs.rackAwareAssignmentTags],
+    }),
+  };
+}
+
+function recordActiveTaskOwners(
+  tasks: readonly KafkaStreamsGroupTaskIds[],
+  memberId: string,
+  metadataBySubtopology: ReadonlyMap<string, StreamsGroupTaskMetadata>,
+  ownersByTask: Map<string, string>,
 ): void {
-  for (let partition = 0; partition < taskCount; partition += 1) {
-    const memberId = members[partition % members.length];
-    if (!memberId) {
-      continue;
+  for (const task of tasks) {
+    validateStreamsAssignedTask(task, metadataBySubtopology);
+    for (const partition of task.partitions) {
+      const key = streamsAssignedTaskKey(task.subtopologyId, partition);
+      if (ownersByTask.has(key)) {
+        throw new Error(`Streams task assignor assigned active task '${key}' more than once`);
+      }
+      ownersByTask.set(key, memberId);
     }
-    const tasks = tasksByMember.get(memberId);
-    if (!tasks) {
-      continue;
-    }
-    const partitions = tasks.get(subtopologyId) ?? [];
-    partitions.push(partition);
-    tasks.set(subtopologyId, partitions);
   }
+}
+
+function recordStandbyTaskOwners(
+  tasks: readonly KafkaStreamsGroupTaskIds[],
+  memberId: string,
+  metadataBySubtopology: ReadonlyMap<string, StreamsGroupTaskMetadata>,
+  ownersByTask: Map<string, Set<string>>,
+): void {
+  for (const task of tasks) {
+    const metadata = validateStreamsAssignedTask(task, metadataBySubtopology);
+    if (!metadata.stateful) {
+      throw new Error(`Streams task assignor assigned a stateless task as standby in '${task.subtopologyId}'`);
+    }
+    for (const partition of task.partitions) {
+      const key = streamsAssignedTaskKey(task.subtopologyId, partition);
+      const owners = ownersByTask.get(key) ?? new Set<string>();
+      if (owners.has(memberId)) {
+        throw new Error(`Streams task assignor assigned standby task '${key}' more than once to member '${memberId}'`);
+      }
+      owners.add(memberId);
+      ownersByTask.set(key, owners);
+    }
+  }
+}
+
+function validateStreamsStandbyTaskOwners(
+  taskKey: string,
+  activeOwner: string,
+  standbyOwners: ReadonlySet<string>,
+  maxReplicas: number,
+  groupSpec: KafkaStreamsGroupSpec,
+): void {
+  if (standbyOwners.size > maxReplicas) {
+    throw new Error(`Streams task assignor returned invalid standby replicas for task '${taskKey}'`);
+  }
+  const processes = new Set<string>([
+    groupSpec.memberMetadata(activeOwner).processId || activeOwner,
+  ]);
+  for (const memberId of standbyOwners) {
+    const processId = groupSpec.memberMetadata(memberId).processId || memberId;
+    if (processes.has(processId)) {
+      throw new Error(`Streams task assignor assigned task '${taskKey}' to multiple members in one process`);
+    }
+    processes.add(processId);
+  }
+}
+
+function validateStreamsGroupTaskCoverage(
+  members: readonly string[],
+  assignedMembers: ReadonlySet<string>,
+  taskMetadata: readonly StreamsGroupTaskMetadata[],
+  activeTaskOwners: ReadonlyMap<string, string>,
+  standbyTaskOwners: ReadonlyMap<string, ReadonlySet<string>>,
+  maxStandbyReplicas: number,
+  groupSpec: KafkaStreamsGroupSpec,
+): void {
+  for (const memberId of members) {
+    if (!assignedMembers.has(memberId)) {
+      throw new Error(`Streams task assignor omitted member '${memberId}'`);
+    }
+  }
+  for (const metadata of taskMetadata) {
+    for (let partition = 0; partition < metadata.partitionCount; partition += 1) {
+      const key = streamsAssignedTaskKey(metadata.subtopologyId, partition);
+      const activeOwner = activeTaskOwners.get(key);
+      if (activeOwner === undefined) {
+        throw new Error(`Streams task assignor omitted active task '${key}'`);
+      }
+      validateStreamsStandbyTaskOwners(
+        key,
+        activeOwner,
+        standbyTaskOwners.get(key) ?? new Set(),
+        maxStandbyReplicas,
+        groupSpec,
+      );
+    }
+  }
+}
+
+function validateStreamsGroupTaskAssignment(
+  assignment: KafkaStreamsGroupAssignment,
+  members: readonly string[],
+  taskMetadata: readonly StreamsGroupTaskMetadata[],
+  groupSpec: KafkaStreamsGroupSpec,
+): void {
+  if (!assignment || !isStreamsGroupAssignmentMap(assignment.members)) {
+    throw new Error('Streams task assignor must return a member assignment map');
+  }
+  const memberIds = new Set(members);
+  const metadataBySubtopology = new Map(taskMetadata.map((entry) => [entry.subtopologyId, entry]));
+  const activeTaskOwners = new Map<string, string>();
+  const standbyTaskOwners = new Map<string, Set<string>>();
+  for (const [memberId, memberAssignment] of assignment.members) {
+    if (!memberIds.has(memberId)) {
+      throw new Error(`Streams task assignor returned unknown member '${memberId}'`);
+    }
+    if (!memberAssignment || !Array.isArray(memberAssignment.activeTasks) ||
+      !Array.isArray(memberAssignment.standbyTasks)) {
+      throw new Error(`Streams task assignor returned invalid assignments for member '${memberId}'`);
+    }
+    recordActiveTaskOwners(memberAssignment.activeTasks, memberId, metadataBySubtopology, activeTaskOwners);
+    recordStandbyTaskOwners(memberAssignment.standbyTasks, memberId, metadataBySubtopology, standbyTaskOwners);
+  }
+  validateStreamsGroupTaskCoverage(
+    members,
+    new Set(assignment.members.keys()),
+    taskMetadata,
+    activeTaskOwners,
+    standbyTaskOwners,
+    groupSpec.configs().numStandbyReplicas,
+    groupSpec,
+  );
+}
+
+function isStreamsGroupAssignmentMap(
+  value: unknown,
+): value is ReadonlyMap<string, { readonly activeTasks: readonly KafkaStreamsGroupTaskIds[]; readonly standbyTasks: readonly KafkaStreamsGroupTaskIds[] }> {
+  return typeof value === 'object' && value !== null &&
+    typeof Reflect.get(value, 'has') === 'function' &&
+    typeof Reflect.get(value, Symbol.iterator) === 'function';
+}
+
+function validateStreamsAssignedTask(
+  task: KafkaStreamsGroupTaskIds,
+  metadataBySubtopology: ReadonlyMap<string, StreamsGroupTaskMetadata>,
+): StreamsGroupTaskMetadata {
+  const metadata = metadataBySubtopology.get(task?.subtopologyId);
+  if (!metadata || !Array.isArray(task.partitions) || task.partitions.length === 0 ||
+    task.partitions.some((partition) => !Number.isInteger(partition) || partition < 0 ||
+      partition >= metadata.partitionCount) || new Set(task.partitions).size !== task.partitions.length) {
+    throw new Error('Streams task assignor returned an unknown or invalid task');
+  }
+  return metadata;
+}
+
+function streamsAssignedTaskKey(subtopologyId: string, partition: number): string {
+  return `${subtopologyId.length}:${subtopologyId}:${partition}`;
 }

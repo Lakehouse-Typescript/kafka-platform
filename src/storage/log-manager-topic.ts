@@ -57,6 +57,7 @@ export abstract class KafkaLogManagerTopic extends KafkaLogManagerMetadataLog {
         return { status: 'timeout', topicId: result.topicId };
       }
       await this.cleanupCommittedTopicDeletes();
+      this.scheduleRetentionCleanup();
       return { status: 'deleted', topicId: result.topicId };
     });
   }
@@ -159,6 +160,7 @@ export abstract class KafkaLogManagerTopic extends KafkaLogManagerMetadataLog {
     }
     this.dataWaiters.clear();
     await this.topicCreationTail;
+    await this.remoteLogMetadataTail;
     await this.topicDeletionCleanupTail;
     await this.retentionTask;
     await this.metadataSnapshotTask?.catch(() => undefined);
@@ -173,6 +175,7 @@ export abstract class KafkaLogManagerTopic extends KafkaLogManagerMetadataLog {
     }
     await Promise.all(logs.map((log) => log.close()));
     await this.appendSyncCoordinator.close();
+    await this.options.remoteLogStorageProvider?.close?.();
     this.topics.clear();
     this.topicLogIds.clear();
     this.topicMetadataEndOffsets.clear();

@@ -26,6 +26,23 @@ type LogStartOffsetLowWatermark = (
   logManager: KafkaLogManager,
 ) => bigint;
 
+const MAX_CONCURRENT_IN_SYNC_REPLICA_REFRESHES = 8;
+
+interface PendingInSyncReplicaRefresh {
+  readonly key: string;
+  topic: string;
+  partition: number;
+  metadata: KafkaTopicPartitionMetadata;
+  partitionLog: KafkaPartitionLog;
+  logManager: KafkaLogManager;
+  queued: boolean;
+  running: boolean;
+  rerun: boolean;
+  readonly promise: Promise<void>;
+  readonly resolve: () => void;
+  readonly reject: (cause: unknown) => void;
+}
+
 export interface KafkaReplicaProgressTrackerOptions {
   readonly nodeId: number;
   readonly minInSyncReplicas: number;
@@ -59,6 +76,9 @@ export class KafkaReplicaProgressTracker {
 
   private replicaIsrRefreshTimer: ReturnType<typeof setInterval> | undefined;
   private replicaIsrRefreshTask: Promise<void> | undefined;
+  private readonly pendingInSyncReplicaRefreshes = new Map<string, PendingInSyncReplicaRefresh>();
+  private readonly inSyncReplicaRefreshQueue: string[] = [];
+  private activeInSyncReplicaRefreshes = 0;
 
   constructor(private readonly options: KafkaReplicaProgressTrackerOptions) {}
 
@@ -94,6 +114,7 @@ export class KafkaReplicaProgressTracker {
       this.replicaIsrRefreshTimer = undefined;
     }
     await this.replicaIsrRefreshTask;
+    await Promise.allSettled([...this.pendingInSyncReplicaRefreshes.values()].map(({ promise }) => promise));
   }
 
   logStartOffsetLowWatermark(
@@ -230,7 +251,7 @@ export class KafkaReplicaProgressTracker {
       await partitionLog.advanceHighWatermark(highWatermark);
       logManager.notifyRecordsAppended();
     }
-    await this.options.refreshInSyncReplicas(topic, partition, metadata, partitionLog, logManager);
+    void this.refreshInSyncReplicas(topic, partition, metadata, partitionLog, logManager).catch(() => undefined);
   }
 
   async refreshInSyncReplicas(
@@ -240,6 +261,57 @@ export class KafkaReplicaProgressTracker {
     partitionLog: KafkaPartitionLog,
     logManager: KafkaLogManager,
   ): Promise<void> {
+    if (metadata.leaderId !== this.options.nodeId || this.options.isClosing()) {
+      return;
+    }
+    const key = this.partitionKey(topic, partition, logManager);
+    let pending = this.pendingInSyncReplicaRefreshes.get(key);
+    if (!pending) {
+      let resolve!: () => void;
+      let reject!: (cause: unknown) => void;
+      const promise = new Promise<void>((resolvePromise, rejectPromise) => {
+        resolve = resolvePromise;
+        reject = rejectPromise;
+      });
+      pending = {
+        key,
+        topic,
+        partition,
+        metadata,
+        partitionLog,
+        logManager,
+        queued: false,
+        running: false,
+        rerun: false,
+        promise,
+        resolve,
+        reject,
+      };
+      this.pendingInSyncReplicaRefreshes.set(key, pending);
+    }
+    pending.topic = topic;
+    pending.partition = partition;
+    pending.metadata = metadata;
+    pending.partitionLog = partitionLog;
+    pending.logManager = logManager;
+    if (pending.running) {
+      pending.rerun = true;
+    } else if (!pending.queued) {
+      pending.queued = true;
+      this.inSyncReplicaRefreshQueue.push(key);
+    }
+    this.startQueuedInSyncReplicaRefreshes();
+    return pending.promise;
+  }
+
+  private async refreshInSyncReplicasNow(
+    topic: string,
+    partition: number,
+    metadata: KafkaTopicPartitionMetadata,
+    partitionLog: KafkaPartitionLog,
+    logManager: KafkaLogManager,
+  ): Promise<void> {
+    metadata = logManager.getTopicPartitionMetadata(topic)[partition] ?? metadata;
     if (metadata.leaderId !== this.options.nodeId) {
       return;
     }
@@ -296,6 +368,60 @@ export class KafkaReplicaProgressTracker {
         this.partitionIsrUpdateTasks.delete(key);
       }
     }
+  }
+
+  private startQueuedInSyncReplicaRefreshes(): void {
+    while (this.activeInSyncReplicaRefreshes < MAX_CONCURRENT_IN_SYNC_REPLICA_REFRESHES &&
+      this.inSyncReplicaRefreshQueue.length > 0) {
+      const key = this.inSyncReplicaRefreshQueue.shift();
+      if (!key) {
+        continue;
+      }
+      const pending = this.pendingInSyncReplicaRefreshes.get(key);
+      if (!pending || !pending.queued || pending.running) {
+        continue;
+      }
+      pending.queued = false;
+      pending.running = true;
+      pending.rerun = false;
+      this.activeInSyncReplicaRefreshes += 1;
+      void this.refreshInSyncReplicasNow(
+        pending.topic,
+        pending.partition,
+        pending.metadata,
+        pending.partitionLog,
+        pending.logManager,
+      ).then(
+        () => this.finishInSyncReplicaRefresh(pending),
+        (cause: unknown) => {
+          let reportedCause = cause;
+          try {
+            this.options.reportRefreshError(cause);
+          } catch (reportingCause: unknown) {
+            reportedCause = reportingCause;
+          }
+          this.finishInSyncReplicaRefresh(pending, reportedCause);
+        },
+      );
+    }
+  }
+
+  private finishInSyncReplicaRefresh(pending: PendingInSyncReplicaRefresh, cause?: unknown): void {
+    pending.running = false;
+    this.activeInSyncReplicaRefreshes -= 1;
+    if (pending.rerun && !this.options.isClosing()) {
+      pending.queued = true;
+      pending.rerun = false;
+      this.inSyncReplicaRefreshQueue.push(pending.key);
+    } else {
+      this.pendingInSyncReplicaRefreshes.delete(pending.key);
+      if (cause === undefined) {
+        pending.resolve();
+      } else {
+        pending.reject(cause);
+      }
+    }
+    this.startQueuedInSyncReplicaRefreshes();
   }
 
   private resetForLeaderEpoch(

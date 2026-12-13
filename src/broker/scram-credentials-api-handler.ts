@@ -215,8 +215,8 @@ export class KafkaScramCredentialsApiHandler {
 
   private requireLogManager() { return this.context.requireLogManager(); }
   private requireController() { return this.context.requireController(); }
-  private brokerAddresses(): readonly (KafkaBrokerServerAddress & { readonly nodeId: number })[] {
-    return this.context.brokerAddresses();
+  private brokerAddresses(listenerName?: string): readonly (KafkaBrokerServerAddress & { readonly nodeId: number })[] {
+    return this.context.brokerAddresses(listenerName);
   }
   private forwardScramAlterRequest(
     body: Uint8Array,
@@ -281,14 +281,22 @@ export class KafkaScramCredentialsApiHandler {
     });
   }
 
-  async alterUserScramCredentialsResponse(body: Uint8Array, authorized: boolean): Promise<Uint8Array> {
+  async alterUserScramCredentialsResponse(
+    body: Uint8Array,
+    authorized: boolean,
+    listenerName?: string,
+  ): Promise<Uint8Array> {
     const operation = this.scramCredentialAlterationTail.then(() =>
-      this.performAlterUserScramCredentialsResponse(body, authorized));
+      this.performAlterUserScramCredentialsResponse(body, authorized, listenerName));
     this.scramCredentialAlterationTail = operation.then(() => undefined, () => undefined);
     return operation;
   }
 
-  async performAlterUserScramCredentialsResponse(body: Uint8Array, authorized: boolean): Promise<Uint8Array> {
+  async performAlterUserScramCredentialsResponse(
+    body: Uint8Array,
+    authorized: boolean,
+    listenerName?: string,
+  ): Promise<Uint8Array> {
     const request = decodeAlterUserScramCredentialsRequest(0, body);
     const users = [...new Set([
       ...request.deletions.map(({ name }) => name),
@@ -307,7 +315,7 @@ export class KafkaScramCredentialsApiHandler {
     const results = new Map<string, KafkaAlterUserScramCredentialsResult>();
     const controller = this.requireController();
     if (!controller.isLeader && controller.leaderId >= 0) {
-      const leader = this.brokerAddresses().find((broker) => broker.nodeId === controller.leaderId);
+      const leader = this.brokerAddresses(listenerName).find((broker) => broker.nodeId === controller.leaderId);
       if (leader) {
         return this.forwardScramAlterRequest(body, leader);
       }

@@ -413,7 +413,8 @@ function matchesSubscription(subscription: ParsedSubscription, context: KafkaCli
 }
 
 function isSupportedCompressionType(compressionType: number): boolean {
-  return acceptedCompressionTypes.includes(compressionType as typeof acceptedCompressionTypes[number]);
+  return compressionType === 0 ||
+    acceptedCompressionTypes.includes(compressionType as typeof acceptedCompressionTypes[number]);
 }
 
 function generateKafkaUuid(): string {

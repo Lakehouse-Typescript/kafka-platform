@@ -201,7 +201,7 @@ test('a connection pauses for shared request capacity and resumes when it is rel
   const secondStarted = deferred();
   const releaseFirst = deferred();
   let connectionManager;
-  const server = createServer((socket) => connectionManager.accept(socket, 'broker'));
+  const server = createServer((socket) => connectionManager.accept(socket, 'broker', 'BROKER'));
   connectionManager = new KafkaBrokerConnectionManager({
     maxRequestBytes: 1024,
     maxUnauthenticatedRequestBytes: 1024,
@@ -215,7 +215,7 @@ test('a connection pauses for shared request capacity and resumes when it is rel
     maxConnectionsPerIp: 4,
     connectionsMaxIdleMs: 0,
     requestReceiveTimeoutMs: 1_000,
-    saslMechanisms: [],
+    saslMechanismsForListener: () => [],
     clientQuotaManager: {
       recordConnectionCreation: async () => true,
       recordRequestTime: () => 0,

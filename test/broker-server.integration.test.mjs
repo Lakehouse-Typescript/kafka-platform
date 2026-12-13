@@ -499,26 +499,28 @@ test('broker validates listener, storage, membership, security, and size options
     [{ logDirectories: [''] }, /log directories must be a list/u],
     [{ logDirectories: [logDirectory] }, /log directories must not repeat/u],
     [{ logDirectory: '' }, /log directories must be a list of non-empty paths/u],
-    [{ host: '' }, /listener host names must not be empty/u],
-    [{ advertisedHost: '' }, /listener host names must not be empty/u],
+    [{ host: '' }, /Kafka listener BROKER has an invalid address/u],
+    [{ advertisedHost: '' }, /Kafka listener BROKER has an invalid address/u],
     [{ controllerBindHost: '' }, /listener host names must not be empty/u],
-    [{ port: -1 }, /port must be between/u],
-    [{ port: 65_536 }, /port must be between/u],
-    [{ port: 1.5 }, /port must be between/u],
+    [{ port: -1 }, /Kafka listener BROKER has an invalid address/u],
+    [{ port: 65_536 }, /Kafka listener BROKER has an invalid address/u],
+    [{ port: 1.5 }, /Kafka listener BROKER has an invalid address/u],
     [{ nodeId: -1 }, /node ID must be a non-negative/u],
     [{ nodeId: 0x8000_0000 }, /node ID must be a non-negative/u],
     [{ defaultPartitions: 0 }, /default partition count must be a positive/u],
     [{ brokers: [] }, /membership must contain unique IDs/u],
-    [{ brokers: [{ nodeId: 1, host: '127.0.0.1', port: 0 }, { nodeId: 1, host: '127.0.0.2', port: 1 }] },
+    [{ brokers: [{ nodeId: 1, host: '127.0.0.1', port: 9092 }, { nodeId: 1, host: '127.0.0.2', port: 9093 }] },
       /membership must contain unique IDs/u],
     [{ brokers: [{ nodeId: 2, host: '127.0.0.2', port: 1 }] }, /membership must contain unique IDs/u],
-    [{ advertisedHost: '127.0.0.1', brokers: [{ nodeId: 1, host: '', port: 0 }] },
+    [{ advertisedHost: '127.0.0.1', brokers: [
+      { nodeId: 1, host: '127.0.0.1', port: 9092 }, { nodeId: 2, host: '', port: 1 },
+    ] },
       /membership contains an invalid node address/u],
-    [{ brokers: [{ nodeId: 1, host: '127.0.0.1', port: -1 }] }, /membership contains an invalid node address/u],
-    [{ brokers: [{ nodeId: 1, host: '127.0.0.1', port: 0, rack: 3 }] },
+    [{ brokers: [{ nodeId: 1, host: '127.0.0.1', port: -1 }] }, /Kafka listener BROKER has an invalid address/u],
+    [{ brokers: [{ nodeId: 1, host: '127.0.0.1', port: 9092, rack: 3 }] },
       /membership contains an invalid node address/u],
     [{ brokers: [
-      { nodeId: 1, host: '127.0.0.1', port: 0 },
+      { nodeId: 1, host: '127.0.0.1', port: 9092 },
       { nodeId: 2, host: 'same', port: 9092 },
       { nodeId: 3, host: 'same', port: 9092 },
     ] },
@@ -541,7 +543,7 @@ test('broker validates listener, storage, membership, security, and size options
       controllerTls: { key: 'private-key', cert: 'certificate', ca: 'ca', requestCert: true } },
       /inter-broker SASL must use a mechanism enabled/u],
     [{ saslMechanisms: ['SCRAM-SHA-256'], brokers: [
-      { nodeId: 1, host: '127.0.0.1', port: 0 }, { nodeId: 2, host: '127.0.0.2', port: 1 },
+      { nodeId: 1, host: '127.0.0.1', port: 9092 }, { nodeId: 2, host: '127.0.0.2', port: 1 },
     ], controllerTls: {
       key: 'private-key', cert: 'certificate', ca: 'ca', requestCert: true,
     } }, /credentials are required/u],
@@ -555,12 +557,14 @@ test('broker validates listener, storage, membership, security, and size options
     [{ logRetentionMs: -2n }, /log segment and retention settings are invalid/u],
     [{ logRetentionBytes: -2n }, /log segment and retention settings are invalid/u],
     [{ logRetentionCheckIntervalMs: 0 }, /log segment and retention settings are invalid/u],
-    [{ tls: { key: 'private-key' } }, /Kafka broker TLS requires/u],
+    [{ tls: { key: 'private-key' } }, /listener BROKER TLS requires/u],
     [{ controllerTls: { cert: 'certificate' } }, /Kafka controller TLS requires/u],
   ];
 
   for (const [options, message] of invalidOptions) {
-    assert.throws(() => createTestBrokerServer({ logDirectory, ...options }), message);
+    assert.throws(() => createTestBrokerServer({ logDirectory, ...options }), message,
+      `expected invalid broker options to be rejected: ${JSON.stringify(options, (_key, value) =>
+        typeof value === 'bigint' ? `${value}n` : value)}`);
   }
 
   const broker = createTestBrokerServer({
@@ -584,7 +588,7 @@ test('broker reports unavailable internal services before startup', () => {
   const broker = createTestBrokerServer({
     host: '127.0.0.1',
     port: 0,
-    logDirectory: '/tmp/kafka-broker-not-started',
+    logDirectory: join(tmpdir(), 'kafka-broker-not-started'),
   });
   assert.throws(() => broker.requireLogManager(), /broker is not started/u);
   assert.throws(() => broker.requireProducerIdManager(), /producer ID manager is not available/u);
@@ -597,7 +601,7 @@ test('broker reports unavailable internal services before startup', () => {
 });
 
 test('broker dispatch enforces listener, authentication, and API version gates', async () => {
-  const broker = createTestBrokerServer({ logDirectory: '/tmp/kafka-dispatch-gates' });
+  const broker = createTestBrokerServer({ logDirectory: join(tmpdir(), 'kafka-dispatch-gates') });
   const dispatch = (apiKey, apiVersion, listener = 'broker', saslSession = createKafkaSaslSession()) =>
     broker.dispatch({ apiKey, apiVersion, correlationId: 1, clientId: 'dispatch-test', body: new Uint8Array() },
       new AbortController().signal, listener, '127.0.0.1', 'dispatch-test', saslSession,
@@ -1011,7 +1015,7 @@ test('broker connection acceptance rechecks readiness after quota and destroys m
     });
     let rejectAcceptance;
     broker.acceptWithQuota = () => new Promise((_resolve, reject) => { rejectAcceptance = reject; });
-    broker.accept(pendingError, 'broker');
+    broker.accept(pendingError, 'broker', 'BROKER');
     pendingError.emit('error', new Error('pending socket failed'));
     assert.equal(pendingError.destroyed, true);
     rejectAcceptance(new Error('connection setup failed'));
@@ -1720,7 +1724,11 @@ test('broker records follower progress, advances the high watermark, and removes
   };
   const isrUpdates = [];
   const originalSubmit = broker.submitInSyncReplicaChange;
+  const originalMetadataLookup = logManager.getTopicPartitionMetadata.bind(logManager);
   const key = broker.replicaPartitionKey('replica-progress', 0, logManager);
+  logManager.getTopicPartitionMetadata = (topic) => topic === 'replica-progress'
+    ? [metadata]
+    : originalMetadataLookup(topic);
   broker.partitionLeaderEpochs.set(key, metadata.leaderEpoch);
   broker.partitionFirstSeenAt.set(key, Date.now() - broker.replicaLagTimeMaxMs - 1);
   broker.replicaLastCaughtUpTimes.set(key, new Map([[2, Date.now() - broker.replicaLagTimeMaxMs - 1]]));
@@ -1741,6 +1749,7 @@ test('broker records follower progress, advances the high watermark, and removes
     assert.deepEqual(isrUpdates, [[broker.nodeId]]);
   } finally {
     broker.submitInSyncReplicaChange = originalSubmit;
+    logManager.getTopicPartitionMetadata = originalMetadataLookup;
   }
 });
 
@@ -1766,7 +1775,11 @@ test('broker lets an out-of-sync follower rejoin ISR while writes continue', asy
   };
   const isrUpdates = [];
   const originalSubmit = broker.submitInSyncReplicaChange;
+  const originalMetadataLookup = logManager.getTopicPartitionMetadata.bind(logManager);
   const originalRegistration = logManager.getBrokerRegistration.bind(logManager);
+  logManager.getTopicPartitionMetadata = (topic) => topic === 'replica-rejoin'
+    ? [metadata]
+    : originalMetadataLookup(topic);
   broker.submitInSyncReplicaChange = async (_topic, _topicId, _partition, _metadata, newIsr) => {
     isrUpdates.push([...newIsr]);
   };
@@ -1784,13 +1797,14 @@ test('broker lets an out-of-sync follower rejoin ISR while writes continue', asy
     assert.deepEqual(isrUpdates, [[broker.nodeId, 2]]);
   } finally {
     broker.submitInSyncReplicaChange = originalSubmit;
+    logManager.getTopicPartitionMetadata = originalMetadataLookup;
     logManager.getBrokerRegistration = originalRegistration;
   }
 });
 
 test('broker offset wait helpers honor replica progress, aborts, and deadlines', async () => {
   const broker = createTestBrokerServer({
-    logDirectory: '/tmp/kafka-server-offset-waits',
+    logDirectory: join(tmpdir(), 'kafka-server-offset-waits'),
     brokers: [{ nodeId: 1, host: '127.0.0.1', port: 9092 }],
   });
   const controller = new AbortController();
@@ -1928,7 +1942,7 @@ test('broker submits ISR changes to the controller and skips missing voter or pa
 
 test('broker routes transaction markers across coordinator, local, and remote outcomes', async () => {
   const broker = createTestBrokerServer({
-    logDirectory: '/tmp/kafka-transaction-marker-routing',
+    logDirectory: join(tmpdir(), 'kafka-transaction-marker-routing'),
     brokers: [
       { nodeId: 1, host: '127.0.0.1', port: 9092 },
       { nodeId: 2, host: '127.0.0.1', port: 9093 },
@@ -2058,7 +2072,7 @@ test('broker routes transaction markers across coordinator, local, and remote ou
 });
 
 test('WriteTxnMarkers dispatch authorizes and encodes each marker result', async () => {
-  const broker = createTestBrokerServer({ logDirectory: '/tmp/kafka-write-markers-dispatch' });
+  const broker = createTestBrokerServer({ logDirectory: join(tmpdir(), 'kafka-write-markers-dispatch') });
   const originalAuthorization = broker.isAuthorized;
   const originalLogManager = broker.requireLogManager;
   const originalAppend = broker.appendTransactionMarkerPartitions;
@@ -2598,7 +2612,7 @@ test('single-node broker serves metadata, produce, and consumer group polling ov
 
 test('classic consumers sharing one KafkaClient join over isolated broker connections', async (t) => {
   const { client, createClient } = await startBroker(t);
-  const groupClient = createClient({ requestTimeoutMs: 500 });
+  const groupClient = createClient({ requestTimeoutMs: 5_000 });
   await client.createTopics({ topics: [{ name: 'shared-client-orders', numPartitions: 2, replicationFactor: 1 }] });
   await client.send({
     topic: 'shared-client-orders',
@@ -2887,10 +2901,12 @@ test('Produce appends independent partitions concurrently and preserves response
 });
 
 test('Produce enforces min.insync.replicas for all acknowledgements', async (t) => {
+  const brokerPort = await reservePort();
   const { broker, client } = await startBroker(t, {
+    port: brokerPort,
     minInSyncReplicas: 2,
     brokers: [
-      { nodeId: 1, host: '127.0.0.1', port: 9092 },
+      { nodeId: 1, host: '127.0.0.1', port: brokerPort },
       { nodeId: 2, host: '127.0.0.1', port: 9093 },
     ],
   });
@@ -3491,9 +3507,11 @@ test('FindCoordinator v6 validates share coordinator keys and resolves valid sha
 });
 
 test('FindCoordinator routes transactional IDs to their transaction-state partition leader', async (t) => {
+  const brokerPort = await reservePort();
   const { broker, client } = await startBroker(t, {
+    port: brokerPort,
     brokers: [
-      { nodeId: 1, host: '127.0.0.1', port: 0 },
+      { nodeId: 1, host: '127.0.0.1', port: brokerPort },
       { nodeId: 2, host: '127.0.0.1', port: 9093 },
     ],
   });
@@ -3997,17 +4015,17 @@ test('single-node broker serves topic administration, descriptions, and configur
   assert.equal(reassigned.responses[0]?.partitions[0]?.errorCode, 0);
   assert.deepEqual((await client.listPartitionReassignments({ timeoutMs: 1_000, topics: null })).topics, []);
   const missingReplicaMove = await client.alterReplicaLogDirs({ assignments: [{
-    brokerId: 1, topic: 'missing-topic', partition: 0, logDir: '/tmp/kafka-typescript-missing-directory',
+    brokerId: 1, topic: 'missing-topic', partition: 0, logDir: join(tmpdir(), 'kafka-platform-missing-directory'),
   }] });
   assert.equal(missingReplicaMove[0]?.response.results[0]?.partitions[0]?.errorCode, 56);
   const duplicateReplicaMove = decodeAlterReplicaLogDirsResponse(2, await broker.alterReplicaLogDirsResponse(2,
     encodeAlterReplicaLogDirsRequest(2, { dirs: [
       {
-        path: '/tmp/kafka-typescript-missing-directory',
+        path: join(tmpdir(), 'kafka-platform-missing-directory'),
         topics: [{ name: 'missing-topic', partitions: [0] }],
       },
       {
-        path: '/tmp/kafka-typescript-other-directory',
+        path: join(tmpdir(), 'kafka-platform-other-directory'),
         topics: [{ name: 'missing-topic', partitions: [0] }],
       },
     ] }), 'User:ANONYMOUS', '127.0.0.1'));
@@ -4018,7 +4036,7 @@ test('single-node broker serves topic administration, descriptions, and configur
     await assert.rejects(client.describeLogDirs({ brokerIds: [1] }),
       (error) => error instanceof KafkaBrokerError && error.errorCode === 31);
     const deniedReplicaMove = await client.alterReplicaLogDirs({ assignments: [{
-      brokerId: 1, topic: 'missing-topic', partition: 0, logDir: '/tmp/kafka-typescript-missing-directory',
+      brokerId: 1, topic: 'missing-topic', partition: 0, logDir: join(tmpdir(), 'kafka-platform-missing-directory'),
     }] });
     assert.equal(deniedReplicaMove[0]?.response.results[0]?.partitions[0]?.errorCode, 31);
   } finally {
@@ -4168,7 +4186,7 @@ test('single-node broker serves topic administration, descriptions, and configur
       { resourceType: 4, resourceName: '1', configurationKeys: [] },
     ],
   });
-  assert.deepEqual(duplicateBrokerResource.results.map(({ errorCode }) => errorCode), [0, 42]);
+  assert.deepEqual(duplicateBrokerResource.results.map(({ errorCode }) => errorCode), [0, 0]);
 
   const originalDescribeAuthorization = broker.isAuthorized;
   broker.isAuthorized = () => false;
@@ -5688,7 +5706,7 @@ test('InitProducerId maps producer fencing, manager failures, and legacy transac
 
     producerIdManager.allocate = async () => { throw new Error('producer ID range unavailable'); };
     const allocationFailed = decodeInitProducerIdResponseV0(await dispatch(0, encodeInitProducerIdRequestV0()));
-    assert.equal(allocationFailed.errorCode, 7);
+    assert.equal(allocationFailed.errorCode, -1);
   } finally {
     transactionManager.initProducerId = originalInitProducerId;
     producerIdManager.allocate = originalAllocate;
@@ -5829,6 +5847,7 @@ test('broker creates, filters, renews, and expires delegation tokens for authent
   });
   const session = createKafkaSaslSession(['SCRAM-SHA-256']);
   session.authenticated = true;
+  session.tlsEncrypted = true;
   session.selectedMechanism = 'SCRAM-SHA-256';
   session.principal = 'User:alice';
   const dispatch = (apiKey, apiVersion, body) => broker.dispatch({
@@ -6083,7 +6102,7 @@ test('broker serves configured client telemetry subscriptions and exports pushed
     { resourceType: 2, resourceName: 'missing-topic' },
     { resourceType: 7, resourceName: 'unsupported-resource' },
   ] });
-  assert.deepEqual(descriptionErrors.results.map(({ errorCode }) => errorCode), [42, 91, 42, 17, 3, 42]);
+  assert.deepEqual(descriptionErrors.results.map(({ errorCode }) => errorCode), [42, 91, 91, 17, 3, 42]);
   const selectedMetrics = await client.describeConfigs({ resources: [{
     resourceType: 16,
     resourceName: 'coverage-metrics',

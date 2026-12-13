@@ -144,24 +144,126 @@ function listOffsetsMaxFetchableOffset(
   return isolationLevel === 1 ? log.lastStableOffset : log.highWatermark;
 }
 
+function remoteLogSegmentKey(segmentId: string, baseOffset: bigint, endOffset: bigint): string {
+  return JSON.stringify([segmentId, baseOffset.toString(), endOffset.toString()]);
+}
+
+async function listFetchableRemoteLogSegments(
+  logManager: KafkaLogManager,
+  topicName: string,
+  partitionIndex: number,
+  maxFetchableOffset: bigint,
+) {
+  const storage = logManager.remoteLogStorageProvider;
+  if (!storage) {
+    return [];
+  }
+  const topicId = logManager.getTopicId(topicName);
+  if (!topicId) {
+    return [];
+  }
+  const scope = {
+    clusterId: logManager.clusterId,
+    topicId,
+    partition: partitionIndex,
+  };
+  const [segments, storedSegments] = await Promise.all([
+    logManager.listRemoteLogSegments(scope),
+    storage.listSegments(scope),
+  ]);
+  const storedSegmentKeys = new Set(storedSegments.map((segment) =>
+    remoteLogSegmentKey(segment.segmentId, segment.baseOffset, segment.endOffset)));
+  return segments.filter((metadata) => metadata.state === 'COPY_SEGMENT_FINISHED' &&
+    metadata.endOffset < maxFetchableOffset &&
+    storedSegmentKeys.has(remoteLogSegmentKey(metadata.segmentId, metadata.startOffset, metadata.endOffset)));
+}
+
+function earliestListOffsetsMatch(
+  apiVersion: number,
+  partition: KafkaListOffsetsRequestPartition,
+  log: KafkaPartitionLog,
+): ListOffsetsMatch | null {
+  const earliest = partition.timestamp === listOffsetsEarliestTimestamp;
+  const earliestLocal = partition.timestamp === listOffsetsEarliestLocalTimestamp && apiVersion >= 8;
+  if (!earliest && !earliestLocal) {
+    return null;
+  }
+  const localStartOffset = log.localLogStartOffset > log.logStartOffset
+    ? log.localLogStartOffset
+    : log.logStartOffset;
+  const offset = earliestLocal ? localStartOffset : log.logStartOffset;
+  const earliestLeaderEpoch = log.leaderEpochForOffset(offset);
+  return {
+    timestamp: -1n,
+    offset,
+    ...(earliestLeaderEpoch === undefined ? {} : { leaderEpoch: earliestLeaderEpoch }),
+  };
+}
+
+async function latestTieredListOffsetsMatch(
+  logManager: KafkaLogManager,
+  topicName: string,
+  partitionIndex: number,
+  maxFetchableOffset: bigint,
+): Promise<ListOffsetsMatch | null> {
+  const segments = await listFetchableRemoteLogSegments(logManager, topicName, partitionIndex, maxFetchableOffset);
+  let latest: (typeof segments)[number] | undefined;
+  for (const metadata of segments) {
+    const hasNewerVersion = latest === undefined || metadata.eventTimestampMs > latest.eventTimestampMs ||
+      (metadata.eventTimestampMs === latest.eventTimestampMs && metadata.segmentId > latest.segmentId);
+    if (latest && (metadata.endOffset < latest.endOffset ||
+      (metadata.endOffset === latest.endOffset && !hasNewerVersion))) {
+      continue;
+    }
+    latest = metadata;
+  }
+  if (!latest) {
+    return null;
+  }
+  const leaderEpoch = latest.segmentLeaderEpochs.at(-1)?.epoch;
+  return {
+    timestamp: -1n,
+    offset: latest.endOffset,
+    ...(leaderEpoch === undefined ? {} : { leaderEpoch }),
+  };
+}
+
+async function earliestPendingUploadListOffsetsMatch(
+  logManager: KafkaLogManager,
+  topicName: string,
+  partitionIndex: number,
+  maxFetchableOffset: bigint,
+  log: KafkaPartitionLog,
+  leaderEpoch: number,
+): Promise<ListOffsetsMatch | null> {
+  const segments = await listFetchableRemoteLogSegments(logManager, topicName, partitionIndex, maxFetchableOffset);
+  let latestTieredOffset: bigint | undefined;
+  for (const metadata of segments) {
+    if (latestTieredOffset === undefined || metadata.endOffset > latestTieredOffset) {
+      latestTieredOffset = metadata.endOffset;
+    }
+  }
+  if (latestTieredOffset === undefined) {
+    return null;
+  }
+  const offset = latestTieredOffset + 1n;
+  return { timestamp: -1n, offset, leaderEpoch: log.leaderEpochForOffset(offset) ?? leaderEpoch };
+}
+
 async function findListOffsetsMatch(
   apiVersion: number,
   request: KafkaListOffsetsRequest,
   partition: KafkaListOffsetsRequestPartition,
   isolationLevel: 0 | 1,
   log: KafkaPartitionLog,
+  logManager: KafkaLogManager,
+  topicName: string,
   leaderEpoch: number,
 ): Promise<ListOffsetsMatch | null> {
   const maxFetchableOffset = listOffsetsMaxFetchableOffset(request, isolationLevel, log);
-  if (partition.timestamp === listOffsetsEarliestTimestamp ||
-    (partition.timestamp === listOffsetsEarliestLocalTimestamp && apiVersion >= 8)) {
-    const offset = log.logStartOffset;
-    const earliestLeaderEpoch = log.leaderEpochForOffset(offset);
-    return {
-      timestamp: -1n,
-      offset,
-      ...(earliestLeaderEpoch === undefined ? {} : { leaderEpoch: earliestLeaderEpoch }),
-    };
+  const earliest = earliestListOffsetsMatch(apiVersion, partition, log);
+  if (earliest) {
+    return earliest;
   }
   if (partition.timestamp === listOffsetsLatestTimestamp) {
     return { timestamp: -1n, offset: maxFetchableOffset, leaderEpoch };
@@ -170,10 +272,23 @@ async function findListOffsetsMatch(
     const match = await log.findOffsetByMaxTimestamp();
     return match && match.offset < maxFetchableOffset ? match : null;
   }
-  if (partition.timestamp === listOffsetsLatestTieredTimestamp && apiVersion >= 9 ||
-    partition.timestamp === listOffsetsEarliestPendingUploadTimestamp && apiVersion >= 11) {
-    // Return an unknown offset when remote storage is not configured.
-    return null;
+  if (partition.timestamp === listOffsetsLatestTieredTimestamp && apiVersion >= 9) {
+    return latestTieredListOffsetsMatch(
+      logManager,
+      topicName,
+      partition.partitionIndex,
+      maxFetchableOffset,
+    );
+  }
+  if (partition.timestamp === listOffsetsEarliestPendingUploadTimestamp && apiVersion >= 11) {
+    return earliestPendingUploadListOffsetsMatch(
+      logManager,
+      topicName,
+      partition.partitionIndex,
+      maxFetchableOffset,
+      log,
+      leaderEpoch,
+    );
   }
   if (partition.timestamp >= 0n) {
     return log.findOffsetByTimestamp(partition.timestamp, maxFetchableOffset);
@@ -214,7 +329,16 @@ async function resolveListOffsetsPartition(
   if (epochError !== null) {
     return listOffsetsErrorResponse(partition.partitionIndex, epochError);
   }
-  const match = await findListOffsetsMatch(apiVersion, request, partition, isolationLevel, route.log, leaderEpoch);
+  const match = await findListOffsetsMatch(
+    apiVersion,
+    request,
+    partition,
+    isolationLevel,
+    route.log,
+    context.logManager,
+    topicName,
+    leaderEpoch,
+  );
   if (partition.timestamp < 0n && match === null &&
     partition.timestamp !== listOffsetsMaxTimestamp &&
     partition.timestamp !== listOffsetsLatestTieredTimestamp &&

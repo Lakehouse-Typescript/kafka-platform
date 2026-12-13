@@ -57,8 +57,10 @@ test('Produce request validation covers record batches, producer metadata, and r
   assert.throws(() => encodeRecordBatch(new Array(0x8000_0000), 100), /record count limit/u);
   assert.throws(() => encodeRecordBatch(new Array(1), 100), /record at index 0 must be an object/u);
   assert.throws(() => encodeRecordBatch([{ value: undefined }], 100), /value must be provided/);
-  assert.throws(() => encodeRecordBatch([{ value: 'v', timestamp: Number.NaN }], 100), /safe integer/);
-  assert.throws(() => encodeRecordBatch([{ value: 'v' }], 100, { baseTimestamp: Number.POSITIVE_INFINITY }), /safe integer/);
+  assert.throws(() => encodeRecordBatch([{ value: 'v', timestamp: Number.NaN }], 100),
+    /timestamp must fit the Kafka INT64 timestamp range/u);
+  assert.throws(() => encodeRecordBatch([{ value: 'v' }], 100, { baseTimestamp: Number.POSITIVE_INFINITY }),
+    /timestamp must fit the Kafka INT64 timestamp range/u);
   assert.throws(() => encodeRecordBatch([{ value: 'v' }], 100, { producerId: 1n }), /provided together/);
   assert.throws(() => encodeRecordBatch([{ value: 'v' }], 100, { producerId: 1n, producerEpoch: -1, baseSequence: 0 }), /outside its valid range/);
   assert.throws(() => encodeRecordBatch([{ value: 'v' }], 100, { isTransactional: true }), /requires producer metadata/);

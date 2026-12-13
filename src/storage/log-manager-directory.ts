@@ -243,8 +243,8 @@ export abstract class KafkaLogManagerDirectory extends KafkaLogManagerApi {
       move.pathSuffix,
     );
     await mkdir(dirname(destinationPath), { recursive: true });
-    if (!await hasLogFiles(destinationPath) && source.logStartOffset > 0n) {
-      const firstSegmentPath = `${destinationPath}.segment.${source.logStartOffset.toString().padStart(20, '0')}`;
+    if (!await hasLogFiles(destinationPath) && source.localLogStartOffset > 0n) {
+      const firstSegmentPath = `${destinationPath}.segment.${source.localLogStartOffset.toString().padStart(20, '0')}`;
       const firstSegment = await open(firstSegmentPath, 'wx');
       await firstSegment.close();
       await syncDirectory(dirname(destinationPath));
@@ -259,7 +259,7 @@ export abstract class KafkaLogManagerDirectory extends KafkaLogManagerApi {
       }),
       ...this.topicLogRuntimeConfig(move.topic, this.topicConfigs.get(move.topic)),
       singleReplica: true,
-      initialLogStartOffset: source.logStartOffset,
+      initialLogStartOffset: source.localLogStartOffset,
       appendBatchWindowMs: this.options.logAppendSyncIntervalMs ?? 1,
     }, (files, appendWindowElapsed) => this.appendSyncCoordinator.sync(files, appendWindowElapsed));
     await source.copyRetainedStateTo(future);
@@ -363,6 +363,10 @@ export abstract class KafkaLogManagerDirectory extends KafkaLogManagerApi {
     if (source.logStartOffset > future.logStartOffset && source.logStartOffset <= future.highWatermark) {
       await future.advanceLogStartOffset(source.logStartOffset);
     }
+    if (source.localLogStartOffset > future.localLogStartOffset &&
+      source.localLogStartOffset <= future.highWatermark) {
+      await future.advanceLocalLogStartOffset(source.localLogStartOffset);
+    }
     await source.synchronizeOngoingTransactionsTo(future);
     return future;
   }
@@ -371,6 +375,7 @@ export abstract class KafkaLogManagerDirectory extends KafkaLogManagerApi {
   protected override replicaLogsMatch(source: KafkaPartitionLog, future: KafkaPartitionLog): boolean {
     return source.logEndOffset === future.logEndOffset &&
       source.logStartOffset === future.logStartOffset &&
+      source.localLogStartOffset === future.localLogStartOffset &&
       source.highWatermark === future.highWatermark;
   }
 

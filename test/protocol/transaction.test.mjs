@@ -54,11 +54,12 @@ test('AddPartitionsToTxn and AddOffsetsToTxn round trip all supported versions',
       { partitionIndex: 0, errorCode: 0 }, { partitionIndex: 2, errorCode: 47 },
     ] }],
   };
+  const partitionResponseWithDefaults = { ...partitionResponse, errorCode: 0, transactions: [] };
   for (let version = 0; version <= 3; version += 1) {
     const request = encodeAddPartitionsToTxnRequest(version, partitionsRequest);
     assert.deepEqual(decodeAddPartitionsToTxnRequest(version, request), partitionsRequest);
     const response = encodeAddPartitionsToTxnResponse(version, partitionResponse.topics, partitionResponse.throttleTimeMs);
-    assert.deepEqual(decodeAddPartitionsToTxnResponse(version, response), partitionResponse);
+    assert.deepEqual(decodeAddPartitionsToTxnResponse(version, response), partitionResponseWithDefaults);
   }
   assert.deepEqual(decodeAddPartitionsToTxnRequestV0(encodeAddPartitionsToTxnRequestV0(partitionsRequest)), partitionsRequest);
   assert.deepEqual(decodeAddPartitionsToTxnResponseV0(
@@ -182,7 +183,7 @@ test('transaction codecs validate versions, identities, epochs, topics, and resp
     transactionalId: 'tx-a', producerId: 17n, producerEpoch: 2, topics: partitionTopics,
   };
   assert.throws(() => encodeAddPartitionsToTxnRequest(-1, partitionsRequest), /API version -1 is not supported/u);
-  assert.throws(() => decodeAddPartitionsToTxnRequest(4, new Uint8Array()), /API version 4 is not supported/u);
+  assert.throws(() => decodeAddPartitionsToTxnRequest(6, new Uint8Array()), /API version 6 is not supported/u);
   assert.throws(() => encodeAddOffsetsToTxnRequest(5, {}), /API version 5 is not supported/u);
   assert.throws(() => encodeEndTxnRequest(6, {}), /API version 6 is not supported/u);
   assert.throws(() => encodeTxnOffsetCommitRequest(7, {}), /API version 7 is not supported/u);
@@ -254,7 +255,7 @@ test('transaction codecs validate versions, identities, epochs, topics, and resp
   }), /coordinator epoch/u);
   assert.throws(() => encodeKafkaTransactionMarkerBatch({
     producerId: 1n, producerEpoch: 0, committed: true, timestamp: Number.NaN,
-  }), /safe integer/u);
+  }), /timestamp must fit the Kafka INT64 timestamp range/u);
 
   const marker = {
     producerId: 17n, producerEpoch: 2, committed: true,
@@ -298,7 +299,7 @@ test('transaction codecs reject structurally valid payloads with invalid fields'
     .writeInt32(-1).writeCompactArray([], () => {}).writeTaggedFields().toUint8Array()), /invalid fields/u);
   assert.throws(() => encodeAddPartitionsToTxnRequest(3, {
     transactionalId: '', producerId: 1n, producerEpoch: 0, topics: partitionTopics,
-  }), /empty transactional ID/u);
+  }), /transactional ID must not be empty/u);
   assert.throws(() => decodeAddPartitionsToTxnRequest(3, new KafkaEncoder()
     .writeCompactString('').writeInt64(1n).writeInt16(0).writeCompactArray([], () => {})
     .writeTaggedFields().toUint8Array()), /invalid fields/u);

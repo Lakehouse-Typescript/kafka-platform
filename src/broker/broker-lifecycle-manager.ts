@@ -17,6 +17,8 @@ import {
   type KafkaBrokerRegistrationRequest,
 } from '../protocol/broker-lifecycle.js';
 import type { KafkaTLSOptions } from '../network/kafka-connection.js';
+import type { KafkaSASLOptions } from '../client/sasl.js';
+import type { KafkaBrokerListenerEndpoint } from './server.js';
 import type { KafkaRaftController } from '../raft/controller.js';
 import { KafkaRaftPeerClient } from '../raft/peer-client.js';
 import type { KafkaLogManager } from '../storage/log-manager.js';
@@ -59,6 +61,9 @@ export function getBrokerLifecycleEndpoints(
     }
   };
   add(controller.leaderEndpoint);
+  for (const endpoint of controller.bootstrapControllerEndpoints) {
+    add(endpoint);
+  }
   for (const voter of identity.controllerVoters) {
     const endpoint = voter.endpoints.find(({ name }) => name === identity.controllerEndpoint.name) ??
       voter.endpoints[0];
@@ -71,8 +76,9 @@ interface KafkaBrokerLifecycleContext {
   readonly nodeId: () => number;
   readonly address: () => KafkaBrokerLifecycleAddress | undefined;
   readonly brokers: () => readonly KafkaBrokerLifecycleBroker[];
-  readonly securityProtocol: () => number;
+  readonly listeners: () => readonly KafkaBrokerListenerEndpoint[];
   readonly controllerTls: () => KafkaTLSOptions | undefined;
+  readonly controllerSasl: () => KafkaSASLOptions | undefined;
   readonly isClosing: () => boolean;
   readonly getControllerEndpoints: (
     controller: KafkaRaftController,
@@ -150,12 +156,7 @@ export class KafkaBrokerLifecycleManager {
       brokerId: nodeId,
       clusterId: logManager.clusterId,
       incarnationId,
-      listeners: [{
-        name: 'BROKER',
-        host: address.host,
-        port: address.port,
-        securityProtocol: this.context.securityProtocol(),
-      }],
+      listeners: this.context.listeners(),
       features: kafka44FeatureCapabilities,
       rack: localBroker?.rack ?? null,
       isMigratingZkBroker: false,
@@ -168,10 +169,12 @@ export class KafkaBrokerLifecycleManager {
       for (const endpoint of this.brokerLifecycleEndpoints(controller, logManager)) {
         try {
           const tls = this.context.controllerTls();
+          const sasl = this.context.controllerSasl();
           const response = await new KafkaRaftPeerClient({
             endpoint,
             requestTimeoutMs: 1_000,
             ...(tls === undefined ? {} : { tls }),
+            ...(sasl === undefined ? {} : { sasl }),
           }).registerBroker(brokerRegistrationMaxVersion, request);
           if (response.errorCode === 0 && response.brokerEpoch >= 0n) {
             return { brokerEpoch: response.brokerEpoch };
@@ -248,10 +251,12 @@ export class KafkaBrokerLifecycleManager {
     for (const endpoint of this.brokerLifecycleEndpoints(controller, logManager)) {
       try {
         const tls = this.context.controllerTls();
+        const sasl = this.context.controllerSasl();
         const response = await new KafkaRaftPeerClient({
           endpoint,
           requestTimeoutMs: 1_000,
           ...(tls === undefined ? {} : { tls }),
+          ...(sasl === undefined ? {} : { sasl }),
         }).brokerHeartbeat(brokerHeartbeatMaxVersion, request);
         if (response.errorCode === 0) {
           return response;

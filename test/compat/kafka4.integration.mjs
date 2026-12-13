@@ -27,7 +27,7 @@ test('client produces and consumes through Apache Kafka 4.x', { timeout: 90_000 
   const transactionalId = `kafka4-txn-${id}`;
   const client = new KafkaClient({
     brokers: [brokerAddress],
-    clientId: 'kafka-typescript-kafka4-test',
+    clientId: 'kafka-platform-kafka4-test',
     connectionTimeoutMs: 1_000,
     requestTimeoutMs: 5_000,
     compression: 'lz4',
@@ -41,7 +41,7 @@ test('client produces and consumes through Apache Kafka 4.x', { timeout: 90_000 
   });
   const transactionalClient = new KafkaClient({
     brokers: [brokerAddress],
-    clientId: 'kafka-typescript-kafka4-transaction-test',
+    clientId: 'kafka-platform-kafka4-transaction-test',
     connectionTimeoutMs: 1_000,
     requestTimeoutMs: 10_000,
     transactionalId,
@@ -113,7 +113,7 @@ test('two consumers sharing a client split Kafka 4 partitions without duplicate 
   const expectedValues = [`${id}-0a`, `${id}-0b`, `${id}-1a`, `${id}-1b`];
   const client = new KafkaClient({
     brokers: [brokerAddress],
-    clientId: 'kafka-typescript-kafka4-shared-consumers',
+    clientId: 'kafka-platform-kafka4-shared-consumers',
     connectionTimeoutMs: 1_000,
     requestTimeoutMs: 10_000,
   });

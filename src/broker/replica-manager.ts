@@ -296,7 +296,7 @@ export class KafkaReplicaManager {
       connection = new KafkaConnection({
         host: broker.host,
         port: broker.port,
-        clientId: `kafka-typescript-replica-${this.options.nodeId}`,
+        clientId: `kafka-platform-replica-${this.options.nodeId}`,
         connectionTimeoutMs: 1_000,
         requestTimeoutMs: fetchMaxWaitMs + 4_000,
         ...(this.options.tls === undefined ? {} : { tls: this.options.tls }),

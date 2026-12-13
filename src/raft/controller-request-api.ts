@@ -1,6 +1,7 @@
 import { fencedLeaderEpoch, inconsistentClusterId, invalidRequest, invalidVoterKey, messageTooLarge, notLeaderOrFollower, unknownLeaderEpoch, unknownTopicOrPartition } from '../protocol/error-codes.js';
 import { KafkaProtocolError } from '../errors.js';
 import type { KafkaLogManager } from '../storage/log-manager.js';
+import type { KafkaBootstrapVoter, KafkaControllerEndpoint } from '../storage/bootstrap-snapshot.js';
 import { encodeVoteResponse, type KafkaVoteRequest, type KafkaVoteResponse } from './protocol.js';
 import { encodeBeginQuorumEpochResponse, encodeEndQuorumEpochResponse, type KafkaBeginQuorumEpochRequest, type KafkaEndQuorumEpochRequest } from './epoch-protocol.js';
 import { encodeRaftFetchResponseV12, type KafkaRaftFetchPartitionResponse, type KafkaRaftFetchRequest } from './fetch-protocol.js';
@@ -16,23 +17,18 @@ type KafkaRaftFetchResponseBudget = {
 
 export class KafkaRaftControllerRequestApi extends KafkaRaftControllerPartitionApi {
   async handleBeginQuorumEpochRequest(request: KafkaBeginQuorumEpochRequest): Promise<Uint8Array> {
+      const apiVersion = request.apiVersion ?? 1;
       if (request.clusterId !== null && request.clusterId !== this.identity.clusterId) {
-        return encodeBeginQuorumEpochResponse({ errorCode: inconsistentClusterId, topics: [] });
+        return encodeBeginQuorumEpochResponse({ apiVersion, errorCode: inconsistentClusterId, topics: [] });
       }
-      if (!this.localIsVoter || request.voterId !== this.identity.nodeId || request.topics.length !== 1 ||
-        request.topics[0]?.name !== '__cluster_metadata' || request.topics[0].partitions.length !== 1 ||
-        request.topics[0].partitions[0]?.partitionIndex !== 0) {
-        return encodeBeginQuorumEpochResponse({ errorCode: invalidRequest, topics: [] });
+      if (!this.isValidBeginQuorumEpochRequest(request, apiVersion)) {
+        return encodeBeginQuorumEpochResponse({ apiVersion, errorCode: invalidRequest, topics: [] });
       }
-      const partition = request.topics[0].partitions[0];
-      const leader = partition
-        ? this.currentVoters.find((voter) => voter.nodeId === partition.leaderId)
-        : undefined;
-      if (!partition || !leader || partition.leaderEpoch < 0 ||
-        partition.voterDirectoryId !== this.identity.directoryId ||
-        (request.leaderEndpoints.length > 0 && !request.leaderEndpoints.some((endpoint) => leader.endpoints.some((known) =>
-          known.name === endpoint.name && known.host === endpoint.host && known.port === endpoint.port)))) {
+      const partition = request.topics[0]!.partitions[0]!;
+      const leader = this.currentVoters.find((voter) => voter.nodeId === partition.leaderId);
+      if (!leader || !this.isValidBeginQuorumEpochPartition(request, partition, leader, apiVersion)) {
         return encodeBeginQuorumEpochResponse({
+          apiVersion,
           errorCode: invalidVoterKey,
           topics: [],
         });
@@ -64,6 +60,7 @@ export class KafkaRaftControllerRequestApi extends KafkaRaftControllerPartitionA
       }
       const nodeEndpoints = this.currentLeaderEndpoints();
       return encodeBeginQuorumEpochResponse({
+        apiVersion,
         errorCode: 0,
         topics: [{
           name: '__cluster_metadata',
@@ -79,29 +76,17 @@ export class KafkaRaftControllerRequestApi extends KafkaRaftControllerPartitionA
     }
 
   async handleEndQuorumEpochRequest(request: KafkaEndQuorumEpochRequest): Promise<Uint8Array> {
+      const apiVersion = request.apiVersion ?? 1;
       if (request.clusterId !== null && request.clusterId !== this.identity.clusterId) {
-        return encodeEndQuorumEpochResponse({ errorCode: inconsistentClusterId, topics: [] });
+        return encodeEndQuorumEpochResponse({ apiVersion, errorCode: inconsistentClusterId, topics: [] });
       }
-      if (request.topics.length !== 1 || request.topics[0]?.name !== '__cluster_metadata' ||
-        request.topics[0].partitions.length !== 1 || request.topics[0].partitions[0]?.partitionIndex !== 0) {
-        return encodeEndQuorumEpochResponse({ errorCode: invalidRequest, topics: [] });
+      if (!this.isValidEndQuorumEpochRequest(request, apiVersion)) {
+        return encodeEndQuorumEpochResponse({ apiVersion, errorCode: invalidRequest, topics: [] });
       }
-      const partition = request.topics[0].partitions[0];
-      const leader = partition
-        ? this.currentVoters.find((voter) => voter.nodeId === partition.leaderId)
-        : undefined;
-      let errorCode = 0;
-      if (!partition || !leader || partition.leaderEpoch < 0 ||
-        (request.leaderEndpoints.length > 0 && !request.leaderEndpoints.some((endpoint) => leader.endpoints.some((known) =>
-          known.name === endpoint.name && known.host === endpoint.host && known.port === endpoint.port)))) {
-        errorCode = invalidVoterKey;
-      } else if (partition.leaderEpoch < this.epoch) {
-        errorCode = fencedLeaderEpoch;
-      } else if (partition.leaderEpoch > this.epoch) {
-        errorCode = unknownLeaderEpoch;
-      } else if (partition.leaderId !== this.leaderId) {
-        errorCode = fencedLeaderEpoch;
-      } else {
+      const partition = request.topics[0]!.partitions[0]!;
+      const leader = this.currentVoters.find((voter) => voter.nodeId === partition.leaderId);
+      const errorCode = this.endQuorumEpochPartitionError(request, partition, leader, apiVersion);
+      if (errorCode === 0) {
         if (this.followerFetchTimer !== undefined) {
           clearTimeout(this.followerFetchTimer);
           this.followerFetchTimer = undefined;
@@ -111,11 +96,12 @@ export class KafkaRaftControllerRequestApi extends KafkaRaftControllerPartitionA
       }
       const nodeEndpoints = this.currentLeaderEndpoints();
       return encodeEndQuorumEpochResponse({
+        apiVersion,
         errorCode: 0,
         topics: [{
           name: '__cluster_metadata',
           partitions: [{
-            partitionIndex: partition?.partitionIndex ?? 0,
+            partitionIndex: partition.partitionIndex,
             errorCode,
             leaderId: this.leaderId,
             leaderEpoch: this.epoch,
@@ -125,7 +111,58 @@ export class KafkaRaftControllerRequestApi extends KafkaRaftControllerPartitionA
       });
     }
 
+  private isValidBeginQuorumEpochRequest(request: KafkaBeginQuorumEpochRequest, apiVersion: number): boolean {
+    const topic = request.topics[0];
+    const partition = topic?.partitions[0];
+    const expectedApiVersion = this.identity.kraftVersion === 0 ? 0 : 1;
+    return apiVersion === expectedApiVersion && this.localIsVoter &&
+      (apiVersion === 0 || request.voterId === this.identity.nodeId) &&
+      request.topics.length === 1 && topic?.name === '__cluster_metadata' &&
+      topic.partitions.length === 1 && partition?.partitionIndex === 0;
+  }
+
+  private isValidBeginQuorumEpochPartition(
+    request: KafkaBeginQuorumEpochRequest,
+    partition: KafkaBeginQuorumEpochRequest['topics'][number]['partitions'][number],
+    leader: KafkaBootstrapVoter,
+    apiVersion: number,
+  ): boolean {
+    return partition.leaderEpoch >= 0 &&
+      (apiVersion === 0 || partition.voterDirectoryId === this.identity.directoryId) &&
+      (apiVersion === 0 || hasKnownControllerEndpoint(leader, request.leaderEndpoints));
+  }
+
+  private isValidEndQuorumEpochRequest(request: KafkaEndQuorumEpochRequest, apiVersion: number): boolean {
+    const topic = request.topics[0];
+    const partition = topic?.partitions[0];
+    const expectedApiVersion = this.identity.kraftVersion === 0 ? 0 : 1;
+    return apiVersion === expectedApiVersion && request.topics.length === 1 &&
+      topic?.name === '__cluster_metadata' && topic.partitions.length === 1 && partition?.partitionIndex === 0;
+  }
+
+  private endQuorumEpochPartitionError(
+    request: KafkaEndQuorumEpochRequest,
+    partition: KafkaEndQuorumEpochRequest['topics'][number]['partitions'][number],
+    leader: KafkaBootstrapVoter | undefined,
+    apiVersion: number,
+  ): number {
+    if (!leader || partition.leaderEpoch < 0 ||
+      (apiVersion >= 1 && !hasKnownControllerEndpoint(leader, request.leaderEndpoints))) {
+      return invalidVoterKey;
+    }
+    if (partition.leaderEpoch < this.epoch) {
+      return fencedLeaderEpoch;
+    }
+    if (partition.leaderEpoch > this.epoch) {
+      return unknownLeaderEpoch;
+    }
+    return partition.leaderId === this.leaderId ? 0 : fencedLeaderEpoch;
+  }
+
   async handleVoteRequest(request: KafkaVoteRequest): Promise<Uint8Array> {
+    if (this.identity.kraftVersion === 0 && request.apiVersion !== 0) {
+      return encodeTopLevelVoteError(request.apiVersion, invalidRequest);
+    }
     const validation = this.validateVoteRequest(request);
     if (validation.kind === 'top-level-error') {
       return encodeTopLevelVoteError(request.apiVersion, validation.errorCode);
@@ -575,4 +612,13 @@ export class KafkaRaftControllerRequestApi extends KafkaRaftControllerPartitionA
         ...(divergingEpoch === undefined ? {} : { divergingEpoch }),
       };
     }
+}
+
+function hasKnownControllerEndpoint(
+  voter: KafkaBootstrapVoter,
+  endpoints: readonly KafkaControllerEndpoint[] | undefined,
+): boolean {
+  return endpoints === undefined || endpoints.length === 0 || endpoints.some((endpoint) =>
+    voter.endpoints.some((known) => known.name === endpoint.name && known.host === endpoint.host &&
+      known.port === endpoint.port));
 }

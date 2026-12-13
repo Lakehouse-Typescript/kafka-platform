@@ -15,6 +15,7 @@ import { KafkaProtocolError } from '../errors.js';
 import { KafkaStreamsGroupCoordinator } from './streams-group-coordinator.js';
 import { KafkaGroupDeletionCoordinator } from './group-deletion-coordinator.js';
 import { KafkaGroupAdminCoordinator } from './group-admin-coordinator.js';
+import { ensureKafkaOffsetsTopic } from './group-coordinator-bootstrap.js';
 import {
   kafkaConsumerGroupMigrationPolicies,
   type KafkaConsumerGroupMigrationPolicy,
@@ -128,13 +129,19 @@ import type {
   KafkaGroupCoordinatorOptions,
   KafkaStreamsGroupTopologyDescriptionPlugin,
 } from './group-coordinator-types.js';
+import {
+  createKafkaStreamsGroupAssignmentSettings,
+  hasInvalidKafkaStreamsGroupSettings,
+  type KafkaStreamsGroupAssignmentSettings,
+  type KafkaStreamsGroupSettingsToValidate,
+} from './streams-group-assignor.js';
 export type {
   KafkaCoordinatorAddress,
   KafkaGroupCoordinatorOptions,
   KafkaStreamsGroupTopologyDescriptionPlugin,
 } from './group-coordinator-types.js';
+export type { KafkaStreamsGroupTaskAssignor } from './streams-group-assignor.js';
 
-const defaultOffsetsTopicPartitions = 50;
 const memberExpirationRetryBaseMs = 1_000;
 const memberExpirationRetryMaxMs = 30_000;
 
@@ -149,12 +156,7 @@ interface KafkaGroupCoordinatorSettingsToValidate {
   readonly shareGroupHeartbeatIntervalMs: number;
   readonly shareGroupSessionTimeoutMs: number;
   readonly shareGroupMaxSize: number;
-  readonly streamsGroupHeartbeatIntervalMs: number;
-  readonly streamsGroupSessionTimeoutMs: number;
-  readonly streamsGroupMaxSize: number;
-  readonly streamsGroupInternalTopicCreationTimeoutMs: number;
-  readonly streamsGroupDefaultReplicationFactor: number;
-  readonly streamsGroupTopologyDescriptionPlugin: KafkaStreamsGroupTopologyDescriptionPlugin | undefined;
+  readonly streamsGroupSettings: KafkaStreamsGroupSettingsToValidate;
 }
 
 function hasInvalidConsumerGroupSettings(settings: KafkaGroupCoordinatorSettingsToValidate): boolean {
@@ -175,25 +177,9 @@ function hasInvalidShareGroupSettings(settings: KafkaGroupCoordinatorSettingsToV
     !Number.isInteger(settings.shareGroupMaxSize) || settings.shareGroupMaxSize < 1;
 }
 
-function hasInvalidStreamsGroupSettings(settings: KafkaGroupCoordinatorSettingsToValidate): boolean {
-  const plugin = settings.streamsGroupTopologyDescriptionPlugin;
-  const invalidPlugin = plugin !== undefined && (
-    typeof plugin.setTopology !== 'function' ||
-    typeof plugin.getTopology !== 'function' ||
-    typeof plugin.deleteTopology !== 'function'
-  );
-  return !Number.isInteger(settings.streamsGroupHeartbeatIntervalMs) || settings.streamsGroupHeartbeatIntervalMs < 1 ||
-    !Number.isInteger(settings.streamsGroupSessionTimeoutMs) || settings.streamsGroupSessionTimeoutMs < 1 ||
-    !Number.isInteger(settings.streamsGroupMaxSize) || settings.streamsGroupMaxSize < 1 ||
-    !Number.isInteger(settings.streamsGroupInternalTopicCreationTimeoutMs) ||
-    settings.streamsGroupInternalTopicCreationTimeoutMs < 0 ||
-    !Number.isInteger(settings.streamsGroupDefaultReplicationFactor) ||
-    settings.streamsGroupDefaultReplicationFactor < 1 || invalidPlugin;
-}
-
 function hasInvalidGroupCoordinatorSettings(settings: KafkaGroupCoordinatorSettingsToValidate): boolean {
   return hasInvalidConsumerGroupSettings(settings) || hasInvalidShareGroupSettings(settings) ||
-    hasInvalidStreamsGroupSettings(settings);
+    hasInvalidKafkaStreamsGroupSettings(settings.streamsGroupSettings);
 }
 
 export class KafkaStreamsTopologyDescriptionPermanentFailure extends Error {}
@@ -265,6 +251,7 @@ export class KafkaGroupCoordinator {
   private readonly streamsGroupMaxSize: number;
   private readonly streamsGroupInternalTopicCreationTimeoutMs: number;
   private readonly streamsGroupDefaultReplicationFactor: number;
+  private readonly streamsGroupAssignmentSettings: KafkaStreamsGroupAssignmentSettings;
   private readonly streamsGroupTopologyDescriptionPlugin: KafkaStreamsGroupTopologyDescriptionPlugin | undefined;
   private readonly classicGroupCoordinator: KafkaClassicGroupCoordinator;
   private readonly consumerGroupCoordinator: KafkaConsumerGroupCoordinator;
@@ -291,10 +278,11 @@ export class KafkaGroupCoordinator {
     this.shareGroupSessionTimeoutMs = options.shareGroupSessionTimeoutMs ?? 45_000;
     this.shareGroupMaxSize = options.shareGroupMaxSize ?? 200;
     this.streamsGroupHeartbeatIntervalMs = options.streamsGroupHeartbeatIntervalMs ?? 5_000;
-    this.streamsGroupSessionTimeoutMs = options.streamsGroupSessionTimeoutMs ?? 45_000;
-    this.streamsGroupMaxSize = options.streamsGroupMaxSize ?? 200;
+    this.streamsGroupSessionTimeoutMs = options.streamsGroupSessionTimeoutMs ?? 2_147_483_639;
+    this.streamsGroupMaxSize = options.streamsGroupMaxSize ?? 0x7fff_ffff;
     this.streamsGroupInternalTopicCreationTimeoutMs = options.streamsGroupInternalTopicCreationTimeoutMs ?? 5_000;
     this.streamsGroupDefaultReplicationFactor = options.streamsGroupDefaultReplicationFactor ?? 1;
+    this.streamsGroupAssignmentSettings = createKafkaStreamsGroupAssignmentSettings(options);
     this.streamsGroupTopologyDescriptionPlugin = options.streamsGroupTopologyDescriptionPlugin;
     const initialRebalanceDelayMs = options.initialRebalanceDelayMs ?? 3_000;
     const settingsToValidate: KafkaGroupCoordinatorSettingsToValidate = {
@@ -308,12 +296,15 @@ export class KafkaGroupCoordinator {
       shareGroupHeartbeatIntervalMs: this.shareGroupHeartbeatIntervalMs,
       shareGroupSessionTimeoutMs: this.shareGroupSessionTimeoutMs,
       shareGroupMaxSize: this.shareGroupMaxSize,
-      streamsGroupHeartbeatIntervalMs: this.streamsGroupHeartbeatIntervalMs,
-      streamsGroupSessionTimeoutMs: this.streamsGroupSessionTimeoutMs,
-      streamsGroupMaxSize: this.streamsGroupMaxSize,
-      streamsGroupInternalTopicCreationTimeoutMs: this.streamsGroupInternalTopicCreationTimeoutMs,
-      streamsGroupDefaultReplicationFactor: this.streamsGroupDefaultReplicationFactor,
-      streamsGroupTopologyDescriptionPlugin: this.streamsGroupTopologyDescriptionPlugin,
+      streamsGroupSettings: {
+        ...this.streamsGroupAssignmentSettings,
+        streamsGroupHeartbeatIntervalMs: this.streamsGroupHeartbeatIntervalMs,
+        streamsGroupSessionTimeoutMs: this.streamsGroupSessionTimeoutMs,
+        streamsGroupMaxSize: this.streamsGroupMaxSize,
+        streamsGroupInternalTopicCreationTimeoutMs: this.streamsGroupInternalTopicCreationTimeoutMs,
+        streamsGroupDefaultReplicationFactor: this.streamsGroupDefaultReplicationFactor,
+        streamsGroupTopologyDescriptionPlugin: this.streamsGroupTopologyDescriptionPlugin,
+      },
     };
     if (hasInvalidGroupCoordinatorSettings(settingsToValidate)) {
       throw new KafkaProtocolError('Kafka consumer group coordinator settings are invalid');
@@ -495,6 +486,7 @@ export class KafkaGroupCoordinator {
       streamsGroupMaxSize: this.streamsGroupMaxSize,
       streamsGroupInternalTopicCreationTimeoutMs: this.streamsGroupInternalTopicCreationTimeoutMs,
       streamsGroupDefaultReplicationFactor: this.streamsGroupDefaultReplicationFactor,
+      streamsGroupAssignmentSettings: this.streamsGroupAssignmentSettings,
       streamsGroupTopologyDescriptionPlugin: this.streamsGroupTopologyDescriptionPlugin,
       offsetsPartitions: () => this.offsetsPartitions,
       hasConflictingGroupProtocol: (groupId) => {
@@ -581,7 +573,7 @@ static async open(
     options: KafkaGroupCoordinatorOptions = {},
   ): Promise<KafkaGroupCoordinator> {
     if (!logManager.getTopic(offsetsTopic) && isControllerLeader) {
-      await logManager.ensureTopic(offsetsTopic, defaultOffsetsTopicPartitions);
+      await ensureKafkaOffsetsTopic(logManager, options.offsetsTopicReplicationFactor);
     }
     const coordinator = new KafkaGroupCoordinator(logManager, broker, options);
     await coordinator.recoverOffsets();

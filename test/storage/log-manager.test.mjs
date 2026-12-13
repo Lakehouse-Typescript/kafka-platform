@@ -1865,7 +1865,7 @@ test('log manager commits broker, controller, and finalized feature metadata', a
   manager.waitForMetadataHighWatermark = async () => false;
   try {
     await assert.rejects(manager.allocateProducerIdBlock(1, registered.brokerEpoch),
-      /Timed out waiting for the Kafka producer ID range to commit/u);
+      /Timed out waiting for Kafka topic __cluster_metadata metadata to commit/u);
   } finally {
     manager.waitForMetadataHighWatermark = originalRangeCommitWait;
   }

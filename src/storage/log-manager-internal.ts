@@ -30,6 +30,7 @@ import {
   type KafkaBrokerRegistrationRecord,
   type KafkaControllerRegistrationRecord,
   type KafkaClientMetricsConfigRecord,
+  type KafkaDynamicConfigRecord,
   type KafkaClientQuotaRecord,
   type KafkaDelegationTokenRecord,
   type KafkaFeatureLevelRecord,
@@ -39,6 +40,8 @@ import {
   type KafkaRemoveDelegationTokenRecord,
   type KafkaRemoveUserScramCredentialRecord,
   type KafkaRemoveTopicRecord,
+  type KafkaRemoteLogSegmentRecord,
+  type KafkaRemoteLogSegmentUpdateRecord,
   type KafkaUserScramCredentialRecord,
   type KafkaUnregisterControllerRecord,
 } from '../protocol/metadata-record.js';
@@ -60,6 +63,8 @@ import {
 
 import { syncDirectory } from './filesystem.js';
 
+import type { KafkaRemoteLogStorageProvider } from './remote-log-storage.js';
+
 import {
   compactCommittedHistory,
   KafkaTopicPartitionMetadataHistory,
@@ -74,6 +79,7 @@ import {
   kafkaVotersControlRecordType,
   validateKafkaBootstrapVoters,
   type KafkaBootstrapVoter,
+  type KafkaStaticControllerVoter,
 } from './bootstrap-snapshot.js';
 
 import {
@@ -137,19 +143,32 @@ export interface KafkaClientMetricsConfigHistoryEntry {
   readonly endOffset: bigint;
 }
 
+export interface KafkaDynamicConfigHistoryEntry {
+  readonly record: KafkaDynamicConfigRecord | null;
+  readonly endOffset: bigint;
+}
+
 export interface KafkaLogManagerOptions {
   readonly logDirectory: string;
   readonly logDirectories?: readonly string[];
   readonly nodeId: number;
+  readonly staticControllerVoters?: readonly KafkaStaticControllerVoter[];
   readonly maxBatchBytes: number;
   readonly producerIdExpirationMs?: number;
   readonly logSegmentBytes?: number;
   readonly logSegmentMs?: bigint;
   readonly logRetentionMs?: bigint;
   readonly logRetentionBytes?: bigint;
+  readonly logLocalRetentionMs?: bigint;
+  readonly logLocalRetentionBytes?: bigint;
+  readonly logRemoteCopyLagMs?: bigint;
+  readonly logRemoteCopyLagBytes?: bigint;
   readonly minInSyncReplicas?: number;
   readonly logRetentionCheckIntervalMs?: number;
   readonly logAppendSyncIntervalMs?: number;
+  readonly remoteLogStorageProvider?: KafkaRemoteLogStorageProvider;
+  /** @internal */
+  readonly isMetadataLeader?: () => boolean;
   readonly metadataSnapshotMaxRecordBytesBetweenSnapshots?: bigint;
   readonly metadataSnapshotMaxIntervalMs?: bigint;
   readonly defaultPartitions: number;
@@ -393,7 +412,7 @@ export function topicConfigInt64(
   }
   try {
     const parsed = BigInt(value);
-    let minimum = -1n;
+    let minimum = name === 'local.retention.ms' || name === 'local.retention.bytes' ? -2n : -1n;
     if (name === 'segment.ms' || name === 'max.compaction.lag.ms') {
       minimum = 1n;
     } else if (name === 'delete.retention.ms' || name === 'min.compaction.lag.ms') {
@@ -507,5 +526,5 @@ export function parsePersistedMetadata(value: unknown, path: string): PersistedM
   return { version: 2, clusterId: record.clusterId, topics };
 }
 
-export { randomBytes, access, mkdir, open, readFile, readdir, realpath, rename, rm, unlink, type FileHandle, basename, dirname, isAbsolute, join, KafkaBrokerError, KafkaMetadataCommitTimeoutError, KafkaProtocolError, compareOrderedScalars, emitKafkaLog, type KafkaLogHandler, invalidRequest, kafkaStorageError, replicaNotAvailable, staleBrokerEpoch, unknownTopicOrPartition, decodeRecordSetWithPosition, kafka44ApiVersionsFeatureState, kafka44FeatureCapabilityMap, kafka44SnapshotFeatureLevels, type KafkaApiVersionsFeatureState, decodeKafkaMetadataRecord, encodeKafkaMetadataRecord, type KafkaMetadataRecord, type KafkaAccessControlEntryRecord, type KafkaBrokerRegistrationChangeRecord, type KafkaBrokerRegistrationRecord, type KafkaControllerRegistrationRecord, type KafkaClientMetricsConfigRecord, type KafkaClientQuotaRecord, type KafkaDelegationTokenRecord, type KafkaFeatureLevelRecord, type KafkaPartitionChangeRecord, type KafkaPartitionRecord, type KafkaRemoveAccessControlEntryRecord, type KafkaRemoveDelegationTokenRecord, type KafkaRemoveUserScramCredentialRecord, type KafkaRemoveTopicRecord, type KafkaUserScramCredentialRecord, type KafkaUnregisterControllerRecord, encodeRecordBatch, encodeKafkaLeaderChangeControlRecord, KafkaAppendSyncCoordinator, loadKafkaDirectoryState, logDirectoryPathSuffix, partitionDirectoryStateKey, saveKafkaDirectoryState, type KafkaLocalDirectoryAssignment, type KafkaPendingDirectoryMove, syncDirectory, compactCommittedHistory, KafkaTopicPartitionMetadataHistory, type KafkaCommittedTopicMetadata, decodeKafkaVotersRecord, encodeKafkaControlRecordKey, encodeKafkaVotersRecord, kafkaVotersControlRecordType, validateKafkaBootstrapVoters, type KafkaBootstrapVoter, decodeKafkaMetadataSnapshotFile, encodeKafkaMetadataSnapshotBatches, type KafkaFetchedBatches, type KafkaPartitionLogRuntimeConfig, generateKafkaUuid, loadKafkaStorageDirectoryIdentity, loadKafkaStorageIdentity, type KafkaStorageDirectoryIdentity, type KafkaStorageIdentity };
+export { randomBytes, access, mkdir, open, readFile, readdir, realpath, rename, rm, unlink, type FileHandle, basename, dirname, isAbsolute, join, KafkaBrokerError, KafkaMetadataCommitTimeoutError, KafkaProtocolError, compareOrderedScalars, emitKafkaLog, type KafkaLogHandler, invalidRequest, kafkaStorageError, replicaNotAvailable, staleBrokerEpoch, unknownTopicOrPartition, decodeRecordSetWithPosition, kafka44ApiVersionsFeatureState, kafka44FeatureCapabilityMap, kafka44SnapshotFeatureLevels, type KafkaApiVersionsFeatureState, decodeKafkaMetadataRecord, encodeKafkaMetadataRecord, type KafkaMetadataRecord, type KafkaAccessControlEntryRecord, type KafkaBrokerRegistrationChangeRecord, type KafkaBrokerRegistrationRecord, type KafkaControllerRegistrationRecord, type KafkaClientMetricsConfigRecord, type KafkaDynamicConfigRecord, type KafkaClientQuotaRecord, type KafkaDelegationTokenRecord, type KafkaFeatureLevelRecord, type KafkaPartitionChangeRecord, type KafkaPartitionRecord, type KafkaRemoteLogSegmentRecord, type KafkaRemoteLogSegmentUpdateRecord, type KafkaRemoveAccessControlEntryRecord, type KafkaRemoveDelegationTokenRecord, type KafkaRemoveUserScramCredentialRecord, type KafkaRemoveTopicRecord, type KafkaUserScramCredentialRecord, type KafkaUnregisterControllerRecord, encodeRecordBatch, encodeKafkaLeaderChangeControlRecord, KafkaAppendSyncCoordinator, loadKafkaDirectoryState, logDirectoryPathSuffix, partitionDirectoryStateKey, saveKafkaDirectoryState, type KafkaLocalDirectoryAssignment, type KafkaPendingDirectoryMove, syncDirectory, compactCommittedHistory, KafkaTopicPartitionMetadataHistory, type KafkaCommittedTopicMetadata, decodeKafkaVotersRecord, encodeKafkaControlRecordKey, encodeKafkaVotersRecord, kafkaVotersControlRecordType, validateKafkaBootstrapVoters, type KafkaBootstrapVoter, decodeKafkaMetadataSnapshotFile, encodeKafkaMetadataSnapshotBatches, type KafkaFetchedBatches, type KafkaPartitionLogRuntimeConfig, generateKafkaUuid, loadKafkaStorageDirectoryIdentity, loadKafkaStorageIdentity, type KafkaStorageDirectoryIdentity, type KafkaStorageIdentity };
 export { KafkaPartitionLog } from './partition-log.js';

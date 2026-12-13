@@ -4,6 +4,8 @@ import { KafkaDecoder, KafkaEncoder } from './codec.js';
 export const fetchApiKey = 1;
 export const fetchApiMinVersion = 4;
 export const fetchApiMaxVersion = 18;
+// Fetch v12 introduces flexible encoding, including COMPACT_NULLABLE_RECORDS.
+const compactFetchRecordsVersion = 12;
 
 export interface KafkaFetchRequestPartition {
   readonly partitionIndex: number;
@@ -451,7 +453,7 @@ export function encodeFetchResponse(
       if (apiVersion >= 11) {
         partitionOutput.writeInt32(partition.preferredReadReplica ?? -1);
       }
-      writeNullableBytes(partitionOutput, partition.records, flexible);
+      writeFetchRecords(partitionOutput, partition.records, apiVersion);
       if (flexible) {
         const tags = new Map<number, Uint8Array>();
         if (apiVersion >= 12 && partition.divergingEpoch !== undefined) {
@@ -522,7 +524,7 @@ export function decodeFetchResponse(apiVersion: number, body: Uint8Array): Kafka
         return value;
       }, flexible);
       const preferredReadReplica = apiVersion >= 11 ? partition.readInt32() : -1;
-      const records = readNullableBytes(partition, flexible);
+      const records = readFetchRecords(partition, apiVersion);
       let divergingEpoch: KafkaFetchDivergingEpoch | undefined;
       let currentLeader: KafkaFetchCurrentLeader | undefined;
       let snapshotId: KafkaFetchSnapshotId | undefined;
@@ -706,12 +708,14 @@ function writeNullableArray<Value>(
   }
 }
 
-function readNullableBytes(decoder: KafkaDecoder, flexible: boolean): Uint8Array | null {
-  return flexible ? decoder.readCompactNullableBytes() : decoder.readNullableBytes();
+function readFetchRecords(decoder: KafkaDecoder, apiVersion: number): Uint8Array | null {
+  return apiVersion >= compactFetchRecordsVersion
+    ? decoder.readCompactNullableBytes()
+    : decoder.readNullableBytes();
 }
 
-function writeNullableBytes(encoder: KafkaEncoder, value: Uint8Array | null, flexible: boolean): void {
-  if (flexible) {
+function writeFetchRecords(encoder: KafkaEncoder, value: Uint8Array | null, apiVersion: number): void {
+  if (apiVersion >= compactFetchRecordsVersion) {
     encoder.writeCompactNullableBytes(value);
   } else {
     encoder.writeNullableBytes(value);

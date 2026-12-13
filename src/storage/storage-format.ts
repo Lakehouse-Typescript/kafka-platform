@@ -2,12 +2,17 @@ import { randomBytes } from 'node:crypto';
 import { mkdir, open, readdir, readFile, realpath, rename, rmdir, unlink, type FileHandle } from 'node:fs/promises';
 import { join } from 'node:path';
 import { KafkaProtocolError } from '../errors.js';
+import { resolveKafka44InitialFeatureLevels, type Kafka44FeatureOverride } from '../protocol/features.js';
 import {
   decodeKafkaBootstrapSnapshot,
   encodeKafkaBootstrapSnapshot,
+  kafkaNoDirectoryId,
+  kafkaStaticControllerVotersAsBootstrapVoters,
   validateKafkaBootstrapVoters,
+  validateKafkaStaticControllerVoters,
   type KafkaControllerEndpoint,
   type KafkaBootstrapVoter,
+  type KafkaStaticControllerVoter,
 } from './bootstrap-snapshot.js';
 
 const metaPropertiesFile = 'meta.properties';
@@ -18,6 +23,7 @@ export interface KafkaStorageIdentity {
   readonly directoryId: string;
   readonly controllerEndpoint: KafkaControllerEndpoint;
   readonly controllerVoters: readonly KafkaBootstrapVoter[];
+  readonly kraftVersion?: number;
 }
 
 export interface FormatKafkaStorageOptions {
@@ -27,6 +33,12 @@ export interface FormatKafkaStorageOptions {
   readonly nodeId: number;
   readonly controllerEndpoint?: KafkaControllerEndpoint;
   readonly controllerVoters?: readonly KafkaBootstrapVoter[];
+  readonly staticControllerVoters?: readonly KafkaStaticControllerVoter[];
+  readonly kraftVersion?: number;
+  readonly metadataVersion?: number;
+  readonly featureOverrides?: readonly Kafka44FeatureOverride[];
+  readonly ignoreFormatted?: boolean;
+  readonly noInitialControllers?: boolean;
 }
 
 export interface KafkaStorageDirectoryIdentity {
@@ -51,24 +63,135 @@ export function generateKafkaUuid(): string {
 export async function formatKafkaStorage(options: FormatKafkaStorageOptions): Promise<KafkaStorageIdentity> {
   validateStorageOptions(options);
   const requestedDirectories = [options.logDirectory, ...(options.logDirectories ?? [])];
+  const { kraftVersion, controllerVoters } = resolveKraftConfiguration(options);
+  const metadataVersion = options.metadataVersion ?? 33;
+  const featureLevels = resolveKafka44InitialFeatureLevels(
+    metadataVersion,
+    options.featureOverrides,
+    kraftVersion,
+  );
+  let identity = createKafkaStorageIdentity(options, kraftVersion, controllerVoters);
   await validateAndCreateStorageDirectories(requestedDirectories);
-  const directories = requestedDirectories;
-  const defaultEndpoint = options.controllerEndpoint ?? {
+  const resolvedDirectories = await resolveStorageDirectoriesToFormat(requestedDirectories, options);
+  const directories = resolvedDirectories.directoriesToFormat;
+  if (options.ignoreFormatted === true) {
+    const formattedMetadataDirectory = resolvedDirectories.formattedDirectories.get(options.logDirectory);
+    if (formattedMetadataDirectory !== undefined) {
+      const storedIdentity = options.staticControllerVoters === undefined
+        ? await loadKafkaStorageIdentity(options.logDirectory).catch(() => undefined)
+        : await loadKafkaStorageIdentity(options.logDirectory, {
+          staticControllerVoters: options.staticControllerVoters,
+        }).catch(() => undefined);
+      const fallbackVoters = identity.kraftVersion === 1 && options.controllerVoters === undefined
+        ? identity.controllerVoters.map((voter) => voter.nodeId === identity.nodeId
+          ? { ...voter, directoryId: formattedMetadataDirectory.directoryId }
+          : voter)
+        : identity.controllerVoters;
+      identity = {
+        ...identity,
+        directoryId: formattedMetadataDirectory.directoryId,
+        controllerEndpoint: storedIdentity?.controllerEndpoint ??
+          formattedMetadataDirectory.controllerEndpoint ?? identity.controllerEndpoint,
+        controllerVoters: storedIdentity?.controllerVoters ?? fallbackVoters,
+        ...(storedIdentity?.kraftVersion === undefined ? {} : { kraftVersion: storedIdentity.kraftVersion }),
+      };
+    }
+  }
+
+  const usedDirectoryIds = new Set(identity.controllerVoters
+    .map((voter) => voter.directoryId)
+    .filter((directoryId) => directoryId !== kafkaNoDirectoryId));
+  const formattedDirectoryIds = new Map<string, string>();
+  for (const formattedDirectory of resolvedDirectories.formattedDirectories.values()) {
+    const previousDirectory = formattedDirectoryIds.get(formattedDirectory.directoryId);
+    if (previousDirectory !== undefined) {
+      throw new KafkaProtocolError(
+        `Kafka storage directories ${previousDirectory} and ${formattedDirectory.path} share a directory ID`,
+      );
+    }
+    formattedDirectoryIds.set(formattedDirectory.directoryId, formattedDirectory.path);
+    usedDirectoryIds.add(formattedDirectory.directoryId);
+  }
+  if (directories.length === 0) {
+    return identity;
+  }
+  let snapshotPath: string | undefined;
+  try {
+    if (directories.includes(options.logDirectory)) {
+      snapshotPath = await writeBootstrapSnapshot(options, identity, metadataVersion, featureLevels);
+    }
+    await writeDirectoryIdentities(directories, options.logDirectory, identity, usedDirectoryIds);
+  } catch (cause) {
+    await rollbackStorageFormat(directories, options.logDirectory, snapshotPath);
+    throw cause;
+  }
+  return identity;
+}
+
+function resolveKraftConfiguration(options: FormatKafkaStorageOptions): {
+  readonly kraftVersion: number;
+  readonly controllerVoters: readonly KafkaBootstrapVoter[];
+} {
+  const kraftVersion = options.kraftVersion ?? (options.staticControllerVoters === undefined ? 1 : 0);
+  if (options.staticControllerVoters !== undefined && options.controllerVoters !== undefined) {
+    throw new KafkaProtocolError('Kafka storage format cannot combine static and dynamic controller voters');
+  }
+  if (options.noInitialControllers === true && options.controllerVoters?.length) {
+    throw new KafkaProtocolError('Kafka storage format cannot combine noInitialControllers with controller voters');
+  }
+  if (options.noInitialControllers === true && options.staticControllerVoters !== undefined) {
+    throw new KafkaProtocolError('Kafka storage format cannot use noInitialControllers with a static quorum');
+  }
+  if (kraftVersion === 0) {
+    if (options.staticControllerVoters === undefined || options.controllerVoters !== undefined) {
+      throw new KafkaProtocolError('Static KRaft format requires controller.quorum.voters');
+    }
+    validateKafkaStaticControllerVoters(options.staticControllerVoters);
+    return {
+      kraftVersion,
+      controllerVoters: kafkaStaticControllerVotersAsBootstrapVoters(options.staticControllerVoters),
+    };
+  }
+  if (kraftVersion === 1) {
+    if (options.staticControllerVoters !== undefined) {
+      throw new KafkaProtocolError('Dynamic KRaft format cannot include controller.quorum.voters');
+    }
+    const dynamicVoters = options.controllerVoters ?? [];
+    if (dynamicVoters.length > 0) {
+      validateKafkaBootstrapVoters(dynamicVoters);
+    }
+    return { kraftVersion, controllerVoters: dynamicVoters };
+  }
+  throw new KafkaProtocolError('Kafka storage format supports KRaft versions 0 and 1');
+}
+
+function createKafkaStorageIdentity(
+  options: FormatKafkaStorageOptions,
+  kraftVersion: number,
+  initialVoters: readonly KafkaBootstrapVoter[],
+): KafkaStorageIdentity {
+  let controllerVoters = initialVoters;
+  const configuredLocalVoter = controllerVoters.find((voter) => voter.nodeId === options.nodeId);
+  const defaultEndpoint = options.controllerEndpoint ?? configuredLocalVoter?.endpoints[0] ?? {
     name: 'CONTROLLER',
     host: '127.0.0.1',
     port: 9093,
   };
   const defaultDirectoryId = generateKafkaUuid();
-  const controllerVoters = options.controllerVoters ?? [{
-    nodeId: options.nodeId,
-    directoryId: defaultDirectoryId,
-    endpoints: [defaultEndpoint],
-    minSupportedKRaftVersion: 0,
-    maxSupportedKRaftVersion: 1,
-  }];
-  validateKafkaBootstrapVoters(controllerVoters);
+  if (kraftVersion === 1 && controllerVoters.length === 0 && options.noInitialControllers !== true) {
+    controllerVoters = [{
+      nodeId: options.nodeId,
+      directoryId: defaultDirectoryId,
+      endpoints: [defaultEndpoint],
+      minSupportedKRaftVersion: 0,
+      maxSupportedKRaftVersion: 1,
+    }];
+  }
+  if (kraftVersion === 1 && controllerVoters.length > 0) {
+    validateKafkaBootstrapVoters(controllerVoters);
+  }
   const localVoter = controllerVoters.find((voter) => voter.nodeId === options.nodeId);
-  let localDirectoryId = localVoter?.directoryId ?? defaultDirectoryId;
+  let localDirectoryId = kraftVersion === 1 ? localVoter?.directoryId ?? defaultDirectoryId : defaultDirectoryId;
   if (!localVoter) {
     const configuredDirectoryIds = new Set(controllerVoters.map((voter) => voter.directoryId));
     while (configuredDirectoryIds.has(localDirectoryId)) {
@@ -80,25 +203,14 @@ export async function formatKafkaStorage(options: FormatKafkaStorageOptions): Pr
     localEndpoint.port < 1 || localEndpoint.port > 0xffff) {
     throw new KafkaProtocolError('Kafka local controller must have a valid controller endpoint');
   }
-  await ensureStorageDirectoriesAreEmpty(directories);
-
-  const identity: KafkaStorageIdentity = {
+  return {
     clusterId: options.clusterId,
     nodeId: options.nodeId,
     directoryId: localDirectoryId,
     controllerEndpoint: localEndpoint,
     controllerVoters,
+    kraftVersion,
   };
-  const usedDirectoryIds = new Set(controllerVoters.map((voter) => voter.directoryId));
-  let snapshotPath: string | undefined;
-  try {
-    snapshotPath = await writeBootstrapSnapshot(options, identity);
-    await writeDirectoryIdentities(directories, identity, usedDirectoryIds);
-  } catch (cause) {
-    await rollbackStorageFormat(directories, options.logDirectory, snapshotPath);
-    throw cause;
-  }
-  return identity;
 }
 
 async function validateAndCreateStorageDirectories(directories: readonly string[]): Promise<void> {
@@ -127,13 +239,50 @@ async function ensureStorageDirectoriesAreEmpty(directories: readonly string[]):
   }
 }
 
+async function resolveStorageDirectoriesToFormat(
+  directories: readonly string[],
+  options: FormatKafkaStorageOptions,
+): Promise<{
+  readonly directoriesToFormat: string[];
+  readonly formattedDirectories: ReadonlyMap<string, KafkaStorageDirectoryIdentity>;
+}> {
+  if (options.ignoreFormatted !== true) {
+    await ensureStorageDirectoriesAreEmpty(directories);
+    return { directoriesToFormat: [...directories], formattedDirectories: new Map() };
+  }
+  const formattedDirectories = new Map<string, KafkaStorageDirectoryIdentity>();
+  const directoriesToFormat: string[] = [];
+  for (const directory of directories) {
+    const entries = await readdir(directory);
+    if (entries.length === 0) {
+      directoriesToFormat.push(directory);
+      continue;
+    }
+    if (!entries.includes(metaPropertiesFile)) {
+      throw new KafkaProtocolError(`Kafka storage directory ${directory} must be empty before formatting`);
+    }
+    const identity = await loadKafkaStorageDirectoryIdentity(directory);
+    if (identity.clusterId !== options.clusterId) {
+      throw new KafkaProtocolError(`Kafka storage directory ${directory} is formatted for a different cluster`);
+    }
+    if (identity.nodeId !== options.nodeId) {
+      throw new KafkaProtocolError(`Kafka storage directory ${directory} is formatted for a different node`);
+    }
+    formattedDirectories.set(directory, identity);
+  }
+  return { directoriesToFormat, formattedDirectories };
+}
+
 async function writeDirectoryIdentities(
   directories: readonly string[],
+  metadataDirectory: string,
   identity: KafkaStorageIdentity,
   usedDirectoryIds: Set<string>,
 ): Promise<void> {
-  for (const [index, directory] of directories.entries()) {
-    const directoryIdentity = index === 0 ? identity : nextDirectoryIdentity(identity, usedDirectoryIds);
+  for (const directory of directories) {
+    const directoryIdentity = directory === metadataDirectory
+      ? identity
+      : nextDirectoryIdentity(identity, usedDirectoryIds);
     await writeDirectoryIdentity(directory, directoryIdentity);
   }
 }
@@ -181,6 +330,8 @@ async function rollbackStorageFormat(
 async function writeBootstrapSnapshot(
   options: FormatKafkaStorageOptions,
   identity: KafkaStorageIdentity,
+  metadataVersion: number,
+  featureLevels: ReadonlyMap<string, number>,
 ): Promise<string> {
   const metadataDirectory = join(options.logDirectory, '__cluster_metadata-0');
   await mkdir(metadataDirectory);
@@ -193,7 +344,10 @@ async function writeBootstrapSnapshot(
       nodeId: identity.nodeId,
       directoryId: identity.directoryId,
       controllerEndpoint: identity.controllerEndpoint,
-      voters: identity.controllerVoters,
+      ...((identity.kraftVersion ?? 1) === 1 ? { voters: identity.controllerVoters } : {}),
+      kraftVersion: identity.kraftVersion ?? 1,
+      metadataVersion,
+      featureLevels,
     });
     file = await open(temporaryPath, 'wx');
     await file.writeFile(snapshot);
@@ -223,7 +377,10 @@ async function syncDirectory(path: string): Promise<void> {
   }
 }
 
-export async function loadKafkaStorageIdentity(logDirectory: string): Promise<KafkaStorageIdentity> {
+export async function loadKafkaStorageIdentity(
+  logDirectory: string,
+  options: { readonly staticControllerVoters?: readonly KafkaStaticControllerVoter[] } = {},
+): Promise<KafkaStorageIdentity> {
   const identity = await loadKafkaStorageDirectoryIdentity(logDirectory);
   const canonicalDirectory = identity.path;
   const snapshotPath = join(
@@ -239,15 +396,30 @@ export async function loadKafkaStorageIdentity(logDirectory: string): Promise<Ka
   }
   let controllerEndpoint: KafkaControllerEndpoint;
   let controllerVoters: readonly KafkaBootstrapVoter[];
+  let kraftVersion: number;
   try {
     const bootstrap = decodeKafkaBootstrapSnapshot(snapshot, identity);
-    const localVoter = bootstrap.voters.find((voter) => voter.nodeId === identity.nodeId);
-    const endpoint = identity.controllerEndpoint ?? localVoter?.endpoints[0];
+    kraftVersion = bootstrap.kraftVersion;
+    if (kraftVersion === 0) {
+      if (options.staticControllerVoters === undefined) {
+        throw new KafkaProtocolError('Static KRaft startup requires controller.quorum.voters configuration');
+      }
+      validateKafkaStaticControllerVoters(options.staticControllerVoters);
+      controllerVoters = kafkaStaticControllerVotersAsBootstrapVoters(options.staticControllerVoters);
+    } else {
+      if (options.staticControllerVoters !== undefined) {
+        throw new KafkaProtocolError('Dynamic KRaft startup cannot include controller.quorum.voters');
+      }
+      controllerVoters = bootstrap.voters;
+    }
+    const localVoter = controllerVoters.find((voter) => voter.nodeId === identity.nodeId);
+    const endpoint = kraftVersion === 0
+      ? localVoter?.endpoints[0] ?? identity.controllerEndpoint
+      : identity.controllerEndpoint ?? localVoter?.endpoints[0];
     if (!endpoint) {
       throw new KafkaProtocolError('Kafka bootstrap snapshot does not contain a controller endpoint');
     }
     controllerEndpoint = endpoint;
-    controllerVoters = bootstrap.voters;
   } catch (cause) {
     throw new KafkaProtocolError('Kafka bootstrap snapshot at ' + snapshotPath + ' is invalid', { cause });
   }
@@ -257,6 +429,7 @@ export async function loadKafkaStorageIdentity(logDirectory: string): Promise<Ka
     directoryId: identity.directoryId,
     controllerEndpoint,
     controllerVoters,
+    kraftVersion,
   };
 }
 
@@ -294,6 +467,10 @@ function validateStorageOptions(options: FormatKafkaStorageOptions): void {
     options.logDirectories.length > 999 || options.logDirectories.some((directory) =>
       typeof directory !== 'string' || directory.length === 0))) {
     throw new KafkaProtocolError('Kafka log directories must be a list of non-empty paths');
+  }
+  if ((options.ignoreFormatted !== undefined && typeof options.ignoreFormatted !== 'boolean') ||
+    (options.noInitialControllers !== undefined && typeof options.noInitialControllers !== 'boolean')) {
+    throw new KafkaProtocolError('Kafka storage format options must use boolean values');
   }
   if (!isKafkaUuid(options.clusterId)) {
     throw new KafkaProtocolError('Kafka cluster ID must be a 16-byte base64url UUID');

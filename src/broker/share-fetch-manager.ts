@@ -1,3 +1,4 @@
+import { debuglog } from 'node:util';
 import {
   coordinatorNotAvailable,
   invalidRecordState,
@@ -27,6 +28,7 @@ import type {
 import type { KafkaShareStateRpcBatch } from '../protocol/share-state.js';
 import type { KafkaLogManager, KafkaTopicPartitionMetadata } from '../storage/log-manager.js';
 import type { KafkaShareCoordinatorAddress, KafkaSharePartitionIdentity } from './share-state-manager.js';
+import { type KafkaShareDeadLetterQueue, type KafkaShareDeadLetterQueueEntry } from './share-dead-letter-queue.js';
 import { type KafkaShareStateClient } from './share-state-client.js';
 import {
   acknowledgementRanges,
@@ -34,6 +36,7 @@ import {
   archiveUnavailableOffsets,
   coalesceStateBatches,
   completedOffsetCount,
+  computeShareNextOffset,
   concatByteArrays,
   emptyPartition,
   findLockedRanges,
@@ -46,6 +49,7 @@ import {
   nextShareRangeBoundary,
   nextShareSessionEpoch,
   noLeader,
+  notifyGenerationChange,
   responseBytes,
   rewriteLockRange,
   runtimeKey,
@@ -53,6 +57,7 @@ import {
   shareSessionKey,
   splitRecordBatches,
   stateBatchesFromOffset,
+  waitForGenerationChange,
   type AckOutcome,
   type LockedRange,
   type ShareSessionPartition,
@@ -91,7 +96,10 @@ const initialSessionEpoch = 0;
 const defaultAcquisitionLockTimeoutMs = 30_000;
 const defaultDeliveryCountLimit = 5;
 const defaultMaximumInFlightRecords = 2_000;
-const maximumShareSessions = 2_000;
+const defaultMaximumShareSessions = 2_000;
+const shareFetchDebug = debuglog('kafka:share-dlq');
+const clientRejectMessage = 'Offset rejected by client.';
+const deliveryCountExceededMessage = 'Offset delivery count exceeded the threshold.';
 
 
 
@@ -100,6 +108,8 @@ export class KafkaShareFetchManager {
   private readonly partitions = new Map<string, SharePartitionRuntime>();
   private readonly partitionKeysByGroup = new Map<string, Set<string>>();
   private readonly partitionTails = new Map<string, Promise<void>>();
+  private readonly deadLetterQueueTasks = new Set<Promise<void>>();
+  private readonly deadLetterQueueTaskKeys = new Set<string>();
   private readonly shareStateWaiters = new Set<() => void>();
   private shareStateGeneration = 0;
 
@@ -107,10 +117,12 @@ export class KafkaShareFetchManager {
     private readonly nodeId: number,
     private readonly logManager: KafkaLogManager,
     private readonly stateClient: () => KafkaShareStateClient,
-    private readonly brokers: () => readonly KafkaShareCoordinatorAddress[],
+    private readonly brokers: (listenerName?: string) => readonly KafkaShareCoordinatorAddress[],
     private readonly recordLockDurationMs = defaultAcquisitionLockTimeoutMs,
     private readonly deliveryCountLimit = defaultDeliveryCountLimit,
     private readonly maximumInFlightRecords = defaultMaximumInFlightRecords,
+    private readonly deadLetterQueue?: KafkaShareDeadLetterQueue,
+    private readonly maxSessions = defaultMaximumShareSessions,
   ) {}
 
   async fetch(
@@ -120,6 +132,7 @@ export class KafkaShareFetchManager {
     signal: AbortSignal,
     isTopicAuthorized: (topicId: string) => boolean = () => true,
     responseBudget?: KafkaShareFetchResponseBudget,
+    listenerName?: string,
   ): Promise<KafkaShareFetchResponse | null> {
     const requestError = this.validateFetchRequest(apiVersion, request);
     if (requestError !== 0) {
@@ -153,7 +166,7 @@ export class KafkaShareFetchManager {
     );
 
     if (sessionResult.isFinal) {
-      return this.buildFinalAcknowledgementResponse(request, session, acknowledgeResults);
+      return this.buildFinalAcknowledgementResponse(request, session, acknowledgeResults, listenerName);
     }
 
     const context: ShareFetchRoundContext = {
@@ -176,7 +189,7 @@ export class KafkaShareFetchManager {
     if (session.epoch !== nextShareSessionEpoch(request.shareSessionEpoch)) {
       return this.emptyFetchResponse(apiVersion, invalidShareSessionEpoch);
     }
-    return this.buildFetchResponse(request, session, acknowledgeResults, context.state.responses);
+    return this.buildFetchResponse(request, session, acknowledgeResults, context.state.responses, listenerName);
   }
 
   private async acknowledgeFetchPartitions(
@@ -217,6 +230,7 @@ export class KafkaShareFetchManager {
     request: KafkaShareFetchRequest,
     session: ShareSession,
     acknowledgeResults: ReadonlyMap<string, AckOutcome>,
+    listenerName?: string,
   ): Promise<KafkaShareFetchResponse> {
     await this.releaseSession(session);
     const finalPartitions = new Map<string, ShareSessionPartition>();
@@ -246,7 +260,7 @@ export class KafkaShareFetchManager {
       errorMessage: null,
       acquisitionLockTimeoutMs: this.recordLockDurationMs,
       responses: groupFetchResponses(finalPartitions, finalResponses),
-      nodeEndpoints: this.nodeEndpoints(finalResponses.values()),
+      nodeEndpoints: this.nodeEndpoints(finalResponses.values(), listenerName),
     };
   }
 
@@ -284,7 +298,11 @@ export class KafkaShareFetchManager {
       this.setEmptySessionPartitionResponse(context, partition, prior, ack);
       return;
     }
-    const remainingRecords = remainingFetchRecords(context.request.maxRecords, prior);
+    const remainingRecords = remainingFetchRecords(
+      context.request.maxRecords,
+      prior,
+      responses.values(),
+    );
     if (remainingRecords === 0) {
       if (!prior) {
         this.setEmptySessionPartitionResponse(context, partition, prior, ack);
@@ -368,6 +386,7 @@ export class KafkaShareFetchManager {
     session: ShareSession,
     acknowledgeResults: ReadonlyMap<string, AckOutcome>,
     responses: ReadonlyMap<string, KafkaShareFetchPartitionResponse>,
+    listenerName?: string,
   ): KafkaShareFetchResponse {
     const responsePartitions = new Map(session.partitions);
     const responseUpdates = collectFetchResponseUpdates(session.partitions, responses);
@@ -378,7 +397,7 @@ export class KafkaShareFetchManager {
       errorMessage: null,
       acquisitionLockTimeoutMs: this.recordLockDurationMs,
       responses: groupFetchResponses(responsePartitions, responseUpdates),
-      nodeEndpoints: this.nodeEndpoints(responseUpdates.values()),
+      nodeEndpoints: this.nodeEndpoints(responseUpdates.values(), listenerName),
     };
   }
 
@@ -386,6 +405,7 @@ export class KafkaShareFetchManager {
     apiVersion: number,
     request: KafkaShareAcknowledgeRequest,
     isTopicAuthorized: (topicId: string) => boolean = () => true,
+    listenerName?: string,
   ): Promise<KafkaShareAcknowledgeResponse> {
     if (request.groupId === null || request.groupId.length === 0 ||
       request.memberId === null || request.memberId.length === 0 || request.memberId.length > 36) {
@@ -426,7 +446,10 @@ export class KafkaShareFetchManager {
       errorMessage: null,
       acquisitionLockTimeoutMs: this.recordLockDurationMs,
       responses: groupAcknowledgeResponses(results),
-      nodeEndpoints: this.nodeEndpointsFromLeaders(results.map(({ outcome }) => outcome.currentLeader)),
+      nodeEndpoints: this.nodeEndpointsFromLeaders(
+        results.map(({ outcome }) => outcome.currentLeader),
+        listenerName,
+      ),
     };
   }
 
@@ -438,6 +461,8 @@ export class KafkaShareFetchManager {
   async close(): Promise<void> {
     const sessions = [...this.sessions.values()];
     await Promise.all(sessions.map(async (session) => this.releaseSession(session).catch(() => undefined)));
+    await Promise.allSettled(this.deadLetterQueueTasks);
+    await this.deadLetterQueue?.close();
   }
 
   private validateFetchRequest(apiVersion: number, request: KafkaShareFetchRequest): number {
@@ -486,7 +511,7 @@ export class KafkaShareFetchManager {
         return { errorCode: invalidRequest };
       }
       const previous = this.sessions.get(key);
-      if (!previous && this.sessions.size >= maximumShareSessions) {
+      if (!previous && this.sessions.size >= this.maxSessions) {
         return { errorCode: shareSessionLimitReached };
       }
       if (previous) {
@@ -670,6 +695,7 @@ export class KafkaShareFetchManager {
       return this.partitionFetchError(identity.partition, runtimeResult.errorCode, location.leader);
     }
     const runtime = runtimeResult.runtime;
+    this.resumeArchiving(runtime, location.lookup);
     const expirationError = await this.expireLocks(runtime);
     if (expirationError !== 0) {
       return this.partitionFetchError(identity.partition, expirationError, location.leader);
@@ -771,6 +797,7 @@ export class KafkaShareFetchManager {
     const pending: PendingShareFetchAcquisition = {
       pendingLocks: [],
       pendingAcquisitionRanges: [],
+      archiving: [],
       archived: [],
       acquiredBatchIndices: new Set(),
       acquiredCount: 0,
@@ -875,10 +902,11 @@ export class KafkaShareFetchManager {
       }
       const deliveryCount = (state.deliveryCount ?? 0) + 1;
       if (deliveryCount > this.deliveryCountLimit) {
-        pending.archived.push({
+        const useDeadLetterQueue = this.deadLetterQueue?.isEnabledForGroup(records.runtime.identity.groupId) === true;
+        pending[useDeadLetterQueue ? 'archiving' : 'archived'].push({
           firstOffset: offset,
           lastOffset: state.endOffset,
-          deliveryState: 4,
+          deliveryState: useDeadLetterQueue ? 3 : 4,
           deliveryCount: this.deliveryCountLimit,
         });
         offset = state.boundary;
@@ -944,6 +972,13 @@ export class KafkaShareFetchManager {
     records: FetchPartitionRecords,
     pending: PendingShareFetchAcquisition,
   ): Promise<PartitionOutcome> {
+    const archiving = coalesceStateBatches(pending.archiving);
+    if (archiving.length > 0) {
+      const writeResult = await this.persistState(records.runtime, archiving);
+      if (writeResult !== 0) {
+        return this.partitionFetchError(records.identity.partition, writeResult, records.leader);
+      }
+    }
     if (pending.archived.length > 0) {
       const writeResult = await this.persistState(records.runtime, coalesceStateBatches(pending.archived));
       if (writeResult !== 0) {
@@ -951,6 +986,9 @@ export class KafkaShareFetchManager {
       }
     }
     records.runtime.locks.push(...pending.pendingLocks);
+    for (const batch of pending.archiving) {
+      this.scheduleDeadLetterQueueWrite(records.runtime, records.lookup, batch, deliveryCountExceededMessage);
+    }
     if (pending.scanOffset > records.runtime.nextOffset) {
       records.runtime.nextOffset = pending.scanOffset;
     }
@@ -1040,6 +1078,9 @@ export class KafkaShareFetchManager {
         }
         for (const completion of completions) {
           this.removeLockRange(runtime, memberId, completion.firstOffset, completion.lastOffset);
+          if (completion.deliveryState === 3) {
+            this.scheduleDeadLetterQueueWrite(runtime, lookup, completion, clientRejectMessage);
+          }
         }
       }
       const renewedUntil = Date.now() + this.recordLockDurationMs;
@@ -1101,11 +1142,13 @@ export class KafkaShareFetchManager {
     if (type === 4) {
       return { errorCode: 0, completions: [], renewals: lockedRanges };
     }
-    let deliveryState: 0 | 2 | 4 = 4;
+    let deliveryState: KafkaShareStateRpcBatch['deliveryState'] = 4;
     if (type === 1) {
       deliveryState = 2;
     } else if (type === 2) {
       deliveryState = 0;
+    } else if (type === 3 && this.deadLetterQueue?.isEnabledForGroup(runtime.identity.groupId) === true) {
+      deliveryState = 3;
     }
     const completions = lockedRanges.map((lockedRange) => ({
       firstOffset: lockedRange.firstOffset,
@@ -1151,7 +1194,7 @@ export class KafkaShareFetchManager {
       stateBatches: persisted.stateBatches.map((batch) => ({ ...batch })),
       nextOffset: 0n,
     };
-    runtime.nextOffset = this.computeNextOffset(runtime);
+    runtime.nextOffset = computeShareNextOffset(runtime.startOffset, runtime.stateBatches);
     if (persisted.startOffset !== startOffset) {
       const errorCode = await this.persistState(runtime, []);
       if (errorCode !== 0) {
@@ -1162,7 +1205,69 @@ export class KafkaShareFetchManager {
     const partitionKeys = this.partitionKeysByGroup.get(identity.groupId) ?? new Set<string>();
     partitionKeys.add(key);
     this.partitionKeysByGroup.set(identity.groupId, partitionKeys);
+    this.resumeArchiving(runtime, lookup);
     return { errorCode: 0, runtime };
+  }
+
+  private resumeArchiving(runtime: SharePartitionRuntime, lookup: SharePartitionLookup): void {
+    for (const batch of runtime.stateBatches) {
+      if (batch.deliveryState === 3) {
+        this.scheduleDeadLetterQueueWrite(runtime, lookup, batch, undefined);
+      }
+    }
+  }
+
+  private scheduleDeadLetterQueueWrite(
+    runtime: SharePartitionRuntime,
+    lookup: SharePartitionLookup,
+    batch: KafkaShareStateRpcBatch,
+    message: string | undefined,
+  ): void {
+    const key = `${runtimeKey(runtime.identity)}\u0000${batch.firstOffset}\u0000${batch.lastOffset}`;
+    if (batch.deliveryState !== 3 || this.deadLetterQueueTaskKeys.has(key)) {
+      return;
+    }
+    const entry: KafkaShareDeadLetterQueueEntry = {
+      groupId: runtime.identity.groupId,
+      sourceTopic: lookup.topicName,
+      sourcePartition: runtime.identity.partition,
+      firstOffset: batch.firstOffset,
+      lastOffset: batch.lastOffset,
+      deliveryCount: batch.deliveryCount,
+      message,
+      sourceLog: lookup.log,
+    };
+    this.deadLetterQueueTaskKeys.add(key);
+    const operation = (async (): Promise<void> => {
+      try {
+        await this.deadLetterQueue?.enqueue(entry);
+      } catch (cause) {
+        shareFetchDebug('dead-letter queue write failed for group %s, topic %s partition %d offsets %s-%s: %O',
+          entry.groupId, entry.sourceTopic, entry.sourcePartition, entry.firstOffset, entry.lastOffset, cause);
+      }
+      try {
+        const errorCode = await this.enqueue(runtimeKey(runtime.identity), async () => {
+          const stillArchiving = runtime.stateBatches.some((state) => state.deliveryState === 3 &&
+            state.firstOffset <= batch.lastOffset && state.lastOffset >= batch.firstOffset);
+          if (!stillArchiving) {
+            return 0;
+          }
+          return this.persistState(runtime, [{ ...batch, deliveryState: 4 }]);
+        });
+        if (errorCode !== 0) {
+          shareFetchDebug('could not persist archived state for group %s, topic %s partition %d offsets %s-%s: %d',
+            entry.groupId, entry.sourceTopic, entry.sourcePartition, entry.firstOffset, entry.lastOffset, errorCode);
+        }
+      } catch (cause) {
+        shareFetchDebug('could not persist archived state for group %s, topic %s partition %d offsets %s-%s: %O',
+          entry.groupId, entry.sourceTopic, entry.sourcePartition, entry.firstOffset, entry.lastOffset, cause);
+      }
+    })();
+    this.deadLetterQueueTasks.add(operation);
+    void operation.finally(() => {
+      this.deadLetterQueueTasks.delete(operation);
+      this.deadLetterQueueTaskKeys.delete(key);
+    });
   }
 
   private async persistState(
@@ -1187,8 +1292,8 @@ export class KafkaShareFetchManager {
     runtime.stateBatches = stateBatches;
     runtime.startOffset = startOffset;
     runtime.deliveryCompleteCount = deliveryCompleteCount;
-    runtime.nextOffset = this.computeNextOffset(runtime);
-    this.notifyShareStateChanged();
+    runtime.nextOffset = computeShareNextOffset(runtime.startOffset, runtime.stateBatches);
+    this.shareStateGeneration = notifyGenerationChange(this.shareStateWaiters, this.shareStateGeneration);
     return 0;
   }
 
@@ -1265,67 +1370,18 @@ export class KafkaShareFetchManager {
     try {
       await Promise.race([
         this.logManager.waitForDataAfter(logGeneration, timeoutMs, waitController.signal),
-        this.waitForShareStateAfter(shareStateGeneration, timeoutMs, waitController.signal),
+        waitForGenerationChange(
+          shareStateGeneration,
+          () => this.shareStateGeneration,
+          timeoutMs,
+          waitController.signal,
+          this.shareStateWaiters,
+        ),
       ]);
     } finally {
       signal.removeEventListener('abort', abortWait);
       waitController.abort();
     }
-  }
-
-  private waitForShareStateAfter(
-    generation: number,
-    timeoutMs: number,
-    signal: AbortSignal,
-  ): Promise<void> {
-    if (generation !== this.shareStateGeneration || timeoutMs <= 0 || signal.aborted) {
-      return Promise.resolve();
-    }
-    return new Promise((resolve) => {
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      const finish = (): void => {
-        if (timer !== undefined) {
-          clearTimeout(timer);
-          timer = undefined;
-        }
-        this.shareStateWaiters.delete(finish);
-        signal.removeEventListener('abort', finish);
-        resolve();
-      };
-      this.shareStateWaiters.add(finish);
-      signal.addEventListener('abort', finish, { once: true });
-      timer = setTimeout(finish, timeoutMs);
-      if (generation !== this.shareStateGeneration || signal.aborted) {
-        finish();
-      }
-    });
-  }
-
-  private notifyShareStateChanged(): void {
-    this.shareStateGeneration += 1;
-    for (const waiter of this.shareStateWaiters) {
-      waiter();
-    }
-    this.shareStateWaiters.clear();
-  }
-
-  private computeNextOffset(runtime: SharePartitionRuntime): bigint {
-    let offset = runtime.startOffset;
-    const batches = [...runtime.stateBatches].sort((left, right) =>
-      compareOrderedScalars(left.firstOffset, right.firstOffset));
-    for (const batch of batches) {
-      if (batch.lastOffset < offset) {
-        continue;
-      }
-      if (batch.firstOffset > offset) {
-        return offset;
-      }
-      if (batch.deliveryState === 0) {
-        return offset;
-      }
-      offset = batch.lastOffset + 1n;
-    }
-    return offset;
   }
 
   private async expireLocks(runtime: SharePartitionRuntime): Promise<number> {
@@ -1473,15 +1529,14 @@ export class KafkaShareFetchManager {
     return result;
   }
 
-  private nodeEndpoints(responses: Iterable<KafkaShareFetchPartitionResponse>): KafkaShareNodeEndpoint[] {
-    return this.nodeEndpointsFromLeaders([...responses].map(({ currentLeader }) => currentLeader));
+  private nodeEndpoints(responses: Iterable<KafkaShareFetchPartitionResponse>, listenerName?: string): KafkaShareNodeEndpoint[] {
+    return this.nodeEndpointsFromLeaders([...responses].map(({ currentLeader }) => currentLeader), listenerName);
   }
 
-  private nodeEndpointsFromLeaders(
-    leaders: readonly { readonly leaderId: number; readonly leaderEpoch: number }[],
-  ): KafkaShareNodeEndpoint[] {
+  private nodeEndpointsFromLeaders(leaders: readonly { readonly leaderId: number; readonly leaderEpoch: number }[],
+    listenerName?: string): KafkaShareNodeEndpoint[] {
     const leaderIds = new Set(leaders.map(({ leaderId }) => leaderId).filter((nodeId) => nodeId >= 0));
-    return this.brokers()
+    return this.brokers(listenerName)
       .filter((broker) => leaderIds.has(broker.nodeId) && broker.port > 0)
       .map((broker) => ({ nodeId: broker.nodeId, host: broker.host, port: broker.port, rack: null }));
   }

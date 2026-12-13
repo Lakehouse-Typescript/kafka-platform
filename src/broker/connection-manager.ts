@@ -1,4 +1,5 @@
 import type { Socket } from 'node:net';
+import { TLSSocket } from 'node:tls';
 import { performance } from 'node:perf_hooks';
 import { debuglog } from 'node:util';
 import { KafkaFrameDecoder, requestHeaderVersionForApi, responseHeaderVersionForApi } from '../protocol/frame.js';
@@ -27,7 +28,10 @@ export type KafkaBrokerListener = 'broker' | 'controller';
 export interface KafkaBrokerRequestEvent {
   readonly apiKey: number;
   readonly apiVersion: number;
+  readonly correlationId: number;
+  readonly clientId: string | null;
   readonly listener: KafkaBrokerListener;
+  readonly listenerName: string;
   readonly requestBytes: number;
   readonly durationMs: number;
   readonly throttleTimeMs: number;
@@ -41,6 +45,7 @@ type KafkaBrokerRequest = ReturnType<typeof decodeBrokerRequest>;
 interface KafkaBrokerConnectionInputState {
   readonly socket: Socket;
   readonly listener: KafkaBrokerListener;
+  readonly listenerName: string;
   readonly connectionId: string;
   readonly address: string;
   readonly abortController: AbortController;
@@ -69,6 +74,7 @@ type KafkaBrokerDispatch = (
   request: KafkaBrokerRequest,
   signal: AbortSignal,
   listener: KafkaBrokerListener,
+  listenerName: string,
   clientHost: string,
   connectionId: string,
   saslSession: KafkaSaslSession,
@@ -88,23 +94,38 @@ interface KafkaBrokerConnectionManagerOptions {
   readonly maxConnectionsPerIp: number;
   readonly connectionsMaxIdleMs: number;
   readonly requestReceiveTimeoutMs: number;
-  readonly saslMechanisms: readonly KafkaSaslMechanismName[];
+  readonly saslMechanismsForListener: (
+    listener: KafkaBrokerListener,
+    listenerName: string,
+  ) => readonly KafkaSaslMechanismName[];
   readonly clientQuotaManager: KafkaClientQuotaManager;
   readonly clientTelemetryManager: KafkaClientTelemetryManager;
   readonly onRequest?: (event: KafkaBrokerRequestEvent) => void;
+  readonly onRequestLog?: (event: KafkaBrokerRequestEvent) => void;
+  readonly shouldLogRequest?: () => boolean;
   readonly canAcceptConnection: (listener: KafkaBrokerListener) => boolean;
   readonly isClosing: () => boolean;
   readonly applyTlsClientPrincipal: (
     socket: Socket,
     saslSession: KafkaSaslSession,
     listener: KafkaBrokerListener,
+    listenerName: string,
   ) => Promise<boolean>;
   readonly getShareFetchManager: () => KafkaShareFetchManager | undefined;
   readonly dispatch: KafkaBrokerDispatch;
-  readonly acceptWithQuota: (socket: Socket, listener: KafkaBrokerListener) => Promise<void>;
+  readonly acceptWithQuota: (socket: Socket, listener: KafkaBrokerListener, listenerName: string) => Promise<void>;
 }
 
 const brokerRequestDebug = debuglog('kafka:broker-request');
+
+function closeKafkaSaslSession(session: KafkaSaslSession): void {
+  const context = session.gssapiContext;
+  session.gssapiContext = undefined;
+  session.gssapiPhase = undefined;
+  if (context !== undefined) {
+    void context.close().catch(() => undefined);
+  }
+}
 
 interface KafkaResponseBudgetWaiter {
   readonly bytes: number;
@@ -140,7 +161,7 @@ export class KafkaBrokerConnectionManager {
 
   constructor(private readonly options: KafkaBrokerConnectionManagerOptions) {}
 
-  accept(socket: Socket, listener: KafkaBrokerListener): void {
+  accept(socket: Socket, listener: KafkaBrokerListener, listenerName: string): void {
     socket.pause();
     if (!this.reserveConnection(socket)) {
       socket.destroy();
@@ -154,7 +175,7 @@ export class KafkaBrokerConnectionManager {
       socket.destroy();
     };
     socket.once('error', onPendingError);
-    void this.options.acceptWithQuota(socket, listener).then(
+    void this.options.acceptWithQuota(socket, listener, listenerName).then(
       () => socket.off('error', onPendingError),
       (cause: unknown) => {
         socket.off('error', onPendingError);
@@ -164,7 +185,7 @@ export class KafkaBrokerConnectionManager {
     );
   }
 
-  async acceptWithQuota(socket: Socket, listener: KafkaBrokerListener): Promise<void> {
+  async acceptWithQuota(socket: Socket, listener: KafkaBrokerListener, listenerName: string): Promise<void> {
     if (socket.destroyed || this.options.isClosing() || !this.options.canAcceptConnection(listener)) {
       socket.destroy();
       return;
@@ -185,8 +206,9 @@ export class KafkaBrokerConnectionManager {
     const abortController = new AbortController();
     const address = this.connectionAddresses.get(socket) ?? this.connectionAddressKey(socket.remoteAddress ?? '');
     const connectionId = (socket.remoteAddress ?? '') + ':' + String(socket.remotePort ?? 0);
-    const saslSession = createKafkaSaslSession(listener === 'broker' ? this.options.saslMechanisms : []);
-    if (!await this.options.applyTlsClientPrincipal(socket, saslSession, listener)) {
+    const saslSession = createKafkaSaslSession(this.options.saslMechanismsForListener(listener, listenerName));
+    saslSession.tlsEncrypted = socket instanceof TLSSocket;
+    if (!await this.options.applyTlsClientPrincipal(socket, saslSession, listener, listenerName)) {
       socket.destroy();
       return;
     }
@@ -241,6 +263,7 @@ export class KafkaBrokerConnectionManager {
     const inputState: KafkaBrokerConnectionInputState = {
       socket,
       listener,
+      listenerName,
       connectionId,
       address,
       abortController,
@@ -302,6 +325,7 @@ export class KafkaBrokerConnectionManager {
       pendingInputChunks.length = 0;
       releaseUnqueuedRequestBytes();
       abortController.abort();
+      closeKafkaSaslSession(saslSession);
       this.releaseConnection(socket);
       void this.options.getShareFetchManager()?.connectionClosed(connectionId);
       this.options.clientTelemetryManager.onDisconnect(connectionId);
@@ -311,6 +335,7 @@ export class KafkaBrokerConnectionManager {
       pendingInputChunks.length = 0;
       releaseUnqueuedRequestBytes();
       abortController.abort();
+      closeKafkaSaslSession(saslSession);
       this.releaseConnection(socket);
       void this.options.getShareFetchManager()?.connectionClosed(connectionId);
       this.options.clientTelemetryManager.onDisconnect(connectionId);
@@ -444,7 +469,9 @@ export class KafkaBrokerConnectionManager {
       throw cause;
     } finally {
       this.releaseRequestResponseMemory(quotaContext, responseMemoryBytes);
-      this.notifyRequestObserver(request, state.listener, requestStartedAt, quotaContext, outcome, failure);
+      this.notifyRequestObserver(
+        request, state.listener, state.listenerName, requestStartedAt, quotaContext, outcome, failure,
+      );
     }
   }
 
@@ -500,6 +527,7 @@ export class KafkaBrokerConnectionManager {
       request,
       state.abortController.signal,
       state.listener,
+      state.listenerName,
       state.socket.remoteAddress ?? '',
       state.connectionId,
       state.saslSession,
@@ -554,26 +582,42 @@ export class KafkaBrokerConnectionManager {
   private notifyRequestObserver(
     request: KafkaBrokerRequest,
     listener: KafkaBrokerListener,
+    listenerName: string,
     requestStartedAt: number,
     quotaContext: KafkaRequestQuotaContext,
     outcome: KafkaBrokerRequestOutcome,
     failure: unknown,
   ): void {
+    const shouldLogRequest = this.options.shouldLogRequest?.() ?? false;
+    if (!this.options.onRequest && !shouldLogRequest) {
+      return;
+    }
+    const event: KafkaBrokerRequestEvent = {
+      apiKey: request.apiKey,
+      apiVersion: request.apiVersion,
+      correlationId: request.correlationId,
+      clientId: request.clientId,
+      listener,
+      listenerName,
+      requestBytes: request.body.byteLength,
+      durationMs: Math.max(0, performance.now() - requestStartedAt - quotaContext.awaitedWaitMs),
+      throttleTimeMs: quotaContext.throttleTimeMs,
+      responseBytes: outcome.responseBytes,
+      succeeded: outcome.succeeded,
+      ...(failure === undefined ? {} : { failure }),
+    };
+    if (shouldLogRequest) {
+      try {
+        this.options.onRequestLog?.(event);
+      } catch (cause) {
+        brokerRequestDebug('request logger failed: %O', cause);
+      }
+    }
     if (!this.options.onRequest) {
       return;
     }
     try {
-      void Promise.resolve(this.options.onRequest({
-        apiKey: request.apiKey,
-        apiVersion: request.apiVersion,
-        listener,
-        requestBytes: request.body.byteLength,
-        durationMs: Math.max(0, performance.now() - requestStartedAt - quotaContext.awaitedWaitMs),
-        throttleTimeMs: quotaContext.throttleTimeMs,
-        responseBytes: outcome.responseBytes,
-        succeeded: outcome.succeeded,
-        ...(failure === undefined ? {} : { failure }),
-      })).catch((cause: unknown) => {
+      void Promise.resolve(this.options.onRequest(event)).catch((cause: unknown) => {
         brokerRequestDebug('request observer failed: %O', cause);
       });
     } catch (cause) {

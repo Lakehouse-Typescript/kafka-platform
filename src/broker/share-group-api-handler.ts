@@ -82,18 +82,21 @@ export interface KafkaShareGroupApiContext {
     body: Uint8Array,
     principal: string,
     clientHost: string,
+    listenerName?: string,
   ) => Promise<Uint8Array>;
   readonly deleteShareGroupOffsetsResponse: (
     apiVersion: number,
     body: Uint8Array,
     principal: string,
     clientHost: string,
+    listenerName?: string,
   ) => Promise<Uint8Array>;
   readonly describeShareGroupOffsetsResponse: (
     apiVersion: number,
     groups: readonly KafkaDescribeShareGroupOffsetsRequestGroup[],
     principal: string,
     clientHost: string,
+    listenerName?: string,
   ) => Promise<Uint8Array>;
 }
 
@@ -449,7 +452,7 @@ const dispatchShareGroupApiRequestHandlers: ReadonlyMap<number, dispatchShareGro
           return encodeShareGroupDescribeResponse(request.apiVersion, { ...response, groups });
   }],
   [shareFetchApiKey, async (...args) => {
-    const [context, request, signal, clientHost, connectionId, saslSession, quotaContext] = args;
+    const [context, request, signal, clientHost, connectionId, saslSession, quotaContext, listenerName] = args;
     if (request.apiVersion < 1 || request.apiVersion > 2) {
             throw new KafkaProtocolError('ShareFetch API version ' + request.apiVersion + ' is not supported');
           }
@@ -513,11 +516,12 @@ const dispatchShareGroupApiRequestHandlers: ReadonlyMap<number, dispatchShareGro
               reserve: async () => quotaContext.reserveResponseBytes?.(responseReservationBytes),
               release: () => quotaContext.releaseResponseBytes?.(responseReservationBytes),
             },
+            listenerName,
           );
           return response === null ? null : encodeShareFetchResponse(request.apiVersion, response);
   }],
   [shareAcknowledgeApiKey, async (...args) => {
-    const [context, request, , clientHost, , saslSession, ] = args;
+    const [context, request, , clientHost, , saslSession, , listenerName] = args;
     if (request.apiVersion < 1 || request.apiVersion > 2) {
             throw new KafkaProtocolError(
               'ShareAcknowledge API version ' + request.apiVersion + ' is not supported',
@@ -574,6 +578,7 @@ const dispatchShareGroupApiRequestHandlers: ReadonlyMap<number, dispatchShareGro
                 kafkaAclOperations.read,
               );
             },
+            listenerName,
           );
           return encodeShareAcknowledgeResponse(request.apiVersion, response);
   }],
@@ -587,10 +592,11 @@ export async function dispatchShareGroupApiRequest(
   connectionId: string,
   saslSession: KafkaSaslSession,
   quotaContext: KafkaRequestQuotaContext,
+  listenerName?: string,
 ): Promise<Uint8Array | null>{
   const handler = dispatchShareGroupApiRequestHandlers.get(request.apiKey);
   if (handler === undefined) {
     throw new KafkaProtocolError('Kafka share group API handler did not match the request');
   }
-  return handler(context, request, signal, clientHost, connectionId, saslSession, quotaContext);
+  return handler(context, request, signal, clientHost, connectionId, saslSession, quotaContext, listenerName);
 }

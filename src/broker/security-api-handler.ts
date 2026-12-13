@@ -28,6 +28,7 @@ import { decodeBrokerRequest, controllerApiVersions } from './protocol.js';
 import type { KafkaLogManager } from '../storage/log-manager.js';
 import type { KafkaRaftController } from '../raft/controller.js';
 import type { KafkaBrokerServerAddress } from './server.js';
+import type { KafkaGssapiAuthenticator, KafkaGssapiServerProvider } from '../security/gssapi.js';
 
 const maxAclMutationRecords = 10_000;
 const oversizedAclDeleteMessage = `Cannot remove more than ${maxAclMutationRecords} acls in a single delete operation.`;
@@ -53,6 +54,7 @@ interface KafkaSecurityApiRequestContext {
   readonly request: ReturnType<typeof decodeBrokerRequest>;
   readonly signal: AbortSignal;
   readonly listener: 'broker' | 'controller';
+  readonly listenerName: string;
   readonly clientHost: string;
   readonly connectionId: string;
   readonly saslSession: KafkaSaslSession;
@@ -214,6 +216,8 @@ function validateKafkaClientQuotaValue(
 export interface KafkaSecurityApiHandlerContext {
   readonly plainSaslAuthenticator: KafkaPlainSaslAuthenticator | undefined;
   readonly oauthBearerAuthenticator: KafkaOAuthBearerAuthenticator | undefined;
+  readonly gssapiAuthenticator: KafkaGssapiAuthenticator | undefined;
+  readonly gssapiServerProvider: () => KafkaGssapiServerProvider | undefined;
   readonly connectionsMaxReauthMs: number;
   readonly delegationTokenSecretKey: () => string | undefined;
   readonly delegationTokenMaxLifetimeMs: number;
@@ -232,11 +236,12 @@ export interface KafkaSecurityApiHandlerContext {
     body: Uint8Array,
     broker: KafkaBrokerServerAddress & { readonly nodeId: number },
   ) => Promise<Uint8Array>;
-  readonly brokerAddresses: () => readonly (KafkaBrokerServerAddress & { readonly nodeId: number })[];
+  readonly brokerAddresses: (listenerName?: string) => readonly (KafkaBrokerServerAddress & { readonly nodeId: number })[];
   readonly dispatch: (
     request: ReturnType<typeof decodeBrokerRequest>,
     signal: AbortSignal,
     listener: 'broker' | 'controller',
+    listenerName: string,
     clientHost: string,
     connectionId: string,
     saslSession: KafkaSaslSession,
@@ -288,25 +293,29 @@ export class KafkaSecurityApiHandler {
   ): Promise<Uint8Array> {
     return this.context.forwardControllerRequest(apiKey, apiVersion, body, endpoint, forwardContext);
   }
-  private brokerAddresses(): readonly (KafkaBrokerServerAddress & { readonly nodeId: number })[] {
-    return this.context.brokerAddresses();
+  private brokerAddresses(listenerName?: string): readonly (KafkaBrokerServerAddress & { readonly nodeId: number })[] {
+    return this.context.brokerAddresses(listenerName);
   }
   private dispatch(
     request: ReturnType<typeof decodeBrokerRequest>,
     signal: AbortSignal,
     listener: 'broker' | 'controller',
+    listenerName: string,
     clientHost: string,
     connectionId: string,
     saslSession: KafkaSaslSession,
     quotaContext: KafkaRequestQuotaContext,
   ): Promise<Uint8Array | null> {
-    return this.context.dispatch(request, signal, listener, clientHost, connectionId, saslSession, quotaContext);
+    return this.context.dispatch(
+      request, signal, listener, listenerName, clientHost, connectionId, saslSession, quotaContext,
+    );
   }
 
   async dispatchSecurityApiRequest(
     request: ReturnType<typeof decodeBrokerRequest>,
     signal: AbortSignal,
     listener: 'broker' | 'controller',
+    listenerName: string,
     clientHost: string,
     connectionId: string,
     saslSession: KafkaSaslSession,
@@ -316,7 +325,7 @@ export class KafkaSecurityApiHandler {
     if (!handler) {
       throw new KafkaProtocolError('Kafka security API handler did not match the request');
     }
-    return handler({ request, signal, listener, clientHost, connectionId, saslSession, quotaContext });
+    return handler({ request, signal, listener, listenerName, clientHost, connectionId, saslSession, quotaContext });
   }
 
   private handleSaslHandshakeRequest({ request, saslSession }: KafkaSecurityApiRequestContext) {
@@ -335,29 +344,27 @@ export class KafkaSecurityApiHandler {
       clientHost,
       this.context.oauthBearerAuthenticator,
       this.connectionsMaxReauthMs,
+      this.context.gssapiServerProvider(),
+      this.context.gssapiAuthenticator,
     );
   }
 
-  private handleCreateDelegationTokenRequest({ request, listener, saslSession, clientHost }: KafkaSecurityApiRequestContext) {
-    this.assertBrokerListener('CreateDelegationToken', listener);
+  private handleCreateDelegationTokenRequest({ request, saslSession, clientHost }: KafkaSecurityApiRequestContext) {
     this.assertApiVersion('CreateDelegationToken', request.apiVersion, createDelegationTokenMinVersion, createDelegationTokenMaxVersion);
     return this.createDelegationTokenResponse(request.apiVersion, request.body, saslSession, clientHost);
   }
 
-  private handleRenewDelegationTokenRequest({ request, listener, saslSession }: KafkaSecurityApiRequestContext) {
-    this.assertBrokerListener('RenewDelegationToken', listener);
+  private handleRenewDelegationTokenRequest({ request, saslSession }: KafkaSecurityApiRequestContext) {
     this.assertApiVersion('RenewDelegationToken', request.apiVersion, renewDelegationTokenMinVersion, renewDelegationTokenMaxVersion);
     return this.renewDelegationTokenResponse(request.apiVersion, request.body, saslSession);
   }
 
-  private handleExpireDelegationTokenRequest({ request, listener, saslSession }: KafkaSecurityApiRequestContext) {
-    this.assertBrokerListener('ExpireDelegationToken', listener);
+  private handleExpireDelegationTokenRequest({ request, saslSession }: KafkaSecurityApiRequestContext) {
     this.assertApiVersion('ExpireDelegationToken', request.apiVersion, expireDelegationTokenMinVersion, expireDelegationTokenMaxVersion);
     return this.expireDelegationTokenResponse(request.apiVersion, request.body, saslSession);
   }
 
-  private handleDescribeDelegationTokenRequest({ request, listener, saslSession, clientHost }: KafkaSecurityApiRequestContext) {
-    this.assertBrokerListener('DescribeDelegationToken', listener);
+  private handleDescribeDelegationTokenRequest({ request, saslSession, clientHost }: KafkaSecurityApiRequestContext) {
     this.assertApiVersion('DescribeDelegationToken', request.apiVersion, describeDelegationTokenMinVersion, describeDelegationTokenMaxVersion);
     return this.describeDelegationTokenResponse(request.apiVersion, request.body, saslSession, clientHost);
   }
@@ -371,14 +378,19 @@ export class KafkaSecurityApiHandler {
     ));
   }
 
-  private async handleAlterUserScramCredentialsRequest({ request, saslSession, clientHost }: KafkaSecurityApiRequestContext): Promise<Uint8Array> {
+  private async handleAlterUserScramCredentialsRequest({
+    request,
+    saslSession,
+    clientHost,
+    listenerName,
+  }: KafkaSecurityApiRequestContext): Promise<Uint8Array> {
     this.assertApiVersion('AlterUserScramCredentials', request.apiVersion, 0, 0);
     try {
       return await this.alterUserScramCredentialsResponse(request.body, this.clusterAuthorized(
         saslSession,
         clientHost,
         kafkaAclOperations.alter,
-      ));
+      ), listenerName);
     } finally {
       request.body.fill(0);
     }
@@ -439,7 +451,7 @@ export class KafkaSecurityApiHandler {
   }
 
   private async handleEnvelopeRequest(context: KafkaSecurityApiRequestContext): Promise<Uint8Array> {
-    const { request, signal, clientHost, connectionId, quotaContext, saslSession } = context;
+    const { request, signal, listenerName, clientHost, connectionId, quotaContext, saslSession } = context;
     if (context.listener !== 'controller') {
       throw new KafkaProtocolError('Envelope is only supported on the controller listener');
     }
@@ -487,6 +499,7 @@ export class KafkaSecurityApiHandler {
       forwardedRequest,
       signal,
       'controller',
+      listenerName,
       forwardedClientHost,
       connectionId,
       forwardedSession,
@@ -506,12 +519,6 @@ export class KafkaSecurityApiHandler {
   private assertApiVersion(apiName: string, apiVersion: number, minimum: number, maximum: number): void {
     if (apiVersion < minimum || apiVersion > maximum) {
       throw new KafkaProtocolError(`${apiName} API version ${apiVersion} is not supported`);
-    }
-  }
-
-  private assertBrokerListener(apiName: string, listener: 'broker' | 'controller'): void {
-    if (listener !== 'broker') {
-      throw new KafkaProtocolError(`${apiName} is only supported on the broker listener`);
     }
   }
 
@@ -1173,8 +1180,12 @@ export class KafkaSecurityApiHandler {
     return this.scramCredentialsApiHandler.describeUserScramCredentialsResponse(body, authorized);
   }
 
-  async alterUserScramCredentialsResponse(body: Uint8Array, authorized: boolean): Promise<Uint8Array> {
-    return this.scramCredentialsApiHandler.alterUserScramCredentialsResponse(body, authorized);
+  async alterUserScramCredentialsResponse(
+    body: Uint8Array,
+    authorized: boolean,
+    listenerName?: string,
+  ): Promise<Uint8Array> {
+    return this.scramCredentialsApiHandler.alterUserScramCredentialsResponse(body, authorized, listenerName);
   }
 
   async performAlterUserScramCredentialsResponse(body: Uint8Array, authorized: boolean): Promise<Uint8Array> {

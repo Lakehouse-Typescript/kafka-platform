@@ -231,9 +231,9 @@ const dispatchClusterManagementApiRequestHandlers: ReadonlyMap<number, dispatchC
   }],
   [beginQuorumEpochApiKey, async (...args) => {
     const [context, request, , clientHost, saslSession] = args;
-    if (request.apiVersion !== 1) {
-            throw new KafkaProtocolError(`BeginQuorumEpoch API version ${request.apiVersion} is not supported`);
-          }
+    if (request.apiVersion < 0 || request.apiVersion > 1) {
+      throw new KafkaProtocolError(`BeginQuorumEpoch API version ${request.apiVersion} is not supported`);
+    }
           if (!context.isAuthorized(
             saslSession.principal,
             clientHost,
@@ -241,17 +241,21 @@ const dispatchClusterManagementApiRequestHandlers: ReadonlyMap<number, dispatchC
             context.clusterResourceName,
             kafkaAclOperations.clusterAction,
           )) {
-            return encodeBeginQuorumEpochResponse({ errorCode: context.errors.clusterAuthorizationFailed, topics: [] });
+            return encodeBeginQuorumEpochResponse({
+              apiVersion: request.apiVersion,
+              errorCode: context.errors.clusterAuthorizationFailed,
+              topics: [],
+            });
           }
           return context.requireController().handleBeginQuorumEpochRequest(
-            decodeBeginQuorumEpochRequest(request.body),
+            decodeBeginQuorumEpochRequest(request.body, request.apiVersion),
           );
   }],
   [endQuorumEpochApiKey, async (...args) => {
     const [context, request, , clientHost, saslSession] = args;
-    if (request.apiVersion !== 1) {
-            throw new KafkaProtocolError(`EndQuorumEpoch API version ${request.apiVersion} is not supported`);
-          }
+    if (request.apiVersion < 0 || request.apiVersion > 1) {
+      throw new KafkaProtocolError(`EndQuorumEpoch API version ${request.apiVersion} is not supported`);
+    }
           if (!context.isAuthorized(
             saslSession.principal,
             clientHost,
@@ -259,10 +263,14 @@ const dispatchClusterManagementApiRequestHandlers: ReadonlyMap<number, dispatchC
             context.clusterResourceName,
             kafkaAclOperations.clusterAction,
           )) {
-            return encodeEndQuorumEpochResponse({ errorCode: context.errors.clusterAuthorizationFailed, topics: [] });
+            return encodeEndQuorumEpochResponse({
+              apiVersion: request.apiVersion,
+              errorCode: context.errors.clusterAuthorizationFailed,
+              topics: [],
+            });
           }
           return context.requireController().handleEndQuorumEpochRequest(
-            decodeEndQuorumEpochRequest(request.body),
+            decodeEndQuorumEpochRequest(request.body, request.apiVersion),
           );
   }],
   [alterPartitionApiKey, async (...args) => {

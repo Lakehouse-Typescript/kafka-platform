@@ -16,6 +16,15 @@ export function createTestBrokerServer(options) {
       for (const component of components) {
         if (Reflect.has(component, property)) {
           const value = Reflect.get(component, property, component);
+          if (property === 'dispatch' && typeof value === 'function') {
+            return (...args) => args.length === 7
+              ? value.call(
+                component,
+                args[0], args[1], args[2], target.interBrokerListenerName,
+                args[3], args[4], args[5], args[6],
+              )
+              : value.apply(component, args);
+          }
           return typeof value === 'function' ? value.bind(component) : value;
         }
       }

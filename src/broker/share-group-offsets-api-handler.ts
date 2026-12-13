@@ -71,6 +71,7 @@ export interface KafkaShareGroupOffsetsApiContext {
   ) => Promise<KafkaShareStateSummaryResponse>;
   readonly latestShareGroupPartitionOffsets: (
     requests: readonly KafkaShareGroupPartitionOffsetRequest[],
+    listenerName?: string,
   ) => Promise<ReadonlyMap<string, KafkaShareGroupPartitionOffsetResult>>;
 }
 
@@ -299,6 +300,7 @@ export async function describeShareGroupOffsetsApiResponse(
   groups: readonly KafkaDescribeShareGroupOffsetsRequestGroup[],
   principal: string,
   clientHost: string,
+  listenerName?: string,
 ): Promise<Uint8Array> {
   const { logManager } = context;
   const responseGroups = await Promise.all(groups.map(async (group): Promise<KafkaDescribeShareGroupOffsetsResponseGroup> => {
@@ -417,7 +419,7 @@ export async function describeShareGroupOffsetsApiResponse(
       }
     }
     const latestOffsets = apiVersion >= 1
-      ? await context.latestShareGroupPartitionOffsets(latestOffsetRequests)
+      ? await context.latestShareGroupPartitionOffsets(latestOffsetRequests, listenerName)
       : new Map<string, KafkaShareGroupPartitionOffsetResult>();
 
     const responseTopics: KafkaDescribeShareGroupOffsetsResponseTopic[] = plans

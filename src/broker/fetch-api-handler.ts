@@ -1,4 +1,5 @@
 import { performance } from 'node:perf_hooks';
+import { KafkaProtocolError } from '../errors.js';
 import { kafkaAclOperations, kafkaAclResourceTypes } from './acl-authorizer.js';
 import {
   fencedLeaderEpoch,
@@ -7,6 +8,7 @@ import {
   leaderNotAvailable,
   messageTooLarge,
   notLeaderOrFollower,
+  offsetMovedToTieredStorage,
   offsetOutOfRange,
   rebootstrapRequired,
   topicAuthorizationFailed,
@@ -23,7 +25,8 @@ import {
 import type { KafkaClientQuotaManager } from './client-quota-manager.js';
 import type { KafkaRequestQuotaContext } from './connection-manager.js';
 import type { KafkaLogManager, KafkaTopicPartitionMetadata } from '../storage/log-manager.js';
-import type { KafkaPartitionLog } from '../storage/partition-log.js';
+import type { KafkaFetchedBatches, KafkaPartitionLog } from '../storage/partition-log.js';
+import { compareOrderedScalars } from '../utils/comparison.js';
 
 export interface KafkaFetchApiHandlerContext {
   readonly nodeId: () => number;
@@ -86,6 +89,8 @@ interface KafkaFetchPartitionOutcome {
   readonly hasLeaderEndpoint: boolean;
 }
 
+type KafkaFetchPartitionRecordsResult = KafkaFetchedBatches | KafkaFetchPartitionOutcome;
+
 function fetchPartitionErrorCode(processing: KafkaFetchPartitionProcessing): number {
   const { context, principal, clientHost, replicaFetch, replicaFetchAuthorized, topicName, metadata, requested } = processing;
   if (replicaFetch && !replicaFetchAuthorized) {
@@ -118,7 +123,8 @@ function fetchPartitionErrorCode(processing: KafkaFetchPartitionProcessing): num
   if (metadata.leaderId < 0) {
     return leaderNotAvailable;
   }
-  if (metadata.leaderId !== context.nodeId()) {
+  if ((replicaFetch && metadata.leaderId !== context.nodeId()) ||
+    !metadata.replicas.includes(context.nodeId())) {
     return notLeaderOrFollower;
   }
   return processing.partitionLog ? 0 : kafkaStorageError;
@@ -232,7 +238,29 @@ async function fetchPartitionOutcome(
       logManager,
     );
   }
-  const result = await fetchPartitionRecords(processing, partitionLog);
+  let result;
+  try {
+    result = await fetchPartitionRecords(processing, partitionLog);
+  } catch {
+    return {
+      response: {
+        partitionIndex: requested.partitionIndex,
+        errorCode: kafkaStorageError,
+        highWatermark: partitionLog.highWatermark,
+        lastStableOffset: partitionLog.lastStableOffset,
+        logStartOffset: partitionLog.logStartOffset,
+        abortedTransactions: null,
+        preferredReadReplica: -1,
+        records: null,
+      },
+      bytes: 0,
+      hasError: true,
+      hasLeaderEndpoint: false,
+    };
+  }
+  if ('response' in result) {
+    return result;
+  }
   if ('oversizedBatch' in result && result.oversizedBatch) {
     return {
       response: {
@@ -259,7 +287,7 @@ async function fetchPartitionOutcome(
       logStartOffset: result.logStartOffset,
       abortedTransactions: result.abortedTransactions,
       preferredReadReplica: -1,
-      records: result.records,
+      records: result.records ?? new Uint8Array(0),
     },
     bytes: result.records?.byteLength ?? 0,
     hasError: false,
@@ -270,8 +298,8 @@ async function fetchPartitionOutcome(
 async function fetchPartitionRecords(
   processing: KafkaFetchPartitionProcessing,
   partitionLog: KafkaPartitionLog,
-) {
-  const { request, replicaFetch, requested, totalBytes, responseDataBytesLimit } = processing;
+): Promise<KafkaFetchPartitionRecordsResult> {
+  const { apiVersion, request, replicaFetch, requested, totalBytes, responseDataBytesLimit } = processing;
   const remainingMaxBytes = Math.max(
     0,
     Math.min(request.maxBytes, responseDataBytesLimit) - totalBytes,
@@ -283,6 +311,74 @@ async function fetchPartitionRecords(
       highWatermark: partitionLog.highWatermark,
       lastStableOffset: partitionLog.lastStableOffset,
       logStartOffset: partitionLog.logStartOffset,
+      abortedTransactions,
+    };
+  }
+  if (requested.fetchOffset < partitionLog.localLogStartOffset) {
+    const remote = await processing.logManager.fetchRemotePartition(
+      processing.topicName!,
+      requested.partitionIndex,
+      {
+        offset: requested.fetchOffset,
+        maxOffset: replicaFetch ? partitionLog.logEndOffset : partitionLog.highWatermark,
+        maxBytes: Math.min(requested.maxBytes, remainingMaxBytes),
+        allowOversizedFirstBatch: totalBytes === 0,
+        isolationLevel: request.isolationLevel,
+        maxFirstBatchBytes: responseDataBytesLimit,
+        log: partitionLog,
+      },
+    );
+    if (!remote) {
+      if (replicaFetch) {
+        return {
+          response: {
+            partitionIndex: requested.partitionIndex,
+            errorCode: apiVersion >= 14 ? offsetMovedToTieredStorage : offsetOutOfRange,
+            highWatermark: partitionLog.highWatermark,
+            lastStableOffset: partitionLog.lastStableOffset,
+            logStartOffset: partitionLog.localLogStartOffset,
+            abortedTransactions: null,
+            preferredReadReplica: -1,
+            records: null,
+          },
+          bytes: 0,
+          hasError: true,
+          hasLeaderEndpoint: false,
+        };
+      }
+      throw new KafkaProtocolError('Kafka remote storage is not available for the requested offset');
+    }
+    if (remote.oversizedBatch || remote.nextOffset < partitionLog.localLogStartOffset) {
+      return remote;
+    }
+    const remoteBytes = remote.records?.byteLength ?? 0;
+    const local = await partitionLog.fetch(
+      remote.nextOffset,
+      Math.max(0, Math.min(requested.maxBytes, remainingMaxBytes) - remoteBytes),
+      totalBytes === 0 && remote.records === null,
+      request.isolationLevel,
+      replicaFetch ? partitionLog.logEndOffset : partitionLog.highWatermark,
+      responseDataBytesLimit,
+    );
+    if (local.oversizedBatch) {
+      return local;
+    }
+    const records = [remote.records, local.records].filter((value): value is Uint8Array => value !== null);
+    const abortedTransactions = request.isolationLevel === 1
+      ? [...new Map([...(remote.abortedTransactions ?? []), ...(local.abortedTransactions ?? [])]
+        .map((transaction) => [
+          `${transaction.producerId}:${transaction.firstOffset}:${transaction.markerOffset}`,
+          transaction,
+        ])).values()].sort((left, right) =>
+        compareOrderedScalars(left.markerOffset, right.markerOffset) ||
+        compareOrderedScalars(left.producerId, right.producerId) ||
+        compareOrderedScalars(left.firstOffset, right.firstOffset))
+      : null;
+    return {
+      records: records.length === 0 ? null : Buffer.concat(records.map((value) => Buffer.from(value))),
+      highWatermark: local.highWatermark,
+      lastStableOffset: local.lastStableOffset,
+      logStartOffset: local.logStartOffset,
       abortedTransactions,
     };
   }

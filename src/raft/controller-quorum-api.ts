@@ -29,7 +29,7 @@ export class KafkaRaftControllerQuorumApi extends KafkaRaftControllerBrokerApi {
           if (topic.name !== '__cluster_metadata' || partitionIndex !== 0) {
             return this.describeQuorumPartitionError(partitionIndex, unknownTopicOrPartition);
           }
-          if (!this.isLeader || !this.hasCurrentMetadataLeader) {
+          if (!this.hasCurrentMetadataLeader) {
             return this.describeQuorumPartitionError(partitionIndex, notLeaderOrFollower);
           }
 
@@ -105,6 +105,9 @@ export class KafkaRaftControllerQuorumApi extends KafkaRaftControllerBrokerApi {
 
   protected async updateRaftVoter(request: KafkaUpdateRaftVoterRequest): Promise<KafkaUpdateRaftVoterResponse> {
       const currentLeader = this.currentRaftLeader;
+      if (this.identity.kraftVersion === 0) {
+        return { errorCode: unsupportedVersion, currentLeader };
+      }
       if (request.currentLeaderEpoch < this.epoch) {
         return { errorCode: fencedLeaderEpoch, currentLeader };
       }
@@ -205,6 +208,7 @@ export class KafkaRaftControllerQuorumApi extends KafkaRaftControllerBrokerApi {
           endpoint: controllerEndpoint,
           requestTimeoutMs: Math.min(request.timeoutMs, 5_000),
           ...(this.tls === undefined ? {} : { tls: this.tls }),
+          ...(this.sasl === undefined ? {} : { sasl: this.sasl }),
         }).getSupportedKRaftVersionRange();
       } catch {
         return { errorCode: requestTimedOut, errorMessage: 'The new voter is not ready to receive requests' };
@@ -237,6 +241,9 @@ export class KafkaRaftControllerQuorumApi extends KafkaRaftControllerBrokerApi {
     }
 
   protected async removeRaftVoter(request: KafkaRemoveRaftVoterRequest): Promise<KafkaRemoveRaftVoterResponse> {
+      if (this.identity.kraftVersion === 0) {
+        return { errorCode: unsupportedVersion, errorMessage: 'Static controller voter configuration is read-only.' };
+      }
       const logManager = this.logManager;
       if (!logManager) {
         return { errorCode: brokerNotAvailable };

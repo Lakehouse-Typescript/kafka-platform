@@ -419,6 +419,7 @@ test('partition log reports checkpoint persistence and combined close failures',
   await logStartLog.append(batch('one', 'value', 1));
   await logStartLog.append(batch('two', 'value', 2));
   await logStartLog.advanceHighWatermark(2n);
+  await unlink(`${logStartPath}.logstart`);
   await mkdir(`${logStartPath}.logstart`);
   await assert.rejects(logStartLog.advanceLogStartOffset(2n), /log start offset .*could not be persisted/u);
   assert.equal(logStartLog.logStartOffset, 0n);

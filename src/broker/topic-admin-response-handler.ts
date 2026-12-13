@@ -32,7 +32,7 @@ import {
   type KafkaDeleteTopicsEntry,
 } from './protocol.js';
 import { kafkaAclOperations, kafkaAclResourceTypes } from './acl-authorizer.js';
-import { validateTopicConfigs } from './config-api-handler.js';
+import { validateRemoteStorageTopicConfig, validateTopicConfigs } from './config-api-handler.js';
 import { maxPartitionsPerRequest } from './resource-limits.js';
 import type { KafkaPartitionLog } from '../storage/partition-log.js';
 import type {
@@ -246,6 +246,8 @@ export class KafkaTopicAdminResponseHandler {
         this.defaultPartitions,
         this.defaultReplicationFactor,
         brokers,
+        logManager.remoteLogStorageProvider !== undefined,
+        logManager.getTopicDefaultConfigValues(topic.name),
       );
       const result = plan.errorCode === 0 && !request.validateOnly
         ? await this.applyTopicCreation(topic, plan, apiVersion, principal, clientId, deadline, quotaContext)
@@ -802,15 +804,24 @@ function planTopicCreation(
   defaultPartitions: number,
   defaultReplicationFactor: number,
   brokers: readonly { readonly nodeId: number }[],
+  remoteStorageAvailable: boolean,
+  defaultTopicConfigs: ReadonlyMap<string, string>,
 ): TopicCreationPlan {
   const configResult = validateTopicConfigs(topic.configs);
+  const effectiveTopicConfigs = new Map(defaultTopicConfigs);
+  for (const [name, value] of configResult.values) {
+    effectiveTopicConfigs.set(name, value);
+  }
+  const remoteStorageConfigError = configResult.error
+    ? null
+    : validateRemoteStorageTopicConfig(effectiveTopicConfigs, remoteStorageAvailable);
   const identityFailure = getTopicCreationIdentityFailure(
     topic,
     seenNames,
     canCreateTopic,
     validTopicName,
     topicExists,
-    configResult.error,
+    configResult.error ?? remoteStorageConfigError,
   );
   seenNames.add(topic.name);
   if (identityFailure) {

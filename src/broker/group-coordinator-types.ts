@@ -6,6 +6,7 @@ import type {
 } from './share-group-coordinator.js';
 import type { KafkaConsumerGroupMigrationPolicy } from './consumer-group-migration.js';
 import type { KafkaStreamsGroupTopologyDescription } from '../protocol/streams-group.js';
+import type { KafkaStreamsGroupTaskAssignor } from './streams-group-assignor.js';
 
 export interface KafkaCoordinatorAddress {
   readonly nodeId: number;
@@ -14,6 +15,7 @@ export interface KafkaCoordinatorAddress {
 }
 
 export interface KafkaGroupCoordinatorOptions {
+  readonly offsetsTopicReplicationFactor?: number;
   readonly initialRebalanceDelayMs?: number;
   readonly consumerHeartbeatIntervalMs?: number;
   readonly consumerSessionTimeoutMs?: number;
@@ -29,6 +31,10 @@ export interface KafkaGroupCoordinatorOptions {
   readonly streamsGroupMaxSize?: number;
   readonly streamsGroupInternalTopicCreationTimeoutMs?: number;
   readonly streamsGroupDefaultReplicationFactor?: number;
+  readonly streamsGroupAssignors?: readonly KafkaStreamsGroupTaskAssignor[];
+  readonly streamsGroupNumStandbyReplicas?: number;
+  readonly streamsGroupMaxStandbyReplicas?: number;
+  readonly streamsGroupRackAwareAssignmentTags?: readonly string[];
   readonly streamsGroupTopologyDescriptionPlugin?: KafkaStreamsGroupTopologyDescriptionPlugin;
   readonly initializeShareGroupState?: (
     groupId: string,

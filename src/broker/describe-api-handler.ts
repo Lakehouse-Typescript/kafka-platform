@@ -54,7 +54,7 @@ interface KafkaDescribeApiContext {
   readonly zeroTopicId: string;
   readonly requireLogManager: () => KafkaLogManager;
   readonly controllerLeaderId: () => number;
-  readonly brokerAddresses: () => readonly {
+  readonly brokerAddresses: (listenerName?: string) => readonly {
     readonly nodeId: number;
     readonly host: string;
     readonly port: number;
@@ -82,6 +82,7 @@ export class KafkaDescribeApiHandler {
     listener: 'broker' | 'controller',
     principal: string,
     clientHost: string,
+    listenerName = 'BROKER',
   ): Uint8Array {
     const request = decodeDescribeClusterRequest(apiVersion, body);
     const endpointType = listener === 'broker'
@@ -119,7 +120,7 @@ export class KafkaDescribeApiHandler {
       clusterId = logManager.clusterId;
       controllerId = this.context.controllerLeaderId();
       brokers = listener === 'broker'
-        ? this.context.brokerAddresses().map((broker) => ({
+        ? this.context.brokerAddresses(listenerName).map((broker) => ({
           brokerId: broker.nodeId,
           host: broker.host,
           port: broker.port,

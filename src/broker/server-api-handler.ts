@@ -99,6 +99,7 @@ import { saslAuthenticateApiKey, saslHandshakeApiKey } from '../protocol/sasl.js
 import { type decodeBrokerRequest, decodeApiVersionsRequest, brokerApiVersions, controllerApiVersions, encodeApiVersionsResponse } from './protocol.js';
 import type { KafkaBrokerServerAddress, KafkaBrokerServerOptions } from './server.js';
 import type { KafkaBrokerServerRuntime } from './server-runtime.js';
+import type { KafkaBrokerLoggerManager } from './runtime-logger-manager.js';
 import { apiRequestCategories, classicGroupApiKeys, consumerGroupApiKeys, defaultEncodedResponseBytes, internalTopicNames, isApiKeySupportedOnListener, shareGroupApiKeys, ZERO_TOPIC_ID, isValidTopicName } from './server-api-constants.js';
 
 interface KafkaControllerForwardContext {
@@ -109,10 +110,11 @@ interface KafkaControllerForwardContext {
 }
 
 interface KafkaBrokerServerApiHost extends KafkaBrokerServerRuntime {
+  readonly brokerLoggerManager: KafkaBrokerLoggerManager;
   readonly aclAuthorizer: KafkaAclAuthorizer | undefined;
   readonly autoCreateTopics: boolean;
-  brokerAddresses(): readonly (KafkaBrokerServerAddress & { readonly nodeId: number })[];
-  brokerMetadata(): readonly (KafkaBrokerServerAddress & { readonly nodeId: number })[];
+  brokerAddresses(listenerName?: string): readonly (KafkaBrokerServerAddress & { readonly nodeId: number })[];
+  brokerMetadata(listenerName?: string): readonly (KafkaBrokerServerAddress & { readonly nodeId: number })[];
   readonly brokerTls: KafkaTLSOptions | undefined;
   readonly brokers: readonly (KafkaBrokerServerAddress & { readonly nodeId: number })[];
   readonly classicGroupApiContext: KafkaClassicGroupApiContext;
@@ -124,8 +126,9 @@ interface KafkaBrokerServerApiHost extends KafkaBrokerServerRuntime {
   readonly controllerTls: KafkaTLSOptions | undefined;
   readonly defaultPartitions: number;
   readonly defaultReplicationFactor: number;
+  readonly offsetsTopicReplicationFactor: number;
   readonly describeApiHandler: KafkaDescribeApiHandler;
-  fetchResponse(body: Uint8Array, signal: AbortSignal, apiVersion: number, principal: string, clientHost: string, clientId: string | null, quotaContext: KafkaRequestQuotaContext): Promise<Uint8Array | null>;
+  fetchResponse(body: Uint8Array, signal: AbortSignal, apiVersion: number, principal: string, clientHost: string, clientId: string | null, quotaContext: KafkaRequestQuotaContext, listenerName?: string): Promise<Uint8Array | null>;
   fetchResponseReservationBytes(): number;
   isAuthorized(principal: string, clientHost: string, resourceType: number, resourceName: string, operation: number): boolean;
   listOffsetsResponse(apiVersion: number, body: Uint8Array, principal: string, clientHost: string): Promise<Uint8Array>;
@@ -134,6 +137,10 @@ interface KafkaBrokerServerApiHost extends KafkaBrokerServerRuntime {
   readonly logRetentionBytes: bigint;
   readonly logRetentionCheckIntervalMs: number;
   readonly logRetentionMs: bigint;
+  readonly logLocalRetentionBytes: bigint;
+  readonly logLocalRetentionMs: bigint;
+  readonly logRemoteCopyLagBytes: bigint;
+  readonly logRemoteCopyLagMs: bigint;
   readonly logSegmentBytes: number;
   readonly logSegmentMs: bigint;
   readonly maxBatchBytes: number;
@@ -144,6 +151,7 @@ interface KafkaBrokerServerApiHost extends KafkaBrokerServerRuntime {
   offsetForLeaderEpochResponse(apiVersion: number, body: Uint8Array, principal: string, clientHost: string): Uint8Array;
   readonly options: KafkaBrokerServerOptions;
   readonly produceApiContext: KafkaProduceApiHandlerContext;
+  readonly maxTransactionTimeoutMs: number;
   readonly producerIdExpirationMs: number;
   readonly replicaLagTimeMaxMs: number;
   requireController(): KafkaRaftController;
@@ -153,6 +161,10 @@ interface KafkaBrokerServerApiHost extends KafkaBrokerServerRuntime {
   readonly shareGroupApiContext: KafkaShareGroupApiContext;
   readonly topicAdminResponseHandler: KafkaTopicAdminResponseHandler;
   readonly transactionApiContext: KafkaTransactionApiContext;
+}
+
+function streamsGroupAssignorNames(options: KafkaBrokerServerOptions): readonly string[] {
+  return options.groupStreamsAssignors?.map(({ name }) => name) ?? ['sticky'];
 }
 
 class KafkaBrokerServerApiHandler {
@@ -166,6 +178,7 @@ async dispatchRecordAndOffsetApiRequest(
     request: ReturnType<typeof decodeBrokerRequest>,
     signal: AbortSignal,
     listener: 'broker' | 'controller',
+    listenerName: string,
     clientHost: string,
     saslSession: KafkaSaslSession,
     quotaContext: KafkaRequestQuotaContext,
@@ -182,7 +195,9 @@ async dispatchRecordAndOffsetApiRequest(
         unknownTopicId,
       },
       fetchResponse: (body, requestSignal, apiVersion, principal, requestClientHost, clientId, quota) =>
-        this.host.fetchResponse(body, requestSignal, apiVersion, principal, requestClientHost, clientId, quota),
+        this.host.fetchResponse(
+          body, requestSignal, apiVersion, principal, requestClientHost, clientId, quota, listenerName,
+        ),
       fetchResponseReservationBytes: () => this.host.fetchResponseReservationBytes(),
       isAuthorized: (principal, requestClientHost, resourceType, resourceName, operation) =>
         this.host.isAuthorized(principal, requestClientHost, resourceType, resourceName, operation),
@@ -191,7 +206,9 @@ async dispatchRecordAndOffsetApiRequest(
       offsetForLeaderEpochResponse: (apiVersion, body, principal, requestClientHost) =>
         this.host.offsetForLeaderEpochResponse(apiVersion, body, principal, requestClientHost),
       produceResponse: (apiVersion, body, requestSignal, principal, requestClientHost, clientId, quota) =>
-        this.produceResponse(apiVersion, body, requestSignal, principal, requestClientHost, clientId, quota),
+        this.produceResponse(
+          apiVersion, body, requestSignal, principal, requestClientHost, clientId, quota, listenerName,
+        ),
       requireController: () => this.host.requireController(),
       requireGroupCoordinator: () => this.host.requireGroupCoordinator(),
       requireLogManager: () => this.host.requireLogManager(),
@@ -201,6 +218,7 @@ async dispatchRecordAndOffsetApiRequest(
 async dispatchTopicAdministrationApiRequest(
     request: ReturnType<typeof decodeBrokerRequest>,
     signal: AbortSignal,
+    listenerName: string,
     clientHost: string,
     saslSession: KafkaSaslSession,
     quotaContext: KafkaRequestQuotaContext,
@@ -223,7 +241,7 @@ async dispatchTopicAdministrationApiRequest(
       createPartitionsResponse: (apiVersion, body, principal, requestClientHost, clientId, quota) =>
         this.createPartitionsResponse(apiVersion, body, principal, requestClientHost, clientId, quota),
       metadataResponse: (apiVersion, body, principal, requestClientHost, clientId, quota) =>
-        this.metadataResponse(apiVersion, body, principal, requestClientHost, clientId, quota),
+        this.metadataResponse(apiVersion, body, principal, requestClientHost, clientId, quota, listenerName),
       describeTopicPartitionsResponse: (body, principal, requestClientHost) =>
         this.describeTopicPartitionsResponse(body, principal, requestClientHost),
     }, request, signal, clientHost, saslSession, quotaContext);
@@ -315,17 +333,21 @@ async dispatchSecurityApiRequest(
     request: ReturnType<typeof decodeBrokerRequest>,
     signal: AbortSignal,
     listener: 'broker' | 'controller',
+    listenerName: string,
     clientHost: string,
     connectionId: string,
     saslSession: KafkaSaslSession,
     quotaContext: KafkaRequestQuotaContext,
   ): Promise<Uint8Array | null> {
-    return this.host.securityApiHandler.dispatchSecurityApiRequest(request, signal, listener, clientHost, connectionId, saslSession, quotaContext);
+    return this.host.securityApiHandler.dispatchSecurityApiRequest(
+      request, signal, listener, listenerName, clientHost, connectionId, saslSession, quotaContext,
+    );
   }
 
 async dispatchClusterManagementApiRequest(
     request: ReturnType<typeof decodeBrokerRequest>,
     listener: 'broker' | 'controller',
+    listenerName: string,
     clientHost: string,
     saslSession: KafkaSaslSession,
   ): Promise<Uint8Array | null> {
@@ -339,7 +361,9 @@ async dispatchClusterManagementApiRequest(
       updateFeaturesResponse: (apiVersion, body, requestListener, principal, requestClientHost) =>
         this.updateFeaturesResponse(apiVersion, body, requestListener, principal, requestClientHost),
       describeClusterResponse: (apiVersion, body, requestListener, principal, requestClientHost) =>
-        this.describeClusterResponse(apiVersion, body, requestListener, principal, requestClientHost),
+        this.describeClusterResponse(
+          apiVersion, body, requestListener, principal, requestClientHost, listenerName,
+        ),
       describeProducersResponse: (apiVersion, body, principal, requestClientHost) =>
         this.describeProducersResponse(apiVersion, body, principal, requestClientHost),
       describeLogDirsResponse: (apiVersion, body, principal, requestClientHost) =>
@@ -371,13 +395,14 @@ async dispatchTransactionApiRequest(
 async dispatchGroupApiRequest(
     request: ReturnType<typeof decodeBrokerRequest>,
     signal: AbortSignal,
+    listenerName: string,
     clientHost: string,
     connectionId: string,
     saslSession: KafkaSaslSession,
     quotaContext: KafkaRequestQuotaContext,
   ): Promise<Uint8Array | null> {
     if (classicGroupApiKeys.has(request.apiKey)) {
-      return this.dispatchClassicGroupApiRequest(request, signal, clientHost, saslSession);
+      return this.dispatchClassicGroupApiRequest(request, signal, clientHost, saslSession, listenerName);
     }
     if (consumerGroupApiKeys.has(request.apiKey)) {
       return this.dispatchConsumerGroupApiRequest(request, clientHost, saslSession);
@@ -386,6 +411,7 @@ async dispatchGroupApiRequest(
       return this.dispatchShareGroupApiRequest(
         request,
         signal,
+        listenerName,
         clientHost,
         connectionId,
         saslSession,
@@ -400,9 +426,17 @@ async dispatchClassicGroupApiRequest(
     signal: AbortSignal,
     clientHost: string,
     saslSession: KafkaSaslSession,
+    listenerName: string,
   ): Promise<Uint8Array | null> {
+    const context: KafkaClassicGroupApiContext = {
+      ...this.host.classicGroupApiContext,
+      brokerAddresses: () => this.host.brokerAddresses(listenerName),
+      findGroupCoordinator: (groupId) => this.host.findGroupCoordinator(groupId, listenerName),
+      findTransactionCoordinator: (transactionalId) =>
+        this.host.findTransactionCoordinator(transactionalId, listenerName),
+    };
     return dispatchKafkaClassicGroupApiRequest(
-      this.host.classicGroupApiContext,
+      context,
       request,
       signal,
       clientHost,
@@ -426,19 +460,36 @@ async dispatchConsumerGroupApiRequest(
 async dispatchShareGroupApiRequest(
     request: ReturnType<typeof decodeBrokerRequest>,
     signal: AbortSignal,
+    listenerName: string,
     clientHost: string,
     connectionId: string,
     saslSession: KafkaSaslSession,
     quotaContext: KafkaRequestQuotaContext,
   ): Promise<Uint8Array | null> {
+    const context: KafkaShareGroupApiContext = {
+      ...this.host.shareGroupApiContext,
+      alterShareGroupOffsetsResponse: (apiVersion, body, principal, requestClientHost) =>
+        this.host.alterShareGroupOffsetsResponse(
+          apiVersion, body, principal, requestClientHost, listenerName,
+        ),
+      deleteShareGroupOffsetsResponse: (apiVersion, body, principal, requestClientHost) =>
+        this.host.deleteShareGroupOffsetsResponse(
+          apiVersion, body, principal, requestClientHost, listenerName,
+        ),
+      describeShareGroupOffsetsResponse: (apiVersion, groups, principal, requestClientHost) =>
+        this.host.describeShareGroupOffsetsResponse(
+          apiVersion, groups, principal, requestClientHost, listenerName,
+        ),
+    };
     return dispatchKafkaShareGroupApiRequest(
-      this.host.shareGroupApiContext,
+      context,
       request,
       signal,
       clientHost,
       connectionId,
       saslSession,
       quotaContext,
+      listenerName,
     );
   }
 
@@ -446,6 +497,7 @@ async dispatch(
     request: ReturnType<typeof decodeBrokerRequest>,
     signal: AbortSignal,
     listener: 'broker' | 'controller',
+    listenerName: string,
     clientHost: string,
     connectionId: string,
     saslSession: KafkaSaslSession,
@@ -461,19 +513,27 @@ async dispatch(
     }
     switch (apiRequestCategories.get(request.apiKey)) {
       case 'security':
-        return this.dispatchSecurityApiRequest(request, signal, listener, clientHost, connectionId, saslSession, quotaContext);
+        return this.dispatchSecurityApiRequest(
+          request, signal, listener, listenerName, clientHost, connectionId, saslSession, quotaContext,
+        );
       case 'protocol':
         return this.dispatchProtocolTelemetryApiRequest(request, listener, clientHost, connectionId, saslSession);
       case 'cluster':
-        return this.dispatchClusterManagementApiRequest(request, listener, clientHost, saslSession);
+        return this.dispatchClusterManagementApiRequest(request, listener, listenerName, clientHost, saslSession);
       case 'topic':
-        return this.dispatchTopicAdministrationApiRequest(request, signal, clientHost, saslSession, quotaContext);
+        return this.dispatchTopicAdministrationApiRequest(
+          request, signal, listenerName, clientHost, saslSession, quotaContext,
+        );
       case 'record-offset':
-        return this.dispatchRecordAndOffsetApiRequest(request, signal, listener, clientHost, saslSession, quotaContext);
+        return this.dispatchRecordAndOffsetApiRequest(
+          request, signal, listener, listenerName, clientHost, saslSession, quotaContext,
+        );
       case 'transaction':
         return this.dispatchTransactionApiRequest(request, signal, listener, clientHost, saslSession);
       case 'group':
-        return this.dispatchGroupApiRequest(request, signal, clientHost, connectionId, saslSession, quotaContext);
+        return this.dispatchGroupApiRequest(
+          request, signal, listenerName, clientHost, connectionId, saslSession, quotaContext,
+        );
       default:
         throw new KafkaProtocolError('Kafka broker API handler did not match the request');
     }
@@ -486,6 +546,7 @@ async metadataResponse(
     clientHost: string,
     clientId: string | null,
     quotaContext: KafkaRequestQuotaContext,
+    listenerName: string,
   ): Promise<Uint8Array> {
     return handleMetadataApiResponse({
       autoCreateTopics: this.host.autoCreateTopics,
@@ -493,7 +554,7 @@ async metadataResponse(
       defaultPartitions: this.host.defaultPartitions,
       internalTopicNames,
       zeroTopicId: ZERO_TOPIC_ID,
-      brokerMetadata: () => this.host.brokerMetadata(),
+      brokerMetadata: () => this.host.brokerMetadata(listenerName),
       isAuthorized: (requestPrincipal, requestClientHost, resourceType, resourceName, operation) =>
         this.host.isAuthorized(requestPrincipal, requestClientHost, resourceType, resourceName, operation),
       recordControllerMutation: (requestPrincipal, requestClientId, partitionMutations) =>
@@ -555,8 +616,11 @@ describeClusterResponse(
     listener: 'broker' | 'controller',
     principal: string,
     clientHost: string,
+    listenerName: string,
   ): Uint8Array {
-    return this.host.describeApiHandler.describeClusterResponse(apiVersion, body, listener, principal, clientHost);
+    return this.host.describeApiHandler.describeClusterResponse(
+      apiVersion, body, listener, principal, clientHost, listenerName,
+    );
   }
 
 describeTopicPartitionsResponse(
@@ -680,7 +744,7 @@ async forwardControllerRequest(
     const connection = new KafkaConnection({
       host: endpoint.host,
       port: endpoint.port,
-      clientId: `kafka-typescript-controller-forward-${this.host.nodeId}`,
+      clientId: `kafka-platform-controller-forward-${this.host.nodeId}`,
       connectionTimeoutMs: 1_000,
       requestTimeoutMs: 35_000,
       maxFrameBytes: this.host.maxResponseBytes,
@@ -720,7 +784,7 @@ async forwardBrokerRequest(
     const connection = new KafkaConnection({
       host: broker.host,
       port: broker.port,
-      clientId: `kafka-typescript-controller-forward-${this.host.nodeId}`,
+      clientId: `kafka-platform-controller-forward-${this.host.nodeId}`,
       connectionTimeoutMs: 1_000,
       requestTimeoutMs: 35_000,
       maxFrameBytes: this.host.maxResponseBytes,
@@ -800,7 +864,7 @@ async forwardUpdateFeaturesRequest(
     const connection = new KafkaConnection({
       host: broker.host,
       port: broker.port,
-      clientId: `kafka-typescript-feature-forward-${this.host.nodeId}`,
+      clientId: `kafka-platform-feature-forward-${this.host.nodeId}`,
       connectionTimeoutMs: 1_000,
       requestTimeoutMs: 35_000,
       maxFrameBytes: this.host.maxResponseBytes,
@@ -863,7 +927,7 @@ async forwardUnregisterBrokerRequest(
     const connection = new KafkaConnection({
       host: broker.host,
       port: broker.port,
-      clientId: `kafka-typescript-unregister-forward-${this.host.nodeId}`,
+      clientId: `kafka-platform-unregister-forward-${this.host.nodeId}`,
       connectionTimeoutMs: 1_000,
       requestTimeoutMs: 35_000,
       maxFrameBytes: this.host.maxResponseBytes,
@@ -953,7 +1017,7 @@ async forwardScramAlterRequest(
     const connection = new KafkaConnection({
       host: broker.host,
       port: broker.port,
-      clientId: `kafka-typescript-admin-forward-${this.host.nodeId}`,
+      clientId: `kafka-platform-admin-forward-${this.host.nodeId}`,
       connectionTimeoutMs: 1_000,
       requestTimeoutMs: 35_000,
       maxFrameBytes: this.host.maxResponseBytes,
@@ -1028,6 +1092,12 @@ listConfigResourcesResponse(
         }
       }
     }
+    if (resourceTypes.includes(kafkaConfigResourceTypes.group)) {
+      const logManager = this.host.requireLogManager();
+      for (const resourceName of logManager.listDynamicConfigResources(kafkaConfigResourceTypes.group)) {
+        resources.push({ resourceName, resourceType: kafkaConfigResourceTypes.group });
+      }
+    }
     resources.sort((left, right) => left.resourceType - right.resourceType ||
       left.resourceName.localeCompare(right.resourceName));
     return response(0, resources);
@@ -1039,6 +1109,7 @@ describeConfigsResponse(
     principal: string,
     clientHost: string,
   ): Uint8Array {
+    const host = this.host;
     return describeConfigsApiResponse({
       clusterResourceName,
       errors: {
@@ -1049,8 +1120,10 @@ describeConfigsResponse(
         invalidTopic,
         unknownTopicOrPartition,
         topicAuthorizationFailed,
+        groupAuthorizationFailed,
       },
-      logManager: this.host.requireLogManager(),
+      get logManager() { return host.requireLogManager(); },
+      brokerLoggerManager: this.host.brokerLoggerManager,
       isAuthorized: (requestPrincipal, requestClientHost, resourceType, resourceName, operation) =>
         this.host.isAuthorized(requestPrincipal, requestClientHost, resourceType, resourceName, operation),
       isValidTopicName,
@@ -1060,17 +1133,34 @@ describeConfigsResponse(
         autoCreateTopics: this.host.autoCreateTopics,
         defaultPartitions: this.host.defaultPartitions,
         defaultReplicationFactor: this.host.defaultReplicationFactor,
+        offsetsTopicReplicationFactor: this.host.offsetsTopicReplicationFactor,
         minInSyncReplicas: this.host.minInSyncReplicas,
         replicaLagTimeMaxMs: this.host.replicaLagTimeMaxMs,
         maxRequestBytes: this.host.maxRequestBytes,
         maxBatchBytes: this.host.maxBatchBytes,
         producerIdExpirationMs: this.host.producerIdExpirationMs,
+        maxTransactionTimeoutMs: this.host.maxTransactionTimeoutMs,
+        transaction2PcEnabled: this.host.options.transaction2PcEnabled ?? false,
+        transactionPartitionVerificationEnabled: this.host.options.transactionPartitionVerificationEnabled ?? true,
+        clientTelemetryMaxBytes: this.host.options.clientTelemetryMaxBytes ?? 1_048_576,
         logSegmentBytes: this.host.logSegmentBytes,
         logSegmentMs: this.host.logSegmentMs,
         logRetentionMs: this.host.logRetentionMs,
         logRetentionBytes: this.host.logRetentionBytes,
+        logLocalRetentionMs: this.host.logLocalRetentionMs,
+        logLocalRetentionBytes: this.host.logLocalRetentionBytes,
+        logRemoteCopyLagMs: this.host.logRemoteCopyLagMs,
+        logRemoteCopyLagBytes: this.host.logRemoteCopyLagBytes,
         logRetentionCheckIntervalMs: this.host.logRetentionCheckIntervalMs,
         logAppendSyncIntervalMs: this.host.logAppendSyncIntervalMs,
+        groupStreamsAssignorNames: streamsGroupAssignorNames(this.host.options),
+        groupShareDeliveryCountLimit: this.host.options.groupShareDeliveryCountLimit ?? 5,
+        groupShareRecordLockDurationMs: this.host.options.groupShareRecordLockDurationMs ?? 30_000,
+        groupSharePartitionMaxRecordLocks: this.host.options.groupSharePartitionMaxRecordLocks ?? 2_000,
+        groupShareMaxSessions: this.host.options.groupShareMaxSessions ?? 2_000,
+        groupStreamsNumStandbyReplicas: this.host.options.groupStreamsNumStandbyReplicas ?? 0,
+        groupStreamsMaxStandbyReplicas: this.host.options.groupStreamsMaxStandbyReplicas ?? 2,
+        groupStreamsRackAwareAssignmentTags: this.host.options.groupStreamsRackAwareAssignmentTags ?? [],
         options: this.host.options,
       },
     }, apiVersion, body, principal, clientHost);
@@ -1131,19 +1221,26 @@ async alterConfigsResponse(
     clientHost: string,
   ): Promise<Uint8Array> {
     return alterConfigsApiResponse({
+      clusterResourceName,
       errors: {
         invalidRequest,
         invalidTopic,
         unknownTopicOrPartition,
         notController,
+        brokerNotAvailable,
         invalidConfig,
         kafkaStorageError,
         requestTimedOut,
         clusterAuthorizationFailed,
         topicAuthorizationFailed,
+        groupAuthorizationFailed,
       },
       requireLogManager: () => this.host.requireLogManager(),
       requireControllerIsLeader: () => this.host.requireController().isLeader,
+      streamsGroupAssignorNames: streamsGroupAssignorNames(this.host.options),
+      streamsGroupMaxStandbyReplicas: this.host.options.groupStreamsMaxStandbyReplicas ?? 2,
+      brokerNodeId: this.host.nodeId,
+      brokerLoggerManager: this.host.brokerLoggerManager,
       isAuthorized: (requestPrincipal, requestClientHost, resourceType, resourceName, operation) =>
         this.host.isAuthorized(requestPrincipal, requestClientHost, resourceType, resourceName, operation),
       isValidTopicName,
@@ -1157,19 +1254,26 @@ async incrementalAlterConfigsResponse(
     clientHost: string,
   ): Promise<Uint8Array> {
     return incrementalAlterConfigsApiResponse({
+      clusterResourceName,
       errors: {
         invalidRequest,
         invalidTopic,
         unknownTopicOrPartition,
         notController,
+        brokerNotAvailable,
         invalidConfig,
         kafkaStorageError,
         requestTimedOut,
         clusterAuthorizationFailed,
         topicAuthorizationFailed,
+        groupAuthorizationFailed,
       },
       requireLogManager: () => this.host.requireLogManager(),
       requireControllerIsLeader: () => this.host.requireController().isLeader,
+      streamsGroupAssignorNames: streamsGroupAssignorNames(this.host.options),
+      streamsGroupMaxStandbyReplicas: this.host.options.groupStreamsMaxStandbyReplicas ?? 2,
+      brokerNodeId: this.host.nodeId,
+      brokerLoggerManager: this.host.brokerLoggerManager,
       isAuthorized: (requestPrincipal, requestClientHost, resourceType, resourceName, operation) =>
         this.host.isAuthorized(requestPrincipal, requestClientHost, resourceType, resourceName, operation),
       isValidTopicName,
@@ -1235,9 +1339,13 @@ produceResponse(
     clientHost: string,
     clientId: string | null,
     quotaContext: KafkaRequestQuotaContext,
+    listenerName: string,
   ): Promise<Uint8Array | null> {
     return produceApiResponse(
-      this.host.produceApiContext,
+      {
+        ...this.host.produceApiContext,
+        brokerMetadata: () => this.host.brokerMetadata(listenerName),
+      },
       apiVersion,
       body,
       signal,
@@ -1250,7 +1358,7 @@ produceResponse(
 }
 
 export interface KafkaBrokerApiDispatcher {
-  dispatch(request: ReturnType<typeof decodeBrokerRequest>, signal: AbortSignal, listener: 'broker' | 'controller', clientHost: string, connectionId: string, saslSession: KafkaSaslSession, quotaContext: KafkaRequestQuotaContext): Promise<Uint8Array | null>;
+  dispatch(request: ReturnType<typeof decodeBrokerRequest>, signal: AbortSignal, listener: 'broker' | 'controller', listenerName: string, clientHost: string, connectionId: string, saslSession: KafkaSaslSession, quotaContext: KafkaRequestQuotaContext): Promise<Uint8Array | null>;
   groupAuthorizedOperations(principal: string, clientHost: string, groupId: string): number;
   forwardControllerRequest(apiKey: number, apiVersion: number, body: Uint8Array, endpoint: { readonly host: string; readonly port: number }, forwardContext: KafkaControllerForwardContext): Promise<Uint8Array>;
   forwardBrokerRequest(apiKey: number, apiVersion: number, body: Uint8Array, broker: KafkaBrokerServerAddress & { readonly nodeId: number }): Promise<Uint8Array>;

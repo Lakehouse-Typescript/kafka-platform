@@ -298,7 +298,15 @@ export const controllerListenerApiKeys = new Set([
   saslAuthenticateApiKey,
   fetchApiKey,
   apiVersionsKey,
+  createTopicsApiKey,
   deleteTopicsApiKey,
+  describeConfigsApiKey,
+  alterConfigsApiKey,
+  createDelegationTokenApiKey,
+  renewDelegationTokenApiKey,
+  expireDelegationTokenApiKey,
+  describeDelegationTokenApiKey,
+  incrementalAlterConfigsApiKey,
   createPartitionsApiKey,
   describeAclsApiKey,
   createAclsApiKey,
@@ -408,6 +416,8 @@ export function saslMechanismName(mechanism: KafkaSASLOptions['mechanism']): Kaf
       return 'PLAIN';
     case 'oauthbearer':
       return 'OAUTHBEARER';
+    case 'gssapi':
+      return 'GSSAPI';
     default:
       return undefined;
   }

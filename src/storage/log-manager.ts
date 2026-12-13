@@ -1,6 +1,10 @@
 export type { KafkaLogManagerOptions, KafkaMetadataSnapshotChunk, KafkaMetadataSnapshotChunkReader, KafkaLogDirectoryView, KafkaTopicCreationResult, KafkaTopicPartitionExpansionResult, KafkaTopicDeletionResult, KafkaTopicPartitionMetadata, KafkaPartitionChangeResult, KafkaPartitionChangeRequest } from './log-manager-internal.js';
-import { type KafkaLogManagerOptions, KafkaProtocolError, type KafkaStorageDirectoryIdentity, type KafkaStorageIdentity, defaultRetentionCheckIntervalMs, loadKafkaStorageDirectoryIdentity, loadKafkaStorageIdentity, mkdir, realpath } from './log-manager-internal.js';
+import { type KafkaLogManagerOptions, KafkaProtocolError, type KafkaStorageDirectoryIdentity, type KafkaStorageIdentity, defaultLogRetentionBytes, defaultLogRetentionMs, defaultRetentionCheckIntervalMs, loadKafkaStorageDirectoryIdentity, loadKafkaStorageIdentity, mkdir, realpath } from './log-manager-internal.js';
 import { KafkaLogManagerApplication } from './log-manager-application.js';
+import type { KafkaRemoteLogMetadataManager } from './remote-log-metadata.js';
+import { type KafkaRemoteLogSegmentTransferManager } from './remote-log-transfer.js';
+import type { KafkaRemoteLogStorageProvider } from './remote-log-storage.js';
+import { kafkaNoDirectoryId } from './bootstrap-snapshot.js';
 
 function validateLogDirectoryOption(options: KafkaLogManagerOptions): void {
   const directories = options.logDirectories;
@@ -22,7 +26,9 @@ async function loadStorageDirectories(
   const storageDirectories: KafkaStorageDirectoryIdentity[] = [];
   const canonicalPaths = new Set<string>();
   const directoryIds = new Set<string>();
-  const voterDirectoryIds = new Set(identity.controllerVoters.map((voter) => voter.directoryId));
+  const voterDirectoryIds = new Set(identity.controllerVoters
+    .map((voter) => voter.directoryId)
+    .filter((directoryId) => directoryId !== kafkaNoDirectoryId));
   for (const [directoryIndex, directory] of configuredDirectories.entries()) {
     await mkdir(directory, { recursive: true });
     const canonicalPath = await realpath(directory);
@@ -77,35 +83,88 @@ function hasInvalidSnapshotSettings(options: KafkaLogManagerOptions): boolean {
         options.metadataSnapshotMaxIntervalMs > 0x7fff_ffff_ffff_ffffn));
 }
 
-function validateLogSettings(options: KafkaLogManagerOptions): void {
-  const retentionCheckIntervalMs = options.logRetentionCheckIntervalMs ?? defaultRetentionCheckIntervalMs;
-  if ((options.logSegmentMs !== undefined &&
-      (options.logSegmentMs < 1n || options.logSegmentMs > 0x7fff_ffff_ffff_ffffn)) ||
-    (options.logRetentionMs !== undefined &&
-      (options.logRetentionMs < -1n || options.logRetentionMs > 0x7fff_ffff_ffff_ffffn)) ||
-    (options.logRetentionBytes !== undefined &&
-      (options.logRetentionBytes < -1n || options.logRetentionBytes > 0x7fff_ffff_ffff_ffffn)) ||
-    (options.minInSyncReplicas !== undefined &&
+function isInvalidOptionalInt64(value: bigint | undefined, minimum: bigint): boolean {
+  return value !== undefined && (value < minimum || value > 0x7fff_ffff_ffff_ffffn);
+}
+
+function hasInvalidLogRetentionBounds(options: KafkaLogManagerOptions): boolean {
+  const limits: readonly (readonly [bigint | undefined, bigint])[] = [
+    [options.logSegmentMs, 1n],
+    [options.logRetentionMs, -1n],
+    [options.logRetentionBytes, -1n],
+    [options.logLocalRetentionMs, -2n],
+    [options.logLocalRetentionBytes, -2n],
+    [options.logRemoteCopyLagMs, -1n],
+    [options.logRemoteCopyLagBytes, -1n],
+  ];
+  return limits.some(([value, minimum]) => isInvalidOptionalInt64(value, minimum));
+}
+
+function hasInvalidLogManagerLimits(
+  options: KafkaLogManagerOptions,
+  retentionCheckIntervalMs: number,
+): boolean {
+  return (options.minInSyncReplicas !== undefined &&
       (!Number.isSafeInteger(options.minInSyncReplicas) || options.minInSyncReplicas < 1 ||
         options.minInSyncReplicas > 0x7fff_ffff)) ||
     !Number.isSafeInteger(retentionCheckIntervalMs) || retentionCheckIntervalMs < 1 ||
     retentionCheckIntervalMs > 0x7fff_ffff ||
     (options.logAppendSyncIntervalMs !== undefined &&
       (!Number.isSafeInteger(options.logAppendSyncIntervalMs) || options.logAppendSyncIntervalMs < 0 ||
-        options.logAppendSyncIntervalMs > 1000)) ||
-    hasInvalidSnapshotSettings(options)) {
+        options.logAppendSyncIntervalMs > 1000));
+}
+
+function hasInvalidRemoteLogStorageProvider(options: KafkaLogManagerOptions): boolean {
+  const provider = options.remoteLogStorageProvider;
+  return provider !== undefined && (!provider || typeof provider !== 'object' ||
+    typeof provider.storeSegment !== 'function' || typeof provider.readSegmentFile !== 'function' ||
+    typeof provider.listSegments !== 'function' || typeof provider.deleteSegment !== 'function' ||
+    (provider.close !== undefined && typeof provider.close !== 'function'));
+}
+
+function hasInvalidRemoteCopyLag(options: KafkaLogManagerOptions): boolean {
+  const retentionMs = options.logRetentionMs ?? defaultLogRetentionMs;
+  const retentionBytes = options.logRetentionBytes ?? defaultLogRetentionBytes;
+  const localRetentionMs = options.logLocalRetentionMs ?? -2n;
+  const localRetentionBytes = options.logLocalRetentionBytes ?? -2n;
+  const effectiveLocalRetentionMs = localRetentionMs === -2n ? retentionMs : localRetentionMs;
+  const effectiveLocalRetentionBytes = localRetentionBytes === -2n ? retentionBytes : localRetentionBytes;
+  const remoteCopyLagMs = options.logRemoteCopyLagMs ?? 0n;
+  const remoteCopyLagBytes = options.logRemoteCopyLagBytes ?? -1n;
+  return (remoteCopyLagMs > 0n && effectiveLocalRetentionMs >= 0n &&
+      remoteCopyLagMs > effectiveLocalRetentionMs) ||
+    (remoteCopyLagBytes > 0n && effectiveLocalRetentionBytes >= 0n &&
+      remoteCopyLagBytes > effectiveLocalRetentionBytes);
+}
+
+function validateLogSettings(options: KafkaLogManagerOptions): void {
+  const retentionCheckIntervalMs = options.logRetentionCheckIntervalMs ?? defaultRetentionCheckIntervalMs;
+  if (hasInvalidLogRetentionBounds(options) ||
+    hasInvalidLogManagerLimits(options, retentionCheckIntervalMs) ||
+    hasInvalidRemoteLogStorageProvider(options) || hasInvalidSnapshotSettings(options)) {
     throw new KafkaProtocolError('Kafka log segment and retention settings are invalid');
+  }
+  if (hasInvalidRemoteCopyLag(options)) {
+    throw new KafkaProtocolError('Kafka remote copy lag must fit within effective local retention');
   }
 }
 
-export class KafkaLogManager extends KafkaLogManagerApplication {
+export class KafkaLogManager extends KafkaLogManagerApplication implements KafkaRemoteLogMetadataManager {
+  readonly remoteLogStorageProvider: KafkaRemoteLogStorageProvider | undefined;
+  readonly remoteLogSegmentTransferManager: KafkaRemoteLogSegmentTransferManager | undefined;
+
   private constructor(options: KafkaLogManagerOptions, identity: KafkaStorageIdentity, storageDirectories: readonly KafkaStorageDirectoryIdentity[]) {
     super(options, identity, storageDirectories);
+    this.remoteLogStorageProvider = options.remoteLogStorageProvider;
+    this.remoteLogSegmentTransferManager = this.getRemoteLogSegmentTransferManager();
   }
   static async open(options: KafkaLogManagerOptions): Promise<KafkaLogManager> {
     validateLogDirectoryOption(options);
     await mkdir(options.logDirectory, { recursive: true });
-    const identity = await loadKafkaStorageIdentity(options.logDirectory);
+    const identityOptions = options.staticControllerVoters === undefined
+      ? {}
+      : { staticControllerVoters: options.staticControllerVoters };
+    const identity = await loadKafkaStorageIdentity(options.logDirectory, identityOptions);
     if (identity.nodeId !== options.nodeId) {
       throw new KafkaProtocolError(
         `Kafka node ID ${options.nodeId} does not match the formatted storage node ID ${identity.nodeId}`,

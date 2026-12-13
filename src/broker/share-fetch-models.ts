@@ -67,6 +67,7 @@ export interface FetchPartitionRecords extends FetchPartitionRuntime, FetchParti
 export interface PendingShareFetchAcquisition {
   readonly pendingLocks: ShareRecordLock[];
   readonly pendingAcquisitionRanges: KafkaShareFetchPartitionResponse['acquiredRecords'][number][];
+  readonly archiving: KafkaShareStateRpcBatch[];
   readonly archived: KafkaShareStateRpcBatch[];
   readonly acquiredBatchIndices: Set<number>;
   acquiredCount: number;

@@ -255,7 +255,7 @@ export class KafkaTransactionMarkerManager {
     const connection = new KafkaConnection({
       host: broker.host,
       port: broker.port,
-      clientId: `kafka-typescript-txn-marker-${this.options.nodeId}`,
+      clientId: `kafka-platform-txn-marker-${this.options.nodeId}`,
       connectionTimeoutMs: 1_000,
       requestTimeoutMs: 35_000,
       ...(this.options.brokerTls === undefined ? {} : { tls: this.options.brokerTls }),

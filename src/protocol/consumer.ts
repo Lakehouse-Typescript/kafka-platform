@@ -473,11 +473,30 @@ function validateFindCoordinatorBroker(errorCode: number, coordinator: KafkaCoor
   }
 }
 
-export function encodeConsumerSubscriptionV0(topics: readonly string[]): Uint8Array {
+export function encodeConsumerSubscriptionV0(
+  topics: readonly string[],
+  userData: Uint8Array | null = null,
+): Uint8Array {
   return new KafkaEncoder()
     .writeInt16(0)
     .writeArray([...topics].sort(), (topic, output) => output.writeString(topic))
-    .writeNullableBytes(null)
+    .writeNullableBytes(userData)
+    .toUint8Array();
+}
+
+export function encodeConsumerSubscriptionV1(
+  topics: readonly string[],
+  userData: Uint8Array | null,
+  ownedPartitions: readonly KafkaTopicPartitions[],
+): Uint8Array {
+  return new KafkaEncoder()
+    .writeInt16(1)
+    .writeArray([...topics].sort(), (topic, output) => output.writeString(topic))
+    .writeNullableBytes(userData)
+    .writeArray([...ownedPartitions].sort((left, right) => left.topic.localeCompare(right.topic)), (topic, output) => {
+      output.writeString(topic.topic)
+        .writeArray([...topic.partitions].sort((left, right) => left - right), (partition, item) => item.writeInt32(partition));
+    })
     .toUint8Array();
 }
 

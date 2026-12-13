@@ -1,6 +1,8 @@
 import { KafkaConnection } from '../network/kafka-connection.js';
 import type { KafkaTLSOptions } from '../network/kafka-connection.js';
 import type { KafkaControllerEndpoint } from '../storage/bootstrap-snapshot.js';
+import { authenticateKafkaConnection, type KafkaSASLOptions } from '../client/sasl.js';
+import { requestApiVersions } from '../client/kafka-client-shared.js';
 import {
   controllerRegistrationApiKey,
   decodeControllerLifecycleResponse,
@@ -82,6 +84,7 @@ export interface KafkaRaftPeerClientOptions {
   readonly connectionTimeoutMs?: number;
   readonly requestTimeoutMs?: number;
   readonly tls?: KafkaTLSOptions;
+  readonly sasl?: KafkaSASLOptions;
 }
 
 export class KafkaRaftPeerClient {
@@ -131,13 +134,15 @@ export class KafkaRaftPeerClient {
   }
 
   async beginQuorumEpoch(request: KafkaBeginQuorumEpochRequest): Promise<KafkaBeginQuorumEpochResponse> {
-    const body = await this.request(53, 1, encodeBeginQuorumEpochRequest(request), 1);
-    return decodeBeginQuorumEpochResponse(body);
+    const apiVersion = request.apiVersion ?? 1;
+    const body = await this.request(53, apiVersion, encodeBeginQuorumEpochRequest(request), 1);
+    return decodeBeginQuorumEpochResponse(body, apiVersion);
   }
 
   async endQuorumEpoch(request: KafkaEndQuorumEpochRequest): Promise<KafkaEndQuorumEpochResponse> {
-    const body = await this.request(54, 1, encodeEndQuorumEpochRequest(request), 1);
-    return decodeEndQuorumEpochResponse(body);
+    const apiVersion = request.apiVersion ?? 1;
+    const body = await this.request(54, apiVersion, encodeEndQuorumEpochRequest(request), 1);
+    return decodeEndQuorumEpochResponse(body, apiVersion);
   }
 
   async fetchMetadataLog(request: KafkaRaftFetchRequest): Promise<KafkaRaftFetchResponse> {
@@ -216,13 +221,17 @@ export class KafkaRaftPeerClient {
     const connection = new KafkaConnection({
       host: endpoint.host,
       port: endpoint.port,
-      clientId: 'kafka-typescript-raft',
+      clientId: 'kafka-platform-raft',
       connectionTimeoutMs: this.options.connectionTimeoutMs ?? 1_000,
       requestTimeoutMs,
       ...(this.options.tls === undefined ? {} : { tls: this.options.tls }),
     });
     try {
       await connection.connect();
+      if (this.options.sasl !== undefined) {
+        const apiVersions = await requestApiVersions(connection);
+        await authenticateKafkaConnection(connection, apiVersions.versions, this.options.sasl);
+      }
       const response = await connection.request({
         apiKey,
         apiVersion,

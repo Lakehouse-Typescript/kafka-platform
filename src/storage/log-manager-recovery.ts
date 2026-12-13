@@ -99,6 +99,7 @@ export abstract class KafkaLogManagerRecovery extends KafkaLogManagerTopic {
     }
     const batches = encodeKafkaMetadataSnapshotBatches({
       controllerVoters: this.controllerVotersValue,
+      kraftVersion: this.identity.kraftVersion ?? 1,
       records: this.metadataImageRecords(),
       featureLevels: new Map([...this.getFinalizedFeatureLevels()].filter(([name]) => name !== 'kraft.version')),
       leaderEpoch: epoch,
@@ -223,8 +224,13 @@ export abstract class KafkaLogManagerRecovery extends KafkaLogManagerTopic {
     if (snapshot.leaderEpoch !== candidate.epoch) {
       throw new KafkaProtocolError(`Kafka metadata snapshot at ${candidate.path} does not match its snapshot epoch`);
     }
-    this.controllerVotersValue = snapshot.controllerVoters;
-    this.voterSetRecordOffsetValue = candidate.endOffset;
+    if (snapshot.kraftVersion !== (this.identity.kraftVersion ?? 1)) {
+      throw new KafkaProtocolError(`Kafka metadata snapshot KRaft version ${snapshot.kraftVersion} does not match formatted storage`);
+    }
+    if (snapshot.kraftVersion === 1) {
+      this.controllerVotersValue = snapshot.controllerVoters;
+      this.voterSetRecordOffsetValue = candidate.endOffset;
+    }
     this.committedMetadataViewOffset = candidate.endOffset;
     this.featureLevelsBaseValue.clear();
     for (const [name, featureLevel] of snapshot.featureLevels) {
@@ -441,8 +447,12 @@ export abstract class KafkaLogManagerRecovery extends KafkaLogManagerTopic {
       case 'unregister-broker':
       case 'controller-registration':
       case 'unregister-controller':
+      case 'remote-log-segment':
+      case 'remote-log-segment-update':
         return undefined;
-      default:
+      case 'partition':
+      case 'partition-change':
+      case 'remove-topic':
         return this.topicNamesById.get(record.topicId);
     }
   }

@@ -1,5 +1,6 @@
-import { coordinatorNotAvailable, invalidGroupId, invalidRequest } from '../protocol/error-codes.js';
+import { coordinatorNotAvailable, invalidGroupId, invalidRequest, transactionAbortable, unsupportedVersion } from '../protocol/error-codes.js';
 import type { Server } from 'node:net';
+import { debuglog } from 'node:util';
 
 
 
@@ -37,6 +38,7 @@ import type { KafkaLogManager, KafkaTopicPartitionMetadata } from '../storage/lo
 import type { KafkaPartitionLog } from '../storage/partition-log.js';
 import { emitKafkaLog } from '../observability.js';
 import type { KafkaTLSOptions } from '../network/kafka-connection.js';
+import type { KafkaSASLOptions } from '../client/sasl.js';
 
 import type { KafkaProducerIdManager } from '../storage/producer-id-manager.js';
 import type { KafkaTransactionManager, KafkaTransactionMarkerDispatch } from '../storage/transaction-manager.js';
@@ -59,6 +61,8 @@ import type { KafkaBrokerHeartbeatResponse } from '../protocol/broker-lifecycle.
 
 
 import type { KafkaDescribeShareGroupOffsetsRequestGroup } from '../protocol/share-offsets.js';
+
+const producerIdDebug = debuglog('kafka:producer-id');
 
 
 
@@ -97,7 +101,11 @@ import { addPartitionsToTxnApiKey, addPartitionsToTxnApiMaxVersion, decodeAddPar
 
 
 
-import type { KafkaBrokerServerAddress, KafkaBrokerServerOptions } from './server.js';
+import type {
+  KafkaBrokerListenerSettings,
+  KafkaBrokerServerAddress,
+  KafkaBrokerServerOptions,
+} from './server.js';
 import { brokerRequestDebug, defaultEncodedResponseBytes, fetchResponseHeadroomBytes, ZERO_TOPIC_ID } from './server-api-constants.js';
 
 export interface KafkaBrokerServerRuntime {
@@ -124,20 +132,20 @@ export interface KafkaBrokerServerRuntime {
   setBrokerFenced(fenced: boolean): void;
   allocateProducerIdRange(): Promise<{ readonly producerIdStart: bigint; readonly producerIdLen: number }>;
   submitInSyncReplicaChange(topic: string, topicId: string, partition: number, metadata: KafkaTopicPartitionMetadata, newIsr: readonly number[], logManager: KafkaLogManager): Promise<void>;
-  fetchResponse(body: Uint8Array, signal: AbortSignal, apiVersion: number, principal: string, clientHost: string, clientId: string | null, quotaContext: KafkaRequestQuotaContext): Promise<Uint8Array | null>;
+  fetchResponse(body: Uint8Array, signal: AbortSignal, apiVersion: number, principal: string, clientHost: string, clientId: string | null, quotaContext: KafkaRequestQuotaContext, listenerName?: string): Promise<Uint8Array | null>;
   fetchResponseDataBytesLimit(): number;
   fetchResponseReservationBytes(): number;
   offsetForLeaderEpochResponse(apiVersion: number, body: Uint8Array, principal: string, clientHost: string): Uint8Array;
-  alterShareGroupOffsetsResponse(apiVersion: number, body: Uint8Array, principal: string, clientHost: string): Promise<Uint8Array>;
-  deleteShareGroupOffsetsResponse(apiVersion: number, body: Uint8Array, principal: string, clientHost: string): Promise<Uint8Array>;
-  describeShareGroupOffsetsResponse(apiVersion: number, groups: readonly KafkaDescribeShareGroupOffsetsRequestGroup[], principal: string, clientHost: string): Promise<Uint8Array>;
-  latestShareGroupPartitionOffsets(requests: readonly KafkaShareGroupPartitionOffsetRequest[]): Promise<Map<string, { readonly errorCode: number; readonly offset: bigint }>>;
+  alterShareGroupOffsetsResponse(apiVersion: number, body: Uint8Array, principal: string, clientHost: string, listenerName?: string): Promise<Uint8Array>;
+  deleteShareGroupOffsetsResponse(apiVersion: number, body: Uint8Array, principal: string, clientHost: string, listenerName?: string): Promise<Uint8Array>;
+  describeShareGroupOffsetsResponse(apiVersion: number, groups: readonly KafkaDescribeShareGroupOffsetsRequestGroup[], principal: string, clientHost: string, listenerName?: string): Promise<Uint8Array>;
+  latestShareGroupPartitionOffsets(requests: readonly KafkaShareGroupPartitionOffsetRequest[], listenerName?: string): Promise<Map<string, { readonly errorCode: number; readonly offset: bigint }>>;
   listOffsetsResponse(apiVersion: number, body: Uint8Array, principal: string, clientHost: string): Promise<Uint8Array>;
-  brokerAddresses(): readonly (KafkaBrokerServerAddress & { readonly nodeId: number })[];
-  findGroupCoordinator(groupId: string): { readonly errorCode: number; readonly broker: KafkaBrokerServerAddress & { readonly nodeId: number } };
-  ensureTransactionPartition(transactionalId: string, producerId: bigint, producerEpoch: number, topic: string, partition: number): Promise<number>;
-  findTransactionCoordinator(transactionalId: string): { readonly errorCode: number; readonly broker: KafkaBrokerServerAddress & { readonly nodeId: number } };
-  brokerMetadata(): readonly (KafkaBrokerServerAddress & { readonly nodeId: number })[];
+  brokerAddresses(listenerName?: string): readonly (KafkaBrokerServerAddress & { readonly nodeId: number })[];
+  findGroupCoordinator(groupId: string, listenerName?: string): { readonly errorCode: number; readonly broker: KafkaBrokerServerAddress & { readonly nodeId: number } };
+  ensureTransactionPartition(transactionalId: string, producerId: bigint, producerEpoch: number, topic: string, partition: number, verifyOnly?: boolean): Promise<number>;
+  findTransactionCoordinator(transactionalId: string, listenerName?: string): { readonly errorCode: number; readonly broker: KafkaBrokerServerAddress & { readonly nodeId: number } };
+  brokerMetadata(listenerName?: string): readonly (KafkaBrokerServerAddress & { readonly nodeId: number })[];
   isAuthorized(principal: string, clientHost: string, resourceType: number, resourceName: string, operation: number): boolean;
   isAuthorizedByResourceType(principal: string, clientHost: string, resourceType: number, operation: number): boolean;
   writeTransactionMarkers(logManager: KafkaLogManager, request: KafkaTransactionMarkerDispatch): Promise<void>;
@@ -159,10 +167,12 @@ export interface BrokerServerRuntimeHost {
   brokerEpochValue: bigint | undefined;
   readonly brokerLifecycle: KafkaBrokerLifecycleManager;
   readonly brokerTls: KafkaTLSOptions | undefined;
+  readonly brokerListeners: readonly KafkaBrokerListenerSettings[];
   readonly brokers: readonly (KafkaBrokerServerAddress & { readonly nodeId: number })[];
   closing: boolean;
   controller: KafkaRaftController | undefined;
   readonly controllerTls: KafkaTLSOptions | undefined;
+  readonly controllerSasl: KafkaSASLOptions | undefined;
   readonly delegationTokenExpiryCheckIntervalMs: number;
   delegationTokenExpiryTask: Promise<void> | undefined;
   delegationTokenExpiryTimer: ReturnType<typeof setInterval> | undefined;
@@ -175,6 +185,8 @@ export interface BrokerServerRuntimeHost {
   readonly nodeId: number;
   readonly options: KafkaBrokerServerOptions;
   readonly port: number;
+  readonly interBrokerListenerName: string;
+  brokerServerForListener(name: string): Server | undefined;
   producerIdManager: KafkaProducerIdManager | undefined;
   readonly replicaProgressTracker: KafkaReplicaProgressTracker;
   serializeDelegationTokenMutation<Response>(operation: () => Promise<Response>): Promise<Response>;
@@ -391,17 +403,36 @@ async allocateProducerIdRange(): Promise<{ readonly producerIdStart: bigint; rea
     if (!endpoint || brokerEpoch === undefined) {
       throw new KafkaProtocolError('Kafka controller or registered broker epoch is not available');
     }
+    producerIdDebug(
+      'Requesting a producer ID range from controller %s:%d for broker %d epoch %s',
+      endpoint.host,
+      endpoint.port,
+      this.host.nodeId,
+      brokerEpoch,
+    );
     const response = await new KafkaRaftPeerClient({
       endpoint,
       requestTimeoutMs: 35_000,
       ...(this.host.controllerTls === undefined ? {} : { tls: this.host.controllerTls }),
+      ...(this.host.controllerSasl === undefined ? {} : { sasl: this.host.controllerSasl }),
     }).allocateProducerIds(this.host.nodeId, brokerEpoch);
     if (response.errorCode !== 0) {
+      producerIdDebug(
+        'Controller rejected producer ID range allocation for broker %d with error %d',
+        this.host.nodeId,
+        response.errorCode,
+      );
       throw new KafkaBrokerError(
         response.errorCode,
         `Kafka controller could not allocate producer IDs for broker ${this.host.nodeId}`,
       );
     }
+    producerIdDebug(
+      'Controller allocated producer ID range %s..%s for broker %d',
+      response.producerIdStart,
+      response.producerIdStart + BigInt(response.producerIdLen) - 1n,
+      this.host.nodeId,
+    );
     return { producerIdStart: response.producerIdStart, producerIdLen: response.producerIdLen };
   }
 
@@ -428,6 +459,7 @@ async submitInSyncReplicaChange(
       endpoint,
       requestTimeoutMs: 5_000,
       ...(this.host.controllerTls === undefined ? {} : { tls: this.host.controllerTls }),
+      ...(this.host.controllerSasl === undefined ? {} : { sasl: this.host.controllerSasl }),
     }).alterPartition({
       brokerId: this.host.nodeId,
       brokerEpoch: this.host.brokerEpochValue ?? -1n,
@@ -468,9 +500,13 @@ fetchResponse(
     clientHost: string,
     clientId: string | null,
     quotaContext: KafkaRequestQuotaContext,
+    listenerName = this.host.interBrokerListenerName,
   ): Promise<Uint8Array | null> {
     return fetchApiResponse(
-      this.host.fetchApiContext,
+      {
+        ...this.host.fetchApiContext,
+        brokerMetadata: () => this.brokerMetadata(listenerName),
+      },
       body,
       signal,
       apiVersion,
@@ -509,6 +545,7 @@ async alterShareGroupOffsetsResponse(
     body: Uint8Array,
     principal: string,
     clientHost: string,
+    _listenerName?: string,
   ): Promise<Uint8Array> {
     return alterShareGroupOffsetsApiResponse({
       zeroTopicId: ZERO_TOPIC_ID,
@@ -525,6 +562,7 @@ async deleteShareGroupOffsetsResponse(
     body: Uint8Array,
     principal: string,
     clientHost: string,
+    _listenerName?: string,
   ): Promise<Uint8Array> {
     return deleteShareGroupOffsetsApiResponse({
       zeroTopicId: ZERO_TOPIC_ID,
@@ -541,6 +579,7 @@ describeShareGroupOffsetsResponse(
     groups: readonly KafkaDescribeShareGroupOffsetsRequestGroup[],
     principal: string,
     clientHost: string,
+    listenerName = this.host.interBrokerListenerName,
   ): Promise<Uint8Array> {
     const logManager = this.requireLogManager();
     const coordinator = this.requireGroupCoordinator();
@@ -551,18 +590,20 @@ describeShareGroupOffsetsResponse(
         this.isAuthorized(requestPrincipal, requestClientHost, resourceType, resourceName, operation),
       shareGroupInitializedPartitions: (groupId) => coordinator.shareGroupInitializedPartitions(groupId),
       readStateSummary: (groupId, topics) => this.createShareStateClient().readStateSummary(groupId, topics),
-      latestShareGroupPartitionOffsets: (requests) => this.latestShareGroupPartitionOffsets(requests),
-    }, apiVersion, groups, principal, clientHost);
+      latestShareGroupPartitionOffsets: (requests, selectedListenerName) =>
+        this.latestShareGroupPartitionOffsets(requests, selectedListenerName),
+    }, apiVersion, groups, principal, clientHost, listenerName);
   }
 
 async latestShareGroupPartitionOffsets(
     requests: readonly KafkaShareGroupPartitionOffsetRequest[],
+    listenerName = this.host.interBrokerListenerName,
   ): Promise<Map<string, { readonly errorCode: number; readonly offset: bigint }>> {
     return getLatestShareGroupPartitionOffsets({
       zeroTopicId: ZERO_TOPIC_ID,
       nodeId: this.host.nodeId,
       logManager: this.requireLogManager(),
-      brokerAddresses: () => this.brokerAddresses(),
+      brokerAddresses: () => this.brokerAddresses(listenerName),
       forwardBrokerRequest: (apiKey, apiVersion, body, broker) =>
         this.host.forwardBrokerRequest(apiKey, apiVersion, body, broker),
     }, requests);
@@ -588,19 +629,56 @@ listOffsetsResponse(
     );
   }
 
-brokerAddresses(): readonly (KafkaBrokerServerAddress & { readonly nodeId: number })[] {
-    const address = this.host.server?.address();
-    const localPort = address && typeof address !== 'string' ? address.port : this.host.port;
-    return this.host.brokers.map((broker) => ({
-      ...broker,
-      port: broker.nodeId === this.host.nodeId && (broker.port === 0 || this.host.port === 0) ? localPort : broker.port,
-    }));
+brokerAddresses(
+    listenerName = this.host.interBrokerListenerName,
+  ): readonly (KafkaBrokerServerAddress & { readonly nodeId: number })[] {
+    const normalizedListenerName = listenerName.trim().toUpperCase();
+    const localListener = this.host.brokerListeners.find(({ name }) => name === normalizedListenerName);
+    if (!localListener) {
+      throw new KafkaProtocolError(`Kafka broker listener ${normalizedListenerName} is not configured`);
+    }
+    return this.host.brokers.flatMap((broker) => {
+      if (broker.nodeId === this.host.nodeId) {
+        const address = this.host.brokerServerForListener(localListener.name)?.address();
+        const localPort = address && typeof address !== 'string' ? address.port : localListener.bindPort;
+        return [{
+          nodeId: broker.nodeId,
+          host: localListener.advertisedHost,
+          port: localListener.advertisedPort ?? localPort,
+          ...(broker.rack === undefined ? {} : { rack: broker.rack }),
+        }];
+      }
+      const registration = this.host.logManager?.getBrokerRegistration(broker.nodeId);
+      const registeredEndpoint = registration?.endpoints.find(({ name }) =>
+        name.toUpperCase() === normalizedListenerName);
+      const configuredEndpoint = broker.listeners?.find(({ name }) =>
+        name.toUpperCase() === normalizedListenerName);
+      const endpoint = registeredEndpoint ?? configuredEndpoint;
+      if (endpoint) {
+        return [{
+          nodeId: broker.nodeId,
+          host: endpoint.host,
+          port: endpoint.port,
+          ...(broker.rack === undefined ? {} : { rack: broker.rack }),
+        }];
+      }
+      if (normalizedListenerName === this.host.interBrokerListenerName) {
+        return [{
+          nodeId: broker.nodeId,
+          host: broker.host,
+          port: broker.port,
+          ...(broker.rack === undefined ? {} : { rack: broker.rack }),
+        }];
+      }
+      return [];
+    });
   }
 
 findGroupCoordinator(
     groupId: string,
+    listenerName = this.host.interBrokerListenerName,
   ): { readonly errorCode: number; readonly broker: KafkaBrokerServerAddress & { readonly nodeId: number } } {
-    const brokers = this.brokerAddresses();
+    const brokers = this.brokerAddresses(listenerName);
     const fallbackBroker = brokers.find(({ nodeId }) => nodeId === this.host.nodeId) ?? brokers[0];
     if (!fallbackBroker) {
       throw new KafkaProtocolError('Kafka group coordinator has no configured broker address');
@@ -628,51 +706,145 @@ async ensureTransactionPartition(
     producerEpoch: number,
     topic: string,
     partition: number,
+    verifyOnly = false,
   ): Promise<number> {
     const coordinator = this.findTransactionCoordinator(transactionalId);
     if (coordinator.errorCode !== 0) {
       return coordinator.errorCode;
     }
-    const transactionPartition = [{ topic, partition }];
     if (coordinator.broker.nodeId === this.host.nodeId) {
-      return this.requireTransactionManager().addPartitions(
-        transactionalId,
-        producerId,
-        producerEpoch,
-        transactionPartition,
+      return this.ensureLocalTransactionPartition(
+        transactionalId, producerId, producerEpoch, topic, partition, verifyOnly,
       );
     }
+    return this.ensureRemoteTransactionPartition(
+      coordinator.broker, transactionalId, producerId, producerEpoch, topic, partition, verifyOnly,
+    );
+  }
 
-    const apiVersion = addPartitionsToTxnApiMaxVersion;
+  private async ensureLocalTransactionPartition(
+    transactionalId: string,
+    producerId: bigint,
+    producerEpoch: number,
+    topic: string,
+    partition: number,
+    verifyOnly: boolean,
+  ): Promise<number> {
+    const transactionManager = this.requireTransactionManager();
+    const partitions = [{ topic, partition }];
+    if (!verifyOnly) {
+      return transactionManager.addPartitions(transactionalId, producerId, producerEpoch, partitions);
+    }
+    const errors = await transactionManager.verifyPartitions(
+      transactionalId,
+      producerId,
+      producerEpoch,
+      partitions,
+      transactionAbortable,
+    );
+    return errors[0] ?? coordinatorNotAvailable;
+  }
+
+  private async ensureRemoteTransactionPartition(
+    coordinator: KafkaBrokerServerAddress & { readonly nodeId: number },
+    transactionalId: string,
+    producerId: bigint,
+    producerEpoch: number,
+    topic: string,
+    partition: number,
+    verifyOnly: boolean,
+  ): Promise<number> {
+    let legacyVerificationUnsupported = false;
+    for (const apiVersion of [addPartitionsToTxnApiMaxVersion, 4, 3]) {
+      if (apiVersion < 4 && verifyOnly) {
+        return legacyVerificationUnsupported ? 0 : coordinatorNotAvailable;
+      }
+      const result = await this.sendAddPartitionsToTxnRequest(
+        coordinator, apiVersion, transactionalId, producerId, producerEpoch, topic, partition, verifyOnly,
+      );
+      if (result.kind === 'result') {
+        return result.errorCode;
+      }
+      if (apiVersion === 4) {
+        legacyVerificationUnsupported = result.explicitlyUnsupported;
+      }
+    }
+    return coordinatorNotAvailable;
+  }
+
+  private async sendAddPartitionsToTxnRequest(
+    coordinator: KafkaBrokerServerAddress & { readonly nodeId: number },
+    apiVersion: number,
+    transactionalId: string,
+    producerId: bigint,
+    producerEpoch: number,
+    topic: string,
+    partition: number,
+    verifyOnly: boolean,
+  ): Promise<{ readonly kind: 'retry-version'; readonly explicitlyUnsupported: boolean } |
+    { readonly kind: 'result'; readonly errorCode: number }> {
     try {
-      const body = encodeAddPartitionsToTxnRequest(apiVersion, {
-        transactionalId,
-        producerId,
-        producerEpoch,
-        topics: [{ name: topic, partitions: [partition] }],
-      });
+      const request = apiVersion >= 4
+        ? {
+          transactions: [{
+            transactionalId,
+            producerId,
+            producerEpoch,
+            verifyOnly,
+            topics: [{ name: topic, partitions: [partition] }],
+          }],
+        }
+        : {
+          transactionalId,
+          producerId,
+          producerEpoch,
+          topics: [{ name: topic, partitions: [partition] }],
+        };
+      const body = encodeAddPartitionsToTxnRequest(apiVersion, request);
       const responseBody = await this.host.forwardBrokerRequest(
         addPartitionsToTxnApiKey,
         apiVersion,
         body,
-        coordinator.broker,
+        coordinator,
       );
       const response = decodeAddPartitionsToTxnResponse(apiVersion, responseBody);
-      return response.topics.find((result) => result.name === topic)?.partitions
-        .find((result) => result.partitionIndex === partition)?.errorCode ?? coordinatorNotAvailable;
-    } catch (cause) {
-      if (cause instanceof KafkaBrokerError) {
-        return cause.errorCode;
+      if (apiVersion >= 4) {
+        if (response.errorCode === unsupportedVersion) {
+          return { kind: 'retry-version', explicitlyUnsupported: true };
+        }
+        const partitionResult = response.transactions
+          .find((result) => result.transactionalId === transactionalId)?.topics
+          .find((result) => result.name === topic)?.partitions
+          .find((result) => result.partitionIndex === partition);
+        return partitionResult
+          ? { kind: 'result', errorCode: response.errorCode || partitionResult.errorCode }
+          : { kind: 'retry-version', explicitlyUnsupported: false };
       }
-      brokerRequestDebug('implicit transaction partition registration failed: %O', cause);
-      return coordinatorNotAvailable;
+      return {
+        kind: 'result',
+        errorCode: response.topics.find((result) => result.name === topic)?.partitions
+          .find((result) => result.partitionIndex === partition)?.errorCode ?? coordinatorNotAvailable,
+      };
+    } catch (cause) {
+      if (apiVersion >= 4 && cause instanceof KafkaBrokerError && cause.errorCode === unsupportedVersion) {
+        return { kind: 'retry-version', explicitlyUnsupported: true };
+      }
+      if (apiVersion >= 4 && cause instanceof KafkaProtocolError) {
+        return { kind: 'retry-version', explicitlyUnsupported: false };
+      }
+      if (cause instanceof KafkaBrokerError) {
+        return { kind: 'result', errorCode: cause.errorCode };
+      }
+      brokerRequestDebug('transaction partition request failed: %O', cause);
+      return { kind: 'result', errorCode: coordinatorNotAvailable };
     }
   }
 
 findTransactionCoordinator(
     transactionalId: string,
+    listenerName = this.host.interBrokerListenerName,
   ): { readonly errorCode: number; readonly broker: KafkaBrokerServerAddress & { readonly nodeId: number } } {
-    const brokers = this.brokerAddresses();
+    const brokers = this.brokerAddresses(listenerName);
     const fallbackBroker = brokers.find(({ nodeId }) => nodeId === this.host.nodeId) ?? brokers[0];
     if (!fallbackBroker) {
       throw new KafkaProtocolError('Kafka transaction coordinator has no configured broker address');
@@ -696,8 +868,8 @@ findTransactionCoordinator(
     return { errorCode: 0, broker };
   }
 
-brokerMetadata(): readonly (KafkaBrokerServerAddress & { readonly nodeId: number })[] {
-    return this.brokerAddresses();
+brokerMetadata(listenerName = this.host.interBrokerListenerName): readonly (KafkaBrokerServerAddress & { readonly nodeId: number })[] {
+    return this.brokerAddresses(listenerName);
   }
 
 isAuthorized(

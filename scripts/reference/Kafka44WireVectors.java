@@ -304,8 +304,8 @@ public final class Kafka44WireVectors {
         print("describe-topic-partitions-response-v0", (short) 0, response);
 
         ApiVersionsRequestData apiVersionsRequest = new ApiVersionsRequestData()
-            .setClientSoftwareName("kafka-typescript")
-            .setClientSoftwareVersion("0.1.0");
+            .setClientSoftwareName("kafka-platform")
+            .setClientSoftwareVersion("0.3.0");
         print("api-versions-v3", (short) 3, apiVersionsRequest);
 
         ApiVersionsResponseData apiVersionsResponse = new ApiVersionsResponseData()

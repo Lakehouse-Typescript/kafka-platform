@@ -1,4 +1,5 @@
-import { brokerIdNotRegistered, brokerNotAvailable, clusterAuthorizationFailed, controllerIdNotRegistered, duplicateBrokerRegistration, featureUpdateFailed, inconsistentClusterId, invalidRegistration, invalidRequest, invalidUpdateVersion, notController, notLeaderOrFollower, requestTimedOut, staleBrokerEpoch, unknownTopicId, unknownTopicOrPartition, unsupportedVersion } from '../protocol/error-codes.js';
+import { brokerIdNotRegistered, brokerNotAvailable, clusterAuthorizationFailed, controllerIdNotRegistered, duplicateBrokerRegistration, featureUpdateFailed, inconsistentClusterId, invalidRegistration, invalidRequest, invalidUpdateVersion, notController, notLeaderOrFollower, requestTimedOut, staleBrokerEpoch, unknownServerError, unknownTopicId, unknownTopicOrPartition, unsupportedVersion } from '../protocol/error-codes.js';
+import { debuglog } from 'node:util';
 import { KafkaBrokerError, KafkaMetadataCommitTimeoutError, KafkaProtocolError } from '../errors.js';
 import { kafka44FeatureCapabilities } from '../protocol/features.js';
 import { decodeUpdateFeaturesRequest, encodeUpdateFeaturesResponse, type KafkaUpdateFeatureResult, updateFeaturesMaxVersion } from '../protocol/update-features.js';
@@ -10,6 +11,8 @@ import { decodeAllocateProducerIdsRequest, encodeAllocateProducerIdsResponse } f
 import { assignReplicasToDirsMaxVersion, decodeAssignReplicasToDirsRequest, encodeAssignReplicasToDirsResponse, type KafkaAssignReplicasToDirsResponse } from '../protocol/assign-replicas-to-dirs.js';
 import { noDirectoryId, directoryAssignmentMetadataVersion, brokerSessionTimeoutMs, supportedRegistrationFeatureLevels, metadataCommitResultErrorCode, brokerHeartbeatChangeFields } from './controller-helpers.js';
 import { KafkaRaftControllerState } from './controller-state.js';
+
+const producerIdDebug = debuglog('kafka:producer-id');
 
 export class KafkaRaftControllerBrokerApi extends KafkaRaftControllerState {
   async handleAllocateProducerIdsRequest(
@@ -52,10 +55,11 @@ export class KafkaRaftControllerBrokerApi extends KafkaRaftControllerState {
           ...allocation,
         });
       } catch (cause) {
+        producerIdDebug('Controller producer ID allocation for broker %d failed: %O', request.brokerId, cause);
         if (cause instanceof KafkaBrokerError) {
           return failure(cause.errorCode);
         }
-        return failure(requestTimedOut);
+        return failure(cause instanceof KafkaMetadataCommitTimeoutError ? requestTimedOut : unknownServerError);
       }
     }
 

@@ -1,4 +1,4 @@
-import { type KafkaAccessControlEntryRecord, type KafkaApiVersionsFeatureState, type KafkaBootstrapVoter, type KafkaBrokerRegistrationRecord, type KafkaClientQuotaRecord, type KafkaControllerRegistrationRecord, type KafkaDelegationTokenRecord, type KafkaLogDirectoryView, type KafkaMetadataRecord, type KafkaPartitionLog, type KafkaPartitionRecord, KafkaProtocolError, type KafkaRemoveAccessControlEntryRecord, type KafkaRemoveDelegationTokenRecord, type KafkaRemoveUserScramCredentialRecord, type KafkaStorageIdentity, type KafkaTopicPartitionMetadata, type KafkaUserScramCredentialRecord, clientQuotaRecordKey, defaultLogDeleteRetentionMs, defaultLogRetentionBytes, defaultLogRetentionMs, defaultLogSegmentBytes, defaultLogSegmentMs, defaultMaxCompactionLagMs, defaultMinCleanableDirtyRatio, defaultMinCompactionLagMs, internalTopicsWithDefaultCompaction, kafka44ApiVersionsFeatureState, kafka44FeatureCapabilityMap, partitionDirectoryId, partitionDirectoryStateKey, scramCredentialKey, unassignedDirectoryId, validateTopicName } from './log-manager-internal.js';
+import { type KafkaAccessControlEntryRecord, type KafkaApiVersionsFeatureState, type KafkaBootstrapVoter, type KafkaBrokerRegistrationRecord, type KafkaClientQuotaRecord, type KafkaControllerRegistrationRecord, type KafkaDelegationTokenRecord, type KafkaLogDirectoryView, type KafkaMetadataRecord, type KafkaPartitionLog, type KafkaPartitionRecord, KafkaProtocolError, type KafkaRemoveAccessControlEntryRecord, type KafkaRemoveDelegationTokenRecord, type KafkaRemoveUserScramCredentialRecord, type KafkaStorageIdentity, type KafkaTopicPartitionMetadata, type KafkaUserScramCredentialRecord, clientQuotaRecordKey, defaultLogDeleteRetentionMs, defaultLogRetentionBytes, defaultLogRetentionMs, defaultLogSegmentBytes, defaultLogSegmentMs, defaultMaxCompactionLagMs, defaultMinCleanableDirtyRatio, defaultMinCompactionLagMs, internalTopicsWithDefaultCompaction, kafka44ApiVersionsFeatureState, partitionDirectoryId, partitionDirectoryStateKey, scramCredentialKey, unassignedDirectoryId, validateTopicName } from './log-manager-internal.js';
 import { KafkaLogManagerState } from './log-manager-state.js';
 
 export abstract class KafkaLogManagerApi extends KafkaLogManagerState {
@@ -84,6 +84,24 @@ export abstract class KafkaLogManagerApi extends KafkaLogManagerState {
       .sort((left, right) => left.localeCompare(right));
   }
 
+  override getDynamicConfigs(resourceType: 4 | 32, resourceName: string): ReadonlyMap<string, string> {
+    const configs = this.dynamicConfigHistory.get(resourceType)?.get(resourceName);
+    const result = new Map<string, string>();
+    for (const [name, history] of configs ?? []) {
+      const entry = [...history].reverse().find(({ endOffset }) => endOffset <= this.committedMetadataViewOffset);
+      if (entry?.record && entry.record.value !== null) {
+        result.set(name, entry.record.value);
+      }
+    }
+    return result;
+  }
+
+  override listDynamicConfigResources(resourceType: 4 | 32): readonly string[] {
+    return [...(this.dynamicConfigHistory.get(resourceType)?.keys() ?? [])]
+      .filter((resourceName) => this.getDynamicConfigs(resourceType, resourceName).size > 0)
+      .sort((left, right) => left.localeCompare(right));
+  }
+
   override getTopicConfigSource(topicName: string, configName: string): number {
     if (this.committedTopicMetadata(topicName)?.configs.has(configName)) {
       return 1;
@@ -102,6 +120,18 @@ export abstract class KafkaLogManagerApi extends KafkaLogManagerState {
       case 'retention.bytes':
         brokerOptionIsSet = this.options.logRetentionBytes !== undefined;
         break;
+      case 'local.retention.ms':
+        brokerOptionIsSet = this.options.logLocalRetentionMs !== undefined;
+        break;
+      case 'local.retention.bytes':
+        brokerOptionIsSet = this.options.logLocalRetentionBytes !== undefined;
+        break;
+      case 'remote.copy.lag.ms':
+        brokerOptionIsSet = this.options.logRemoteCopyLagMs !== undefined;
+        break;
+      case 'remote.copy.lag.bytes':
+        brokerOptionIsSet = this.options.logRemoteCopyLagBytes !== undefined;
+        break;
       case 'min.insync.replicas':
         brokerOptionIsSet = this.options.minInSyncReplicas !== undefined;
         break;
@@ -109,19 +139,29 @@ export abstract class KafkaLogManagerApi extends KafkaLogManagerState {
     return brokerOptionIsSet ? 4 : 5;
   }
 
-  override getTopicConfigValues(topicName: string): ReadonlyMap<string, string> {
-    const values = new Map<string, string>([
+  override getTopicDefaultConfigValues(topicName: string): ReadonlyMap<string, string> {
+    return new Map<string, string>([
       ['cleanup.policy', internalTopicsWithDefaultCompaction.has(topicName) ? 'compact' : 'delete'],
       ['segment.bytes', String(this.options.logSegmentBytes ?? defaultLogSegmentBytes)],
       ['segment.ms', String(this.options.logSegmentMs ?? defaultLogSegmentMs)],
       ['retention.ms', String(this.options.logRetentionMs ?? defaultLogRetentionMs)],
       ['retention.bytes', String(this.options.logRetentionBytes ?? defaultLogRetentionBytes)],
+      ['local.retention.ms', String(this.options.logLocalRetentionMs ?? -2n)],
+      ['local.retention.bytes', String(this.options.logLocalRetentionBytes ?? -2n)],
+      ['remote.copy.lag.ms', String(this.options.logRemoteCopyLagMs ?? 0n)],
+      ['remote.copy.lag.bytes', String(this.options.logRemoteCopyLagBytes ?? -1n)],
+      ['remote.storage.enable', 'false'],
+      ['errors.deadletterqueue.group.enable', 'false'],
       ['min.insync.replicas', String(this.options.minInSyncReplicas ?? 1)],
       ['delete.retention.ms', String(defaultLogDeleteRetentionMs)],
       ['min.cleanable.dirty.ratio', String(defaultMinCleanableDirtyRatio)],
       ['min.compaction.lag.ms', String(defaultMinCompactionLagMs)],
       ['max.compaction.lag.ms', String(defaultMaxCompactionLagMs)],
     ]);
+  }
+
+  override getTopicConfigValues(topicName: string): ReadonlyMap<string, string> {
+    const values = new Map(this.getTopicDefaultConfigValues(topicName));
     for (const [configName, value] of this.committedTopicMetadata(topicName)?.configs ?? []) {
       values.set(configName, value);
     }
@@ -408,6 +448,48 @@ export abstract class KafkaLogManagerApi extends KafkaLogManagerState {
     });
   }
 
+  override alterDynamicConfigs(
+    resourceType: 4 | 32,
+    resourceName: string,
+    updates: ReadonlyMap<string, string | null>,
+    validateOnly = false,
+  ): Promise<'updated' | 'validated' | 'timeout'> {
+    this.assertOpen();
+    if ((resourceType !== 4 && resourceType !== 32) ||
+      (resourceType === 32 && resourceName.length === 0) ||
+      [...updates.keys()].some((name) => name.length === 0)) {
+      throw new KafkaProtocolError('Kafka dynamic configuration contains an invalid resource or empty name');
+    }
+    const preparation = this.topicCreationTail.then(async () => {
+      this.assertOpen();
+      if (validateOnly) {
+        return { status: 'validated' } as const;
+      }
+      if (updates.size === 0) {
+        return { status: 'updated' } as const;
+      }
+      const records: KafkaMetadataRecord[] = [...updates].map(([name, value]) => ({
+        type: 'dynamic-config',
+        resourceType,
+        resourceName,
+        name,
+        value,
+      }));
+      await this.appendMetadataRecords(records);
+      for (const record of records) {
+        this.applyMetadataRecord(record);
+      }
+      return { status: 'pending', offset: this.metadataLogEndOffset } as const;
+    });
+    this.topicCreationTail = preparation.then(() => undefined, () => undefined);
+    return preparation.then(async (result) => {
+      if (result.status !== 'pending') {
+        return result.status;
+      }
+      return await this.waitForMetadataHighWatermark(result.offset, 30_000) ? 'updated' : 'timeout';
+    });
+  }
+
   override getTopicPartitionMetadata(name: string): readonly KafkaTopicPartitionMetadata[] {
     const topicMetadata = this.committedTopicMetadata(name);
     if (!topicMetadata) {
@@ -512,10 +594,7 @@ export abstract class KafkaLogManagerApi extends KafkaLogManagerState {
         featureLevels.set(name, featureLevel);
       }
     }
-    const kraftVersion = kafka44FeatureCapabilityMap.get('kraft.version');
-    if (kraftVersion !== undefined) {
-      featureLevels.set('kraft.version', kraftVersion);
-    }
+    featureLevels.set('kraft.version', this.identity.kraftVersion ?? 1);
     return featureLevels;
   }
 

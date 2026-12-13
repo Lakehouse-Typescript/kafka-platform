@@ -238,8 +238,9 @@ function validateInitProducerIdVersion(apiVersion: number): void {
 }
 
 function validateInitProducerIdRequest(request: KafkaInitProducerIdRequest): void {
-  if (!Number.isSafeInteger(request.transactionTimeoutMs) || request.transactionTimeoutMs < 0 ||
+  if (!Number.isSafeInteger(request.transactionTimeoutMs) || request.transactionTimeoutMs < -0x8000_0000 ||
     request.transactionTimeoutMs > 0x7fff_ffff || request.transactionalId === '' ||
+    (request.transactionalId !== null && request.transactionTimeoutMs <= 0) ||
     (request.transactionalId !== null && typeof request.transactionalId !== 'string')) {
     throw new KafkaProtocolError('InitProducerId request contains invalid fields');
   }

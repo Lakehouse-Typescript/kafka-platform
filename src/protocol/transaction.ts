@@ -5,19 +5,22 @@ import { decodeKafkaUuid, encodeKafkaUuid } from './uuid.js';
 
 export const addPartitionsToTxnApiKey = 24;
 export const addPartitionsToTxnApiVersion = 0;
-export const addPartitionsToTxnApiMaxVersion = 3;
+export const addPartitionsToTxnClientApiMaxVersion = 3;
+export const addPartitionsToTxnApiMaxVersion = 5;
 export const addOffsetsToTxnApiKey = 25;
 export const addOffsetsToTxnApiVersion = 0;
 export const addOffsetsToTxnApiMaxVersion = 4;
 export const endTxnApiKey = 26;
 export const endTxnApiVersion = 0;
 export const endTxnApiMaxVersion = 5;
+export const endTxnApiMaxVersionBeforeTransactionV2 = 4;
 export const writeTxnMarkersApiKey = 27;
 export const writeTxnMarkersApiMinVersion = 1;
 export const writeTxnMarkersApiMaxVersion = 2;
 export const txnOffsetCommitApiKey = 28;
 export const txnOffsetCommitApiVersion = 0;
 export const txnOffsetCommitApiMaxVersion = 6;
+export const txnOffsetCommitApiMaxVersionBeforeTransactionV2 = 4;
 
 export interface KafkaTransactionTopicPartitions {
   readonly name: string;
@@ -31,9 +34,33 @@ export interface KafkaAddPartitionsToTxnRequestV0 {
   readonly topics: readonly KafkaTransactionTopicPartitions[];
 }
 
+export interface KafkaAddPartitionsToTxnTransaction {
+  readonly transactionalId: string;
+  readonly producerId: bigint;
+  readonly producerEpoch: number;
+  readonly verifyOnly: boolean;
+  readonly topics: readonly KafkaTransactionTopicPartitions[];
+}
+
+export interface KafkaAddPartitionsToTxnRequestV4 {
+  readonly transactions: readonly KafkaAddPartitionsToTxnTransaction[];
+}
+
 export interface KafkaAddPartitionsToTxnResultTopic {
   readonly name: string;
   readonly partitions: readonly { readonly partitionIndex: number; readonly errorCode: number }[];
+}
+
+export interface KafkaAddPartitionsToTxnResultTransaction {
+  readonly transactionalId: string;
+  readonly topics: readonly KafkaAddPartitionsToTxnResultTopic[];
+}
+
+export interface KafkaAddPartitionsToTxnResponse {
+  readonly throttleTimeMs: number;
+  readonly errorCode: number;
+  readonly topics: readonly KafkaAddPartitionsToTxnResultTopic[];
+  readonly transactions: readonly KafkaAddPartitionsToTxnResultTransaction[];
 }
 
 export interface KafkaEndTxnRequestV0 {
@@ -124,7 +151,7 @@ export type KafkaTxnOffsetCommitRequest = Omit<KafkaTxnOffsetCommitRequestV0, 't
   readonly topics: readonly KafkaTxnOffsetCommitTopic[];
 };
 
-export type KafkaAddPartitionsToTxnRequest = KafkaAddPartitionsToTxnRequestV0;
+export type KafkaAddPartitionsToTxnRequest = KafkaAddPartitionsToTxnRequestV0 | KafkaAddPartitionsToTxnRequestV4;
 export type KafkaEndTxnRequest = KafkaEndTxnRequestV0;
 export type KafkaAddOffsetsToTxnRequest = KafkaAddOffsetsToTxnRequestV0;
 
@@ -429,25 +456,55 @@ function validateTransactionResponse(errorCode: number, throttleTimeMs: number, 
 
 export function encodeAddPartitionsToTxnRequest(
   apiVersion: number,
-  request: KafkaAddPartitionsToTxnRequestV0,
+  request: KafkaAddPartitionsToTxnRequest,
 ): Uint8Array {
   validateTransactionApiVersion(apiVersion, addPartitionsToTxnApiMaxVersion, 'AddPartitionsToTxn');
-  if (apiVersion < 3) {
+  if (apiVersion < 3 && 'transactionalId' in request) {
     return encodeAddPartitionsToTxnRequestV0(request);
   }
-  if (!request.transactionalId) {
-    throw new KafkaProtocolError('AddPartitionsToTxn v3 request has an empty transactional ID');
+  if (apiVersion === 3 && 'transactionalId' in request) {
+    if (request.transactionalId.length === 0) {
+      throw new KafkaProtocolError('Kafka transactional ID must not be empty');
+    }
+    validateProducerIdentity(request.producerId, request.producerEpoch);
+    validateTransactionTopics(request.topics, true);
+    return new KafkaEncoder()
+      .writeCompactString(request.transactionalId)
+      .writeInt64(request.producerId)
+      .writeInt16(request.producerEpoch)
+      .writeCompactArray(request.topics, (topic, output) => {
+        output.writeCompactString(topic.name)
+          .writeCompactArray(topic.partitions, (partition, partitionOutput) => {
+            partitionOutput.writeInt32(partition);
+          })
+          .writeTaggedFields();
+      })
+      .writeTaggedFields()
+      .toUint8Array();
   }
-  validateProducerIdentity(request.producerId, request.producerEpoch);
-  validateTransactionTopics(request.topics);
+  if (apiVersion < 4 || !('transactions' in request)) {
+    throw new KafkaProtocolError(`AddPartitionsToTxn v${apiVersion} request requires transactions`);
+  }
   const encoder = new KafkaEncoder()
-    .writeCompactString(request.transactionalId)
-    .writeInt64(request.producerId)
-    .writeInt16(request.producerEpoch)
-    .writeCompactArray(request.topics, (topic, output) => {
-      output.writeCompactString(topic.name)
-        .writeCompactArray(topic.partitions, (partition, partitionOutput) => {
-          partitionOutput.writeInt32(partition);
+    .writeCompactArray(request.transactions, (transaction, output) => {
+      if (!transaction.transactionalId) {
+        throw new KafkaProtocolError(`AddPartitionsToTxn v${apiVersion} transaction has an empty transactional ID`);
+      }
+      if (typeof transaction.verifyOnly !== 'boolean') {
+        throw new KafkaProtocolError('AddPartitionsToTxn verifyOnly must be a boolean');
+      }
+      validateProducerIdentity(transaction.producerId, transaction.producerEpoch);
+      validateTransactionTopics(transaction.topics);
+      output.writeCompactString(transaction.transactionalId)
+        .writeInt64(transaction.producerId)
+        .writeInt16(transaction.producerEpoch)
+        .writeBoolean(transaction.verifyOnly)
+        .writeCompactArray(transaction.topics, (topic, topicOutput) => {
+          topicOutput.writeCompactString(topic.name)
+            .writeCompactArray(topic.partitions, (partition, partitionOutput) => {
+              partitionOutput.writeInt32(partition);
+            })
+            .writeTaggedFields();
         })
         .writeTaggedFields();
     })
@@ -458,10 +515,57 @@ export function encodeAddPartitionsToTxnRequest(
 export function decodeAddPartitionsToTxnRequest(
   apiVersion: number,
   body: Uint8Array,
-): KafkaAddPartitionsToTxnRequestV0 {
+): KafkaAddPartitionsToTxnRequest {
   validateTransactionApiVersion(apiVersion, addPartitionsToTxnApiMaxVersion, 'AddPartitionsToTxn');
   if (apiVersion < 3) {
     return decodeAddPartitionsToTxnRequestV0(body);
+  }
+  if (apiVersion >= 4) {
+    const decoder = new KafkaDecoder(body);
+    const transactions = decoder.readCompactArray((input) => {
+      const transactionalId = input.readCompactString();
+      const producerId = input.readInt64();
+      const producerEpoch = input.readInt16();
+      const verifyOnly = input.readBoolean();
+      const topics = input.readCompactArray((topicInput) => {
+        const topic = {
+          name: topicInput.readCompactString(),
+          partitions: topicInput.readCompactArray((partition) => partition.readInt32()),
+        };
+        topicInput.readTaggedFields();
+        return topic;
+      });
+      input.readTaggedFields();
+      return { transactionalId, producerId, producerEpoch, verifyOnly, topics };
+    });
+    decoder.readTaggedFields();
+    decoder.expectEnd(`AddPartitionsToTxn v${apiVersion} request`);
+    if (!transactions || transactions.some((transaction) =>
+      !transaction.transactionalId || transaction.topics === null ||
+      transaction.topics.some((topic) => topic.partitions === null))) {
+      throw new KafkaProtocolError(`AddPartitionsToTxn v${apiVersion} request contains invalid fields`);
+    }
+    const transactionIds = new Set<string>();
+    const normalizedTransactions = transactions.map((transaction) => {
+      if (transactionIds.has(transaction.transactionalId)) {
+        throw new KafkaProtocolError(`AddPartitionsToTxn v${apiVersion} request repeats a transactional ID`);
+      }
+      transactionIds.add(transaction.transactionalId);
+      validateProducerIdentity(transaction.producerId, transaction.producerEpoch);
+      const topics = transaction.topics!.map((topic) => ({
+        name: topic.name,
+        partitions: topic.partitions!,
+      }));
+      validateTransactionTopics(topics);
+      return {
+        transactionalId: transaction.transactionalId,
+        producerId: transaction.producerId,
+        producerEpoch: transaction.producerEpoch,
+        verifyOnly: transaction.verifyOnly,
+        topics,
+      };
+    });
+    return { transactions: normalizedTransactions };
   }
   const decoder = new KafkaDecoder(body);
   const transactionalId = decoder.readCompactString();
@@ -476,9 +580,9 @@ export function decodeAddPartitionsToTxnRequest(
     return topic;
   });
   decoder.readTaggedFields();
-  decoder.expectEnd('AddPartitionsToTxn v3 request');
+  decoder.expectEnd(`AddPartitionsToTxn v${apiVersion} request`);
   if (!transactionalId || !topics || topics.some((topic) => topic.partitions === null)) {
-    throw new KafkaProtocolError('AddPartitionsToTxn v3 request contains invalid fields');
+    throw new KafkaProtocolError(`AddPartitionsToTxn v${apiVersion} request contains invalid fields`);
   }
   validateProducerIdentity(producerId, producerEpoch);
   const normalizedTopics = topics.map((topic) => ({ name: topic.name, partitions: topic.partitions! }));
@@ -488,35 +592,96 @@ export function decodeAddPartitionsToTxnRequest(
 
 export function encodeAddPartitionsToTxnResponse(
   apiVersion: number,
-  topics: readonly KafkaAddPartitionsToTxnResultTopic[],
+  results: readonly KafkaAddPartitionsToTxnResultTopic[] | readonly KafkaAddPartitionsToTxnResultTransaction[],
   throttleTimeMs = 0,
+  errorCode = 0,
 ): Uint8Array {
   validateTransactionApiVersion(apiVersion, addPartitionsToTxnApiMaxVersion, 'AddPartitionsToTxn');
   if (apiVersion < 3) {
-    return encodeAddPartitionsToTxnResponseV0(topics, throttleTimeMs);
+    return encodeAddPartitionsToTxnResponseV0(results as readonly KafkaAddPartitionsToTxnResultTopic[], throttleTimeMs);
   }
-  validateTransactionResponse(0, throttleTimeMs, 'AddPartitionsToTxn');
+  validateTransactionResponse(apiVersion < 4 ? 0 : errorCode, throttleTimeMs, 'AddPartitionsToTxn');
   const encoder = new KafkaEncoder().writeInt32(throttleTimeMs);
-  encoder.writeCompactArray(topics, (topic, output) => {
-    output.writeCompactString(topic.name).writeCompactArray(topic.partitions, (partition, partitionOutput) => {
-      partitionOutput.writeInt32(partition.partitionIndex)
-        .writeInt16(partition.errorCode)
-        .writeTaggedFields();
+  if (apiVersion >= 4) {
+    encoder.writeInt16(errorCode).writeCompactArray(
+      results as readonly KafkaAddPartitionsToTxnResultTransaction[],
+      (transaction, output) => {
+        if (!transaction.transactionalId) {
+          throw new KafkaProtocolError('AddPartitionsToTxn response transaction requires a transactional ID');
+        }
+        output.writeCompactString(transaction.transactionalId)
+          .writeCompactArray(transaction.topics, (topic, topicOutput) => {
+            topicOutput.writeCompactString(topic.name)
+              .writeCompactArray(topic.partitions, (partition, partitionOutput) => {
+                partitionOutput.writeInt32(partition.partitionIndex)
+                  .writeInt16(partition.errorCode)
+                  .writeTaggedFields();
+              })
+              .writeTaggedFields();
+          })
+          .writeTaggedFields();
+      },
+    ).writeTaggedFields();
+  } else {
+    encoder.writeCompactArray(results as readonly KafkaAddPartitionsToTxnResultTopic[], (topic, output) => {
+      output.writeCompactString(topic.name).writeCompactArray(topic.partitions, (partition, partitionOutput) => {
+        partitionOutput.writeInt32(partition.partitionIndex)
+          .writeInt16(partition.errorCode)
+          .writeTaggedFields();
+      }).writeTaggedFields();
     }).writeTaggedFields();
-  }).writeTaggedFields();
+  }
   return encoder.toUint8Array();
 }
 
 export function decodeAddPartitionsToTxnResponse(
   apiVersion: number,
   body: Uint8Array,
-): { readonly throttleTimeMs: number; readonly topics: readonly KafkaAddPartitionsToTxnResultTopic[] } {
+): KafkaAddPartitionsToTxnResponse {
   validateTransactionApiVersion(apiVersion, addPartitionsToTxnApiMaxVersion, 'AddPartitionsToTxn');
   if (apiVersion < 3) {
-    return decodeAddPartitionsToTxnResponseV0(body);
+    return {
+      ...decodeAddPartitionsToTxnResponseV0(body),
+      errorCode: 0,
+      transactions: [],
+    };
   }
   const decoder = new KafkaDecoder(body);
   const throttleTimeMs = decoder.readInt32();
+  if (apiVersion >= 4) {
+    const errorCode = decoder.readInt16();
+    const transactions = decoder.readCompactArray((input) => {
+      const transactionalId = input.readCompactString();
+      const topics = input.readCompactArray((topicInput) => {
+        const name = topicInput.readCompactString();
+        const partitions = topicInput.readCompactArray((partition) => {
+          const result = { partitionIndex: partition.readInt32(), errorCode: partition.readInt16() };
+          partition.readTaggedFields();
+          return result;
+        });
+        topicInput.readTaggedFields();
+        return { name, partitions };
+      });
+      input.readTaggedFields();
+      return { transactionalId, topics };
+    });
+    decoder.readTaggedFields();
+    decoder.expectEnd(`AddPartitionsToTxn v${apiVersion} response`);
+    if (throttleTimeMs < 0 || !transactions || transactions.some((transaction) =>
+      !transaction.transactionalId || transaction.topics === null ||
+      transaction.topics.some((topic) => topic.partitions === null))) {
+      throw new KafkaProtocolError(`AddPartitionsToTxn v${apiVersion} response contains invalid fields`);
+    }
+    return {
+      throttleTimeMs,
+      errorCode,
+      topics: [],
+      transactions: transactions.map((transaction) => ({
+        transactionalId: transaction.transactionalId,
+        topics: transaction.topics!.map((topic) => ({ name: topic.name, partitions: topic.partitions! })),
+      })),
+    };
+  }
   const topics = decoder.readCompactArray((input) => {
     const name = input.readCompactString();
     const partitions = input.readCompactArray((partition) => {
@@ -528,13 +693,15 @@ export function decodeAddPartitionsToTxnResponse(
     return { name, partitions };
   });
   decoder.readTaggedFields();
-  decoder.expectEnd('AddPartitionsToTxn v3 response');
+  decoder.expectEnd(`AddPartitionsToTxn v${apiVersion} response`);
   if (throttleTimeMs < 0 || !topics || topics.some((topic) => topic.partitions === null)) {
-    throw new KafkaProtocolError('AddPartitionsToTxn v3 response contains invalid fields');
+    throw new KafkaProtocolError(`AddPartitionsToTxn v${apiVersion} response contains invalid fields`);
   }
   return {
     throttleTimeMs,
+    errorCode: 0,
     topics: topics.map((topic) => ({ name: topic.name, partitions: topic.partitions! })),
+    transactions: [],
   };
 }
 

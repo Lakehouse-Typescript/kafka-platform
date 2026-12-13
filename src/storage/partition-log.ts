@@ -43,19 +43,27 @@ export class KafkaPartitionLog extends PartitionLogCompaction {
       await this.recover();
     }
     await this.loadHighWatermark();
+    await this.loadLocalLogStartOffset();
     const initialOffset = this.options.initialLogStartOffset;
     if (initialOffset !== undefined && initialOffset > this.stateSnapshotOffset &&
       initialOffset === this.nextOffsetValue && this.batches.length === 0) {
       await this.advanceStateSnapshot(initialOffset);
     }
     await this.loadLogStartOffset();
+    const retainedOffset = this.localLogStartOffsetValue > this.logStartOffsetValue
+      ? this.localLogStartOffsetValue
+      : this.logStartOffsetValue;
+    this.validatePartitionStateBounds(this.batches.get(0)?.baseOffset ?? this.nextOffsetValue, retainedOffset);
     await this.loadCleanerOffset();
-    await this.advanceStateSnapshot(this.logStartOffsetValue);
+    await this.advanceStateSnapshot(
+      retainedOffset,
+      this.runtimeConfig.remoteStorageEnabled && this.localLogStartOffsetValue > this.logStartOffsetValue,
+    );
     if (this.logStartOffsetValue === this.nextOffsetValue && (this.activeSegment?.size ?? 0) > 0) {
       await this.rollActiveSegmentForCompaction();
     }
     await this.expireProducerStates(Date.now());
-    await this.pruneSegmentsBeforeLogStart(this.logStartOffsetValue);
+    await this.pruneSegmentsBeforeLogStart(retainedOffset);
   }
 
   /** @internal */
@@ -226,13 +234,21 @@ export class KafkaPartitionLog extends PartitionLogCompaction {
     if (this.isClosed) {
       throw new KafkaProtocolError('Kafka partition log is closed');
     }
-    if (hasInvalidRuntimeConfig(config)) {
+    const nextConfig: KafkaPartitionLogRuntimeConfig = {
+      ...config,
+      localRetentionMs: config.localRetentionMs ?? config.retentionMs,
+      localRetentionBytes: config.localRetentionBytes ?? config.retentionBytes,
+      remoteCopyLagMs: config.remoteCopyLagMs ?? this.runtimeConfig.remoteCopyLagMs,
+      remoteCopyLagBytes: config.remoteCopyLagBytes ?? this.runtimeConfig.remoteCopyLagBytes,
+      remoteStorageEnabled: config.remoteStorageEnabled ?? this.runtimeConfig.remoteStorageEnabled,
+    };
+    if (hasInvalidRuntimeConfig(nextConfig)) {
       throw new KafkaProtocolError('Kafka log segment and retention limits are invalid');
     }
     this.sealPendingAppendGroup();
     await this.appendTail;
-    const changed = hasChangedRuntimeConfig(config, this.runtimeConfig);
-    this.runtimeConfig = { ...config };
+    const changed = hasChangedRuntimeConfig(nextConfig, this.runtimeConfig);
+    this.runtimeConfig = { ...nextConfig };
     if (changed) {
       await this.cleanupExpiredSegments();
     }

@@ -46,7 +46,13 @@ export abstract class KafkaLogManagerContract {
   /** @internal */
   public abstract listClientMetricsConfigResources(): readonly string[];
   /** @internal */
+  public abstract getDynamicConfigs(resourceType: 4 | 32, resourceName: string): ReadonlyMap<string, string>;
+  /** @internal */
+  public abstract listDynamicConfigResources(resourceType: 4 | 32): readonly string[];
+  /** @internal */
   public abstract getTopicConfigSource(topicName: string, configName: string): number;
+  /** @internal */
+  public abstract getTopicDefaultConfigValues(topicName: string): ReadonlyMap<string, string>;
   /** @internal */
   public abstract getTopicConfigValues(topicName: string): ReadonlyMap<string, string>;
   /** @internal */
@@ -75,6 +81,8 @@ export abstract class KafkaLogManagerContract {
   public abstract alterTopicConfigs(name: string, updates: ReadonlyMap<string, string | null>, validateOnly?: any): Promise<'updated' | 'validated' | 'missing' | 'timeout'>;
   /** @internal */
   public abstract alterClientMetricsConfigs(resourceName: string, updates: ReadonlyMap<string, string | null>, validateOnly?: any): Promise<'updated' | 'validated' | 'timeout'>;
+  /** @internal */
+  public abstract alterDynamicConfigs(resourceType: 4 | 32, resourceName: string, updates: ReadonlyMap<string, string | null>, validateOnly?: any): Promise<'updated' | 'validated' | 'timeout'>;
   /** @internal */
   public abstract getTopicPartitionMetadata(name: string): readonly KafkaTopicPartitionMetadata[];
   /** @internal */
@@ -293,7 +301,7 @@ export abstract class KafkaLogManagerContract {
   /** @internal */
   protected abstract buildPartitionRecords(topicId: string, startPartitionId: number, partitionCount: number, replicationFactor: number, assignments?: readonly (readonly number[])[]): KafkaPartitionRecord[];
   /** @internal */
-  protected abstract appendMetadataRecords(records: readonly KafkaMetadataRecord[]): Promise<void>;
+  protected abstract appendMetadataRecords(records: readonly KafkaMetadataRecord[]): Promise<bigint>;
   /** @internal */
   protected abstract applyControllerVoterSet(voters: readonly KafkaBootstrapVoter[], recordOffset: bigint): void;
   /** @internal */

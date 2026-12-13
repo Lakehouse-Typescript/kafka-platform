@@ -587,7 +587,7 @@ export class KafkaShareStateClient {
     const connection = new KafkaConnection({
       host: endpoint.host,
       port: endpoint.port,
-      clientId: 'kafka-typescript-share-state',
+      clientId: 'kafka-platform-share-state',
       connectionTimeoutMs: 1_000,
       requestTimeoutMs,
       ...(this.tls === undefined ? {} : { tls: this.tls }),

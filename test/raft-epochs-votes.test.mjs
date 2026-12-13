@@ -22,7 +22,7 @@ const endpoints = [{ name: 'CONTROLLER', host: 'controller.local', port: 9093 }]
 
 test('BeginQuorumEpoch and EndQuorumEpoch round trip requests and tagged responses', () => {
   const beginRequest = {
-    clusterId: 'cluster-a', voterId: 2,
+    apiVersion: 1, clusterId: 'cluster-a', voterId: 2,
     topics: [{ name: 'orders', partitions: [{
       partitionIndex: 1, voterDirectoryId: directoryId, leaderId: 2, leaderEpoch: 7,
     }] }],
@@ -31,7 +31,7 @@ test('BeginQuorumEpoch and EndQuorumEpoch round trip requests and tagged respons
   assert.deepEqual(decodeBeginQuorumEpochRequest(encodeBeginQuorumEpochRequest(beginRequest)), beginRequest);
 
   const endRequest = {
-    clusterId: null,
+    apiVersion: 1, clusterId: null,
     topics: [{ name: 'orders', partitions: [{
       partitionIndex: 1, leaderId: 2, leaderEpoch: 7,
       preferredCandidates: [{ candidateId: 3, candidateDirectoryId: directoryId }],
@@ -41,6 +41,7 @@ test('BeginQuorumEpoch and EndQuorumEpoch round trip requests and tagged respons
   assert.deepEqual(decodeEndQuorumEpochRequest(encodeEndQuorumEpochRequest(endRequest)), endRequest);
 
   const response = {
+    apiVersion: 1,
     errorCode: 0,
     topics: [{ name: 'orders', partitions: [{
       partitionIndex: 1, errorCode: 0, leaderId: 2, leaderEpoch: 7,

@@ -77,9 +77,11 @@ test('SASL sessions and handshake state report errors and allowed mechanisms', (
   const anonymous = createKafkaSaslSession();
   assert.deepEqual(anonymous, {
     mechanisms: [], required: false, authenticated: true, principal: 'User:ANONYMOUS', failed: false,
+    tlsAuthenticated: false, tlsEncrypted: false,
     selectedMechanism: undefined, tokenAuthenticated: false, scramExchange: undefined, oauthBearerError: undefined,
     clientSoftwareName: null, clientSoftwareVersion: null, reauthenticating: false, sessionLifetimeMs: 0,
     credentialSessionLifetimeMs: undefined, reauthenticationDeadlineMs: undefined,
+    gssapiContext: undefined, gssapiPhase: undefined,
   });
   const required = createKafkaSaslSession(['SCRAM-SHA-256']);
   assert.equal(required.required, true);

@@ -123,6 +123,14 @@ export interface KafkaClientMetricsConfigRecord {
   readonly value: string | null;
 }
 
+export interface KafkaDynamicConfigRecord {
+  readonly type: 'dynamic-config';
+  readonly resourceType: 4 | 32;
+  readonly resourceName: string;
+  readonly name: string;
+  readonly value: string | null;
+}
+
 export interface KafkaUserScramCredentialRecord {
   readonly type: 'user-scram-credential';
   readonly name: string;
@@ -189,6 +197,42 @@ export interface KafkaClientQuotaRecord {
   readonly remove: boolean;
 }
 
+export interface KafkaRemoteLogSegmentRecord {
+  readonly type: 'remote-log-segment';
+  readonly clusterId: string;
+  readonly topicId: string;
+  readonly partition: number;
+  readonly segmentId: string;
+  readonly startOffset: bigint;
+  readonly endOffset: bigint;
+  readonly maxTimestampMs: bigint;
+  readonly brokerId: number;
+  readonly eventTimestampMs: bigint;
+  readonly segmentSizeBytes: number;
+  readonly segmentLeaderEpochs: readonly { readonly epoch: number; readonly startOffset: bigint }[];
+  readonly transactionIndexEmpty: boolean;
+  readonly customMetadata?: Uint8Array;
+  readonly state: KafkaRemoteLogSegmentMetadataStateRecord;
+}
+
+export type KafkaRemoteLogSegmentMetadataStateRecord =
+  | 'COPY_SEGMENT_STARTED'
+  | 'COPY_SEGMENT_FINISHED'
+  | 'DELETE_SEGMENT_STARTED'
+  | 'DELETE_SEGMENT_FINISHED';
+
+export interface KafkaRemoteLogSegmentUpdateRecord {
+  readonly type: 'remote-log-segment-update';
+  readonly clusterId: string;
+  readonly topicId: string;
+  readonly partition: number;
+  readonly segmentId: string;
+  readonly eventTimestampMs: bigint;
+  readonly brokerId: number;
+  readonly customMetadata?: Uint8Array | null;
+  readonly state: Exclude<KafkaRemoteLogSegmentMetadataStateRecord, 'COPY_SEGMENT_STARTED'>;
+}
+
 export type KafkaMetadataRecord =
   | KafkaTopicRecord
   | KafkaPartitionRecord
@@ -202,6 +246,7 @@ export type KafkaMetadataRecord =
   | KafkaUnregisterBrokerRecord
   | KafkaTopicConfigRecord
   | KafkaClientMetricsConfigRecord
+  | KafkaDynamicConfigRecord
   | KafkaUserScramCredentialRecord
   | KafkaRemoveUserScramCredentialRecord
   | KafkaDelegationTokenRecord
@@ -209,7 +254,9 @@ export type KafkaMetadataRecord =
   | KafkaAccessControlEntryRecord
   | KafkaRemoveAccessControlEntryRecord
   | KafkaFeatureLevelRecord
-  | KafkaClientQuotaRecord;
+  | KafkaClientQuotaRecord
+  | KafkaRemoteLogSegmentRecord
+  | KafkaRemoteLogSegmentUpdateRecord;
 
 const metadataFrameVersion = 1;
 const topicRecordType = 2;
@@ -231,8 +278,16 @@ const brokerRegistrationChangeRecordType = 17;
 const controllerRegistrationRecordType = 27;
 const unregisterControllerRecordType = 29;
 const clientQuotaRecordType = 14;
+const remoteLogSegmentRecordType = 100;
+const remoteLogSegmentUpdateRecordType = 101;
 const latestPartitionRecordVersion = 2;
 const maximumMetadataCollectionLength = 1_000_000;
+const remoteLogSegmentStates = new Set([
+  'COPY_SEGMENT_STARTED',
+  'COPY_SEGMENT_FINISHED',
+  'DELETE_SEGMENT_STARTED',
+  'DELETE_SEGMENT_FINISHED',
+]);
 
 function uuidBytes(value: string, label: string): Uint8Array {
   const bytes = Buffer.from(value, 'base64url');
@@ -573,6 +628,61 @@ function encodeTopicConfigMetadataRecord(record: KafkaTopicConfigRecord, encoder
     .writeTaggedFields();
 }
 
+function encodeDynamicConfigMetadataRecord(record: KafkaDynamicConfigRecord, encoder: KafkaEncoder): void {
+  if ((record.resourceType !== 4 && record.resourceType !== 32) || record.name.length === 0 ||
+    (record.resourceType === 32 && record.resourceName.length === 0)) {
+    throw new KafkaProtocolError('Kafka dynamic ConfigRecord contains an invalid resource or empty name');
+  }
+  encoder.writeUnsignedVarInt(configRecordType)
+    .writeUnsignedVarInt(0)
+    .writeInt8(record.resourceType)
+    .writeCompactString(record.resourceName)
+    .writeCompactString(record.name)
+    .writeCompactNullableString(record.value)
+    .writeTaggedFields();
+}
+
+function encodeRemoteLogSegmentMetadataRecord(record: KafkaRemoteLogSegmentRecord, encoder: KafkaEncoder): void {
+  encoder.writeUnsignedVarInt(remoteLogSegmentRecordType)
+    .writeUnsignedVarInt(0)
+    .writeRawBytes(uuidBytes(record.clusterId, 'Kafka cluster ID'))
+    .writeRawBytes(uuidBytes(record.topicId, 'Kafka topic ID'))
+    .writeInt32(record.partition)
+    .writeRawBytes(uuidBytes(record.segmentId, 'Kafka remote segment ID'))
+    .writeInt64(record.startOffset)
+    .writeInt64(record.endOffset)
+    .writeInt64(record.maxTimestampMs)
+    .writeInt32(record.brokerId)
+    .writeInt64(record.eventTimestampMs)
+    .writeInt32(record.segmentSizeBytes)
+    .writeCompactArray(record.segmentLeaderEpochs, (entry, output) => {
+      output.writeInt32(entry.epoch).writeInt64(entry.startOffset);
+    })
+    .writeBoolean(record.transactionIndexEmpty)
+    .writeCompactNullableBytes(record.customMetadata ?? null)
+    .writeCompactString(record.state)
+    .writeTaggedFields();
+}
+
+function encodeRemoteLogSegmentUpdateMetadataRecord(
+  record: KafkaRemoteLogSegmentUpdateRecord,
+  encoder: KafkaEncoder,
+): void {
+  encoder.writeUnsignedVarInt(remoteLogSegmentUpdateRecordType)
+    .writeUnsignedVarInt(0)
+    .writeRawBytes(uuidBytes(record.clusterId, 'Kafka cluster ID'))
+    .writeRawBytes(uuidBytes(record.topicId, 'Kafka topic ID'))
+    .writeInt32(record.partition)
+    .writeRawBytes(uuidBytes(record.segmentId, 'Kafka remote segment ID'))
+    .writeInt64(record.eventTimestampMs)
+    .writeInt32(record.brokerId)
+    .writeBoolean(record.customMetadata !== undefined);
+  if (record.customMetadata !== undefined) {
+    encoder.writeCompactNullableBytes(record.customMetadata);
+  }
+  encoder.writeCompactString(record.state).writeTaggedFields();
+}
+
 const metadataRecordEncoders: MetadataRecordEncoderMap = {
   'topic': encodeTopicMetadataRecord,
   'partition': encodePartitionMetadataRecord,
@@ -593,7 +703,10 @@ const metadataRecordEncoders: MetadataRecordEncoderMap = {
   'client-quota': encodeClientQuotaMetadataRecord,
   'feature-level': encodeFeatureLevelMetadataRecord,
   'client-metrics-config': encodeClientMetricsConfigMetadataRecord,
+  'dynamic-config': encodeDynamicConfigMetadataRecord,
   'topic-config': encodeTopicConfigMetadataRecord,
+  'remote-log-segment': encodeRemoteLogSegmentMetadataRecord,
+  'remote-log-segment-update': encodeRemoteLogSegmentUpdateMetadataRecord,
 };
 
 export function encodeKafkaMetadataRecord(record: KafkaMetadataRecord): Uint8Array {
@@ -839,12 +952,20 @@ function decodeConfigRecord(decoder: KafkaDecoder, version: number): KafkaMetada
   const value = decoder.readCompactNullableString();
   decoder.readTaggedFields();
   decoder.expectEnd('Kafka ConfigRecord');
-  if ((resourceType !== 2 && resourceType !== 16) || topicName.length === 0 || name.length === 0) {
+  if (![2, 4, 16, 32].includes(resourceType) || name.length === 0 ||
+    (resourceType !== 4 && topicName.length === 0)) {
     throw new KafkaProtocolError('Kafka ConfigRecord has an unsupported resource type or empty name');
   }
-  return resourceType === 2
-    ? { type: 'topic-config', topicName, name, value }
-    : { type: 'client-metrics-config', resourceName: topicName, name, value };
+  if (resourceType === 2) {
+    return { type: 'topic-config', topicName, name, value };
+  }
+  if (resourceType === 16) {
+    return { type: 'client-metrics-config', resourceName: topicName, name, value };
+  }
+  if (resourceType === 4 || resourceType === 32) {
+    return { type: 'dynamic-config', resourceType, resourceName: topicName, name, value };
+  }
+  throw new KafkaProtocolError('Kafka ConfigRecord has an unsupported resource type');
 }
 
 function decodeFeatureLevelRecord(decoder: KafkaDecoder, version: number): KafkaMetadataRecord {
@@ -1192,6 +1313,87 @@ function decodePartitionRecord(decoder: KafkaDecoder, version: number): KafkaMet
   };
 }
 
+function readRemoteLogSegmentState(decoder: KafkaDecoder): KafkaRemoteLogSegmentMetadataStateRecord {
+  const state = decoder.readCompactString();
+  if (!remoteLogSegmentStates.has(state)) {
+    throw new KafkaProtocolError('Kafka remote log metadata contains an unsupported lifecycle state');
+  }
+  return state as KafkaRemoteLogSegmentMetadataStateRecord;
+}
+
+function decodeRemoteLogSegmentMetadataRecord(decoder: KafkaDecoder, version: number): KafkaMetadataRecord {
+  if (version !== 0) {
+    throw new KafkaProtocolError(`Kafka remote log segment metadata uses unsupported version ${version}`);
+  }
+  const clusterId = readUuid(decoder);
+  const topicId = readUuid(decoder);
+  const partition = decoder.readInt32();
+  const segmentId = readUuid(decoder);
+  const startOffset = decoder.readInt64();
+  const endOffset = decoder.readInt64();
+  const maxTimestampMs = decoder.readInt64();
+  const brokerId = decoder.readInt32();
+  const eventTimestampMs = decoder.readInt64();
+  const segmentSizeBytes = decoder.readInt32();
+  const segmentLeaderEpochs = decoder.readCompactArray((input) => ({
+    epoch: input.readInt32(),
+    startOffset: input.readInt64(),
+  }));
+  const transactionIndexEmpty = decoder.readBoolean();
+  const customMetadata = decoder.readCompactNullableBytes();
+  const state = readRemoteLogSegmentState(decoder);
+  decoder.readTaggedFields();
+  decoder.expectEnd('Kafka remote log segment metadata record');
+  return {
+    type: 'remote-log-segment',
+    clusterId,
+    topicId,
+    partition,
+    segmentId,
+    startOffset,
+    endOffset,
+    maxTimestampMs,
+    brokerId,
+    eventTimestampMs,
+    segmentSizeBytes,
+    segmentLeaderEpochs,
+    transactionIndexEmpty,
+    ...(customMetadata === null ? {} : { customMetadata }),
+    state,
+  };
+}
+
+function decodeRemoteLogSegmentUpdateMetadataRecord(decoder: KafkaDecoder, version: number): KafkaMetadataRecord {
+  if (version !== 0) {
+    throw new KafkaProtocolError(`Kafka remote log segment update uses unsupported version ${version}`);
+  }
+  const clusterId = readUuid(decoder);
+  const topicId = readUuid(decoder);
+  const partition = decoder.readInt32();
+  const segmentId = readUuid(decoder);
+  const eventTimestampMs = decoder.readInt64();
+  const brokerId = decoder.readInt32();
+  const hasCustomMetadata = decoder.readBoolean();
+  const customMetadata = hasCustomMetadata ? decoder.readCompactNullableBytes() : undefined;
+  const state = readRemoteLogSegmentState(decoder);
+  if (state === 'COPY_SEGMENT_STARTED') {
+    throw new KafkaProtocolError('Kafka remote log segment update cannot return to the copy-started state');
+  }
+  decoder.readTaggedFields();
+  decoder.expectEnd('Kafka remote log segment update record');
+  return {
+    type: 'remote-log-segment-update',
+    clusterId,
+    topicId,
+    partition,
+    segmentId,
+    eventTimestampMs,
+    brokerId,
+    ...(customMetadata === undefined ? {} : { customMetadata }),
+    state,
+  };
+}
+
 const metadataRecordDecoders: ReadonlyMap<number, MetadataRecordDecoder> = new Map([
   [topicRecordType, decodeTopicRecord],
   [removeTopicRecordType, decodeRemoveTopicRecord],
@@ -1212,6 +1414,8 @@ const metadataRecordDecoders: ReadonlyMap<number, MetadataRecordDecoder> = new M
   [clientQuotaRecordType, decodeClientQuotaRecord],
   [partitionChangeRecordType, decodePartitionChangeRecord],
   [partitionRecordType, decodePartitionRecord],
+  [remoteLogSegmentRecordType, decodeRemoteLogSegmentMetadataRecord],
+  [remoteLogSegmentUpdateRecordType, decodeRemoteLogSegmentUpdateMetadataRecord],
 ]);
 
 export function decodeKafkaMetadataRecord(bytes: Uint8Array): KafkaMetadataRecord {

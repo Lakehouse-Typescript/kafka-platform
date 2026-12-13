@@ -1,5 +1,13 @@
-import { KafkaProtocolError } from '../errors.js';
-import { invalidProducerEpoch, operationNotAttempted, producerFenced } from '../protocol/error-codes.js';
+import { debuglog } from 'node:util';
+import { KafkaBrokerError, KafkaProtocolError, KafkaTransportError } from '../errors.js';
+import {
+  invalidProducerEpoch,
+  invalidTransactionState,
+  operationNotAttempted,
+  producerFenced,
+  transactionAbortable,
+  unknownServerError,
+} from '../protocol/error-codes.js';
 import {
   decodeInitProducerIdRequest,
   encodeInitProducerIdResponse,
@@ -52,6 +60,8 @@ import type { KafkaTransactionManager } from '../storage/transaction-manager.js'
 import type { KafkaLogManager } from '../storage/log-manager.js';
 import type { KafkaSaslSession } from './scram-authenticator.js';
 
+const producerIdDebug = debuglog('kafka:producer-id');
+
 export interface KafkaTransactionApiContext {
   readonly internalTopicNames: ReadonlySet<string>;
   readonly errors: {
@@ -95,6 +105,38 @@ export interface KafkaTransactionApiContext {
     marker: KafkaWriteTxnMarkersMarker,
     signal: AbortSignal,
   ) => Promise<readonly KafkaWriteTxnMarkersResultTopic[]>;
+}
+
+type KafkaAddPartitionsTopicResult = {
+  readonly partitions: Array<{ readonly partitionIndex: number; errorCode: number }>;
+};
+
+function setSuccessfulAddPartitionErrors(
+  topics: readonly KafkaAddPartitionsTopicResult[],
+  errorCodes: readonly number[],
+  defaultErrorCode: number,
+): void {
+  let errorIndex = 0;
+  for (const topic of topics) {
+    for (const partition of topic.partitions) {
+      if (partition.errorCode === 0) {
+        partition.errorCode = errorCodes[errorIndex++] ?? defaultErrorCode;
+      }
+    }
+  }
+}
+
+function setSuccessfulAddPartitionError(
+  topics: readonly KafkaAddPartitionsTopicResult[],
+  errorCode: number,
+): void {
+  for (const topic of topics) {
+    for (const partition of topic.partitions) {
+      if (partition.errorCode === 0) {
+        partition.errorCode = errorCode;
+      }
+    }
+  }
 }
 
 type KafkaTransactionApiRequest = ReturnType<typeof decodeBrokerRequest>;
@@ -380,10 +422,17 @@ const transactionApiHandlers: ReadonlyMap<number, KafkaTransactionApiHandler> = 
       throw new KafkaProtocolError(`InitProducerId API version ${request.apiVersion} is not supported`);
     }
     const initRequest = decodeInitProducerIdRequest(request.apiVersion, request.body);
+    producerIdDebug(
+      'InitProducerId v%d received; transactional ID present=%s',
+      request.apiVersion,
+      initRequest.transactionalId !== null,
+    );
     const encodeInitResponse = (response: {
       readonly errorCode: number;
       readonly producerId: bigint;
       readonly producerEpoch: number;
+      readonly ongoingTxnProducerId?: bigint;
+      readonly ongoingTxnProducerEpoch?: number;
     }): Uint8Array => encodeInitProducerIdResponse(request.apiVersion, {
       throttleTimeMs: 0,
       ...response,
@@ -442,6 +491,10 @@ const transactionApiHandlers: ReadonlyMap<number, KafkaTransactionApiHandler> = 
           : result.errorCode,
         producerId: result.producerId,
         producerEpoch: result.producerEpoch,
+        ...(result.ongoingTxnProducerId === undefined || result.ongoingTxnProducerEpoch === undefined ? {} : {
+          ongoingTxnProducerId: result.ongoingTxnProducerId,
+          ongoingTxnProducerEpoch: result.ongoingTxnProducerEpoch,
+        }),
       });
     }
     if (!context.isAuthorized(
@@ -464,14 +517,31 @@ const transactionApiHandlers: ReadonlyMap<number, KafkaTransactionApiHandler> = 
     }
     let producerId: bigint;
     try {
+      producerIdDebug('InitProducerId v%d requesting a producer ID without a transactional ID', request.apiVersion);
       producerId = await context.requireProducerIdManager().allocate();
-    } catch {
+    } catch (cause) {
+      producerIdDebug(
+        'InitProducerId v%d without a transactional ID failed: %O',
+        request.apiVersion,
+        cause,
+      );
+      let errorCode = unknownServerError;
+      if (cause instanceof KafkaBrokerError) {
+        errorCode = cause.errorCode;
+      } else if (cause instanceof KafkaTransportError) {
+        errorCode = context.errors.requestTimedOut;
+      }
       return encodeInitResponse({
-        errorCode: context.errors.requestTimedOut,
+        errorCode,
         producerId: -1n,
         producerEpoch: -1,
       });
     }
+    producerIdDebug(
+      'InitProducerId v%d without a transactional ID allocated producer ID %s',
+      request.apiVersion,
+      producerId,
+    );
     return encodeInitResponse({
       errorCode: 0,
       producerId,
@@ -485,9 +555,66 @@ const transactionApiHandlers: ReadonlyMap<number, KafkaTransactionApiHandler> = 
       throw new KafkaProtocolError(`AddPartitionsToTxn API version ${request.apiVersion} is not supported`);
     }
     const addRequest = decodeAddPartitionsToTxnRequest(request.apiVersion, request.body);
-    const encodeAddPartitionsResponse = (topics: Parameters<typeof encodeAddPartitionsToTxnResponse>[1]) =>
-      encodeAddPartitionsToTxnResponse(request.apiVersion, topics);
+    const encodeAddPartitionsResponse = (
+      results: Parameters<typeof encodeAddPartitionsToTxnResponse>[1],
+      errorCode = 0,
+    ) => encodeAddPartitionsToTxnResponse(request.apiVersion, results, 0, errorCode);
     const logManager = context.requireLogManager();
+    if ('transactions' in addRequest) {
+      const clusterAuthorized = context.isAuthorized(
+        saslSession.principal,
+        clientHost,
+        kafkaAclResourceTypes.cluster,
+        context.errors.clusterResourceName,
+        kafkaAclOperations.clusterAction,
+      );
+      if (!clusterAuthorized) {
+        return encodeAddPartitionsResponse([], context.errors.clusterAuthorizationFailed);
+      }
+
+      const results = await Promise.all(addRequest.transactions.map(async (transaction) => {
+        const validPartitions: Array<{ topic: string; partition: number }> = [];
+        let preflightFailed = false;
+        const topicResults = transaction.topics.map((topic) => ({
+          name: topic.name,
+          partitions: topic.partitions.map((partitionIndex) => {
+            if (!logManager.getTopicPartitionMetadata(topic.name)[partitionIndex]) {
+              preflightFailed = true;
+              return { partitionIndex, errorCode: context.errors.unknownTopicOrPartition };
+            }
+            validPartitions.push({ topic: topic.name, partition: partitionIndex });
+            return { partitionIndex, errorCode: 0 };
+          }),
+        }));
+
+        if (preflightFailed) {
+          setSuccessfulAddPartitionError(topicResults, operationNotAttempted);
+        } else if (transaction.verifyOnly) {
+          const partitionErrors = await context.requireTransactionManager().verifyPartitions(
+            transaction.transactionalId,
+            transaction.producerId,
+            transaction.producerEpoch,
+            validPartitions,
+            request.apiVersion >= 5 ? transactionAbortable : invalidTransactionState,
+          );
+          setSuccessfulAddPartitionErrors(topicResults, partitionErrors, context.errors.unknownTopicOrPartition);
+        } else {
+          const transactionError = await context.requireTransactionManager().addPartitions(
+            transaction.transactionalId,
+            transaction.producerId,
+            transaction.producerEpoch,
+            validPartitions,
+          );
+          if (transactionError !== 0) {
+            setSuccessfulAddPartitionError(topicResults, transactionError);
+          }
+        }
+
+        return { transactionalId: transaction.transactionalId, topics: topicResults };
+      }));
+      return encodeAddPartitionsResponse(results);
+    }
+
     const transactionalIdAuthorized = context.isAuthorized(
       saslSession.principal,
       clientHost,

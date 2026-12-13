@@ -61,12 +61,12 @@ function apiVersionsBody(version, overrides = {}) {
 test('ApiVersions v0 request matches the Kafka request envelope', () => {
   assert.equal(
     Buffer.from(encodeApiVersionsRequest(0x10203040)).toString('hex'),
-    '0000001a001200001020304000106b61666b612d74797065736372697074',
+    '000000180012000010203040000e6b61666b612d706c6174666f726d',
   );
   assert.ok(encodeApiVersionsRequest(1, null).byteLength > 0);
   const requestBody = new KafkaDecoder(encodeApiVersionsRequestBodyV3());
-  assert.equal(requestBody.readCompactString(), 'kafka-typescript');
-  assert.equal(requestBody.readCompactString(), '0.1.0');
+  assert.equal(requestBody.readCompactString(), 'kafka-platform');
+  assert.equal(requestBody.readCompactString(), '0.3.0');
   requestBody.readTaggedFields();
   requestBody.expectEnd('ApiVersions v3 request');
 });

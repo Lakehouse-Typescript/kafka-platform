@@ -19,6 +19,27 @@ export class PartitionLogCompaction extends PartitionLogAppend {
     return operation;
   }
 
+  /** @internal */
+  advanceLocalLogStartOffset(offset: bigint): Promise<void> {
+    const redirect = this.redirectTargetOrWait();
+    if (redirect) {
+      return redirect.then((log) => log.advanceLocalLogStartOffset(offset));
+    }
+    if (this.isClosed) {
+      return Promise.reject(new KafkaProtocolError('Kafka partition log is closed'));
+    }
+    if (typeof offset !== 'bigint' || offset < 0n) {
+      return Promise.reject(new KafkaProtocolError('Kafka local log start offset must be non-negative'));
+    }
+    if (!this.runtimeConfig.remoteStorageEnabled) {
+      return Promise.reject(new KafkaProtocolError('Kafka local log start offset requires remote storage'));
+    }
+    this.sealPendingAppendGroup();
+    const operation = this.appendTail.then(() => this.advanceLocalLogStartOffsetInOrder(offset));
+    this.appendTail = operation.then(() => undefined, () => undefined);
+    return operation;
+  }
+
   cleanupExpiredSegments(nowMs = Date.now()): Promise<void> {
     const redirect = this.redirectTargetOrWait();
     if (redirect) {
@@ -32,6 +53,31 @@ export class PartitionLogCompaction extends PartitionLogAppend {
     }
     this.sealPendingAppendGroup();
     const operation = this.appendTail.then(() => this.cleanupExpiredSegmentsInOrder(nowMs));
+    this.appendTail = operation.then(() => undefined, () => undefined);
+    return operation;
+  }
+
+  cleanupLocalSegments(
+    remoteSegments: readonly { readonly baseOffset: bigint; readonly endOffset: bigint }[],
+    nowMs = Date.now(),
+  ): Promise<void> {
+    const redirect = this.redirectTargetOrWait();
+    if (redirect) {
+      return redirect.then((log) => log.cleanupLocalSegments(remoteSegments, nowMs));
+    }
+    if (this.isClosed) {
+      return Promise.reject(new KafkaProtocolError('Kafka partition log is closed'));
+    }
+    if (!Number.isSafeInteger(nowMs) || nowMs < 0 || !Array.isArray(remoteSegments) ||
+      remoteSegments.some((segment) => !segment || typeof segment.baseOffset !== 'bigint' ||
+        typeof segment.endOffset !== 'bigint' || segment.baseOffset < 0n || segment.endOffset < segment.baseOffset)) {
+      return Promise.reject(new KafkaProtocolError('Kafka local retention input is invalid'));
+    }
+    if (!this.runtimeConfig.remoteStorageEnabled) {
+      return Promise.resolve();
+    }
+    this.sealPendingAppendGroup();
+    const operation = this.appendTail.then(() => this.cleanupLocalSegmentsInOrder(remoteSegments, nowMs));
     this.appendTail = operation.then(() => undefined, () => undefined);
     return operation;
   }
@@ -100,8 +146,8 @@ export class PartitionLogCompaction extends PartitionLogAppend {
   protected countTimeExpiredSegments(
     candidates: readonly { readonly segment: LogSegment; readonly endOffset: bigint }[],
     nowMs: number,
+    retentionMs = this.runtimeConfig.retentionMs,
   ): number {
-    const retentionMs = this.runtimeConfig.retentionMs;
     if (retentionMs < 0n) {
       return 0;
     }
@@ -122,8 +168,8 @@ export class PartitionLogCompaction extends PartitionLogAppend {
   /** @internal */
   protected countSizeExpiredSegments(
     candidates: readonly { readonly segment: LogSegment; readonly endOffset: bigint }[],
+    retentionBytes = this.runtimeConfig.retentionBytes,
   ): number {
-    const retentionBytes = this.runtimeConfig.retentionBytes;
     if (retentionBytes < 0n) {
       return 0;
     }
@@ -138,6 +184,68 @@ export class PartitionLogCompaction extends PartitionLogAppend {
       count += 1;
     }
     return count;
+  }
+
+  /** @internal */
+  protected async cleanupLocalSegmentsInOrder(
+    remoteSegments: readonly { readonly baseOffset: bigint; readonly endOffset: bigint }[],
+    nowMs: number,
+  ): Promise<void> {
+    await this.highWatermarkTail;
+    const remoteRanges = new Set(remoteSegments.map(({ baseOffset, endOffset }) =>
+      `${baseOffset.toString()}:${endOffset.toString()}`));
+    const remotelyStoredCandidates: Array<{ readonly segment: LogSegment; readonly endOffset: bigint }> = [];
+    for (const candidate of await this.collectRetainableSegments()) {
+      if (!remoteRanges.has(`${candidate.segment.baseOffset.toString()}:${(candidate.endOffset - 1n).toString()}`)) {
+        break;
+      }
+      remotelyStoredCandidates.push(candidate);
+    }
+    if (remotelyStoredCandidates.length === 0) {
+      return;
+    }
+    const timeExpiredCount = this.countTimeExpiredSegments(
+      remotelyStoredCandidates,
+      nowMs,
+      this.runtimeConfig.localRetentionMs,
+    );
+    const sizeExpiredCount = this.countSizeExpiredSegments(
+      remotelyStoredCandidates,
+      this.runtimeConfig.localRetentionBytes,
+    );
+    const deleteCount = Math.max(timeExpiredCount, sizeExpiredCount);
+    const targetOffset = remotelyStoredCandidates[deleteCount - 1]?.endOffset;
+    if (targetOffset === undefined || targetOffset <= this.localLogStartOffsetValue) {
+      return;
+    }
+    if (!this.localLogStartOffsetCheckpointLoaded && this.localLogStartOffsetValue > this.logStartOffsetValue) {
+      await this.writeLogStartOffset(this.logStartOffsetValue);
+    }
+    if (targetOffset > this.stateSnapshotOffset) {
+      await this.advanceStateSnapshot(targetOffset, true);
+    }
+    await this.writeLocalLogStartOffset(targetOffset);
+    this.localLogStartOffsetValue = targetOffset;
+    await Promise.allSettled(this.readOperations);
+    await this.pruneSegmentsBeforeLogStart(targetOffset);
+  }
+
+  /** @internal */
+  protected async advanceLocalLogStartOffsetInOrder(offset: bigint): Promise<void> {
+    await this.highWatermarkTail;
+    if (offset <= this.localLogStartOffset) {
+      return;
+    }
+    if (offset > this.highWatermarkValue || offset > this.nextOffsetValue) {
+      throw new KafkaProtocolError('Kafka local log start offset must be within the stable log bounds');
+    }
+    if (offset > this.stateSnapshotOffset) {
+      await this.advanceStateSnapshot(offset, true);
+    }
+    await this.writeLocalLogStartOffset(offset);
+    this.localLogStartOffsetValue = offset;
+    await Promise.allSettled(this.readOperations);
+    await this.pruneSegmentsBeforeLogStart(offset);
   }
 
   compactSegments(deleteRetentionMs: bigint, nowMs = Date.now()): Promise<void> {
@@ -447,7 +555,12 @@ export class PartitionLogCompaction extends PartitionLogAppend {
       return;
     }
     if (offset === this.logStartOffsetValue) {
-      await this.advanceStateSnapshot(offset);
+      if (offset > this.stateSnapshotOffset) {
+        await this.advanceStateSnapshot(
+          offset,
+          this.runtimeConfig.remoteStorageEnabled && offset < this.localLogStartOffset,
+        );
+      }
       if (offset === this.nextOffsetValue && (this.activeSegment?.size ?? 0) > 0) {
         await this.rollActiveSegmentForCompaction();
       }
@@ -456,12 +569,19 @@ export class PartitionLogCompaction extends PartitionLogAppend {
       return;
     }
     const firstStoredOffset = this.batches.get(0)?.baseOffset ?? this.nextOffsetValue;
-    if (offset < firstStoredOffset || offset > this.highWatermarkValue || offset > this.nextOffsetValue) {
+    if ((offset < firstStoredOffset &&
+        (!this.localLogStartOffsetCheckpointLoaded || this.localLogStartOffsetValue <= offset)) ||
+      offset > this.highWatermarkValue || offset > this.nextOffsetValue) {
       throw new KafkaProtocolError('Kafka partition log start offset must be monotonic and within the stable log bounds');
     }
     await this.writeLogStartOffset(offset);
     this.logStartOffsetValue = offset;
-    await this.advanceStateSnapshot(offset);
+    if (offset > this.stateSnapshotOffset) {
+      await this.advanceStateSnapshot(
+        offset,
+        this.runtimeConfig.remoteStorageEnabled && offset < this.localLogStartOffset,
+      );
+    }
     if (offset === this.nextOffsetValue && (this.activeSegment?.size ?? 0) > 0) {
       await this.rollActiveSegmentForCompaction();
     }

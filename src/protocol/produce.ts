@@ -6,6 +6,7 @@ import { compressRecords } from './record-batch.js';
 export const produceApiKey = 0;
 export const produceApiVersion = 3;
 export const produceApiMaxVersion = 13;
+export const produceApiMaxVersionBeforeTransactionV2 = 11;
 
 const produceFlexibleVersion = 9;
 const produceTopicIdsVersion = 13;
@@ -29,7 +30,7 @@ export interface KafkaProduceMessage {
   readonly key?: string | Uint8Array | null;
   readonly value: string | Uint8Array | null;
   readonly partition?: number;
-  readonly timestamp?: number;
+  readonly timestamp?: number | bigint;
   readonly headers?: readonly KafkaRecordHeader[];
 }
 
@@ -57,7 +58,7 @@ export interface KafkaRecordBatchOptions {
   readonly compression?: KafkaCompressionCodec;
   readonly partitionLeaderEpoch?: number;
   readonly baseOffset?: bigint;
-  readonly baseTimestamp?: number;
+  readonly baseTimestamp?: number | bigint;
   readonly producerId?: bigint;
   readonly producerEpoch?: number;
   readonly baseSequence?: number;
@@ -150,20 +151,33 @@ function nullableVarBytesLength(value: Uint8Array | null): number {
   return value === null ? 1 : encodedVarIntLength(value.byteLength) + value.byteLength;
 }
 
+const kafkaTimestampMinimum = -(1n << 63n);
+const kafkaTimestampMaximum = (1n << 63n) - 1n;
+
+function kafkaTimestamp(value: number | bigint, label: string): bigint {
+  let timestamp: bigint | undefined;
+  if (typeof value === 'bigint') {
+    timestamp = value;
+  } else if (Number.isSafeInteger(value)) {
+    timestamp = BigInt(value);
+  }
+  if (timestamp === undefined || timestamp < kafkaTimestampMinimum || timestamp > kafkaTimestampMaximum) {
+    throw new KafkaProtocolError(label + ' must fit the Kafka INT64 timestamp range');
+  }
+  return timestamp;
+}
+
 function encodeRecordBody(
   output: KafkaEncoder,
   message: KafkaProduceMessage,
   offsetDelta: number,
-  baseTimestamp: number,
+  baseTimestamp: bigint,
 ): void {
   if (message.value === undefined) {
     throw new KafkaProtocolError('Kafka record value must be provided; use null for a tombstone');
   }
-  const timestamp = message.timestamp ?? baseTimestamp;
-  if (!Number.isSafeInteger(timestamp)) {
-    throw new KafkaProtocolError('Kafka record timestamp must be a safe integer in milliseconds');
-  }
-  const timestampDelta = BigInt(timestamp) - BigInt(baseTimestamp);
+  const timestamp = kafkaTimestamp(message.timestamp ?? baseTimestamp, 'Kafka record timestamp');
+  const timestampDelta = timestamp - baseTimestamp;
   const headers = message.headers ?? [];
   const key = toBytes(message.key);
   const value = toBytes(message.value);
@@ -198,10 +212,7 @@ export function encodeRecordBatch(
   validateRecordBatchProducerOptions(options);
   validateRecordCount(messages.length);
   validateRecordMessages(messages);
-  const defaultTimestamp = options.baseTimestamp ?? Date.now();
-  if (!Number.isSafeInteger(defaultTimestamp)) {
-    throw new KafkaProtocolError('Kafka record batch timestamp must be a safe integer in milliseconds');
-  }
+  const defaultTimestamp = kafkaTimestamp(options.baseTimestamp ?? Date.now(), 'Kafka record batch timestamp');
   const { baseTimestamp, maxTimestamp } = resolveRecordBatchTimestamps(messages, defaultTimestamp);
   const compressionType = compressionTypes[options.compression ?? 'none'];
   if (compressionType === undefined) {
@@ -216,8 +227,8 @@ export function encodeRecordBatch(
   const attributesAndRecords = new KafkaEncoder(maxBytes)
     .writeInt16(compressionType | (options.isTransactional ? 0x10 : 0) | (options.isControlBatch ? 0x20 : 0))
     .writeInt32(messages.length - 1)
-    .writeInt64(BigInt(baseTimestamp))
-    .writeInt64(BigInt(maxTimestamp))
+    .writeInt64(baseTimestamp)
+    .writeInt64(maxTimestamp)
     .writeInt64(options.producerId ?? -1n)
     .writeInt16(options.producerEpoch ?? -1)
     .writeInt32(options.isControlBatch ? -1 : options.baseSequence ?? -1)
@@ -300,21 +311,20 @@ function validateRecordMessages(messages: readonly KafkaProduceMessage[]): void 
 
 function resolveRecordBatchTimestamps(
   messages: readonly KafkaProduceMessage[],
-  defaultTimestamp: number,
-): { readonly baseTimestamp: number; readonly maxTimestamp: number } {
-  let maxTimestamp = Number.MIN_SAFE_INTEGER;
-  let baseTimestamp: number | undefined;
+  defaultTimestamp: bigint,
+): { readonly baseTimestamp: bigint; readonly maxTimestamp: bigint } {
+  let maxTimestamp: bigint | undefined;
+  let baseTimestamp: bigint | undefined;
   for (const message of messages) {
-    const timestamp = message.timestamp ?? defaultTimestamp;
-    if (!Number.isSafeInteger(timestamp)) {
-      throw new KafkaProtocolError('Kafka record timestamp must be a safe integer in milliseconds');
-    }
+    const timestamp = kafkaTimestamp(message.timestamp ?? defaultTimestamp, 'Kafka record timestamp');
     if (baseTimestamp === undefined) {
       baseTimestamp = timestamp;
     }
-    maxTimestamp = Math.max(maxTimestamp, timestamp);
+    if (maxTimestamp === undefined || timestamp > maxTimestamp) {
+      maxTimestamp = timestamp;
+    }
   }
-  if (baseTimestamp === undefined) {
+  if (baseTimestamp === undefined || maxTimestamp === undefined) {
     throw new KafkaProtocolError('Kafka record batch has no base timestamp');
   }
   return { baseTimestamp, maxTimestamp };

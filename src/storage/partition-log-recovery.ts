@@ -1,5 +1,8 @@
+import { debuglog } from 'node:util';
 import { type AbortedTransaction, KafkaProduceError, KafkaProtocolError, type LogSegment, type LogTruncationPlan, type ProducerState, type StoredBatch, advanceProducerState, batchHeaderBytes, compareOrderedScalars, createLogSegment, decodeRecordSetWithPosition, dirname, duplicateSequenceNumber, invalidRecord, invalidTransactionState, messageTooLarge, minimumBatchLength, open, outOfOrderSequenceNumber, recoveryReadBufferBytes, replaceArrayContents, unlink, writeBufferVectors } from './partition-log-internal.js';
 import { PartitionLogRuntime } from './partition-log-runtime.js';
+
+const producerIdDebug = debuglog('kafka:producer-id');
 
 interface RecoveryReadCache {
   readonly buffer: Buffer;
@@ -469,7 +472,25 @@ export class PartitionLogRecovery extends PartitionLogRuntime {
         batch.coordinatorEpoch,
       );
       plannedProducerStates.set(batch.producerId, state);
+      producerIdDebug(
+        'Produce producer ID %s epoch %d sequence %d records %d assigned base offset %s',
+        batch.producerId,
+        batch.producerEpoch,
+        batch.baseSequence,
+        batch.recordCount,
+        baseOffset,
+      );
     } catch (cause) {
+      producerIdDebug(
+        'Produce producer ID %s epoch %d sequence %d records %d after epoch %d sequence %d failed: %O',
+        batch.producerId,
+        batch.producerEpoch,
+        batch.baseSequence,
+        batch.recordCount,
+        previousState?.epoch ?? -1,
+        previousState?.lastSequence ?? -1,
+        cause,
+      );
       if (wasPlannedInRequest && cause instanceof KafkaProduceError && cause.errorCode === duplicateSequenceNumber) {
         throw new KafkaProduceError(
           outOfOrderSequenceNumber,
@@ -717,8 +738,14 @@ export class PartitionLogRecovery extends PartitionLogRuntime {
     this.notePlannedProducerExpirations(plan.plannedProducerStates);
     this.nextOffsetValue = plan.nextOffset;
     if (this.logStartOffsetValue > 0n && this.ongoingTransactions.size < previousTransactionCount) {
-      await this.advanceStateSnapshot(this.logStartOffsetValue);
-      await this.pruneSegmentsBeforeLogStart(this.logStartOffsetValue);
+      const retainedOffset = this.localLogStartOffsetValue > this.logStartOffsetValue
+        ? this.localLogStartOffsetValue
+        : this.logStartOffsetValue;
+      await this.advanceStateSnapshot(
+        retainedOffset,
+        this.runtimeConfig.remoteStorageEnabled && this.localLogStartOffsetValue > this.logStartOffsetValue,
+      );
+      await this.pruneSegmentsBeforeLogStart(retainedOffset);
     }
     return appendedBatches;
   }

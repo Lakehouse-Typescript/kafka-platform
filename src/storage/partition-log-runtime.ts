@@ -70,6 +70,46 @@ export class PartitionLogRuntime extends PartitionLogStateBase {
     return this.redirectTarget?.logStartOffset ?? this.logStartOffsetValue;
   }
 
+  get localLogStartOffset(): bigint {
+    if (this.redirectTarget) {
+      return this.redirectTarget.localLogStartOffset;
+    }
+    const firstStoredOffset = this.batches.get(0)?.baseOffset ?? this.nextOffsetValue;
+    const localStartOffset = this.localLogStartOffsetValue > firstStoredOffset
+      ? this.localLogStartOffsetValue
+      : firstStoredOffset;
+    return localStartOffset > this.logStartOffsetValue ? localStartOffset : this.logStartOffsetValue;
+  }
+
+  get localLogSizeBytes(): bigint {
+    if (this.redirectTarget) {
+      return this.redirectTarget.localLogSizeBytes;
+    }
+    return this.segments.reduce((total, segment) => total + BigInt(segment.size), 0n);
+  }
+
+  /** @internal */
+  localLogSizeBytesNotInRemoteSegments(
+    remoteSegments: readonly { readonly baseOffset: bigint; readonly endOffset: bigint }[],
+  ): bigint {
+    if (this.redirectTarget) {
+      return this.redirectTarget.localLogSizeBytesNotInRemoteSegments(remoteSegments);
+    }
+    const remoteRanges = new Set(remoteSegments.map(({ baseOffset, endOffset }) =>
+      `${baseOffset.toString()}:${endOffset.toString()}`));
+    const segmentEndOffsets = new Map<bigint, bigint>();
+    for (const batch of this.batches) {
+      segmentEndOffsets.set(batch.segmentBaseOffset, batch.endOffset - 1n);
+    }
+    return this.segments.reduce((total, segment) => {
+      const endOffset = segmentEndOffsets.get(segment.baseOffset);
+      return endOffset !== undefined &&
+        remoteRanges.has(`${segment.baseOffset.toString()}:${endOffset.toString()}`)
+        ? total
+        : total + BigInt(segment.size);
+    }, 0n);
+  }
+
   get lastStableOffset(): bigint {
     if (this.redirectTarget) {
       return this.redirectTarget.lastStableOffset;

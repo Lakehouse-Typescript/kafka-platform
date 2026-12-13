@@ -4,6 +4,11 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { KafkaShareFetchManager } from '../dist/broker/share-fetch-manager.js';
+import {
+  computeShareNextOffset,
+  notifyGenerationChange,
+  waitForGenerationChange,
+} from '../dist/broker/share-fetch-utils.js';
 import { encodeRecordBatch } from '../dist/protocol/produce.js';
 import { KafkaLogManager } from '../dist/storage/log-manager.js';
 import { formatKafkaStorage } from '../dist/storage/storage-format.js';
@@ -42,7 +47,12 @@ function createStateClient() {
   };
 }
 
-async function createShareFixture(t, { recordCount = 1, stateClient = createStateClient(), maximumInFlightRecords = 2_000 } = {}) {
+async function createShareFixture(t, {
+  recordCount = 1,
+  stateClient = createStateClient(),
+  maximumInFlightRecords = 2_000,
+  recordLockDurationMs = 100,
+} = {}) {
   const root = await mkdtemp(join(tmpdir(), 'kafka-share-fetch-fixture-'));
   const logDirectory = join(root, 'store');
   await formatKafkaStorage({ logDirectory, clusterId, nodeId: 1 });
@@ -69,7 +79,7 @@ async function createShareFixture(t, { recordCount = 1, stateClient = createStat
     logManager,
     () => stateClient,
     () => [{ nodeId: 1, host: '127.0.0.1', port: 9092 }],
-    100,
+    recordLockDurationMs,
     5,
     maximumInFlightRecords,
   );
@@ -367,7 +377,10 @@ test('share fetch manager rejects invalid session updates and enforces the sessi
 });
 
 test('share fetch archives offsets removed from the start of the log around active locks', async (t) => {
-  const { topicId, log, manager, stateClient } = await createShareFixture(t, { recordCount: 3 });
+  const { topicId, log, manager, stateClient } = await createShareFixture(t, {
+    recordCount: 3,
+    recordLockDurationMs: 60_000,
+  });
   const signal = new AbortController().signal;
   const first = await manager.fetch(2, fetchRequest(topicId, {
     maxRecords: 1,
@@ -391,7 +404,9 @@ test('share fetch archives offsets removed from the start of the log around acti
   const state = stateClient.readState({ groupId: 'share-orders', topicId, partition: 0 });
   assert.ok(state);
   assert.ok(state.stateBatches.some(({ firstOffset, lastOffset, deliveryState }) =>
-    firstOffset === 1n && lastOffset === 1n && deliveryState === 4));
+    firstOffset === 1n && lastOffset === 1n && deliveryState === 4),
+  `expected compacted offset 1 to be archived; received ${JSON.stringify(state.stateBatches, (_key, value) =>
+    typeof value === 'bigint' ? `${value}n` : value)}`);
 });
 
 test('share fetch archives a skipped prefix without disturbing a later active lock', async (t) => {
@@ -572,8 +587,8 @@ test('share fetch polling keeps prior partition errors and stops after its recor
     minBytes: 1_000_000,
     maxRecords: 1,
     topics: [
-      { topicId, partitions: [{ partitionIndex: 0, acknowledgementBatches: [] }] },
       { topicId: missingTopicId, partitions: [{ partitionIndex: 0, acknowledgementBatches: [] }] },
+      { topicId, partitions: [{ partitionIndex: 0, acknowledgementBatches: [] }] },
     ],
   }), 'polling-connection', new AbortController().signal);
   const notifyTimer = setTimeout(() => logManager.notifyRecordsAppended(), 5);
@@ -1049,13 +1064,13 @@ test('share fetch computes available offsets and releases state waiters', async 
   try {
     runtime.startOffset = 5n;
     runtime.stateBatches = [{ firstOffset: 0n, lastOffset: 2n, deliveryState: 1, deliveryCount: 1 }];
-    assert.equal(manager.computeNextOffset(runtime), 5n);
+    assert.equal(computeShareNextOffset(runtime.startOffset, runtime.stateBatches), 5n);
     runtime.stateBatches = [{ firstOffset: 7n, lastOffset: 8n, deliveryState: 1, deliveryCount: 1 }];
-    assert.equal(manager.computeNextOffset(runtime), 5n);
+    assert.equal(computeShareNextOffset(runtime.startOffset, runtime.stateBatches), 5n);
     runtime.stateBatches = [{ firstOffset: 5n, lastOffset: 5n, deliveryState: 0, deliveryCount: 1 }];
-    assert.equal(manager.computeNextOffset(runtime), 5n);
+    assert.equal(computeShareNextOffset(runtime.startOffset, runtime.stateBatches), 5n);
     runtime.stateBatches = [{ firstOffset: 5n, lastOffset: 5n, deliveryState: 1, deliveryCount: 1 }];
-    assert.equal(manager.computeNextOffset(runtime), 6n);
+    assert.equal(computeShareNextOffset(runtime.startOffset, runtime.stateBatches), 6n);
 
     runtime.stateBatches = [{ firstOffset: 4n, lastOffset: 8n, deliveryState: 0, deliveryCount: 1 }];
     runtime.locks = [{ firstOffset: 5n, lastOffset: 6n, deliveryCount: 1, memberId: 'reader-one', expiresAt: Date.now() + 1_000 }];
@@ -1078,25 +1093,27 @@ test('share fetch computes available offsets and releases state waiters', async 
   assert.equal(await manager.expireLocks(runtime), 0);
   assert.equal(runtime.nextOffset, 1n);
 
-  await manager.waitForShareStateAfter(manager.shareStateGeneration, 0, signal());
-  const changedGeneration = manager.shareStateGeneration;
-  const changedWait = manager.waitForShareStateAfter(changedGeneration, 1_000, signal());
-  assert.equal(manager.shareStateWaiters.size, 1);
-  manager.notifyShareStateChanged();
+  const waiters = new Set();
+  let generation = 0;
+  await waitForGenerationChange(generation, () => generation, 0, signal(), waiters);
+  const changedGeneration = generation;
+  const changedWait = waitForGenerationChange(changedGeneration, () => generation, 1_000, signal(), waiters);
+  assert.equal(waiters.size, 1);
+  generation = notifyGenerationChange(waiters, generation);
   await changedWait;
-  assert.equal(manager.shareStateWaiters.size, 0);
+  assert.equal(waiters.size, 0);
 
   const aborted = new AbortController();
-  const abortedWait = manager.waitForShareStateAfter(manager.shareStateGeneration, 1_000, aborted.signal);
+  const abortedWait = waitForGenerationChange(generation, () => generation, 1_000, aborted.signal, waiters);
   aborted.abort();
   await abortedWait;
-  assert.equal(manager.shareStateWaiters.size, 0);
+  assert.equal(waiters.size, 0);
 
-  const observedGeneration = manager.shareStateGeneration;
+  const observedGeneration = generation;
   const missedNotificationSignal = {
     aborted: false,
     addEventListener(_type, listener) {
-      manager.notifyShareStateChanged();
+      generation = notifyGenerationChange(waiters, generation);
       this.listener = listener;
     },
     removeEventListener(_type, listener) {
@@ -1105,8 +1122,8 @@ test('share fetch computes available offsets and releases state waiters', async 
       }
     },
   };
-  await manager.waitForShareStateAfter(observedGeneration, 1_000, missedNotificationSignal);
-  assert.equal(manager.shareStateWaiters.size, 0);
+  await waitForGenerationChange(observedGeneration, () => generation, 1_000, missedNotificationSignal, waiters);
+  assert.equal(waiters.size, 0);
 });
 
 test('share fetch archives compacted offset gaps around an active lock', async (t) => {

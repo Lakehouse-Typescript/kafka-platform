@@ -12,9 +12,14 @@ import {
 import type { KafkaLogManager } from '../storage/log-manager.js';
 import type { KafkaUserScramCredentialRecord } from '../protocol/metadata-record.js';
 import type { KafkaScramMechanismName } from '../protocol/scram-admin.js';
+import type {
+  KafkaGssapiAuthenticator,
+  KafkaGssapiServerContext,
+  KafkaGssapiServerProvider,
+} from '../security/gssapi.js';
 
 export type { KafkaScramMechanismName } from '../protocol/scram-admin.js';
-export type KafkaSaslMechanismName = KafkaScramMechanismName | 'PLAIN' | 'OAUTHBEARER';
+export type KafkaSaslMechanismName = KafkaScramMechanismName | 'PLAIN' | 'OAUTHBEARER' | 'GSSAPI';
 
 export interface KafkaPlainSaslCredentials {
   readonly username: string;
@@ -67,6 +72,8 @@ export interface KafkaSaslSession {
   readonly required: boolean;
   authenticated: boolean;
   principal: string;
+  tlsAuthenticated: boolean;
+  tlsEncrypted: boolean;
   failed: boolean;
   selectedMechanism: KafkaSaslMechanismName | undefined;
   tokenAuthenticated: boolean;
@@ -78,6 +85,8 @@ export interface KafkaSaslSession {
   sessionLifetimeMs: number;
   credentialSessionLifetimeMs: number | undefined;
   reauthenticationDeadlineMs: number | undefined;
+  gssapiContext: KafkaGssapiServerContext | undefined;
+  gssapiPhase: 'context' | 'layer' | undefined;
 }
 
 const minimumScramIterations = 4_096;
@@ -90,6 +99,8 @@ export function createKafkaSaslSession(mechanisms: readonly KafkaSaslMechanismNa
     required: mechanisms.length > 0,
     authenticated: mechanisms.length === 0,
     principal: 'User:ANONYMOUS',
+    tlsAuthenticated: false,
+    tlsEncrypted: false,
     failed: false,
     selectedMechanism: undefined,
     tokenAuthenticated: false,
@@ -101,6 +112,8 @@ export function createKafkaSaslSession(mechanisms: readonly KafkaSaslMechanismNa
     sessionLifetimeMs: 0,
     credentialSessionLifetimeMs: undefined,
     reauthenticationDeadlineMs: undefined,
+    gssapiContext: undefined,
+    gssapiPhase: undefined,
   };
 }
 
@@ -129,6 +142,8 @@ export function handleSaslHandshake(
     session.sessionLifetimeMs = 0;
     session.credentialSessionLifetimeMs = undefined;
     session.reauthenticationDeadlineMs = undefined;
+    session.gssapiContext = undefined;
+    session.gssapiPhase = undefined;
   }
   if (session.selectedMechanism !== undefined) {
     session.failed = true;
@@ -158,6 +173,8 @@ export function handleSaslAuthenticate(
   clientHost = '',
   oauthBearerAuthenticator?: KafkaOAuthBearerAuthenticator,
   maxReauthenticationMs = 0,
+  gssapiServerProvider?: KafkaGssapiServerProvider,
+  gssapiAuthenticator?: KafkaGssapiAuthenticator,
 ): Uint8Array | Promise<Uint8Array> {
   if (apiVersion < 0 || apiVersion > 2) {
     return encodeSaslAuthenticateResponseV0({
@@ -222,6 +239,16 @@ export function handleSaslAuthenticate(
     }
     return mapSaslResponse(finishOAuthBearerExchange(session, authBytes, oauthBearerAuthenticator, clientHost), formatResponse);
   }
+  if (session.selectedMechanism === 'GSSAPI') {
+    if (gssapiServerProvider === undefined) {
+      authBytes.fill(0);
+      return formatResponse(authenticationFailure(session, 'GSSAPI authentication is unavailable.'));
+    }
+    return mapSaslResponse(
+      finishGssapiExchange(session, authBytes, gssapiServerProvider, gssapiAuthenticator, clientHost),
+      formatResponse,
+    );
+  }
   const mechanism = scramMechanism(session.selectedMechanism);
   if (!session.scramExchange) {
     return mapSaslResponse(
@@ -230,6 +257,87 @@ export function handleSaslAuthenticate(
     );
   }
   return mapSaslResponse(finishScramExchange(session, session.scramExchange, authBytes), formatResponse);
+}
+
+async function finishGssapiExchange(
+  session: KafkaSaslSession,
+  authBytes: Uint8Array,
+  provider: KafkaGssapiServerProvider,
+  authenticator: KafkaGssapiAuthenticator | undefined,
+  clientHost: string,
+): Promise<Uint8Array> {
+  const fail = async (): Promise<Uint8Array> => {
+    const activeContext = session.gssapiContext;
+    session.gssapiContext = undefined;
+    session.gssapiPhase = undefined;
+    await activeContext?.close().catch(() => undefined);
+    return authenticationFailure(session, 'GSSAPI authentication failed.');
+  };
+  try {
+    if (session.gssapiPhase === undefined) {
+      session.gssapiContext = provider.createContext();
+      session.gssapiPhase = 'context';
+    }
+    const context = session.gssapiContext;
+    if (context === undefined) {
+      return fail();
+    }
+    if (session.gssapiPhase === 'context') {
+      if (context.complete) {
+        if (authBytes.byteLength !== 0) {
+          return fail();
+        }
+        session.gssapiPhase = 'layer';
+        return context.wrap(Uint8Array.of(0x01, 0x01, 0x00, 0x00));
+      }
+      const token = await context.step(authBytes);
+      if (!context.complete || token.byteLength > 0) {
+        return token;
+      }
+      session.gssapiPhase = 'layer';
+      return context.wrap(Uint8Array.of(0x01, 0x01, 0x00, 0x00));
+    }
+
+    const selection = await context.unwrap(authBytes);
+    if (selection.byteLength < 4 || selection[0] !== 0x01 ||
+      selection[1] !== 0 || selection[2] !== 0 || selection[3] !== 0) {
+      return fail();
+    }
+    let authorizationId: string;
+    try {
+      authorizationId = utf8Decoder.decode(selection.subarray(4));
+    } catch {
+      return fail();
+    }
+    const principal = context.principal;
+    if (principal === undefined || principal.length === 0) {
+      return fail();
+    }
+    let authorizedPrincipal: string | null | undefined;
+    if (authenticator !== undefined) {
+      authorizedPrincipal = await authenticator({ principal, authorizationId, clientHost });
+    } else if (authorizationId.length === 0 || authorizationId === principal) {
+      authorizedPrincipal = `User:${principal}`;
+    }
+    if (typeof authorizedPrincipal !== 'string' || authorizedPrincipal.length === 0) {
+      return fail();
+    }
+    await context.close();
+    session.gssapiContext = undefined;
+    session.gssapiPhase = undefined;
+    session.authenticated = true;
+    session.principal = authorizedPrincipal;
+    session.tokenAuthenticated = false;
+    return encodeSaslAuthenticateResponseV0({
+      errorCode: 0,
+      errorMessage: null,
+      authBytes: new Uint8Array(0),
+    });
+  } catch {
+    return fail();
+  } finally {
+    authBytes.fill(0);
+  }
 }
 
 function mapSaslResponse(

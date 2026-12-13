@@ -22,7 +22,7 @@ const registration = {
 
 test('Raft peer client routes every controller and broker request to its response codec', async () => {
   const lifecycleResponse = { throttleTimeMs: 0, errorCode: 0, errorMessage: null };
-  const epochResponse = { errorCode: 0, topics: [] };
+  const epochResponse = { apiVersion: 1, errorCode: 0, topics: [] };
   const brokerRegistrationResponse = { throttleTimeMs: 0, errorCode: 0, brokerEpoch: 4n };
   const heartbeatResponse = {
     throttleTimeMs: 0, errorCode: 0, isCaughtUp: true, isFenced: false, shouldShutDown: false,

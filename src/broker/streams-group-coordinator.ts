@@ -9,9 +9,11 @@ import {
   policyViolation,
   streamsTopologyDescriptionUpdateFailed,
   unknownMemberId,
+  unknownServerError,
   unreleasedInstanceId,
   unsupportedVersion,
 } from '../protocol/error-codes.js';
+import { kafkaConfigResourceTypes } from '../protocol/config-resources.js';
 import { KafkaProtocolError } from '../errors.js';
 import { compareKafkaStrings, compileConsumerGroupRegex } from './consumer-group-assignor.js';
 import {
@@ -29,7 +31,9 @@ import type {
   KafkaStreamsGroupDescribedGroup,
   KafkaStreamsGroupHeartbeatRequest,
   KafkaStreamsGroupHeartbeatResponse,
+  KafkaStreamsGroupKeyValue,
   KafkaStreamsGroupTaskIds,
+  KafkaStreamsGroupStatus,
   KafkaStreamsGroupTopology,
   KafkaStreamsGroupTopologyDescriptionUpdateRequest,
   KafkaStreamsGroupTopologyDescriptionUpdateResponse,
@@ -38,6 +42,11 @@ import type { KafkaLogManager } from '../storage/log-manager.js';
 import { maxPartitionsPerRequest } from './resource-limits.js';
 import type { KafkaPartitionLog } from '../storage/partition-log.js';
 import type { KafkaStreamsGroupTopologyDescriptionPlugin } from './group-coordinator.js';
+import type {
+  KafkaStreamsGroupAssignmentConfigs,
+  KafkaStreamsGroupAssignmentSettings,
+  KafkaStreamsGroupTaskAssignor,
+} from './streams-group-assignor.js';
 import {
   cloneStreamsGroupState,
   collectStreamsCurrentActiveTaskOwners,
@@ -71,6 +80,17 @@ import type {
 const storedDescriptionTopologyEpochUncertain = -2;
 const topologyDescriptionInitialRetryMs = 30_000;
 const topologyDescriptionMaxRetryMs = 60 * 60 * 1_000;
+const missingClientTagsStatusCode = 6;
+
+function parseStreamsGroupRackTags(value: string, fallback: readonly string[]): readonly string[] {
+  if (value.length === 0) {
+    return [];
+  }
+  const tags = value.split(',').map((tag) => tag.trim());
+  return tags.some((tag) => tag.length === 0) || new Set(tags).size !== tags.length
+    ? [...fallback]
+    : tags;
+}
 
 function validateStreamsGroupMemberIdentity(
   request: KafkaStreamsGroupHeartbeatRequest,
@@ -146,6 +166,11 @@ function validateExistingStreamsGroupMemberHeartbeat(
 }
 
 type StreamsGroupHeartbeatTarget = ReturnType<typeof computeStreamsGroupTargetAssignments>;
+interface StreamsGroupAssignmentSelection {
+  readonly assignor: KafkaStreamsGroupTaskAssignor;
+  readonly configs: KafkaStreamsGroupAssignmentConfigs;
+  readonly lastAssignmentConfigs: readonly KafkaStreamsGroupKeyValue[];
+}
 type StreamsGroupHeartbeatUpdatePlan =
   | { readonly errorCode: number; readonly writes?: never; readonly previousCurrentAssignment?: never }
   | {
@@ -216,9 +241,11 @@ function hasStreamsGroupHeartbeatChanges(
   topologyChanged: boolean,
   assignmentsChanged: boolean,
 ): boolean {
+  const assignmentConfigsChanged = JSON.stringify(next.lastAssignmentConfigs) !==
+    JSON.stringify(target.lastAssignmentConfigs);
   return memberAdded || metadataChanged || topologyChanged || assignmentsChanged ||
     next.validatedTopologyEpoch !== target.validatedTopologyEpoch || next.metadataHash !== target.metadataHash ||
-    next.groupEpoch > next.assignmentEpoch;
+    next.groupEpoch > next.assignmentEpoch || assignmentConfigsChanged;
 }
 
 function applyStreamsGroupHeartbeatTarget(
@@ -236,7 +263,7 @@ function applyStreamsGroupHeartbeatTarget(
   next.assignmentTimestamp = BigInt(Date.now());
   next.metadataHash = target.metadataHash;
   next.validatedTopologyEpoch = target.validatedTopologyEpoch;
-  next.lastAssignmentConfigs = [{ key: 'streams.assignor.name', value: 'round-robin' }];
+  next.lastAssignmentConfigs = target.lastAssignmentConfigs.map(({ key, value }) => ({ key, value }));
   next.targetAssignments.clear();
   for (const [memberId, assignment] of target.assignments) {
     next.targetAssignments.set(memberId, {
@@ -321,6 +348,7 @@ export interface KafkaStreamsGroupCoordinatorContext {
   readonly streamsGroupMaxSize: number;
   readonly streamsGroupInternalTopicCreationTimeoutMs: number;
   readonly streamsGroupDefaultReplicationFactor: number;
+  readonly streamsGroupAssignmentSettings: KafkaStreamsGroupAssignmentSettings;
   readonly streamsGroupTopologyDescriptionPlugin: KafkaStreamsGroupTopologyDescriptionPlugin | undefined;
   readonly offsetsPartitions: () => readonly (KafkaPartitionLog | undefined)[];
   readonly hasConflictingGroupProtocol: (groupId: string) => boolean;
@@ -446,6 +474,7 @@ export class KafkaStreamsGroupCoordinator {
   private readonly streamsGroupMaxSize: number;
   private readonly streamsGroupInternalTopicCreationTimeoutMs: number;
   private readonly streamsGroupDefaultReplicationFactor: number;
+  private readonly streamsGroupAssignmentSettings: KafkaStreamsGroupAssignmentSettings;
   private readonly streamsGroupTopologyDescriptionPlugin: KafkaStreamsGroupTopologyDescriptionPlugin | undefined;
   readonly streamsTopologyDescriptionBackoffs = new Map<string, {
     readonly topologyEpoch: number;
@@ -461,6 +490,7 @@ export class KafkaStreamsGroupCoordinator {
     this.streamsGroupMaxSize = context.streamsGroupMaxSize;
     this.streamsGroupInternalTopicCreationTimeoutMs = context.streamsGroupInternalTopicCreationTimeoutMs;
     this.streamsGroupDefaultReplicationFactor = context.streamsGroupDefaultReplicationFactor;
+    this.streamsGroupAssignmentSettings = context.streamsGroupAssignmentSettings;
     this.streamsGroupTopologyDescriptionPlugin = context.streamsGroupTopologyDescriptionPlugin;
   }
 
@@ -757,7 +787,19 @@ export class KafkaStreamsGroupCoordinator {
     if (internalTopicsResult === 'too-many') {
       return policyViolation;
     }
-    const computedTarget = computeStreamsGroupTargetAssignments(next, this.logManager);
+    let computedTarget: StreamsGroupHeartbeatTarget;
+    try {
+      const selection = this.streamsGroupAssignmentSelection(next.groupId);
+      computedTarget = computeStreamsGroupTargetAssignments(
+        next,
+        this.logManager,
+        selection.assignor,
+        selection.configs,
+        selection.lastAssignmentConfigs,
+      );
+    } catch {
+      return unknownServerError;
+    }
     if (internalTopicsResult === 'ready') {
       return computedTarget;
     }
@@ -768,6 +810,63 @@ export class KafkaStreamsGroupCoordinator {
         .map(([memberId]) => [memberId, { activeTasks: [], standbyTasks: [], warmupTasks: [] }])),
       validatedTopologyEpoch: -1,
     };
+  }
+
+  private streamsGroupAssignmentSelection(groupId: string): StreamsGroupAssignmentSelection {
+    const dynamicConfigs = this.logManager.getDynamicConfigs(kafkaConfigResourceTypes.group, groupId);
+    const configuredAssignorName = dynamicConfigs.get('streams.assignor.name');
+    const assignor = this.streamsGroupAssignmentSettings.streamsGroupAssignors.find(({ name }) => name === configuredAssignorName) ??
+      this.streamsGroupAssignmentSettings.streamsGroupAssignors[0];
+    if (!assignor) {
+      throw new Error('Kafka Streams group coordinator has no task assignor');
+    }
+    const configuredStandbyReplicas = dynamicConfigs.get('streams.num.standby.replicas');
+    const parsedStandbyReplicas = configuredStandbyReplicas === undefined ? Number.NaN : Number(configuredStandbyReplicas);
+    const numStandbyReplicas = Number.isInteger(parsedStandbyReplicas) && parsedStandbyReplicas >= 0 &&
+      parsedStandbyReplicas <= this.streamsGroupAssignmentSettings.streamsGroupMaxStandbyReplicas
+      ? parsedStandbyReplicas
+      : this.streamsGroupAssignmentSettings.streamsGroupNumStandbyReplicas;
+    const configuredRackTags = dynamicConfigs.get('streams.rack.aware.assignment.tags');
+    const rackAwareAssignmentTags = configuredRackTags === undefined
+      ? [...this.streamsGroupAssignmentSettings.streamsGroupRackAwareAssignmentTags]
+      : parseStreamsGroupRackTags(
+        configuredRackTags,
+        this.streamsGroupAssignmentSettings.streamsGroupRackAwareAssignmentTags,
+      );
+    return {
+      assignor,
+      configs: { numStandbyReplicas, rackAwareAssignmentTags },
+      lastAssignmentConfigs: [
+        { key: 'streams.assignor.name', value: assignor.name },
+        { key: 'streams.num.standby.replicas', value: String(numStandbyReplicas) },
+        { key: 'streams.rack.aware.assignment.tags', value: rackAwareAssignmentTags.join(',') },
+      ],
+    };
+  }
+
+  private streamsGroupHeartbeatStatus(
+    groupId: string,
+    member: StreamsGroupMemberState | undefined,
+    apiVersion: number,
+  ): readonly KafkaStreamsGroupStatus[] {
+    if (apiVersion < 1 || !member?.metadata) {
+      return [];
+    }
+    let requiredTags: readonly string[];
+    try {
+      requiredTags = this.streamsGroupAssignmentSelection(groupId).configs.rackAwareAssignmentTags;
+    } catch {
+      return [];
+    }
+    if (requiredTags.length === 0) {
+      return [];
+    }
+    const clientTags = new Set(member.metadata.clientTags.flatMap(({ key }) => [key, `client.tag.${key}`]));
+    const missingTags = requiredTags.filter((tag) => !clientTags.has(tag) && !clientTags.has(`client.tag.${tag}`));
+    return missingTags.length === 0 ? [] : [{
+      statusCode: missingClientTagsStatusCode,
+      statusDetail: `Missing required client tags for rack-aware standby assignment: [${missingTags.join(', ')}]`,
+    }];
   }
 
   private async prepareStreamsGroupHeartbeatUpdate(
@@ -791,6 +890,12 @@ export class KafkaStreamsGroupCoordinator {
     const member = next.members.get(request.memberId) ?? newStreamsGroupMemberState();
     const memberMetadataChanged = !member.metadata || !streamsMemberMetadataEqual(member.metadata, memberMetadata);
     member.metadata = memberMetadata;
+    if (request.taskOffsets !== null) {
+      member.taskOffsets = request.taskOffsets.map((offset) => ({ ...offset }));
+    }
+    if (request.taskEndOffsets !== null) {
+      member.taskEndOffsets = request.taskEndOffsets.map((offset) => ({ ...offset }));
+    }
     next.members.set(request.memberId, member);
 
     const targetResult = await this.computeStreamsGroupHeartbeatTarget(next);
@@ -910,6 +1015,8 @@ export class KafkaStreamsGroupCoordinator {
         this.streamsGroupHeartbeatIntervalMs,
         apiVersion,
         joining || request.memberEpoch < (existingMember?.currentAssignment?.memberEpoch ?? 0),
+        undefined,
+        this.streamsGroupHeartbeatStatus(request.groupId, existingMember, apiVersion),
       );
     }
     if (!await this.context.appendStreamsGroupRecords(partition, writes)) {
@@ -926,6 +1033,8 @@ export class KafkaStreamsGroupCoordinator {
       this.streamsGroupHeartbeatIntervalMs,
       apiVersion,
       joining || !streamsCurrentAssignmentsEqual(previousCurrentAssignment, committedMember.currentAssignment),
+      undefined,
+      this.streamsGroupHeartbeatStatus(request.groupId, committedMember, apiVersion),
     );
   }
 
@@ -979,12 +1088,25 @@ export class KafkaStreamsGroupCoordinator {
     }
     next.members.delete(request.memberId);
     next.targetAssignments.delete(request.memberId);
-    const target = computeStreamsGroupTargetAssignments(next, this.logManager);
+    let target: StreamsGroupHeartbeatTarget;
+    try {
+      const selection = this.streamsGroupAssignmentSelection(request.groupId);
+      target = computeStreamsGroupTargetAssignments(
+        next,
+        this.logManager,
+        selection.assignor,
+        selection.configs,
+        selection.lastAssignmentConfigs,
+      );
+    } catch {
+      return streamsHeartbeatError(unknownServerError, request.memberId, request.memberEpoch);
+    }
     next.groupEpoch += 1;
     next.assignmentEpoch = next.groupEpoch;
     next.assignmentTimestamp = BigInt(Date.now());
     next.metadataHash = target.metadataHash;
     next.validatedTopologyEpoch = target.validatedTopologyEpoch;
+    next.lastAssignmentConfigs = target.lastAssignmentConfigs.map(({ key, value }) => ({ key, value }));
     next.targetAssignments.clear();
     for (const [memberId, assignment] of target.assignments) {
       next.targetAssignments.set(memberId, { type: 'streams-group-target-assignment', ...assignment });
@@ -1324,7 +1446,7 @@ export class KafkaStreamsGroupCoordinator {
           groupState = 'Stable';
         }
         const assignorName = group.lastAssignmentConfigs?.find(({ key }) => key === 'streams.assignor.name')?.value ??
-          'round-robin';
+          this.streamsGroupAssignmentSettings.streamsGroupAssignors[0]?.name ?? 'sticky';
         return {
           errorCode: 0,
           errorMessage: null,
@@ -1345,8 +1467,8 @@ export class KafkaStreamsGroupCoordinator {
             userEndpoint: metadata.userEndpoint,
             clientTags: [...metadata.clientTags]
               .sort((left, right) => compareKafkaStrings(left.key, right.key)),
-            taskOffsets: [],
-            taskEndOffsets: [],
+            taskOffsets: group.members.get(metadata.memberId)?.taskOffsets.map((offset) => ({ ...offset })) ?? [],
+            taskEndOffsets: group.members.get(metadata.memberId)?.taskEndOffsets.map((offset) => ({ ...offset })) ?? [],
             assignment: describeTasks(currentAssignment),
             targetAssignment: describeTasks(group.targetAssignments.get(metadata.memberId)),
             isClassic: false,

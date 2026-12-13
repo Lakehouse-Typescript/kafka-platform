@@ -6,7 +6,11 @@ import {
   type KafkaDecodedRecord,
   type KafkaDecodedRecordSet,
 } from '../protocol/record-batch.js';
-import { kafka44BootstrapFeatureLevels } from '../protocol/features.js';
+import {
+  kafka44BootstrapFeatureLevels,
+  kafka44MetadataVersionForLevel,
+  resolveKafka44InitialFeatureLevels,
+} from '../protocol/features.js';
 
 const snapshotHeaderRecordType = 3;
 const snapshotFooterRecordType = 4;
@@ -14,9 +18,10 @@ const kraftVersionRecordType = 5;
 const kraftVotersRecordType = 6;
 const metadataFrameVersion = 1;
 const featureLevelRecordType = 12;
-const metadataVersion44 = 33;
 const kraftVersionDynamicQuorum = 1;
-const kafka44FeatureLevels = kafka44BootstrapFeatureLevels;
+const kraftVersionStaticQuorum = 0;
+
+export const kafkaNoDirectoryId = 'AAAAAAAAAAAAAAAAAAAAAA';
 
 export interface KafkaControllerEndpoint {
   readonly name: string;
@@ -29,6 +34,9 @@ export interface KafkaBootstrapSnapshotOptions {
   readonly directoryId: string;
   readonly controllerEndpoint: KafkaControllerEndpoint;
   readonly voters?: readonly KafkaBootstrapVoter[];
+  readonly kraftVersion?: number;
+  readonly metadataVersion?: number;
+  readonly featureLevels?: ReadonlyMap<string, number>;
   readonly lastContainedLogTimestamp?: number;
   readonly maxBatchBytes?: number;
 }
@@ -41,6 +49,11 @@ export interface KafkaBootstrapVoter {
   readonly maxSupportedKRaftVersion: number;
 }
 
+export interface KafkaStaticControllerVoter {
+  readonly nodeId: number;
+  readonly endpoints: readonly KafkaControllerEndpoint[];
+}
+
 export interface KafkaBootstrapSnapshot {
   readonly lastContainedLogTimestamp: bigint;
   readonly kraftVersion: number;
@@ -49,14 +62,25 @@ export interface KafkaBootstrapSnapshot {
 }
 
 export function encodeKafkaBootstrapSnapshot(options: KafkaBootstrapSnapshotOptions): Uint8Array {
-  const voters = options.voters ?? [{
+  const kraftVersion = options.kraftVersion ?? kraftVersionDynamicQuorum;
+  const voters = options.voters ?? (kraftVersion === kraftVersionDynamicQuorum ? [{
     nodeId: options.nodeId,
     directoryId: options.directoryId,
     endpoints: [options.controllerEndpoint],
     minSupportedKRaftVersion: 0,
     maxSupportedKRaftVersion: kraftVersionDynamicQuorum,
-  }];
-  validateSnapshotOptions(options, voters);
+  }] : []);
+  validateSnapshotOptions(options, voters, kraftVersion);
+  const metadataVersion = options.metadataVersion ?? 33;
+  const requestedFeatureLevels = options.featureLevels === undefined
+    ? []
+    : [...options.featureLevels]
+      .filter(([name]) => name !== 'metadata.version')
+      .map(([name, featureLevel]) => ({ name, featureLevel }));
+  if (options.featureLevels?.has('metadata.version') && options.featureLevels.get('metadata.version') !== metadataVersion) {
+    throw new KafkaProtocolError('Kafka bootstrap feature levels do not match metadata.version');
+  }
+  const featureLevels = resolveKafka44InitialFeatureLevels(metadataVersion, requestedFeatureLevels, kraftVersion);
   const maxBatchBytes = options.maxBatchBytes ?? 1024 * 1024;
   const timestamp = options.lastContainedLogTimestamp ?? Date.now();
   const controlRecords: KafkaProduceMessage[] = [
@@ -72,18 +96,19 @@ export function encodeKafkaBootstrapSnapshot(options: KafkaBootstrapSnapshotOpti
       key: encodeKafkaControlRecordKey(kraftVersionRecordType),
       value: new KafkaEncoder()
         .writeInt16(0)
-        .writeInt16(kraftVersionDynamicQuorum)
+        .writeInt16(kraftVersion)
         .writeTaggedFields()
         .toUint8Array(),
     },
-    {
+    ...(kraftVersion === kraftVersionDynamicQuorum && voters.length > 0 ? [{
       key: encodeKafkaControlRecordKey(kraftVotersRecordType),
       value: encodeKafkaVotersRecord(voters),
-    },
+    }] : []),
   ];
   const featureRecords = [
-    encodeFeatureLevelRecord('metadata.version', metadataVersion44),
-    ...kafka44FeatureLevels.map(([name, featureLevel]) => encodeFeatureLevelRecord(name, featureLevel)),
+    encodeFeatureLevelRecord('metadata.version', metadataVersion),
+    ...kafka44BootstrapFeatureLevels.map(([name]) =>
+      encodeFeatureLevelRecord(name, featureLevels.get(name) ?? 0)),
   ].map((value) => ({ key: null, value }));
   const footer: KafkaProduceMessage = {
     key: encodeKafkaControlRecordKey(snapshotFooterRecordType),
@@ -120,21 +145,33 @@ export function decodeKafkaBootstrapSnapshot(
 ): KafkaBootstrapSnapshot {
   const decoded = decodeRecordSetWithPosition(bytes, { includeControlRecords: true });
   const records = validateBootstrapSnapshotRecords(decoded);
-  const { header, kraftVersionRecord, votersRecord, footer } = validateBootstrapControlRecords(records);
+  const kraftVersionRecord = records[1];
+  if (!kraftVersionRecord || !kraftVersionRecord.isControlBatch ||
+    controlRecordType(kraftVersionRecord) !== kraftVersionRecordType) {
+    throw new KafkaProtocolError('Kafka bootstrap snapshot is missing its KRaft version');
+  }
+  const kraftVersion = decodeKRaftVersionRecord(kraftVersionRecord.value);
+  if (kraftVersion !== kraftVersionStaticQuorum && kraftVersion !== kraftVersionDynamicQuorum) {
+    throw new KafkaProtocolError(`Kafka bootstrap snapshot uses unsupported KRaft version ${kraftVersion}`);
+  }
+  const possibleVotersRecord = records[2];
+  const hasVotersRecord = kraftVersion === kraftVersionDynamicQuorum &&
+    possibleVotersRecord?.isControlBatch === true && controlRecordType(possibleVotersRecord) === kraftVotersRecordType;
+  const { header, votersRecord, footer } = validateBootstrapControlRecords(records, hasVotersRecord);
 
   const lastContainedLogTimestamp = decodeSnapshotHeader(header.value);
-  const kraftVersion = decodeKRaftVersionRecord(kraftVersionRecord.value);
-  const voters = decodeKafkaVotersRecord(votersRecord.value);
-  validateKafkaBootstrapVoters(voters);
+  const voters = votersRecord ? decodeKafkaVotersRecord(votersRecord.value) : [];
   const localVoter = voters.find((voter) => voter.nodeId === identity.nodeId);
   if (localVoter && localVoter.directoryId !== identity.directoryId) {
     throw new KafkaProtocolError('Kafka bootstrap snapshot voter state does not match meta.properties');
   }
-  if (kraftVersion !== kraftVersionDynamicQuorum) {
-    throw new KafkaProtocolError('Kafka bootstrap snapshot voter state does not match meta.properties');
-  }
   decodeSnapshotFooter(footer.value);
-  return { lastContainedLogTimestamp, kraftVersion, voters, featureLevels: decodeBootstrapFeatureLevels(records) };
+  const featureOffset = hasVotersRecord ? 3 : 2;
+  const featureLevels = decodeBootstrapFeatureLevels(records, featureOffset, kraftVersion);
+  if (records.length !== featureOffset + featureLevels.size + 1) {
+    throw new KafkaProtocolError('Kafka bootstrap snapshot has an invalid record count or offset range');
+  }
+  return { lastContainedLogTimestamp, kraftVersion, voters, featureLevels };
 }
 
 function validateBootstrapSnapshotRecords(decoded: KafkaDecodedRecordSet): readonly KafkaDecodedRecord[] {
@@ -142,7 +179,7 @@ function validateBootstrapSnapshotRecords(decoded: KafkaDecodedRecordSet): reado
     throw new KafkaProtocolError('Kafka bootstrap snapshot batches must use leader epoch zero');
   }
   const records = decoded.records;
-  if (decoded.nextOffset !== BigInt(records.length) || records.length !== kafka44FeatureLevels.length + 5) {
+  if (decoded.nextOffset !== BigInt(records.length) || records.length < kafka44BootstrapFeatureLevels.length + 4) {
     throw new KafkaProtocolError('Kafka bootstrap snapshot has an invalid record count or offset range');
   }
   for (let index = 0; index < records.length; index += 1) {
@@ -153,46 +190,62 @@ function validateBootstrapSnapshotRecords(decoded: KafkaDecodedRecordSet): reado
   return records;
 }
 
-function validateBootstrapControlRecords(records: readonly KafkaDecodedRecord[]): {
+function validateBootstrapControlRecords(records: readonly KafkaDecodedRecord[], hasVoters: boolean): {
   readonly header: KafkaDecodedRecord;
-  readonly kraftVersionRecord: KafkaDecodedRecord;
-  readonly votersRecord: KafkaDecodedRecord;
+  readonly votersRecord?: KafkaDecodedRecord;
   readonly footer: KafkaDecodedRecord;
 } {
   const header = records[0];
-  const kraftVersionRecord = records[1];
-  const votersRecord = records[2];
+  const votersRecord = hasVoters ? records[2] : undefined;
   const footer = records[records.length - 1];
-  if (!header || !kraftVersionRecord || !votersRecord || !footer ||
-    !header.isControlBatch || !kraftVersionRecord.isControlBatch || !votersRecord.isControlBatch ||
-    !footer.isControlBatch || controlRecordType(header) !== snapshotHeaderRecordType ||
-    controlRecordType(kraftVersionRecord) !== kraftVersionRecordType ||
-    controlRecordType(votersRecord) !== kraftVotersRecordType ||
+  if (!header || !footer || !header.isControlBatch || !footer.isControlBatch ||
+    controlRecordType(header) !== snapshotHeaderRecordType ||
+    (votersRecord !== undefined && (!votersRecord.isControlBatch ||
+      controlRecordType(votersRecord) !== kraftVotersRecordType)) ||
     controlRecordType(footer) !== snapshotFooterRecordType) {
-    throw new KafkaProtocolError('Kafka bootstrap snapshot is missing its KRaft header, voter state, or footer');
+    throw new KafkaProtocolError('Kafka bootstrap snapshot has invalid KRaft control records');
   }
-  return { header, kraftVersionRecord, votersRecord, footer };
+  return { header, ...(votersRecord === undefined ? {} : { votersRecord }), footer };
 }
 
-function decodeBootstrapFeatureLevels(records: readonly KafkaDecodedRecord[]): Map<string, number> {
-  const featureLevels = new Map<string, number>();
-  const expectedFeatures = [
-    ['metadata.version', metadataVersion44] as const,
-    ...kafka44FeatureLevels,
-  ];
-  for (let index = 0; index < expectedFeatures.length; index += 1) {
-    const record = records[index + 3];
+function decodeBootstrapFeatureLevels(
+  records: readonly KafkaDecodedRecord[],
+  featureOffset: number,
+  kraftVersion: number,
+): Map<string, number> {
+  const metadataRecord = records[featureOffset];
+  if (!metadataRecord || metadataRecord.isControlBatch || metadataRecord.key !== null || metadataRecord.value === null) {
+    throw new KafkaProtocolError('Kafka bootstrap snapshot has an invalid metadata.version feature record');
+  }
+  const metadataFeature = decodeFeatureLevelRecord(metadataRecord.value);
+  if (metadataFeature.name !== 'metadata.version') {
+    throw new KafkaProtocolError('Kafka bootstrap snapshot is missing metadata.version');
+  }
+  try {
+    kafka44MetadataVersionForLevel(metadataFeature.featureLevel);
+  } catch (cause) {
+    throw new KafkaProtocolError('Kafka bootstrap snapshot has an unsupported metadata.version', { cause });
+  }
+
+  const overrides: Array<{ readonly name: string; readonly featureLevel: number }> = [];
+  for (let index = 0; index < kafka44BootstrapFeatureLevels.length; index += 1) {
+    const record = records[index + featureOffset + 1];
     if (!record || record.isControlBatch || record.key !== null || record.value === null) {
       throw new KafkaProtocolError('Kafka bootstrap snapshot has an invalid feature level record');
     }
     const feature = decodeFeatureLevelRecord(record.value);
-    const expected = expectedFeatures[index];
-    if (!expected || feature.name !== expected[0] || feature.featureLevel !== expected[1]) {
-      throw new KafkaProtocolError('Kafka bootstrap snapshot has unsupported Kafka 4.4 feature levels');
+    const expected = kafka44BootstrapFeatureLevels[index];
+    if (!expected || feature.name !== expected[0]) {
+      throw new KafkaProtocolError('Kafka bootstrap snapshot has an unexpected feature level record');
     }
-    featureLevels.set(feature.name, feature.featureLevel);
+    overrides.push(feature);
   }
-  return featureLevels;
+  try {
+    const resolved = resolveKafka44InitialFeatureLevels(metadataFeature.featureLevel, overrides, kraftVersion);
+    return new Map([...resolved].filter(([name]) => name !== 'kraft.version'));
+  } catch (cause) {
+    throw new KafkaProtocolError('Kafka bootstrap snapshot has unsupported feature levels', { cause });
+  }
 }
 
 function encodeFeatureLevelRecord(name: string, featureLevel: number): Uint8Array {
@@ -358,12 +411,19 @@ function uuidBytes(value: string, label: string): Uint8Array {
 function validateSnapshotOptions(
   options: KafkaBootstrapSnapshotOptions,
   voters: readonly KafkaBootstrapVoter[],
+  kraftVersion: number,
 ): void {
   if (!Number.isSafeInteger(options.nodeId) || options.nodeId < 0 || options.nodeId > 0x7fff_ffff) {
     throw new KafkaProtocolError('Kafka bootstrap voter node ID must be a non-negative INT32');
   }
   uuidBytes(options.directoryId, 'Kafka directory ID');
-  validateKafkaBootstrapVoters(voters);
+  if (kraftVersion === kraftVersionDynamicQuorum) {
+    if (voters.length > 0) {
+      validateKafkaBootstrapVoters(voters);
+    }
+  } else if (kraftVersion !== kraftVersionStaticQuorum || voters.length !== 0) {
+    throw new KafkaProtocolError('Kafka bootstrap snapshot has an invalid static KRaft configuration');
+  }
   const timestamp = options.lastContainedLogTimestamp ?? Date.now();
   if (!Number.isSafeInteger(timestamp) || timestamp < 0) {
     throw new KafkaProtocolError('Kafka snapshot timestamp must be a non-negative safe integer');
@@ -409,5 +469,40 @@ export function validateKafkaBootstrapVoters(
   if (identity && !voters.some((voter) => voter.nodeId === identity.nodeId && voter.directoryId === identity.directoryId)) {
     throw new KafkaProtocolError('Kafka bootstrap snapshot voter state does not match meta.properties');
   }
+}
+
+export function validateKafkaStaticControllerVoters(voters: readonly KafkaStaticControllerVoter[]): void {
+  if (voters.length === 0) {
+    throw new KafkaProtocolError('Kafka static controller quorum must contain at least one voter');
+  }
+  const nodeIds = new Set<number>();
+  for (const voter of voters) {
+    if (!Number.isSafeInteger(voter.nodeId) || voter.nodeId < 0 || voter.nodeId > 0x7fff_ffff ||
+      voter.endpoints.length === 0 || nodeIds.has(voter.nodeId)) {
+      throw new KafkaProtocolError('Kafka static controller quorum contains invalid or repeated voter metadata');
+    }
+    nodeIds.add(voter.nodeId);
+    const endpointNames = new Set<string>();
+    for (const { name, host, port } of voter.endpoints) {
+      if (name.length === 0 || host.length === 0 || !Number.isSafeInteger(port) || port < 1 || port > 0xffff ||
+        endpointNames.has(name)) {
+        throw new KafkaProtocolError('Kafka static controller voter has an invalid or repeated endpoint');
+      }
+      endpointNames.add(name);
+    }
+  }
+}
+
+export function kafkaStaticControllerVotersAsBootstrapVoters(
+  voters: readonly KafkaStaticControllerVoter[],
+): KafkaBootstrapVoter[] {
+  validateKafkaStaticControllerVoters(voters);
+  return voters.map((voter) => ({
+    nodeId: voter.nodeId,
+    directoryId: kafkaNoDirectoryId,
+    endpoints: voter.endpoints.map((endpoint) => ({ ...endpoint })),
+    minSupportedKRaftVersion: kraftVersionStaticQuorum,
+    maxSupportedKRaftVersion: kraftVersionDynamicQuorum,
+  }));
 }
 

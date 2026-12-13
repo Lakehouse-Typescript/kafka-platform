@@ -10,23 +10,48 @@ import {
 import { kafkaConfigResourceTypes } from '../protocol/config-resources.js';
 import type { KafkaLogManager } from '../storage/log-manager.js';
 import { validateKafkaClientMetricsSubscription } from './client-telemetry-manager.js';
-
+import { clientMetricsList, validateRemoteStorageTopicConfig, validateTopicConfigs } from './config-topic-validation.js';
+import { describeGroupConfigResource } from './streams-group-config-api.js';
+import {
+  alterIncrementalBrokerLoggerResource,
+  describeBrokerConfigResource,
+  describeBrokerLoggerConfigResource,
+} from './broker-config-api.js';
+import type { KafkaBrokerLoggerManager } from './runtime-logger-manager.js';
+export { validateRemoteStorageTopicConfig, validateTopicConfigs } from './config-topic-validation.js';
 interface KafkaDescribeConfigsBrokerOptions {
   readonly nodeId?: number;
   readonly autoCreateTopics?: boolean;
   readonly defaultPartitions?: number;
   readonly defaultReplicationFactor?: number;
+  readonly offsetsTopicReplicationFactor?: number;
   readonly minInSyncReplicas?: number;
   readonly replicaLagTimeMaxMs?: number;
   readonly maxRequestBytes?: number;
   readonly maxBatchBytes?: number;
   readonly producerIdExpirationMs?: number;
+  readonly maxTransactionTimeoutMs?: number;
+  readonly transaction2PcEnabled?: boolean;
+  readonly transactionPartitionVerificationEnabled?: boolean;
+  readonly clientTelemetryMaxBytes?: number;
   readonly logSegmentBytes?: number;
   readonly logSegmentMs?: bigint;
   readonly logRetentionMs?: bigint;
   readonly logRetentionBytes?: bigint;
+  readonly logLocalRetentionMs?: bigint;
+  readonly logLocalRetentionBytes?: bigint;
+  readonly logRemoteCopyLagMs?: bigint;
+  readonly logRemoteCopyLagBytes?: bigint;
   readonly logRetentionCheckIntervalMs?: number;
   readonly logAppendSyncIntervalMs?: number;
+  readonly groupStreamsAssignors?: readonly { readonly name: string }[];
+  readonly groupShareDeliveryCountLimit?: number;
+  readonly groupShareRecordLockDurationMs?: number;
+  readonly groupSharePartitionMaxRecordLocks?: number;
+  readonly groupShareMaxSessions?: number;
+  readonly groupStreamsNumStandbyReplicas?: number;
+  readonly groupStreamsMaxStandbyReplicas?: number;
+  readonly groupStreamsRackAwareAssignmentTags?: readonly string[];
 }
 
 export interface KafkaDescribeConfigsApiContext {
@@ -39,8 +64,10 @@ export interface KafkaDescribeConfigsApiContext {
     readonly invalidTopic: number;
     readonly unknownTopicOrPartition: number;
     readonly topicAuthorizationFailed: number;
+    readonly groupAuthorizationFailed: number;
   };
   readonly logManager: KafkaLogManager;
+  readonly brokerLoggerManager: KafkaBrokerLoggerManager;
   readonly isAuthorized: (
     principal: string,
     clientHost: string,
@@ -55,23 +82,40 @@ export interface KafkaDescribeConfigsApiContext {
     readonly autoCreateTopics: boolean;
     readonly defaultPartitions: number;
     readonly defaultReplicationFactor: number;
+    readonly offsetsTopicReplicationFactor: number;
     readonly minInSyncReplicas: number;
     readonly replicaLagTimeMaxMs: number;
     readonly maxRequestBytes: number;
     readonly maxBatchBytes: number;
     readonly producerIdExpirationMs: number;
+    readonly maxTransactionTimeoutMs: number;
+    readonly transaction2PcEnabled: boolean;
+    readonly transactionPartitionVerificationEnabled: boolean;
+    readonly clientTelemetryMaxBytes: number;
     readonly logSegmentBytes: number;
     readonly logSegmentMs: bigint;
     readonly logRetentionMs: bigint;
     readonly logRetentionBytes: bigint;
+    readonly logLocalRetentionMs: bigint;
+    readonly logLocalRetentionBytes: bigint;
+    readonly logRemoteCopyLagMs: bigint;
+    readonly logRemoteCopyLagBytes: bigint;
     readonly logRetentionCheckIntervalMs: number;
     readonly logAppendSyncIntervalMs: number;
+    readonly groupStreamsAssignorNames: readonly string[];
+    readonly groupShareDeliveryCountLimit: number;
+    readonly groupShareRecordLockDurationMs: number;
+    readonly groupSharePartitionMaxRecordLocks: number;
+    readonly groupShareMaxSessions: number;
+    readonly groupStreamsNumStandbyReplicas: number;
+    readonly groupStreamsMaxStandbyReplicas: number;
+    readonly groupStreamsRackAwareAssignmentTags: readonly string[];
     readonly options: KafkaDescribeConfigsBrokerOptions;
   };
 }
 
-type KafkaDescribeConfigsRequest = ReturnType<typeof decodeDescribeConfigsRequest>;
-type KafkaDescribeConfigResource = KafkaDescribeConfigsRequest['resources'][number];
+export type KafkaDescribeConfigsRequest = ReturnType<typeof decodeDescribeConfigsRequest>;
+export type KafkaDescribeConfigResource = KafkaDescribeConfigsRequest['resources'][number];
 
 function failedDescribeConfigResource(
   resource: KafkaDescribeConfigResource,
@@ -106,13 +150,9 @@ function describeClientMetricsConfigResource(
   clientHost: string,
 ) {
   const logManager = context.logManager;
-  if (resource.resourceName.length === 0) {
+  if (resource.resourceType !== kafkaConfigResourceTypes.clientMetrics) {
     return failedDescribeConfigResource(resource, context.errors.invalidRequest,
-      'Client metrics subscription name must not be empty.');
-  }
-  if (!logManager.listClientMetricsConfigResources().includes(resource.resourceName)) {
-    return failedDescribeConfigResource(resource, context.errors.resourceNotFound,
-      `Client metrics subscription '${resource.resourceName}' does not exist.`);
+      `Resource type ${resource.resourceType} is not supported.`);
   }
   if (!context.isAuthorized(
     principal,
@@ -123,6 +163,14 @@ function describeClientMetricsConfigResource(
   )) {
     return failedDescribeConfigResource(resource, context.errors.clusterAuthorizationFailed,
       'The authenticated principal is not authorized to describe this client metrics subscription.');
+  }
+  if (resource.resourceName.length === 0) {
+    return failedDescribeConfigResource(resource, context.errors.invalidRequest,
+      'Client metrics subscription name must not be empty.');
+  }
+  if (!logManager.listClientMetricsConfigResources().includes(resource.resourceName)) {
+    return failedDescribeConfigResource(resource, context.errors.resourceNotFound,
+      `Client metrics subscription '${resource.resourceName}' does not exist.`);
   }
   const explicitConfigs = logManager.getClientMetricsConfigs(resource.resourceName);
   const defaults = new Map([
@@ -163,153 +211,6 @@ function describeClientMetricsConfigResource(
   };
 }
 
-function describeBrokerConfigResource(
-  context: KafkaDescribeConfigsApiContext,
-  request: KafkaDescribeConfigsRequest,
-  resource: KafkaDescribeConfigResource,
-  apiVersion: number,
-  principal: string,
-  clientHost: string,
-) {
-  if (!/^\d+$/.test(resource.resourceName)) {
-    return failedDescribeConfigResource(resource, context.errors.invalidRequest,
-      `Broker ID '${resource.resourceName}' is invalid.`);
-  }
-  const brokerId = Number(resource.resourceName);
-  if (!Number.isSafeInteger(brokerId) || brokerId > 0x7fff_ffff) {
-    return failedDescribeConfigResource(resource, context.errors.invalidRequest,
-      `Broker ID '${resource.resourceName}' is invalid.`);
-  }
-  if (brokerId !== context.broker.nodeId) {
-    return failedDescribeConfigResource(resource, context.errors.brokerNotAvailable,
-      `Broker ${resource.resourceName} is not available on this node.`);
-  }
-  if (!context.isAuthorized(
-    principal,
-    clientHost,
-    kafkaAclResourceTypes.cluster,
-    context.clusterResourceName,
-    kafkaAclOperations.describeConfigs,
-  )) {
-    return failedDescribeConfigResource(resource, context.errors.clusterAuthorizationFailed,
-      'The authenticated principal is not authorized to describe broker configuration.');
-  }
-  const brokerConfigs = createBrokerDescribeConfigValues(context);
-  const requestedNames = resource.configurationKeys ?? [...brokerConfigs.keys()];
-  const configs = requestedNames.flatMap((name) => {
-    const config = brokerConfigs.get(name);
-    if (!config) {
-      return [];
-    }
-    const source = config.isExplicit ? 4 : 5;
-    return [{
-      name,
-      value: config.value,
-      readOnly: true,
-      configSource: source,
-      isSensitive: false,
-      synonyms: request.includeSynonyms ? [{ name, value: config.value, source }] : [],
-      configType: config.configType,
-      documentation: apiVersion >= 3 && request.includeDocumentation ? config.documentation : null,
-    }];
-  });
-  return {
-    errorCode: 0,
-    errorMessage: null,
-    resourceType: resource.resourceType,
-    resourceName: resource.resourceName,
-    configs,
-  };
-}
-
-function createBrokerDescribeConfigValues(context: KafkaDescribeConfigsApiContext) {
-  return new Map<string, {
-    readonly value: string;
-    readonly configType: number;
-    readonly documentation: string;
-    readonly isExplicit: boolean;
-  }>([
-    ['node.id', {
-      value: String(context.broker.nodeId), configType: 3, documentation: 'The unique broker identifier.',
-      isExplicit: context.broker.options.nodeId !== undefined,
-    }],
-    ['log.dirs', {
-      value: context.broker.logDirectories.join(','), configType: 7,
-      documentation: 'The directories where this broker stores log data.', isExplicit: true,
-    }],
-    ['auto.create.topics.enable', {
-      value: String(context.broker.autoCreateTopics), configType: 1,
-      documentation: 'Whether the broker creates topics when they are first used.',
-      isExplicit: context.broker.options.autoCreateTopics !== undefined,
-    }],
-    ['num.partitions', {
-      value: String(context.broker.defaultPartitions), configType: 3,
-      documentation: 'The default number of partitions for automatically created topics.',
-      isExplicit: context.broker.options.defaultPartitions !== undefined,
-    }],
-    ['default.replication.factor', {
-      value: String(context.broker.defaultReplicationFactor), configType: 3,
-      documentation: 'The default replication factor for automatically created topics.',
-      isExplicit: context.broker.options.defaultReplicationFactor !== undefined,
-    }],
-    ['min.insync.replicas', {
-      value: String(context.broker.minInSyncReplicas), configType: 3,
-      documentation: 'The minimum number of in-sync replicas required for a successful all-replica write.',
-      isExplicit: context.broker.options.minInSyncReplicas !== undefined,
-    }],
-    ['replica.lag.time.max.ms', {
-      value: String(context.broker.replicaLagTimeMaxMs), configType: 5,
-      documentation: 'The time in milliseconds before a lagging follower is removed from the ISR.',
-      isExplicit: context.broker.options.replicaLagTimeMaxMs !== undefined,
-    }],
-    ['socket.request.max.bytes', {
-      value: String(context.broker.maxRequestBytes), configType: 3,
-      documentation: 'The maximum size of a request the broker accepts.',
-      isExplicit: context.broker.options.maxRequestBytes !== undefined,
-    }],
-    ['message.max.bytes', {
-      value: String(context.broker.maxBatchBytes), configType: 3,
-      documentation: 'The maximum size of a record batch the broker accepts.',
-      isExplicit: context.broker.options.maxBatchBytes !== undefined,
-    }],
-    ['producer.id.expiration.ms', {
-      value: String(context.broker.producerIdExpirationMs), configType: 3,
-      documentation: 'The time in milliseconds before an inactive producer ID expires.',
-      isExplicit: context.broker.options.producerIdExpirationMs !== undefined,
-    }],
-    ['log.segment.bytes', {
-      value: String(context.broker.logSegmentBytes), configType: 3,
-      documentation: 'The maximum size of a log segment file in bytes.',
-      isExplicit: context.broker.options.logSegmentBytes !== undefined,
-    }],
-    ['log.roll.ms', {
-      value: String(context.broker.logSegmentMs), configType: 5,
-      documentation: 'The maximum time in milliseconds before a log segment is rolled.',
-      isExplicit: context.broker.options.logSegmentMs !== undefined,
-    }],
-    ['log.retention.ms', {
-      value: String(context.broker.logRetentionMs), configType: 5,
-      documentation: 'The maximum time in milliseconds to retain log segments.',
-      isExplicit: context.broker.options.logRetentionMs !== undefined,
-    }],
-    ['log.retention.bytes', {
-      value: String(context.broker.logRetentionBytes), configType: 5,
-      documentation: 'The maximum retained log size in bytes per partition.',
-      isExplicit: context.broker.options.logRetentionBytes !== undefined,
-    }],
-    ['log.retention.check.interval.ms', {
-      value: String(context.broker.logRetentionCheckIntervalMs), configType: 5,
-      documentation: 'The interval in milliseconds between log retention checks.',
-      isExplicit: context.broker.options.logRetentionCheckIntervalMs !== undefined,
-    }],
-    ['log.append.sync.interval.ms', {
-      value: String(context.broker.logAppendSyncIntervalMs), configType: 5,
-      documentation: 'The maximum delay in milliseconds for grouping concurrent appends into a durable sync.',
-      isExplicit: context.broker.options.logAppendSyncIntervalMs !== undefined,
-    }],
-  ]);
-}
-
 function describeTopicConfigResource(
   context: KafkaDescribeConfigsApiContext,
   request: KafkaDescribeConfigsRequest,
@@ -319,18 +220,6 @@ function describeTopicConfigResource(
   clientHost: string,
 ) {
   const logManager = context.logManager;
-  if (resource.resourceType !== 2) {
-    return failedDescribeConfigResource(resource, context.errors.invalidRequest,
-      `Resource type ${resource.resourceType} is not supported.`);
-  }
-  if (!context.isValidTopicName(resource.resourceName)) {
-    return failedDescribeConfigResource(resource, context.errors.invalidTopic,
-      `Topic name '${resource.resourceName}' is invalid.`);
-  }
-  if (!logManager.getTopic(resource.resourceName)) {
-    return failedDescribeConfigResource(resource, context.errors.unknownTopicOrPartition,
-      `Topic '${resource.resourceName}' does not exist.`);
-  }
   if (!context.isAuthorized(
     principal,
     clientHost,
@@ -341,12 +230,23 @@ function describeTopicConfigResource(
     return failedDescribeConfigResource(resource, context.errors.topicAuthorizationFailed,
       'The authenticated principal is not authorized to describe configuration for this topic.');
   }
+  if (!context.isValidTopicName(resource.resourceName)) {
+    return failedDescribeConfigResource(resource, context.errors.invalidTopic,
+      `Topic name '${resource.resourceName}' is invalid.`);
+  }
+  if (!logManager.getTopic(resource.resourceName)) {
+    return failedDescribeConfigResource(resource, context.errors.unknownTopicOrPartition,
+      `Topic '${resource.resourceName}' does not exist.`);
+  }
   const configValues = logManager.getTopicConfigValues(resource.resourceName);
   const requestedNames = resource.configurationKeys ?? [...configValues.keys()];
   const configTypes: Readonly<Record<string, number>> = {
     'cleanup.policy': 7, 'segment.bytes': 3, 'segment.ms': 5, 'retention.ms': 5, 'retention.bytes': 5,
-    'delete.retention.ms': 5, 'min.insync.replicas': 3, 'min.cleanable.dirty.ratio': 6,
-    'min.compaction.lag.ms': 5, 'max.compaction.lag.ms': 5,
+    'delete.retention.ms': 5, 'local.retention.ms': 5, 'local.retention.bytes': 5,
+    'remote.copy.lag.ms': 5, 'remote.copy.lag.bytes': 5,
+    'min.insync.replicas': 3, 'min.cleanable.dirty.ratio': 6,
+    'min.compaction.lag.ms': 5, 'max.compaction.lag.ms': 5, 'remote.storage.enable': 1,
+    'errors.deadletterqueue.group.enable': 1,
   };
   const configDocumentation: Readonly<Record<string, string>> = {
     'cleanup.policy': 'The topic cleanup policy: delete, compact, both policies, or empty.',
@@ -354,11 +254,17 @@ function describeTopicConfigResource(
     'segment.ms': 'The maximum time in milliseconds before a log segment is rolled.',
     'retention.ms': 'The maximum time in milliseconds to retain log segments.',
     'retention.bytes': 'The maximum retained log size in bytes per partition.',
+    'local.retention.ms': 'The maximum time in milliseconds to retain log segments locally. The default follows retention.ms.',
+    'local.retention.bytes': 'The maximum retained local log size in bytes per partition. The default follows retention.bytes.',
+    'remote.copy.lag.ms': 'Upload a sealed segment after this much time has passed since its latest record. Zero uploads immediately; -1 follows local.retention.ms.',
+    'remote.copy.lag.bytes': 'Upload a sealed segment after this many bytes of newer local log data exist. Zero uploads immediately; -1 follows local.retention.bytes.',
     'delete.retention.ms': 'The time to retain tombstone records before compaction removes them.',
     'min.insync.replicas': 'The minimum number of in-sync replicas required for a successful all-replica write.',
     'min.cleanable.dirty.ratio': 'The minimum dirty log ratio for compaction eligibility.',
     'min.compaction.lag.ms': 'The minimum message age before compaction eligibility.',
     'max.compaction.lag.ms': 'The maximum message age before compaction eligibility.',
+    'remote.storage.enable': 'Enable remote segment storage for this topic.',
+    'errors.deadletterqueue.group.enable': 'Allow share groups to use this topic as a dead-letter queue.',
   };
   const configs = requestedNames.flatMap((name) => {
     const value = configValues.get(name);
@@ -402,10 +308,20 @@ function describeConfigResource(
   if (resource.resourceType === kafkaConfigResourceTypes.clientMetrics) {
     return describeClientMetricsConfigResource(context, request, resource, apiVersion, principal, clientHost);
   }
-  if (resource.resourceType === 4) {
+  if (resource.resourceType === kafkaConfigResourceTypes.broker) {
     return describeBrokerConfigResource(context, request, resource, apiVersion, principal, clientHost);
   }
-  return describeTopicConfigResource(context, request, resource, apiVersion, principal, clientHost);
+  if (resource.resourceType === kafkaConfigResourceTypes.brokerLogger) {
+    return describeBrokerLoggerConfigResource(context, resource, principal, clientHost);
+  }
+  if (resource.resourceType === kafkaConfigResourceTypes.group) {
+    return describeGroupConfigResource(context, request, resource, apiVersion, principal, clientHost);
+  }
+  if (resource.resourceType === kafkaConfigResourceTypes.topic) {
+    return describeTopicConfigResource(context, request, resource, apiVersion, principal, clientHost);
+  }
+  return failedDescribeConfigResource(resource, context.errors.invalidRequest,
+    `Resource type ${resource.resourceType} is not supported.`);
 }
 
 export function describeConfigsApiResponse(
@@ -416,32 +332,32 @@ export function describeConfigsApiResponse(
   clientHost: string,
 ): Uint8Array {
   const request = decodeDescribeConfigsRequest(apiVersion, body);
-  const seenResources = new Set<string>();
-  const results = request.resources.map((resource) => {
-    const resourceKey = `${resource.resourceType}:${resource.resourceName}`;
-    if (seenResources.has(resourceKey)) {
-      return failedDescribeConfigResource(resource, context.errors.invalidRequest, 'Each resource must appear at most once.');
-    }
-    seenResources.add(resourceKey);
-    return describeConfigResource(context, request, resource, apiVersion, principal, clientHost);
-  });
+  const results = request.resources.map((resource) =>
+    describeConfigResource(context, request, resource, apiVersion, principal, clientHost));
   return encodeDescribeConfigsResponse(apiVersion, { throttleTimeMs: 0, results });
 }
 
 export interface KafkaAlterConfigsApiContext {
+  readonly clusterResourceName: string;
   readonly errors: {
     readonly invalidRequest: number;
     readonly invalidTopic: number;
     readonly unknownTopicOrPartition: number;
     readonly notController: number;
+    readonly brokerNotAvailable: number;
     readonly invalidConfig: number;
     readonly kafkaStorageError: number;
     readonly requestTimedOut: number;
     readonly clusterAuthorizationFailed: number;
     readonly topicAuthorizationFailed: number;
+    readonly groupAuthorizationFailed: number;
   };
   readonly requireLogManager: () => KafkaLogManager;
   readonly requireControllerIsLeader: () => boolean;
+  readonly streamsGroupAssignorNames: readonly string[];
+  readonly streamsGroupMaxStandbyReplicas: number;
+  readonly brokerNodeId: number;
+  readonly brokerLoggerManager: KafkaBrokerLoggerManager;
   readonly isAuthorized: (principal: string, clientHost: string, resourceType: number, resourceName: string, operation: number) => boolean;
   readonly isValidTopicName: (name: string) => boolean;
 }
@@ -556,6 +472,220 @@ async function alterClientMetricsConfigResource(
   return alterConfigResourceResult(resource);
 }
 
+function dynamicConfigNames(resourceType: 4 | 32): ReadonlySet<string> {
+  return resourceType === kafkaConfigResourceTypes.broker
+    ? new Set(['errors.deadletterqueue.auto.create.topics.enable', 'errors.deadletterqueue.topic.name.prefix'])
+    : new Set([
+      'errors.deadletterqueue.topic.name',
+      'errors.deadletterqueue.copy.record.enable',
+      'streams.assignor.name',
+      'streams.num.standby.replicas',
+      'streams.rack.aware.assignment.tags',
+    ]);
+}
+
+function validateDynamicConfigResource(
+  context: KafkaAlterConfigsApiContext,
+  resource: KafkaConfigResourceIdentity,
+  counts: ReadonlyMap<string, number>,
+  controllerIsLeader: boolean,
+  principal: string,
+  clientHost: string,
+): KafkaAlterConfigResourceResult | null {
+  if (resource.resourceType !== kafkaConfigResourceTypes.broker &&
+    resource.resourceType !== kafkaConfigResourceTypes.group) {
+    return alterConfigResourceResult(resource, context.errors.invalidRequest,
+      `Resource type ${resource.resourceType} is not supported.`);
+  }
+  const resourceKey = `${resource.resourceType}:${resource.resourceName}`;
+  if ((counts.get(resourceKey) ?? 0) > 1) {
+    return alterConfigResourceResult(resource, context.errors.invalidRequest, 'Each resource must appear at most once.');
+  }
+  if (resource.resourceType === kafkaConfigResourceTypes.group && resource.resourceName.length === 0) {
+    return alterConfigResourceResult(resource, context.errors.invalidRequest,
+      'Group configuration requires a non-empty group ID.');
+  }
+  if (resource.resourceType === kafkaConfigResourceTypes.broker && resource.resourceName.length > 0) {
+    if (!/^\d+$/u.test(resource.resourceName) || Number(resource.resourceName) > 0x7fff_ffff ||
+      !context.requireLogManager().getConfiguredBrokerIds().includes(Number(resource.resourceName))) {
+      return alterConfigResourceResult(resource, context.errors.brokerNotAvailable,
+        `Broker '${resource.resourceName}' is not configured in this cluster.`);
+    }
+  }
+  if (!controllerIsLeader) {
+    return alterConfigResourceResult(resource, context.errors.notController,
+      'This node is not the active Kafka controller.');
+  }
+  const groupResource = resource.resourceType === kafkaConfigResourceTypes.group;
+  const authorized = context.isAuthorized(
+    principal,
+    clientHost,
+    groupResource ? kafkaAclResourceTypes.group : kafkaAclResourceTypes.cluster,
+    groupResource ? resource.resourceName : context.clusterResourceName,
+    kafkaAclOperations.alterConfigs,
+  );
+  if (!authorized) {
+    return alterConfigResourceResult(
+      resource,
+      groupResource ? context.errors.groupAuthorizationFailed : context.errors.clusterAuthorizationFailed,
+      groupResource
+        ? 'The authenticated principal is not authorized to alter configuration for this group.'
+        : 'The authenticated principal is not authorized to alter broker configuration.',
+    );
+  }
+  return null;
+}
+
+function validateDynamicConfigValue(
+  context: KafkaAlterConfigsApiContext,
+  resourceType: 4 | 32,
+  name: string,
+  value: string,
+): string | null {
+  if (!dynamicConfigNames(resourceType).has(name)) {
+    return `Config '${name}' is not supported for this resource.`;
+  }
+  if (name === 'streams.assignor.name') {
+    if (!context.streamsGroupAssignorNames.includes(value)) {
+      return `Config 'streams.assignor.name' must name a registered Streams task assignor.`;
+    }
+  }
+  if (name === 'streams.num.standby.replicas') {
+    if (!/^\d+$/u.test(value) || !Number.isSafeInteger(Number(value)) ||
+      Number(value) > context.streamsGroupMaxStandbyReplicas) {
+      return `Config 'streams.num.standby.replicas' must be between 0 and ${context.streamsGroupMaxStandbyReplicas}.`;
+    }
+  }
+  if (name === 'streams.rack.aware.assignment.tags') {
+    const tags = value.length === 0 ? [] : value.split(',').map((tag) => tag.trim());
+    if (tags.some((tag) => tag.length === 0) || new Set(tags).size !== tags.length) {
+      return "Config 'streams.rack.aware.assignment.tags' must contain unique, non-empty tag keys.";
+    }
+  }
+  if (name.endsWith('.enable') || name.endsWith('topics.enable')) {
+    if (value.trim().toLowerCase() !== 'true' && value.trim().toLowerCase() !== 'false') {
+      return `Config '${name}' must be 'true' or 'false'.`;
+    }
+  }
+  if (name === 'errors.deadletterqueue.topic.name' && value.length > 0) {
+    if (value.startsWith('__') || !context.isValidTopicName(value)) {
+      return "Config 'errors.deadletterqueue.topic.name' must name a valid non-internal topic.";
+    }
+    const prefix = context.requireLogManager()
+      .getDynamicConfigs(kafkaConfigResourceTypes.broker, '')
+      .get('errors.deadletterqueue.topic.name.prefix') ?? 'dlq.';
+    if (!value.startsWith(prefix)) {
+      return `Config 'errors.deadletterqueue.topic.name' must start with '${prefix}'.`;
+    }
+  }
+  return null;
+}
+
+function validateDynamicConfigValues(
+  context: KafkaAlterConfigsApiContext,
+  resource: KafkaConfigResourceIdentity,
+  values: ReadonlyMap<string, string>,
+): KafkaAlterConfigResourceResult | null {
+  const resourceType = resource.resourceType as 4 | 32;
+  for (const [name, value] of values) {
+    const error = validateDynamicConfigValue(context, resourceType, name, value);
+    if (error) {
+      return alterConfigResourceResult(resource, context.errors.invalidConfig, error);
+    }
+  }
+  return null;
+}
+
+function buildFullDynamicConfigReplacement(
+  context: KafkaAlterConfigsApiContext,
+  resource: KafkaAlterConfigsResource,
+): { readonly replacement: Map<string, string>; readonly error: KafkaAlterConfigResourceResult | null } {
+  const replacement = new Map<string, string>();
+  const names = new Set<string>();
+  for (const config of resource.configs) {
+    if (names.has(config.name)) {
+      return {
+        replacement,
+        error: alterConfigResourceResult(resource, context.errors.invalidRequest,
+          `Config '${config.name}' appears more than once.`),
+      };
+    }
+    names.add(config.name);
+    if (config.value === null) {
+      return {
+        replacement,
+        error: alterConfigResourceResult(resource, context.errors.invalidRequest,
+          `Config '${config.name}' requires a value.`),
+      };
+    }
+    const valueError = validateDynamicConfigValue(context, resource.resourceType as 4 | 32, config.name, config.value);
+    if (valueError) {
+      return {
+        replacement,
+        error: alterConfigResourceResult(resource, context.errors.invalidConfig, valueError),
+      };
+    }
+    replacement.set(config.name, config.value);
+  }
+  return { replacement, error: validateDynamicConfigValues(context, resource, replacement) };
+}
+
+function dynamicConfigUpdates(
+  current: ReadonlyMap<string, string>,
+  replacement: ReadonlyMap<string, string>,
+): Map<string, string | null> {
+  const updates = new Map<string, string | null>();
+  for (const name of current.keys()) {
+    if (!replacement.has(name)) {
+      updates.set(name, null);
+    }
+  }
+  for (const [name, value] of replacement) {
+    if (current.get(name) !== value) {
+      updates.set(name, value);
+    }
+  }
+  return updates;
+}
+
+async function alterDynamicConfigResource(
+  context: KafkaAlterConfigsApiContext,
+  logManager: KafkaLogManager,
+  request: KafkaAlterConfigsRequest,
+  resource: KafkaAlterConfigsResource,
+  counts: ReadonlyMap<string, number>,
+  controllerIsLeader: boolean,
+  principal: string,
+  clientHost: string,
+): Promise<KafkaAlterConfigResourceResult> {
+  const resourceError = validateDynamicConfigResource(
+    context, resource, counts, controllerIsLeader, principal, clientHost,
+  );
+  if (resourceError) {
+    return resourceError;
+  }
+  const { replacement, error } = buildFullDynamicConfigReplacement(context, resource);
+  if (error) {
+    return error;
+  }
+  try {
+    const result = await logManager.alterDynamicConfigs(
+      resource.resourceType as 4 | 32,
+      resource.resourceName,
+      dynamicConfigUpdates(logManager.getDynamicConfigs(resource.resourceType as 4 | 32, resource.resourceName), replacement),
+      request.validateOnly,
+    );
+    if (result === 'timeout') {
+      return alterConfigResourceResult(resource, context.errors.requestTimedOut,
+        `Timed out waiting for configuration for resource '${resource.resourceName}' to commit.`);
+    }
+  } catch (cause) {
+    return alterConfigResourceResult(resource, context.errors.kafkaStorageError,
+      cause instanceof Error ? cause.message : 'Kafka dynamic configuration update failed.');
+  }
+  return alterConfigResourceResult(resource);
+}
+
 function validateAlterTopicResource(
   context: KafkaAlterConfigsApiContext,
   logManager: KafkaLogManager,
@@ -646,6 +776,13 @@ async function alterTopicConfigResource(
   if (error || !validation) {
     return error ?? alterConfigResourceResult(resource, context.errors.invalidConfig, 'Topic configuration is invalid.');
   }
+  const remoteStorageConfigError = validateRemoteStorageTopicConfig(
+    new Map([...logManager.getTopicDefaultConfigValues(resource.resourceName), ...validation.values]),
+    logManager.remoteLogStorageProvider !== undefined,
+  );
+  if (remoteStorageConfigError) {
+    return alterConfigResourceResult(resource, context.errors.invalidConfig, remoteStorageConfigError);
+  }
   const updates = new Map<string, string | null>();
   for (const name of logManager.getTopicConfigs(resource.resourceName).keys()) {
     if (!validation.values.has(name)) {
@@ -680,18 +817,31 @@ export async function alterConfigsApiResponse(
   clientHost: string,
 ): Promise<Uint8Array> {
   const request = decodeAlterConfigsRequest(apiVersion, body);
-  const logManager = context.requireLogManager();
-  const controllerIsLeader = context.requireControllerIsLeader();
+  const needsBrokerState = request.resources.some((resource) =>
+    resource.resourceType !== kafkaConfigResourceTypes.brokerLogger);
+  const logManager = needsBrokerState ? context.requireLogManager() : undefined;
+  const controllerIsLeader = needsBrokerState ? context.requireControllerIsLeader() : false;
   const resourceCounts = countAlterConfigResources(request.resources);
   const responses: KafkaAlterConfigResourceResult[] = [];
   for (const resource of request.resources) {
-    const response = resource.resourceType === kafkaConfigResourceTypes.clientMetrics
-      ? await alterClientMetricsConfigResource(
-        context, logManager, request, resource, resourceCounts, controllerIsLeader, principal, clientHost,
-      )
-      : await alterTopicConfigResource(
-        context, logManager, request, resource, resourceCounts, controllerIsLeader, principal, clientHost,
+    let response: KafkaAlterConfigResourceResult;
+    if (resource.resourceType === kafkaConfigResourceTypes.clientMetrics) {
+      response = await alterClientMetricsConfigResource(
+        context, logManager!, request, resource, resourceCounts, controllerIsLeader, principal, clientHost,
       );
+    } else if (resource.resourceType === kafkaConfigResourceTypes.broker ||
+      resource.resourceType === kafkaConfigResourceTypes.group) {
+      response = await alterDynamicConfigResource(
+        context, logManager!, request, resource, resourceCounts, controllerIsLeader, principal, clientHost,
+      );
+    } else if (resource.resourceType === kafkaConfigResourceTypes.brokerLogger) {
+      response = alterConfigResourceResult(resource, context.errors.invalidRequest,
+        'Broker logger resources require IncrementalAlterConfigs.');
+    } else {
+      response = await alterTopicConfigResource(
+        context, logManager!, request, resource, resourceCounts, controllerIsLeader, principal, clientHost,
+      );
+    }
     responses.push(response);
   }
   return encodeAlterConfigsResponse(apiVersion, { throttleTimeMs: 0, responses });
@@ -882,6 +1032,98 @@ async function alterIncrementalClientMetricsResource(
   return alterConfigResourceResult(resource);
 }
 
+function buildIncrementalDynamicConfigUpdates(
+  context: KafkaAlterConfigsApiContext,
+  resource: KafkaIncrementalConfigResource,
+  current: ReadonlyMap<string, string>,
+  replacement: Map<string, string>,
+): { readonly updates: Map<string, string | null>; readonly error: KafkaAlterConfigResourceResult | null } {
+  const seen = new Set<string>();
+  const updates = new Map<string, string | null>();
+  for (const config of resource.configs) {
+    if (seen.has(config.name)) {
+      return {
+        updates,
+        error: alterConfigResourceResult(resource, context.errors.invalidRequest,
+          `Config '${config.name}' appears more than once.`),
+      };
+    }
+    seen.add(config.name);
+    if (config.operation !== 0 && config.operation !== 1) {
+      return {
+        updates,
+        error: alterConfigResourceResult(resource, context.errors.invalidConfig,
+          `Config '${config.name}' supports only SET and DELETE operations.`),
+      };
+    }
+    if (config.operation === 1) {
+      replacement.delete(config.name);
+      updates.set(config.name, null);
+      continue;
+    }
+    if (config.value === null) {
+      return {
+        updates,
+        error: alterConfigResourceResult(resource, context.errors.invalidRequest,
+          `Config '${config.name}' requires a value for SET.`),
+      };
+    }
+    const valueError = validateDynamicConfigValue(context, resource.resourceType as 4 | 32, config.name, config.value);
+    if (valueError) {
+      return {
+        updates,
+        error: alterConfigResourceResult(resource, context.errors.invalidConfig, valueError),
+      };
+    }
+    replacement.set(config.name, config.value);
+    if (current.get(config.name) !== config.value) {
+      updates.set(config.name, config.value);
+    }
+  }
+  return { updates, error: validateDynamicConfigValues(context, resource, replacement) };
+}
+
+async function alterIncrementalDynamicConfigResource(
+  context: KafkaAlterConfigsApiContext,
+  logManager: KafkaLogManager,
+  request: KafkaIncrementalConfigsRequest,
+  resource: KafkaIncrementalConfigResource,
+  counts: ReadonlyMap<string, number>,
+  controllerIsLeader: boolean,
+  principal: string,
+  clientHost: string,
+): Promise<KafkaAlterConfigResourceResult> {
+  const resourceError = validateDynamicConfigResource(
+    context, resource, counts, controllerIsLeader, principal, clientHost,
+  );
+  if (resourceError) {
+    return resourceError;
+  }
+  const resourceType = resource.resourceType as 4 | 32;
+  const current = logManager.getDynamicConfigs(resourceType, resource.resourceName);
+  const replacement = new Map(current);
+  const { updates, error } = buildIncrementalDynamicConfigUpdates(context, resource, current, replacement);
+  if (error) {
+    return error;
+  }
+  try {
+    const result = await logManager.alterDynamicConfigs(
+      resourceType,
+      resource.resourceName,
+      updates,
+      request.validateOnly,
+    );
+    if (result === 'timeout') {
+      return alterConfigResourceResult(resource, context.errors.requestTimedOut,
+        `Timed out waiting for configuration for resource '${resource.resourceName}' to commit.`);
+    }
+  } catch (cause) {
+    return alterConfigResourceResult(resource, context.errors.kafkaStorageError,
+      cause instanceof Error ? cause.message : 'Kafka dynamic configuration update failed.');
+  }
+  return alterConfigResourceResult(resource);
+}
+
 function validateIncrementalTopicResource(
   context: KafkaAlterConfigsApiContext,
   logManager: KafkaLogManager,
@@ -995,6 +1237,24 @@ async function alterIncrementalTopicResource(
   if (error) {
     return error;
   }
+  const effectiveConfigs = new Map(logManager.getTopicDefaultConfigValues(resource.resourceName));
+  for (const [name, value] of logManager.getTopicConfigs(resource.resourceName)) {
+    effectiveConfigs.set(name, value);
+  }
+  for (const [name, value] of updates) {
+    if (value === null) {
+      effectiveConfigs.delete(name);
+    } else {
+      effectiveConfigs.set(name, value);
+    }
+  }
+  const remoteStorageConfigError = validateRemoteStorageTopicConfig(
+    effectiveConfigs,
+    logManager.remoteLogStorageProvider !== undefined,
+  );
+  if (remoteStorageConfigError) {
+    return alterConfigResourceResult(resource, context.errors.invalidConfig, remoteStorageConfigError);
+  }
   try {
     const result = await logManager.alterTopicConfigs(
       resource.resourceName,
@@ -1024,143 +1284,33 @@ export async function incrementalAlterConfigsApiResponse(
   clientHost: string,
 ): Promise<Uint8Array> {
   const request = decodeIncrementalAlterConfigsRequest(apiVersion, body);
-  const logManager = context.requireLogManager();
-  const controllerIsLeader = context.requireControllerIsLeader();
+  const needsBrokerState = request.resources.some((resource) =>
+    resource.resourceType !== kafkaConfigResourceTypes.brokerLogger);
+  const logManager = needsBrokerState ? context.requireLogManager() : undefined;
+  const controllerIsLeader = needsBrokerState ? context.requireControllerIsLeader() : false;
   const resourceCounts = countAlterConfigResources(request.resources);
   const responses: KafkaAlterConfigResourceResult[] = [];
   for (const resource of request.resources) {
-    const response = resource.resourceType === kafkaConfigResourceTypes.clientMetrics
-      ? await alterIncrementalClientMetricsResource(
-        context, logManager, request, resource, resourceCounts, controllerIsLeader, principal, clientHost,
-      )
-      : await alterIncrementalTopicResource(
-        context, logManager, request, resource, resourceCounts, controllerIsLeader, principal, clientHost,
+    let response: KafkaAlterConfigResourceResult;
+    if (resource.resourceType === kafkaConfigResourceTypes.clientMetrics) {
+      response = await alterIncrementalClientMetricsResource(
+        context, logManager!, request, resource, resourceCounts, controllerIsLeader, principal, clientHost,
       );
+    } else if (resource.resourceType === kafkaConfigResourceTypes.broker ||
+      resource.resourceType === kafkaConfigResourceTypes.group) {
+      response = await alterIncrementalDynamicConfigResource(
+        context, logManager!, request, resource, resourceCounts, controllerIsLeader, principal, clientHost,
+      );
+    } else if (resource.resourceType === kafkaConfigResourceTypes.brokerLogger) {
+      response = alterIncrementalBrokerLoggerResource(
+        context, request, resource, resourceCounts, principal, clientHost,
+      );
+    } else {
+      response = await alterIncrementalTopicResource(
+        context, logManager!, request, resource, resourceCounts, controllerIsLeader, principal, clientHost,
+      );
+    }
     responses.push(response);
   }
   return encodeIncrementalAlterConfigsResponse(apiVersion, { throttleTimeMs: 0, responses });
-}
-
-const supportedTopicConfigs = new Set([
-  'cleanup.policy',
-  'segment.bytes',
-  'segment.ms',
-  'retention.ms',
-  'retention.bytes',
-  'delete.retention.ms',
-  'min.insync.replicas',
-  'min.cleanable.dirty.ratio',
-  'min.compaction.lag.ms',
-  'max.compaction.lag.ms',
-]);
-
-function validateCleanupPolicy(value: string): string | null {
-  const policies = value.split(',').map((policy) => policy.trim());
-  const invalidPolicy = policies.some((policy) => policy !== 'delete' && policy !== 'compact');
-  if (value !== '' && (invalidPolicy || new Set(policies).size !== policies.length || policies.length === 0)) {
-    return "Topic config 'cleanup.policy' must be empty, 'delete', 'compact', or 'delete,compact'.";
-  }
-  return null;
-}
-
-function validatePositiveTopicInt32(name: string, value: string, minimum: number, message: string): string | null {
-  if (!/^\d+$/u.test(value)) {
-    return name === 'segment.bytes'
-      ? "Topic config 'segment.bytes' must be a positive INT32."
-      : "Topic config 'min.insync.replicas' must be a positive INT32.";
-  }
-  const parsed = Number(value);
-  if (!Number.isSafeInteger(parsed) || parsed < minimum || parsed > 0x7fff_ffff) {
-    return message;
-  }
-  return null;
-}
-
-function isTopicInt64Config(name: string): boolean {
-  return name === 'segment.ms' || name === 'retention.ms' || name === 'retention.bytes' ||
-    name === 'delete.retention.ms' || name === 'min.compaction.lag.ms' || name === 'max.compaction.lag.ms';
-}
-
-function minimumTopicInt64(name: string): bigint {
-  if (name === 'segment.ms' || name === 'max.compaction.lag.ms') {
-    return 1n;
-  }
-  if (name === 'delete.retention.ms' || name === 'min.compaction.lag.ms') {
-    return 0n;
-  }
-  return -1n;
-}
-
-function validateTopicInt64(name: string, value: string): string | null {
-  if (!/^-?\d+$/u.test(value)) {
-    return `Topic config '${name}' must be an INT64.`;
-  }
-  let parsed: bigint;
-  try {
-    parsed = BigInt(value);
-  } catch {
-    return `Topic config '${name}' must be an INT64.`;
-  }
-  if (parsed < minimumTopicInt64(name) || parsed > 0x7fff_ffff_ffff_ffffn) {
-    return `Topic config '${name}' is outside its valid range.`;
-  }
-  return null;
-}
-
-function validateTopicConfigValue(name: string, value: string | null): string | null {
-  if (value === null) {
-    return null;
-  }
-  if (name === 'cleanup.policy') {
-    return validateCleanupPolicy(value);
-  }
-  if (name === 'segment.bytes') {
-    return validatePositiveTopicInt32(name, value, 1024 * 1024,
-      "Topic config 'segment.bytes' must be at least 1 MiB and fit an INT32.");
-  }
-  if (name === 'min.insync.replicas') {
-    return validatePositiveTopicInt32(name, value, 1,
-      "Topic config 'min.insync.replicas' must be a positive INT32.");
-  }
-  if (isTopicInt64Config(name)) {
-    return validateTopicInt64(name, value);
-  }
-  if (name === 'min.cleanable.dirty.ratio') {
-    const parsed = Number(value);
-    if (value.trim().length === 0 || !Number.isFinite(parsed) || parsed < 0 || parsed > 1) {
-      return "Topic config 'min.cleanable.dirty.ratio' must be between 0 and 1.";
-    }
-  }
-  return null;
-}
-
-export function validateTopicConfigs(
-  configs: readonly { readonly name: string; readonly value: string | null }[],
-): { readonly values: Map<string, string>; readonly error: string | null } {
-  const values = new Map<string, string>();
-  const seen = new Set<string>();
-  for (const config of configs) {
-    if (config.name.length === 0 || seen.has(config.name)) {
-      return { values, error: `Topic config '${config.name}' is empty or appears more than once.` };
-    }
-    if (!supportedTopicConfigs.has(config.name)) {
-      return { values, error: `Topic config '${config.name}' is not supported by this broker.` };
-    }
-    seen.add(config.name);
-    const error = validateTopicConfigValue(config.name, config.value);
-    if (error) {
-      return { values, error };
-    }
-    if (config.value !== null) {
-      values.set(config.name, config.value);
-    }
-  }
-  return { values, error: null };
-}
-
-function clientMetricsList(value: string | undefined, emptyMeansAll = false): string[] {
-  if (value === undefined || value.trim() === '') {
-    return emptyMeansAll && value !== undefined ? ['*'] : [];
-  }
-  return value.split(',').map((entry) => entry.trim()).filter(Boolean);
 }

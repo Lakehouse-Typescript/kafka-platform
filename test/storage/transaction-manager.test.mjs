@@ -86,7 +86,15 @@ test('transaction manager runs produce, commit, abort, fencing, and administrati
 
   assert.equal((await manager.initProducerId('', 10_000)).errorCode, 42);
   assert.equal((await manager.initProducerId('txn-commit', 0)).errorCode, 50);
-  assert.equal((await manager.initProducerId('txn-commit', 10_000, { keepPreparedTxn: true })).errorCode, 35);
+  const originalGetFeatureLevel = fixture.logManager.getFeatureLevel;
+  fixture.logManager.getFeatureLevel = (featureName) => featureName === 'transaction.version'
+    ? 1
+    : originalGetFeatureLevel.call(fixture.logManager, featureName);
+  try {
+    assert.equal((await manager.initProducerId('txn-commit', 10_000, { keepPreparedTxn: true })).errorCode, 35);
+  } finally {
+    fixture.logManager.getFeatureLevel = originalGetFeatureLevel;
+  }
   assert.equal((await manager.initProducerId('txn-commit', 10_000, { enable2Pc: true })).errorCode, 53);
   assert.equal((await manager.initProducerId('txn-commit', 10_000, { expectedProducerId: 1n })).errorCode, 42);
 

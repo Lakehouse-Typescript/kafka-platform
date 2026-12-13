@@ -27,6 +27,7 @@ import {
 } from '../protocol/record-batch.js';
 
 import { StoredBatchIndex, type StoredBatch } from './stored-batch-index.js';
+import type { KafkaRemoteLogSegmentSources } from './remote-log-storage.js';
 
 import {
   batchHeaderBytes,
@@ -127,6 +128,22 @@ export interface LogSegment {
   maxTimestampOffset: bigint;
   maxTimestampPosition: number;
   batchIndexChecksum: number | undefined;
+}
+
+/** @internal */
+export interface KafkaPartitionLogRemoteSegmentSnapshot {
+  readonly baseOffset: bigint;
+  /** Inclusive upper bound of the segment's offsets. */
+  readonly endOffset: bigint;
+  readonly maxTimestampMs: bigint;
+  readonly lastModifiedMs: bigint;
+  /** Bytes in newer local segments, including the active segment. */
+  readonly newerLogSizeBytes: bigint;
+  readonly segmentSizeBytes: number;
+  readonly segmentLeaderEpochs: readonly { readonly epoch: number; readonly startOffset: bigint }[];
+  readonly transactionIndexEmpty: boolean;
+  readonly customMetadata: Uint8Array;
+  readonly files: KafkaRemoteLogSegmentSources;
 }
 
 export interface LogTruncationPlan {
@@ -540,6 +557,11 @@ export interface KafkaPartitionLogOptions {
   readonly logSegmentMs?: bigint;
   readonly retentionMs?: bigint;
   readonly retentionBytes?: bigint;
+  readonly localRetentionMs?: bigint;
+  readonly localRetentionBytes?: bigint;
+  readonly remoteCopyLagMs?: bigint;
+  readonly remoteCopyLagBytes?: bigint;
+  readonly remoteStorageEnabled?: boolean;
   readonly compactionEnabled?: boolean;
   readonly minCleanableDirtyRatio?: number;
   readonly minCompactionLagMs?: bigint;
@@ -554,6 +576,11 @@ export interface KafkaPartitionLogRuntimeConfig {
   readonly logSegmentMs: bigint;
   readonly retentionMs: bigint;
   readonly retentionBytes: bigint;
+  readonly localRetentionMs: bigint;
+  readonly localRetentionBytes: bigint;
+  readonly remoteCopyLagMs: bigint;
+  readonly remoteCopyLagBytes: bigint;
+  readonly remoteStorageEnabled: boolean;
   readonly compactionEnabled: boolean;
   readonly minCleanableDirtyRatio: number;
   readonly minCompactionLagMs: bigint;
@@ -614,13 +641,44 @@ export function hasInvalidLogStorageOptions(options: KafkaPartitionLogOptions): 
   return !Number.isSafeInteger(logSegmentBytes) || logSegmentBytes < 1 || logSegmentBytes > 0x7fff_ffff;
 }
 
+const maximumKafkaInt64 = 0x7fff_ffff_ffff_ffffn;
+
+function isOutsideKafkaInt64(value: bigint, minimum: bigint): boolean {
+  return value < minimum || value > maximumKafkaInt64;
+}
+
+function isInvalidOptionalKafkaInt64(value: bigint | undefined, minimum: bigint): boolean {
+  return value !== undefined && isOutsideKafkaInt64(value, minimum);
+}
+
+function hasInvalidRetentionOptionBounds(options: KafkaPartitionLogOptions): boolean {
+  const limits: readonly (readonly [bigint | undefined, bigint])[] = [
+    [options.logSegmentMs, 1n],
+    [options.retentionMs, -1n],
+    [options.retentionBytes, -1n],
+    [options.localRetentionMs, -1n],
+    [options.localRetentionBytes, -1n],
+    [options.remoteCopyLagMs, -1n],
+    [options.remoteCopyLagBytes, -1n],
+  ];
+  return limits.some(([value, minimum]) => isInvalidOptionalKafkaInt64(value, minimum));
+}
+
+function hasInvalidRemoteRetentionOptions(options: KafkaPartitionLogOptions): boolean {
+  const localRetentionMs = options.localRetentionMs ?? options.retentionMs ?? -1n;
+  const localRetentionBytes = options.localRetentionBytes ?? options.retentionBytes ?? -1n;
+  const remoteCopyLagMs = options.remoteCopyLagMs ?? 0n;
+  const remoteCopyLagBytes = options.remoteCopyLagBytes ?? -1n;
+  const remoteStorageEnabled = options.remoteStorageEnabled ?? false;
+  return (remoteStorageEnabled && remoteCopyLagMs > 0n && localRetentionMs >= 0n &&
+      remoteCopyLagMs > localRetentionMs) ||
+    (remoteStorageEnabled && remoteCopyLagBytes > 0n && localRetentionBytes >= 0n &&
+      remoteCopyLagBytes > localRetentionBytes) ||
+    (options.remoteStorageEnabled !== undefined && typeof options.remoteStorageEnabled !== 'boolean');
+}
+
 export function hasInvalidRetentionOptions(options: KafkaPartitionLogOptions): boolean {
-  return (options.logSegmentMs !== undefined && options.logSegmentMs < 1n) ||
-    (options.retentionMs !== undefined && options.retentionMs < -1n) ||
-    (options.retentionBytes !== undefined && options.retentionBytes < -1n) ||
-    (options.logSegmentMs !== undefined && options.logSegmentMs > 0x7fff_ffff_ffff_ffffn) ||
-    (options.retentionMs !== undefined && options.retentionMs > 0x7fff_ffff_ffff_ffffn) ||
-    (options.retentionBytes !== undefined && options.retentionBytes > 0x7fff_ffff_ffff_ffffn);
+  return hasInvalidRetentionOptionBounds(options) || hasInvalidRemoteRetentionOptions(options);
 }
 
 export function hasInvalidCompactionOptions(options: KafkaPartitionLogOptions): boolean {
@@ -657,15 +715,42 @@ export function validatePartitionLogOptions(options: KafkaPartitionLogOptions): 
   }
 }
 
+function hasInvalidRuntimeRetentionBounds(config: KafkaPartitionLogRuntimeConfig): boolean {
+  const limits: readonly (readonly [bigint, bigint])[] = [
+    [config.logSegmentMs, 1n],
+    [config.retentionMs, -1n],
+    [config.retentionBytes, -1n],
+    [config.localRetentionMs, -1n],
+    [config.localRetentionBytes, -1n],
+    [config.remoteCopyLagMs, -1n],
+    [config.remoteCopyLagBytes, -1n],
+  ];
+  return limits.some(([value, minimum]) => isOutsideKafkaInt64(value, minimum));
+}
+
+function hasInvalidRuntimeRemoteRetention(config: KafkaPartitionLogRuntimeConfig): boolean {
+  return typeof config.remoteStorageEnabled !== 'boolean' ||
+    (config.remoteStorageEnabled && config.retentionMs >= 0n &&
+      (config.localRetentionMs < 0n || config.localRetentionMs > config.retentionMs)) ||
+    (config.remoteStorageEnabled && config.retentionBytes >= 0n &&
+      (config.localRetentionBytes < 0n || config.localRetentionBytes > config.retentionBytes)) ||
+    (config.remoteStorageEnabled && config.remoteCopyLagMs > 0n && config.localRetentionMs >= 0n &&
+      config.remoteCopyLagMs > config.localRetentionMs) ||
+    (config.remoteStorageEnabled && config.remoteCopyLagBytes > 0n && config.localRetentionBytes >= 0n &&
+      config.remoteCopyLagBytes > config.localRetentionBytes);
+}
+
+function hasInvalidRuntimeCompactionConfig(config: KafkaPartitionLogRuntimeConfig): boolean {
+  return !Number.isFinite(config.minCleanableDirtyRatio) || config.minCleanableDirtyRatio < 0 ||
+    config.minCleanableDirtyRatio > 1 || isOutsideKafkaInt64(config.minCompactionLagMs, 0n) ||
+    isOutsideKafkaInt64(config.maxCompactionLagMs, 1n);
+}
+
 export function hasInvalidRuntimeConfig(config: KafkaPartitionLogRuntimeConfig): boolean {
-  return !Number.isSafeInteger(config.logSegmentBytes) || config.logSegmentBytes < 1 ||
-    config.logSegmentBytes > 0x7fff_ffff || config.logSegmentMs < 1n || config.retentionMs < -1n ||
-    config.retentionBytes < -1n || config.logSegmentMs > 0x7fff_ffff_ffff_ffffn ||
-    config.retentionMs > 0x7fff_ffff_ffff_ffffn || config.retentionBytes > 0x7fff_ffff_ffff_ffffn ||
-    !Number.isFinite(config.minCleanableDirtyRatio) || config.minCleanableDirtyRatio < 0 ||
-    config.minCleanableDirtyRatio > 1 || config.minCompactionLagMs < 0n ||
-    config.minCompactionLagMs > 0x7fff_ffff_ffff_ffffn || config.maxCompactionLagMs < 1n ||
-    config.maxCompactionLagMs > 0x7fff_ffff_ffff_ffffn;
+  const logSegmentBytes = config.logSegmentBytes;
+  return !Number.isSafeInteger(logSegmentBytes) || logSegmentBytes < 1 || logSegmentBytes > 0x7fff_ffff ||
+    hasInvalidRuntimeRetentionBounds(config) || hasInvalidRuntimeRemoteRetention(config) ||
+    hasInvalidRuntimeCompactionConfig(config);
 }
 
 export function hasChangedRuntimeConfig(
@@ -674,6 +759,9 @@ export function hasChangedRuntimeConfig(
 ): boolean {
   return next.logSegmentBytes !== current.logSegmentBytes || next.logSegmentMs !== current.logSegmentMs ||
     next.retentionMs !== current.retentionMs || next.retentionBytes !== current.retentionBytes ||
+    next.localRetentionMs !== current.localRetentionMs || next.localRetentionBytes !== current.localRetentionBytes ||
+    next.remoteCopyLagMs !== current.remoteCopyLagMs || next.remoteCopyLagBytes !== current.remoteCopyLagBytes ||
+    next.remoteStorageEnabled !== current.remoteStorageEnabled ||
     next.compactionEnabled !== current.compactionEnabled ||
     next.minCleanableDirtyRatio !== current.minCleanableDirtyRatio ||
     next.minCompactionLagMs !== current.minCompactionLagMs ||

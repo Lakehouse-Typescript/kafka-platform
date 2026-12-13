@@ -32,6 +32,10 @@ export class PartitionLogStateBase {
   /** @internal */
   protected logStartOffsetValue = 0n;
   /** @internal */
+  protected localLogStartOffsetValue = 0n;
+  /** @internal */
+  protected localLogStartOffsetCheckpointLoaded = false;
+  /** @internal */
   protected cleanerOffsetValue = 0n;
   /** @internal */
   protected stateSnapshotOffset = 0n;
@@ -75,6 +79,11 @@ export class PartitionLogStateBase {
       logSegmentMs: options.logSegmentMs ?? defaultSegmentMs,
       retentionMs: options.retentionMs ?? -1n,
       retentionBytes: options.retentionBytes ?? -1n,
+      localRetentionMs: options.localRetentionMs ?? options.retentionMs ?? -1n,
+      localRetentionBytes: options.localRetentionBytes ?? options.retentionBytes ?? -1n,
+      remoteCopyLagMs: options.remoteCopyLagMs ?? 0n,
+      remoteCopyLagBytes: options.remoteCopyLagBytes ?? -1n,
+      remoteStorageEnabled: options.remoteStorageEnabled ?? false,
       compactionEnabled: options.compactionEnabled ?? false,
       minCleanableDirtyRatio: options.minCleanableDirtyRatio ?? defaultMinCleanableDirtyRatio,
       minCompactionLagMs: options.minCompactionLagMs ?? defaultMinCompactionLagMs,
@@ -171,7 +180,7 @@ export class PartitionLogStateBase {
         );
       }
       this.logStartOffsetValue = inferredOffset;
-      this.validatePartitionStateBounds(firstStoredOffset, inferredOffset);
+      await this.writeLogStartOffset(inferredOffset);
       return;
     }
     if (checkpoint.byteLength !== logStartOffsetBytes ||
@@ -182,13 +191,52 @@ export class PartitionLogStateBase {
       );
     }
     const offset = checkpoint.readBigInt64BE(logStartOffsetMagic.byteLength);
-    if (offset < firstStoredOffset || offset > this.nextOffsetValue || offset > this.highWatermarkValue) {
+    if (offset < 0n || (offset < firstStoredOffset &&
+        (!this.localLogStartOffsetCheckpointLoaded || this.localLogStartOffsetValue <= offset)) ||
+      offset > this.nextOffsetValue || offset > this.highWatermarkValue) {
       throw new KafkaProtocolError(
         `Kafka log start offset for ${this.options.topic}-${this.options.partition} is outside the stable log bounds`,
       );
     }
-    this.validatePartitionStateBounds(firstStoredOffset, offset);
     this.logStartOffsetValue = offset;
+  }
+
+  /** @internal */
+  protected async loadLocalLogStartOffset(): Promise<void> {
+    const firstStoredOffset = this.batches.get(0)?.baseOffset ?? this.nextOffsetValue;
+    let checkpoint: Buffer;
+    try {
+      checkpoint = await readFile(this.localLogStartOffsetPath());
+    } catch (cause) {
+      if ((cause as NodeJS.ErrnoException).code !== 'ENOENT') {
+        throw new KafkaProtocolError(
+          `Kafka local log start offset for ${this.options.topic}-${this.options.partition} could not be read`,
+          { cause },
+        );
+      }
+      this.localLogStartOffsetValue = this.stateSnapshotOffset > firstStoredOffset
+        ? this.stateSnapshotOffset
+        : firstStoredOffset;
+      return;
+    }
+    if (checkpoint.byteLength !== logStartOffsetBytes ||
+      !checkpoint.subarray(0, logStartOffsetMagic.byteLength).equals(logStartOffsetMagic) ||
+      checkpoint.readUInt32BE(12) !== crc32c(checkpoint.subarray(0, 12))) {
+      throw new KafkaProtocolError(
+        `Kafka local log start offset for ${this.options.topic}-${this.options.partition} has an invalid format`,
+      );
+    }
+    const offset = checkpoint.readBigInt64BE(logStartOffsetMagic.byteLength);
+    if (offset < 0n || offset > this.nextOffsetValue || offset > this.highWatermarkValue) {
+      throw new KafkaProtocolError(
+        `Kafka local log start offset for ${this.options.topic}-${this.options.partition} is outside the stable log bounds`,
+      );
+    }
+    this.localLogStartOffsetCheckpointLoaded = true;
+    this.localLogStartOffsetValue = offset > firstStoredOffset ? offset : firstStoredOffset;
+    if (this.stateSnapshotOffset > this.localLogStartOffsetValue) {
+      this.localLogStartOffsetValue = this.stateSnapshotOffset;
+    }
   }
 
   /** @internal */
@@ -247,8 +295,8 @@ export class PartitionLogStateBase {
   }
 
   /** @internal */
-  protected validatePartitionStateBounds(firstStoredOffset: bigint, logStartOffset: bigint): void {
-    if (this.stateSnapshotOffset > logStartOffset ||
+  protected validatePartitionStateBounds(firstStoredOffset: bigint, retainedOffset: bigint): void {
+    if (this.stateSnapshotOffset > retainedOffset ||
       (firstStoredOffset > 0n && this.stateSnapshotOffset < firstStoredOffset)) {
       throw new KafkaProtocolError(
         `Kafka producer state for ${this.options.topic}-${this.options.partition} does not cover its retained log`,
@@ -316,11 +364,21 @@ export class PartitionLogStateBase {
 
   /** @internal */
   protected async writeLogStartOffset(offset: bigint): Promise<void> {
+    await this.writeStartOffsetCheckpoint(this.logStartOffsetPath(), offset, 'Kafka log start offset');
+  }
+
+  /** @internal */
+  protected async writeLocalLogStartOffset(offset: bigint): Promise<void> {
+    await this.writeStartOffsetCheckpoint(this.localLogStartOffsetPath(), offset, 'Kafka local log start offset');
+    this.localLogStartOffsetCheckpointLoaded = true;
+  }
+
+  /** @internal */
+  protected async writeStartOffsetCheckpoint(path: string, offset: bigint, description: string): Promise<void> {
     const checkpoint = Buffer.alloc(logStartOffsetBytes);
     logStartOffsetMagic.copy(checkpoint);
     checkpoint.writeBigInt64BE(offset, logStartOffsetMagic.byteLength);
     checkpoint.writeUInt32BE(crc32c(checkpoint.subarray(0, 12)), 12);
-    const path = this.logStartOffsetPath();
     const temporaryPath = `${path}.${process.pid}.${randomBytes(8).toString('hex')}.tmp`;
     let file: FileHandle | undefined;
     try {
@@ -340,7 +398,7 @@ export class PartitionLogStateBase {
       await file?.close().catch(() => undefined);
       await unlink(temporaryPath).catch(() => undefined);
       throw new KafkaProtocolError(
-        `Kafka log start offset for ${this.options.topic}-${this.options.partition} could not be persisted`,
+        `${description} for ${this.options.topic}-${this.options.partition} could not be persisted`,
         { cause },
       );
     }
@@ -354,6 +412,11 @@ export class PartitionLogStateBase {
   /** @internal */
   protected logStartOffsetPath(): string {
     return `${this.options.path}.logstart`;
+  }
+
+  /** @internal */
+  protected localLogStartOffsetPath(): string {
+    return `${this.options.path}.localstart`;
   }
 
   /** @internal */
@@ -663,7 +726,7 @@ export class PartitionLogStateBase {
   }
 
   /** @internal */
-  protected async advanceStateSnapshot(offset: bigint): Promise<void> {
+  protected async advanceStateSnapshot(offset: bigint, preserveRemoteLeaderEpochs = false): Promise<void> {
     if (offset < this.stateSnapshotOffset) {
       throw new KafkaProtocolError('Kafka partition state snapshot offset cannot move backwards');
     }
@@ -690,14 +753,16 @@ export class PartitionLogStateBase {
       }
       this.recordLeaderEpoch(leaderEpochs, batch);
     }
-    const firstEpochAfterStart = leaderEpochs.findIndex((entry) => entry.endOffset > offset);
-    if (firstEpochAfterStart > 0) {
-      leaderEpochs.splice(0, firstEpochAfterStart);
-    } else if (firstEpochAfterStart < 0 && leaderEpochs.length > 0) {
-      leaderEpochs.splice(0, leaderEpochs.length - 1);
-      const lastEpoch = leaderEpochs[0];
-      if (lastEpoch && lastEpoch.endOffset < offset) {
-        leaderEpochs[0] = { epoch: lastEpoch.epoch, endOffset: offset };
+    if (!preserveRemoteLeaderEpochs) {
+      const firstEpochAfterStart = leaderEpochs.findIndex((entry) => entry.endOffset > offset);
+      if (firstEpochAfterStart > 0) {
+        leaderEpochs.splice(0, firstEpochAfterStart);
+      } else if (firstEpochAfterStart < 0 && leaderEpochs.length > 0) {
+        leaderEpochs.splice(0, leaderEpochs.length - 1);
+        const lastEpoch = leaderEpochs[0];
+        if (lastEpoch && lastEpoch.endOffset < offset) {
+          leaderEpochs[0] = { epoch: lastEpoch.epoch, endOffset: offset };
+        }
       }
     }
     await this.writePartitionStateSnapshot(offset, producers, leaderEpochs);
@@ -753,7 +818,13 @@ export class PartitionLogStateBase {
       return;
     }
 
-    await this.advanceStateSnapshot(this.logStartOffsetValue);
+    const retainedOffset = this.localLogStartOffsetValue > this.logStartOffsetValue
+      ? this.localLogStartOffsetValue
+      : this.logStartOffsetValue;
+    await this.advanceStateSnapshot(
+      retainedOffset,
+      this.runtimeConfig.remoteStorageEnabled && this.localLogStartOffsetValue > this.logStartOffsetValue,
+    );
     let baseChanged = false;
     for (const states of [this.producerStates, this.producerStateBase]) {
       for (const [producerId, state] of states) {

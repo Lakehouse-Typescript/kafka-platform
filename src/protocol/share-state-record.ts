@@ -12,7 +12,7 @@ export interface KafkaShareStateKey {
 export interface KafkaShareStateBatch {
   readonly firstOffset: bigint;
   readonly lastOffset: bigint;
-  readonly deliveryState: 0 | 2 | 4;
+  readonly deliveryState: 0 | 2 | 3 | 4;
   readonly deliveryCount: number;
 }
 
@@ -153,7 +153,7 @@ export function decodeKafkaShareStateRecord(
 function writeStateBatches(encoder: KafkaEncoder, batches: readonly KafkaShareStateBatch[]): void {
   encoder.writeCompactArray(batches, (batch, output) => {
     if (batch.firstOffset < 0n || batch.lastOffset < batch.firstOffset ||
-      ![0, 2, 4].includes(batch.deliveryState) || !Number.isInteger(batch.deliveryCount) ||
+      ![0, 2, 3, 4].includes(batch.deliveryState) || !Number.isInteger(batch.deliveryCount) ||
       batch.deliveryCount < 0 || batch.deliveryCount > 0x7fff) {
       throw new KafkaProtocolError('Kafka share state batch contains invalid offsets or delivery state');
     }
@@ -175,7 +175,7 @@ function readStateBatches(decoder: KafkaDecoder): KafkaShareStateBatch[] {
     };
     input.readTaggedFields();
     if (batch.firstOffset < 0n || batch.lastOffset < batch.firstOffset ||
-      ![0, 2, 4].includes(batch.deliveryState) || batch.deliveryCount < 0) {
+      ![0, 2, 3, 4].includes(batch.deliveryState) || batch.deliveryCount < 0) {
       throw new KafkaProtocolError('Kafka share state batch contains invalid offsets or delivery state');
     }
     return batch as KafkaShareStateBatch;
