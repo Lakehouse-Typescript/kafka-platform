@@ -13,9 +13,11 @@ import { KafkaFrameDecoder,
 export interface KafkaConnectionOptions {
   readonly host: string;
   readonly port: number;
+  readonly brokerId?: number;
   readonly clientId: string;
   readonly connectionTimeoutMs: number;
   readonly requestTimeoutMs: number;
+  readonly tlsServername?: string;
   readonly maxFrameBytes?: number;
   readonly tls?: KafkaTLSOptions;
   readonly onRequest?: KafkaClientRequestObserver;
@@ -74,6 +76,10 @@ export class KafkaConnection {
     return this.state === 'connected';
   }
 
+  get host(): string {
+    return this.options.host;
+  }
+
   connect(): Promise<void> {
     if (this.state === 'connected') {
       return Promise.resolve();
@@ -82,14 +88,14 @@ export class KafkaConnection {
       return Promise.reject(new KafkaTransportError('Kafka connection cannot be reopened'));
     }
     this.state = 'connecting';
+    const tlsServername = this.options.tls?.servername ?? this.options.tlsServername ??
+      (isIP(this.options.host) === 0 ? this.options.host : undefined);
     const socket = this.options.tls
       ? connectTls({
         ...this.options.tls,
         host: this.options.host,
         port: this.options.port,
-        ...(this.options.tls.servername === undefined && isIP(this.options.host) === 0
-          ? { servername: this.options.host }
-          : {}),
+        ...(tlsServername === undefined ? {} : { servername: tlsServername }),
       })
       : createConnection({ host: this.options.host, port: this.options.port });
     socket.setNoDelay(true);
@@ -170,6 +176,7 @@ export class KafkaConnection {
         void Promise.resolve(onRequest({
           apiKey: options.apiKey,
           apiVersion: options.apiVersion,
+          ...(this.options.brokerId === undefined ? {} : { brokerId: this.options.brokerId }),
           requestBodyBytes: options.body.byteLength,
           responseBodyBytes,
           durationMs: Math.max(0, performance.now() - startedAt),
