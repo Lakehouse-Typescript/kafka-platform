@@ -1,19 +1,19 @@
 {
-  "name": "kafka-typescript",
-  "version": "0.2.0",
+  "name": "kafka-platform",
+  "version": "0.3.0",
   "description": "A TypeScript Kafka broker and client built on the Apache Kafka protocol",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/iceberg-capybara/kafka-typescript.git"
+    "url": "git+https://github.com/iceberg-capybara/kafka-platform.git"
   },
-  "homepage": "https://github.com/iceberg-capybara/kafka-typescript#readme",
+  "homepage": "https://github.com/iceberg-capybara/kafka-platform#readme",
   "bugs": {
-    "url": "https://github.com/iceberg-capybara/kafka-typescript/issues"
+    "url": "https://github.com/iceberg-capybara/kafka-platform/issues"
   },
   "keywords": [
     "apache-kafka",
     "kafka",
-    "kafka-typescript",
+    "kafka-platform",
     "kafka-broker",
     "kafka-client",
     "producer",
@@ -49,6 +49,14 @@
       "types": "./dist/connect/index.d.ts",
       "default": "./dist/connect/index.js"
     },
+    "./streams": {
+      "types": "./dist/streams/index.d.ts",
+      "default": "./dist/streams/index.js"
+    },
+    "./command-config": {
+      "types": "./dist/bin/command-config.d.ts",
+      "default": "./dist/bin/command-config.js"
+    },
     "./storage": {
       "types": "./dist/storage/index.d.ts",
       "default": "./dist/storage/index.js"
@@ -64,7 +72,49 @@
   },
   "bin": {
     "kafka-server": "./dist/bin/kafka-server.js",
-    "kafka-storage": "./dist/bin/kafka-storage.js"
+    "kafka-server-start": "./dist/bin/kafka-server.js",
+    "kafka-broker-api-versions": "./dist/bin/kafka-broker-api-versions.js",
+    "kafka-console-producer": "./dist/bin/kafka-console-producer.js",
+    "kafka-console-consumer": "./dist/bin/kafka-console-consumer.js",
+    "kafka-console-share-consumer": "./dist/bin/kafka-console-share-consumer.js",
+    "kafka-producer-perf-test": "./dist/bin/kafka-producer-perf-test.js",
+    "kafka-consumer-perf-test": "./dist/bin/kafka-consumer-perf-test.js",
+    "kafka-share-consumer-perf-test": "./dist/bin/kafka-share-consumer-perf-test.js",
+    "kafka-client-metrics": "./dist/bin/kafka-client-metrics.js",
+    "kafka-verifiable-producer": "./dist/bin/kafka-verifiable-producer.js",
+    "kafka-verifiable-consumer": "./dist/bin/kafka-verifiable-consumer.js",
+    "kafka-verifiable-share-consumer": "./dist/bin/kafka-verifiable-share-consumer.js",
+    "kafka-e2e-latency": "./dist/bin/kafka-e2e-latency.js",
+    "kafka-dump-log": "./dist/bin/kafka-dump-log.js",
+    "kafka-metadata-shell": "./dist/bin/kafka-metadata-shell.js",
+    "kafka-storage": "./dist/bin/kafka-storage.js",
+    "kafka-cluster": "./dist/bin/kafka-cluster.js",
+    "kafka-metadata-quorum": "./dist/bin/kafka-metadata-quorum.js",
+    "kafka-leader-election": "./dist/bin/kafka-leader-election.js",
+    "kafka-delete-records": "./dist/bin/kafka-delete-records.js",
+    "kafka-features": "./dist/bin/kafka-features.js",
+    "kafka-groups": "./dist/bin/kafka-groups.js",
+    "kafka-topics": "./dist/bin/kafka-topics.js",
+    "kafka-consumer-groups": "./dist/bin/kafka-consumer-groups.js",
+    "kafka-connect-internal-topics": "./dist/bin/kafka-connect-internal-topics.js",
+    "connect-internal-topics": "./dist/bin/kafka-connect-internal-topics.js",
+    "connect-distributed": "./dist/bin/connect-distributed.js",
+    "kafka-connect-distributed": "./dist/bin/connect-distributed.js",
+    "connect-standalone": "./dist/bin/connect-standalone.js",
+    "kafka-connect-standalone": "./dist/bin/connect-standalone.js",
+    "connect-mirror-maker": "./dist/bin/connect-mirror-maker.js",
+    "kafka-connect-mirror-maker": "./dist/bin/connect-mirror-maker.js",
+    "kafka-share-groups": "./dist/bin/kafka-share-groups.js",
+    "kafka-streams-groups": "./dist/bin/kafka-streams-groups.js",
+    "kafka-streams-application-reset": "./dist/bin/kafka-streams-application-reset.js",
+    "kafka-configs": "./dist/bin/kafka-configs.js",
+    "kafka-acls": "./dist/bin/kafka-acls.js",
+    "kafka-delegation-tokens": "./dist/bin/kafka-delegation-tokens.js",
+    "kafka-transactions": "./dist/bin/kafka-transactions.js",
+    "kafka-get-offsets": "./dist/bin/kafka-get-offsets.js",
+    "kafka-replica-verification": "./dist/bin/kafka-replica-verification.js",
+    "kafka-log-dirs": "./dist/bin/kafka-log-dirs.js",
+    "kafka-reassign-partitions": "./dist/bin/kafka-reassign-partitions.js"
   },
   "scripts": {
     "prebuild": "node scripts/clean-dist.mjs",
@@ -73,12 +123,14 @@
     "build:schema-registry": "npm run build --workspace=schema-registry-typescript",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "typecheck:schema-registry": "npm run typecheck --workspace=schema-registry-typescript",
+    "typecheck:schema-registry:local": "npm run build && tsc -p packages/schema-registry/tsconfig.local-kafka.json",
     "lint": "oxlint . --disable-nested-config",
     "start": "node dist/bin/kafka-server.js",
     "start:schema-registry": "npm run start --workspace=schema-registry-typescript",
     "coverage": "npm run build && node --test --experimental-test-coverage \"test/**/*.test.mjs\"",
     "test": "npm run build && node --test \"test/**/*.test.mjs\"",
     "test:package": "node scripts/verify-package-install.mjs",
+    "test:librdkafka-idempotence": "node scripts/test-librdkafka-idempotence.mjs",
     "test:chaos": "npm run build && node --test test/compat/crash-recovery.integration.mjs",
     "test:kafka4": "npm run build && node --test test/compat/kafka4.integration.mjs test/compat/kafka4-broker.integration.mjs test/compat/kafka-connect.integration.mjs",
     "test:multi-broker": "npm run build && node --test test/compat/multi-broker.integration.mjs",
@@ -99,5 +151,8 @@
     "lz4js": "^0.2.0",
     "re2js": "^2.10.0",
     "snappyjs": "^0.7.0"
+  },
+  "optionalDependencies": {
+    "koffi": "^3.5.0"
   }
 }

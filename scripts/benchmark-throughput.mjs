@@ -100,7 +100,7 @@ async function reservePort() {
 
 async function startBroker() {
   for (let attempt = 0; attempt < 5; attempt += 1) {
-    const root = await mkdtemp(join(tmpdir(), 'kafka-typescript-throughput-'));
+    const root = await mkdtemp(join(tmpdir(), 'kafka-platform-throughput-'));
     let broker;
     try {
       const logDirectory = join(root, 'store');

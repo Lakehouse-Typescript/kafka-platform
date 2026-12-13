@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
-import * as api from 'kafka-typescript';
-import * as protocol from 'kafka-typescript/protocol';
-import * as storage from 'kafka-typescript/storage';
+import * as api from 'kafka-platform';
+import * as protocol from 'kafka-platform/protocol';
+import * as storage from 'kafka-platform/storage';
 
 const clientDeclarations = await readFile(new URL('../dist/client/kafka-client.d.ts', import.meta.url), 'utf8');
 

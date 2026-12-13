@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 
 const repositoryRoot = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const packageManifest = JSON.parse(await readFile(join(repositoryRoot, 'package.json'), 'utf8'));
-const temporaryDirectory = await mkdtemp(join(tmpdir(), 'kafka-typescript-package-'));
+const temporaryDirectory = await mkdtemp(join(tmpdir(), 'kafka-platform-package-'));
 const packDirectory = join(temporaryDirectory, 'pack');
 const consumerDirectory = join(temporaryDirectory, 'consumer');
 
