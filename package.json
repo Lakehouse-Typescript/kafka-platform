@@ -16,6 +16,10 @@
     "kafka-platform",
     "kafka-broker",
     "kafka-client",
+    "kafka-connect",
+    "kafka-streams",
+    "mirror-maker-2",
+    "schema-registry",
     "producer",
     "consumer",
     "typescript"
