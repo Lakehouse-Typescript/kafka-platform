@@ -91,6 +91,20 @@ SASL, client ID, and request timeout properties. Set
 start with the prepared topics. The executable is also available as
 `connect-internal-topics`.
 
+Start a distributed or standalone Kafka Connect worker, or a MirrorMaker 2
+worker, from an installed Apache Kafka distribution:
+
+```sh
+export KAFKA_CONNECT_HOME=/opt/kafka
+connect-distributed ./worker.properties
+connect-standalone ./standalone.properties ./source.properties ./sink.properties
+connect-mirror-maker ./mirror-maker.properties --clusters east-1 east-2
+```
+
+The commands pass their arguments to the matching distribution launcher. The
+TypeScript API offers the same launch options through
+`launchKafkaConnectWorker` from `kafka-platform/connect`.
+
 ## Send and read messages
 
 Read lines from standard input and publish them to a topic. Press Ctrl+D to

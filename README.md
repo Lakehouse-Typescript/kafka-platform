@@ -15,7 +15,9 @@ protocol code are building blocks for a broader Kafka platform in TypeScript.
   grouped-table aggregations, windows, stream merges, materialized tables, and joins.
 - Use producer transactions, consumer groups, share-group consumers with per-record acknowledgements, and Kafka administration APIs.
 - Route rejected and over-limit share-group records to configured dead-letter topics.
-- Manage Kafka Connect workers, connectors, and MirrorMaker 2 replication flows through the Connect REST API.
+- Start Apache Kafka Connect distributed and standalone workers plus
+  MirrorMaker 2, and manage connectors and replication flows through the
+  Connect REST API.
 - Prepare Kafka Connect internal topics from distributed worker properties.
 - Run Apache Kafka Connect source and sink connectors against the broker.
 - Configure TLS, SASL, ACLs, quotas, replication, and storage.
