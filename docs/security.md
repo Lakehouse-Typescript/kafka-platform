@@ -1,6 +1,6 @@
 # Secure a broker
 
-TLS encrypts network traffic. SCRAM, PLAIN, and OAUTHBEARER authenticate
+TLS encrypts network traffic. SCRAM, PLAIN, OAUTHBEARER, and GSSAPI authenticate
 clients, and ACLs control which actions each principal can take. This guide
 covers broker client connections and controller peer connections. The
 [local quickstart](../README.md#quickstart) configures TLS for its controller.
@@ -8,12 +8,14 @@ covers broker client connections and controller peer connections. The
 On this page
 
 - [Encrypt connections with TLS](#encrypt-connections-with-tls)
+- [Configure named listeners](#configure-named-listeners)
 - [Authenticate broker clients](#authenticate-broker-clients)
 - [Authenticate controller peers](#authenticate-controller-peers)
 - [TLS client certificates](#tls-client-certificates)
 - [SCRAM authentication](#scram-authentication)
 - [PLAIN authentication](#plain-authentication)
 - [OAUTHBEARER authentication](#oauthbearer-authentication)
+- [GSSAPI authentication](#gssapi-authentication)
 - [Authorize requests with ACLs](#authorize-requests-with-acls)
 - [Issue delegation tokens](#issue-delegation-tokens)
 - [Manage client quotas](#manage-client-quotas)
@@ -36,20 +38,39 @@ the broker, and the corresponding `KAFKA_CONTROLLER_TLS_*` variables for the
 controller. Broker TLS also applies to replica fetches and share-state
 coordinator traffic. Controller TLS applies to KRaft peer traffic.
 
+## Configure named listeners
+
+Use `listeners` for each broker bind endpoint and `advertised.listeners` for
+the address clients use on that named listener. Set
+`listener.security.protocol.map` for custom names and
+`inter.broker.listener.name` to select the internal broker path. Per-listener
+SASL mechanisms use `listener.name.<lowercase-name>.sasl.enabled.mechanisms`.
+
+TLS listeners can use `--tls-cert-file`, `--tls-key-file`, and `--tls-ca-file`
+as shared PEM defaults. Standard PEM properties can supply listener-specific
+material with `ssl.keystore.certificate.chain`, `ssl.keystore.key`, and
+`ssl.truststore.certificates`, prefixed by `listener.name.<lowercase-name>.`.
+Configure `ssl.client.auth` as `requested` or `required` to request client
+certificates, with the listener-specific property available for independent
+settings. See [broker listener configuration](broker.md#configure-listeners-and-storage)
+for a complete properties-file example.
+
 ## Authenticate broker clients
 
 The broker listener binds to `127.0.0.1` by default. For remote clients, bind
-to a non-loopback address and configure SASL or mutual TLS with a
-`tlsClientPrincipalMapper`. The server validates this identity configuration
-when it starts. SCRAM-SHA-256 and SCRAM-SHA-512 use credentials stored in KRaft
-metadata; PLAIN and OAUTHBEARER use their configured authenticators over TLS.
+to a non-loopback address and configure SASL or mutual TLS. Verified client
+certificate common names map to `User:<CN>` principals; a
+`tlsClientPrincipalMapper` can provide a custom mapping. SCRAM-SHA-256 and
+SCRAM-SHA-512 use credentials stored in KRaft metadata; PLAIN and OAUTHBEARER
+use their configured authenticators over TLS.
 
 ## Authenticate controller peers
 
-The controller listener binds to `127.0.0.1` by default and requires mutual TLS
-on every bind address. Configure a controller TLS certificate, private key,
-and trusted CA. Each peer certificate common name maps to a `User:<CN>`
-principal for ACL checks. A TypeScript server can set
+The controller listener binds to `127.0.0.1` by default. Controller mutual TLS
+protects remote controller access and clusters with authenticated broker
+listeners. Configure a controller TLS certificate, private key, and trusted
+CA for those deployments. Each peer certificate common name maps to a
+`User:<CN>` principal for ACL checks. A TypeScript server can set
 `controllerTlsClientPrincipalMapper` to provide a custom mapping. For an
 embedded server, set `controllerTls.requestCert: true` and provide the
 controller CA; the CLI enables client certificate verification when its
@@ -61,6 +82,22 @@ Use certificates issued by a shared cluster CA for multi-node deployments. The
 [local quickstart](../README.md#quickstart) includes a localhost certificate
 setup for a single-node broker.
 
+For SASL controller channels, set `sasl.mechanism.controller.protocol` and the
+mechanism-specific JAAS entry for the first controller listener. The server
+properties CLI reads the controller peer credentials from this standard entry:
+
+```properties
+controller.listener.names=CONTROLLER
+listener.security.protocol.map=CONTROLLER:SASL_SSL
+sasl.enabled.mechanisms=SCRAM-SHA-512
+sasl.mechanism.controller.protocol=SCRAM-SHA-512
+listener.name.controller.scram-sha-512.sasl.jaas.config=org.apache.kafka.common.security.scram.ScramLoginModule required username="controller" password="controller-secret";
+```
+
+The same listener-scoped JAAS configuration can provide controller-to-controller
+and broker-to-controller client credentials. Configure the first entry in
+`controller.listener.names` for quorum connections.
+
 Grant the controller principals the cluster actions used by KRaft forwarding,
 or include them in the configured super users.
 
@@ -69,7 +106,7 @@ broker certificate.
 
 ```js
 import { readFile } from 'node:fs/promises';
-import { KafkaClient } from 'kafka-typescript/client';
+import { KafkaClient } from 'kafka-platform/client';
 
 const kafka = new KafkaClient({
   brokers: ['broker.example.com:9092'],
@@ -88,7 +125,7 @@ the verified peer certificate and client host, then returns the Kafka
 principal used by ACL checks.
 
 ```js
-import { KafkaBrokerServer } from 'kafka-typescript';
+import { KafkaBrokerServer } from 'kafka-platform';
 
 const server = new KafkaBrokerServer({
   logDirectory: './kafka-data',
@@ -119,7 +156,7 @@ With the local broker running in its default configuration, set
 a user's SCRAM keys in the KRaft metadata log.
 
 ```js
-import { KafkaClient } from 'kafka-typescript/client';
+import { KafkaClient } from 'kafka-platform/client';
 
 const password = process.env.KAFKA_APPLICATION_PASSWORD;
 if (!password) throw new Error('Set KAFKA_APPLICATION_PASSWORD');
@@ -152,14 +189,14 @@ share-state connections. Add TLS settings to encrypt those connections.
 
 ## PLAIN authentication
 
-PLAIN is available through the embedded `KafkaBrokerServer` API. Configure
-broker TLS, enable `PLAIN`, and provide an async authenticator that checks the
-credentials and returns the Kafka principal for an accepted user. Returning
+PLAIN can run through the embedded `KafkaBrokerServer` API or the broker CLI.
+Configure broker TLS, enable `PLAIN`, and provide an async authenticator that
+checks the credentials and returns the Kafka principal for an accepted user.
 `null` or `undefined` rejects the credentials. The callback receives the
 authorization ID and client host along with the username and password.
 
 ```js
-import { KafkaBrokerServer } from 'kafka-typescript';
+import { KafkaBrokerServer } from 'kafka-platform';
 
 const server = new KafkaBrokerServer({
   logDirectory: './kafka-data',
@@ -178,17 +215,38 @@ Clients connect with `sasl: { mechanism: 'plain', username, password }` and
 the matching TLS CA settings. The same `PLAIN` callback and TLS configuration
 also support PLAIN credentials in `interBrokerSasl` for multi-broker clusters.
 
-## OAUTHBEARER authentication
-
-OAUTHBEARER uses an async `oauthBearerAuthenticator` callback to validate the
-client's bearer token and return its Kafka principal. The callback receives
-the token, authorization ID, SASL extensions, and client host. Validate the
-token's signature, issuer, audience, expiration, and required scopes with
-your identity provider or token service. Configure broker TLS to protect
-tokens while they travel to the broker.
+For the CLI, export `plainSaslAuthenticator` from a local ESM module:
 
 ```js
-import { KafkaBrokerServer } from 'kafka-typescript';
+// plain-authenticator.mjs
+export async function plainSaslAuthenticator({ username, password }) {
+  const principal = await authenticateApplicationUser(username, password);
+  return principal ?? null;
+}
+```
+
+Set `sasl.enabled.mechanisms=PLAIN` and
+`kafka.platform.sasl.plain.authenticator.module=./plain-authenticator.mjs` in
+the broker properties file, or pass
+`--sasl-mechanisms PLAIN --plain-sasl-authenticator-module ./plain-authenticator.mjs`.
+The corresponding environment variable is
+`KAFKA_PLAIN_SASL_AUTHENTICATOR_MODULE`. Module paths resolve from the current
+working directory. For inter-broker PLAIN, set
+`--inter-broker-sasl-mechanism PLAIN` with the inter-broker username and
+password options.
+
+## OAUTHBEARER authentication
+
+OAUTHBEARER can run through the embedded `KafkaBrokerServer` API or the broker
+CLI. An async `oauthBearerAuthenticator` callback validates the client's
+bearer token and returns its Kafka principal. The callback receives the token,
+authorization ID, SASL extensions, and client host. Validate the token's
+signature, issuer, audience, expiration, and required scopes with your identity
+provider or token service. Configure broker TLS to protect tokens while they
+travel to the broker.
+
+```js
+import { KafkaBrokerServer } from 'kafka-platform';
 
 const server = new KafkaBrokerServer({
   logDirectory: './kafka-data',
@@ -205,7 +263,7 @@ await server.start();
 
 ```js
 import { readFile } from 'node:fs/promises';
-import { KafkaClient } from 'kafka-typescript/client';
+import { KafkaClient } from 'kafka-platform/client';
 
 const kafka = new KafkaClient({
   brokers: ['broker.example.com:9092'],
@@ -228,6 +286,99 @@ called for each OAUTHBEARER authentication. The broker option
 shorter lifetime with `{ principal, sessionLifetimeMs }` when credentials have
 their own expiry.
 
+For the CLI, export `oauthBearerAuthenticator` from a local ESM module. Set
+`sasl.enabled.mechanisms=OAUTHBEARER` and
+`kafka.platform.sasl.oauthbearer.authenticator.module=./oauth-authenticator.mjs`
+in the broker properties file, or pass
+`--sasl-mechanisms OAUTHBEARER --oauth-bearer-authenticator-module ./oauth-authenticator.mjs`.
+The corresponding environment variable is
+`KAFKA_OAUTH_BEARER_AUTHENTICATOR_MODULE`. The module returns the same principal
+or result object as the embedded API callback.
+
+For inter-broker OAUTHBEARER, set these properties:
+
+```properties
+sasl.mechanism.inter.broker.protocol=OAUTHBEARER
+kafka.platform.sasl.inter.broker.oauth.token.provider.module=./inter-broker-oauth.mjs
+kafka.platform.inter.broker.principal=User:broker-1
+```
+
+The token-provider module exports `tokenProvider` (or a default function); it
+returns the bearer token or an object containing the token and its expiry. The
+CLI also accepts `--inter-broker-oauth-token-provider-module` and
+`--inter-broker-principal`, with `KAFKA_INTER_BROKER_OAUTH_TOKEN_PROVIDER_MODULE`
+and `KAFKA_INTER_BROKER_PRINCIPAL` environment variables. Each broker validates
+incoming tokens through its `oauthBearerAuthenticator` module.
+
+## GSSAPI authentication
+
+GSSAPI authenticates Kafka clients with the credentials available to the
+system Kerberos libraries. Configure the broker service principal with its
+service name, advertised hostname, and keytab. A custom authenticator can map
+the Kerberos principal and authorization ID to the Kafka principal used by
+ACLs.
+
+```js
+import { KafkaBrokerServer } from 'kafka-platform';
+
+const server = new KafkaBrokerServer({
+  logDirectory: './kafka-data',
+  saslMechanisms: ['GSSAPI'],
+  saslGssapi: {
+    serviceName: 'kafka',
+    serviceHost: 'broker.example.com',
+    keytabPath: '/etc/kafka/kafka.keytab',
+  },
+  gssapiAuthenticator: async ({ principal, authorizationId }) => {
+    return mapKerberosIdentity(principal, authorizationId);
+  },
+});
+
+await server.start();
+```
+
+Without a custom authenticator, the broker maps the authenticated Kerberos
+principal to `User:<principal>`. Configure a matching Kerberos service
+principal and ticket for each advertised broker hostname.
+
+```js
+import { readFile } from 'node:fs/promises';
+import { KafkaClient } from 'kafka-platform/client';
+
+const kafka = new KafkaClient({
+  brokers: ['broker.example.com:9092'],
+  tls: { ca: await readFile('./ca.pem') },
+  sasl: {
+    mechanism: 'gssapi',
+    serviceName: 'kafka',
+    credentialCache: '/run/user/1000/krb5cc',
+  },
+});
+```
+
+The client uses the broker hostname by default and can set `serviceHost`
+explicitly when the Kerberos service principal uses a different hostname.
+Provide `credentialCache`, `keytabPath`, or both to select client credentials.
+When both are supplied, the client keytab can obtain or refresh tickets in the
+configured cache. When neither is supplied, the system GSSAPI library uses its
+configured credentials. GSSAPI negotiates the authentication-only SASL layer.
+Add TLS to encrypt Kafka requests and responses after authentication.
+
+The command config accepts `sasl.mechanism=GSSAPI`,
+`sasl.kerberos.service.name`, `sasl.kerberos.service.host`, and the JAAS
+options `useTicketCache`, `ticketCache`, `useKeyTab`, `keyTab`, and `principal`.
+Omit `keyTab` with `useKeyTab=true` to use the system-configured default client
+keytab.
+On the broker, use `sasl.enabled.mechanisms=GSSAPI`,
+`sasl.kerberos.service.name`, `sasl.kerberos.service.host`, and
+`sasl.kerberos.keytab.path`. The broker CLI also accepts matching
+`--sasl-kerberos-*` options and `KAFKA_SASL_KERBEROS_*` environment variables.
+GSSAPI uses the optional `koffi` package and a system GSSAPI library on Linux
+or macOS. On 64-bit Windows, install
+[MIT Kerberos for Windows](https://web.mit.edu/kerberos/kfw-4.4/kfw-4.4.html)
+and make `gssapi64.dll` available on `PATH`, or set `KAFKA_GSSAPI_LIBRARY` to
+the library's full path.
+
 SASL listeners limit unauthenticated request frames to 1 MiB by default. Set
 `maxUnauthenticatedRequestBytes` or `--max-unauthenticated-request-bytes` to
 choose another limit; `KAFKA_MAX_UNAUTHENTICATED_REQUEST_BYTES` sets it from
@@ -235,9 +386,13 @@ the environment. Set this value at or below `maxRequestBytes`.
 
 | CLI option | Environment variable |
 | --- | --- |
+| `--plain-sasl-authenticator-module` | `KAFKA_PLAIN_SASL_AUTHENTICATOR_MODULE` |
+| `--oauth-bearer-authenticator-module` | `KAFKA_OAUTH_BEARER_AUTHENTICATOR_MODULE` |
 | `--inter-broker-sasl-mechanism` | `KAFKA_INTER_BROKER_SASL_MECHANISM` |
 | `--inter-broker-sasl-username` | `KAFKA_INTER_BROKER_SASL_USERNAME` |
 | `--inter-broker-sasl-password` | `KAFKA_INTER_BROKER_SASL_PASSWORD` |
+| `--inter-broker-oauth-token-provider-module` | `KAFKA_INTER_BROKER_OAUTH_TOKEN_PROVIDER_MODULE` |
+| `--inter-broker-principal` | `KAFKA_INTER_BROKER_PRINCIPAL` |
 
 ## Authorize requests with ACLs
 
@@ -277,7 +432,7 @@ user resource, so delegation can be granted to selected token owners.
 Listing tokens as an administrator requires `DescribeTokens` permission.
 
 ```js
-import { KafkaClient } from 'kafka-typescript/client';
+import { KafkaClient } from 'kafka-platform/client';
 
 const brokers = ['127.0.0.1:9092'];
 const password = process.env.KAFKA_ADMIN_PASSWORD;

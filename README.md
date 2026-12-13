@@ -1,6 +1,6 @@
-# kafka-typescript
+# kafka-platform
 
-[![CI](https://github.com/iceberg-capybara/kafka-typescript/actions/workflows/ci.yml/badge.svg)](https://github.com/iceberg-capybara/kafka-typescript/actions/workflows/ci.yml)
+[![CI](https://github.com/iceberg-capybara/kafka-platform/actions/workflows/ci.yml/badge.svg)](https://github.com/iceberg-capybara/kafka-platform/actions/workflows/ci.yml)
 
 Run a Kafka broker in Node.js, or use the TypeScript client with an existing
 Kafka cluster. The broker stores records on disk and manages cluster metadata
@@ -11,8 +11,12 @@ protocol code are building blocks for a broader Kafka platform in TypeScript.
 
 - Run a single-node or multi-node Kafka broker.
 - Produce and consume records with the TypeScript client.
-- Use producer transactions, consumer groups, and Kafka administration APIs.
-- Manage Kafka Connect workers and connectors through the Connect REST API.
+- Build typed Kafka Streams topologies with transforms, grouped-stream and
+  grouped-table aggregations, windows, stream merges, materialized tables, and joins.
+- Use producer transactions, consumer groups, share-group consumers with per-record acknowledgements, and Kafka administration APIs.
+- Route rejected and over-limit share-group records to configured dead-letter topics.
+- Manage Kafka Connect workers, connectors, and MirrorMaker 2 replication flows through the Connect REST API.
+- Prepare Kafka Connect internal topics from distributed worker properties.
 - Run Apache Kafka Connect source and sink connectors against the broker.
 - Configure TLS, SASL, ACLs, quotas, replication, and storage.
 - Work with Kafka protocol codecs and storage APIs directly.
@@ -28,8 +32,13 @@ The Kafka platform also includes a standalone Schema Registry package at
 
 ```sh
 npm run typecheck:schema-registry
+npm run typecheck:schema-registry:local
 npm run build:schema-registry
 ```
+
+The regular typecheck checks the published Kafka Platform compatibility range.
+The local check rebuilds this checkout and checks Schema Registry against the
+current client declarations.
 
 Start it with in-memory storage for local development:
 
@@ -37,29 +46,32 @@ Start it with in-memory storage for local development:
 SCHEMA_REGISTRY_STORAGE=memory npm run start:schema-registry
 ```
 
-## Install the release archive
+## Install the package
 
-Use Node.js 22.15 or later. Install the v0.2.0 release archive:
+Use Node.js 22.15 or later. Install Kafka Platform from npm:
 
 ```sh
-npm install https://github.com/iceberg-capybara/kafka-typescript/releases/download/v0.2.0/kafka-typescript-0.2.0.tgz
+npm install kafka-platform@0.3.0
 ```
 
 ## Quickstart
 
 This quickstart runs a broker and controller on your computer, then sends and
-reads a record with the TypeScript client. Run the commands from this
-repository checkout.
+reads a record with the TypeScript client from an npm project.
 
 ### Prepare storage
 
-Install the dependencies, build the package, and format a new data directory.
+Create a project, install the published package, and format a new data
+directory. The package includes the broker and storage commands.
 
 ```sh
-npm ci
-npm run build
-CLUSTER_ID=$(node dist/bin/kafka-storage.js random-uuid)
-node dist/bin/kafka-storage.js format --cluster-id "$CLUSTER_ID" --log-dir ./data/kafka
+mkdir kafka-platform-quickstart
+cd kafka-platform-quickstart
+npm init -y
+npm install kafka-platform@0.3.0
+mkdir -p ./data/kafka
+CLUSTER_ID=$(./node_modules/.bin/kafka-storage random-uuid)
+./node_modules/.bin/kafka-storage format --cluster-id "$CLUSTER_ID" --log-dir ./data/kafka
 ```
 
 ### Create a local controller certificate
@@ -84,7 +96,7 @@ In the first terminal, start the broker. It listens on `127.0.0.1:9092`; the
 controller listens on `127.0.0.1:9093`.
 
 ```sh
-npm start -- --log-dir ./data/kafka \
+./node_modules/.bin/kafka-server --log-dir ./data/kafka \
   --host 127.0.0.1 --controller-bind-host 127.0.0.1 \
   --controller-tls-cert-file ./data/kafka/controller.crt \
   --controller-tls-key-file ./data/kafka/controller.key \
@@ -93,11 +105,12 @@ npm start -- --log-dir ./data/kafka \
 
 ### Produce and consume a record
 
-In a second terminal, save this as `example.mjs` at the repository root and
-run `node example.mjs`. The broker creates the `orders` topic on first use.
+In a second terminal, change to `kafka-platform-quickstart`, save this as
+`example.mjs`, and run `node example.mjs`. The broker creates the `orders`
+topic on first use.
 
 ```js
-import { KafkaClient } from 'kafka-typescript/client';
+import { KafkaClient } from 'kafka-platform/client';
 
 const kafka = new KafkaClient({ brokers: ['127.0.0.1:9092'] });
 const consumer = kafka.consumer({
@@ -111,7 +124,7 @@ try {
     messages: [{ key: 'order-42', value: 'Order created' }],
   });
 
-  consumer.subscribe(['orders']);
+  await consumer.subscribe(['orders']);
   for (const record of await consumer.poll()) {
     console.log(Buffer.from(record.value ?? []).toString('utf8'));
   }
@@ -139,10 +152,13 @@ recover the records and consumer offsets.
 | Review package capabilities by release | [Changelog](CHANGELOG.md) |
 | Report a potential security issue | [Security policy](SECURITY.md) |
 | Connect an app, send records, or join a consumer group | [TypeScript client](docs/client.md) |
+| Build and run a Kafka Streams topology | [TypeScript Streams](docs/streams.md) |
 | Create, inspect, pause, or restart Kafka Connect connectors | [Kafka Connect client](docs/connect.md) |
 | Configure storage, start a cluster, or embed a broker | [Run a broker](docs/broker.md) |
-| Set up TLS, SCRAM, ACLs, or delegation tokens | [Secure a broker](docs/security.md) |
-| Check API versions or look up wire behavior | [Kafka protocol](docs/protocol.md) |
+| Store Kafka log segments and commit lifecycle metadata | [Remote log storage](docs/storage.md) |
+| Produce, consume, and benchmark records; list all group types and manage consumer, share, and Streams groups, reset classic Streams applications, inspect offsets and log directories, plan replica placement, and administer feature levels, transactions, quorum membership, leader elections, ACLs, configs, quotas, SCRAM credentials, and delegation tokens from a terminal | [Kafka command line](docs/cli.md) |
+| Set up TLS, SASL including GSSAPI, ACLs, or delegation tokens | [Secure a broker](docs/security.md) |
+| Inspect API versions or look up Kafka wire behavior | [Kafka protocol](docs/protocol.md) and `kafka-cluster api-versions` |
 
 ## Development
 

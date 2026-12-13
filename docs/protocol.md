@@ -10,8 +10,8 @@ On this page
 - [Controller quorum](#controller-quorum)
 - [Replica administration](#replica-administration)
 - [Topic administration](#topic-administration)
-- [SCRAM](#scram-credentials-and-sasl), [ACLs](#acl-administration), and
-  [client quotas](#client-quota-administration)
+- [SASL authentication](#sasl-authentication), [ACLs](#acl-administration),
+  and [client quotas](#client-quota-administration)
 - [Topics and records](#topics-and-records)
 - [Modern consumer groups](#modern-consumer-groups), [classic consumer groups](#classic-consumer-groups),
   [share groups](#share-groups), and [Streams groups](#streams-groups)
@@ -30,6 +30,15 @@ native client selects a version supported by both peers for APIs it
 negotiates. ApiVersions v3–v5 use a flexible request header and compact
 strings. Version 5 checks the supplied cluster and node identity and returns
 `REBOOTSTRAP_REQUIRED` on a mismatch.
+The TypeScript client sends that identity when connecting to a known broker.
+If a broker asks it to rebootstrap, the client refreshes metadata through its
+bootstrap connection and reconnects to the current broker.
+
+Use `kafka-cluster api-versions --bootstrap-server` to inspect API ranges across
+brokers, or `--bootstrap-controller` to inspect the controllers in a KRaft
+quorum. The command discovers the nodes from the seed address and queries each
+node directly. `--command-config` accepts the same SASL properties and PEM TLS
+file settings as the TypeScript client.
 
 ## API versions by listener
 
@@ -56,8 +65,8 @@ controller listener reads the KRaft metadata log.
 | ControllerRegistration | 70 | — | v0 |
 | UnregisterController | 94 | v0 | v0 |
 | Vote | 52 | — | v0–v2 |
-| BeginQuorumEpoch | 53 | — | v1 |
-| EndQuorumEpoch | 54 | — | v1 |
+| BeginQuorumEpoch | 53 | — | v0–v1 |
+| EndQuorumEpoch | 54 | — | v0–v1 |
 | FetchSnapshot | 59 | — | v0–v1 |
 | AddRaftVoter | 80 | v0–v1 | v0–v1 |
 | RemoveRaftVoter | 81 | v0 | v0 |
@@ -68,7 +77,7 @@ controller listener reads the KRaft metadata log.
 
 | API | Key | Broker | Controller |
 | --- | --- | --- | --- |
-| CreateTopics | 19 | v2–v7 | — |
+| CreateTopics | 19 | v2–v7 | v2–v7 |
 | CreatePartitions | 37 | v0–v3 | v0–v3 |
 | DeleteTopics | 20 | v1–v6 | v1–v6 |
 | ElectLeaders | 43 | v0–v2 | v0–v2 |
@@ -78,9 +87,9 @@ controller listener reads the KRaft metadata log.
 | DescribeLogDirs | 35 | v1–v5 | — |
 | AlterReplicaLogDirs | 34 | v1–v2 | — |
 | AssignReplicasToDirs | 73 | — | v0 |
-| DescribeConfigs | 32 | v1–v4 | — |
-| AlterConfigs | 33 | v0–v2 | — |
-| IncrementalAlterConfigs | 44 | v0–v1 | — |
+| DescribeConfigs | 32 | v1–v4 | v1–v4 |
+| AlterConfigs | 33 | v0–v2 | v0–v2 |
+| IncrementalAlterConfigs | 44 | v0–v1 | v0–v1 |
 | ListConfigResources | 74 | v0–v1 | — |
 
 ### Records and transactions
@@ -95,7 +104,7 @@ controller listener reads the KRaft metadata log.
 | DescribeProducers | 61 | v0 | — |
 | AllocateProducerIds | 67 | — | v0 |
 | InitProducerId | 22 | v0–v6 | — |
-| AddPartitionsToTxn | 24 | v0–v3 | — |
+| AddPartitionsToTxn | 24 | v0–v5 | — |
 | AddOffsetsToTxn | 25 | v0–v4 | — |
 | TxnOffsetCommit | 28 | v0–v6 | — |
 | EndTxn | 26 | v0–v5 | — |
@@ -147,10 +156,10 @@ controller listener reads the KRaft metadata log.
 | DescribeAcls | 29 | v1–v3 | v1–v3 |
 | CreateAcls | 30 | v1–v3 | v1–v3 |
 | DeleteAcls | 31 | v1–v3 | v1–v3 |
-| CreateDelegationToken | 38 | v1–v3 | — |
-| RenewDelegationToken | 39 | v1–v2 | — |
-| ExpireDelegationToken | 40 | v1–v2 | — |
-| DescribeDelegationToken | 41 | v1–v3 | — |
+| CreateDelegationToken | 38 | v1–v3 | v1–v3 |
+| RenewDelegationToken | 39 | v1–v2 | v1–v2 |
+| ExpireDelegationToken | 40 | v1–v2 | v1–v2 |
+| DescribeDelegationToken | 41 | v1–v3 | v1–v3 |
 | DescribeClientQuotas | 48 | v0–v1 | — |
 | AlterClientQuotas | 49 | v0–v1 | v0–v1 |
 | GetTelemetrySubscriptions | 71 | v0 | — |
@@ -159,8 +168,9 @@ controller listener reads the KRaft metadata log.
 ## Controller quorum
 
 The controller replicates cluster metadata through KRaft. Vote v0–v2
-elects the leader. BeginQuorumEpoch v1 announces the leader and its endpoints.
-EndQuorumEpoch v1 lets a departing leader identify preferred successors.
+elects the leader. Static quorums use Vote v0, BeginQuorumEpoch v0, and
+EndQuorumEpoch v0. Dynamic quorums use the KIP-853 voter keys and endpoints in
+Vote v2, BeginQuorumEpoch v1, and EndQuorumEpoch v1.
 Controller Fetch v12 returns the metadata high watermark, leader, and
 epoch, and supports long polling. Voter fetch progress advances the high
 watermark.
@@ -205,7 +215,7 @@ leader epoch, confirms the updated voter supports the finalized `kraft.version`
 and advertises the controller listener, then appends the updated voter set. Its
 response includes the current leader and epoch.
 
-Format a new controller as an observer with the current bootstrap voter entries,
+Dynamic quorums can format a new controller as an observer with the current bootstrap voter entries,
 its own node ID, and its local controller endpoint. The observer fetches the
 metadata log and appears in DescribeQuorum while it catches up. Use its
 directory ID and controller listener to add it to the quorum.
@@ -358,8 +368,9 @@ the latest value for each key. Tombstones carry a delete horizon. The
 compactor preserves transaction markers, log offsets, and batch compression
 codecs. It rolls segments when required by the maximum compaction lag.
 
-DescribeConfigs v1–v4 reports effective values, config sources, and supported
-topic config metadata. IncrementalAlterConfigs v0–v1 supports SET and DELETE
+DescribeConfigs v1–v4 reports effective values, config sources, supported topic
+config metadata, and dynamic broker defaults through an empty broker resource
+name. IncrementalAlterConfigs v0–v1 supports SET and DELETE
 for the topic settings accepted by CreateTopics, including validate-only
 requests. Updates are recorded as Kafka `ConfigRecord` entries and applied to
 live partition logs.
@@ -399,16 +410,19 @@ per-topic results.
 
 ## SASL authentication
 
-SaslHandshake v0–v1 negotiates SCRAM-SHA-256, SCRAM-SHA-512, PLAIN, or
-OAUTHBEARER on the broker listener. SaslAuthenticate v0–v2 performs the SCRAM
-challenge, proof verification, and server signature exchange, or passes PLAIN
-credentials or an OAUTHBEARER token to the configured authenticator callback.
+SaslHandshake v0–v1 negotiates SCRAM-SHA-256, SCRAM-SHA-512, PLAIN,
+OAUTHBEARER, or GSSAPI on the broker listener. SaslAuthenticate v0–v2 performs
+the SCRAM challenge, proof verification, and server signature exchange, passes
+PLAIN credentials or an OAUTHBEARER token to the configured authenticator
+callback, or exchanges GSSAPI context tokens and the RFC 4752 security layer.
 Versions 1 and 2 return the remaining SASL session lifetime and allow clients
 to re-authenticate on the same connection.
-Each callback returns the principal for an accepted identity. PLAIN and
-OAUTHBEARER require broker TLS. OAUTHBEARER uses the RFC 7628 client response
-and invalid-token challenge exchange; SASL extensions are passed to the
-callback.
+Each authenticator callback returns the principal for an accepted identity.
+PLAIN and OAUTHBEARER require broker TLS. OAUTHBEARER uses the RFC 7628 client
+response and invalid-token challenge exchange; SASL extensions are passed to
+the callback. GSSAPI uses the configured Kerberos service principal and maps
+the authenticated principal to `User:<principal>` by default. TLS encrypts
+Kafka traffic after GSSAPI authentication.
 
 Setting `saslMechanisms` requires authentication on the broker listener.
 SCRAM credentials remain in the KRaft metadata log as Kafka
@@ -430,12 +444,15 @@ share-state connections.
 
 CreateDelegationToken v1–v3, RenewDelegationToken v1–v2,
 ExpireDelegationToken v1–v2, and DescribeDelegationToken v1–v3 use flexible
-encoding from version 2. The broker commits token records and removals to the
-KRaft metadata log, so token state follows the cluster metadata during recovery.
-Configure a shared `delegationTokenSecretKey` on each broker to sign token IDs
-with HMAC-SHA512. Maximum lifetime defaults to seven days and renewal lifetime
-defaults to 24 hours. The broker sweeps expired tokens from metadata every hour
-by default, configurable with `delegationTokenExpiryCheckIntervalMs`.
+encoding from version 2 on broker and controller listeners. The active
+controller commits token records and removals to the KRaft metadata log, so
+token state follows the cluster metadata during recovery. Configure a shared
+`delegationTokenSecretKey` on each broker and controller to sign token IDs with
+HMAC-SHA512. Maximum lifetime defaults to seven days and renewal lifetime
+defaults to 24 hours. The active controller sweeps expired tokens from metadata
+every hour by default, configurable with `delegationTokenExpiryCheckIntervalMs`.
+Use SASL over TLS on broker listeners or mutual TLS on controller listeners for
+token administration.
 
 The SCRAM authenticator accepts token ID as the username and the Base64 HMAC as
 the password when the client sends the `tokenauth=true` extension. It maps an
@@ -537,6 +554,13 @@ client ID, software name and version, source address, and source port.
 Subscription settings are stored in KRaft metadata.
 [Configure the exporter](broker.md#inspect-a-running-broker)
 
+`KafkaClient` negotiates these APIs automatically and sends OTLP MetricsData
+for matching subscriptions. Its built-in metrics cover request totals,
+failures, body bytes, request duration, producer and consumer node latency,
+consumer fetch and offset-commit latency, poll idle ratio, and assigned
+partition counts. Applications can register additional gauges and counters
+through `telemetry.registerMetric()`.
+
 ## Topics and records
 
 ### Topic discovery
@@ -600,28 +624,43 @@ progress using Kafka’s `replica.lag.time.max.ms` default of 30,000 ms, and ele
 leaders from the committed ISR.
 InitProducerId v0–v6 allocates persistent producer IDs. Versions 2 and later
 use flexible encoding, versions 3 and later carry an optional producer identity,
-and version 6 includes two-phase commit fields. The broker's
+and version 6 carries `enable2Pc` and `keepPreparedTxn`. The broker's
 `transaction2PcEnabled` option enables the 2PC path, and clients request it with
-`enable2Pc: true`. 2PC transactions use the non-expiring timeout value. The
-Kafka 4.4 coordinator behavior returns `UNSUPPORTED_VERSION` for
-`keepPreparedTxn` requests. Idempotent batches carry producer epochs and per-partition
+`enable2Pc: true`; these transactions use the non-expiring timeout value.
+`keepPreparedTxn: true` retains an ongoing transaction while returning an
+advanced client producer identity and the identity used by the ongoing
+transaction. It requires transaction protocol version 2 or later, and the
+request's 2PC mode matches the transaction being retained. The client uses the
+returned transaction identity as its prepared state and completes it with
+EndTxn. Idempotent batches carry producer epochs and per-partition
 sequences. The broker rebuilds producer state from the partition log, accepts
 the expected sequence, and reports the original offset for a recognized retry.
-The TypeScript client enables this path with `idempotent: true`, serializes
-partition sends, and retries the same encoded batch after transport or leader
-errors.
+The TypeScript client enables this path by default, serializes partition sends,
+and retries the same encoded batch after transport or leader errors. Set
+`idempotent: false` to disable it; explicitly enabled idempotence requires
+`acks: -1`.
 
 ### Transactions
 
 Transactional producers use FindCoordinator v1 with the transaction key type,
-InitProducerId v0–v6, AddPartitionsToTxn v0–v3, transactional Produce batches,
+InitProducerId v0–v6, AddPartitionsToTxn v0–v5, transactional Produce batches,
 AddOffsetsToTxn v0–v4, TxnOffsetCommit v0–v6, and EndTxn v0–v5. Version 3 and
 later of these transaction APIs use flexible encoding. TxnOffsetCommit v2 carries
 committed leader epochs, while v3 adds group member, generation, and instance
 identity fields with Kafka-compatible membership validation. Version 6 carries
 topic IDs in place of names, resolved through broker metadata and client metadata
-lookup. Produce requests use versions through v11 with the explicit
-partition-enlistment request. The coordinator persists producer epochs, retry
+lookup. Produce requests use versions through v13, including topic IDs in v13.
+Producer clients use AddPartitionsToTxn v0–v3 to enlist partitions before
+Produce. Broker-to-coordinator AddPartitionsToTxn v4–v5 batches transactions
+and supports read-only partition verification; v5 includes the
+`TRANSACTION_ABORTABLE` result. Versions v4 and v5 require cluster-action
+authorization. Produce requests use versions through v13, including topic IDs
+in v13; v12 and later also confirm partition enlistment during Produce when
+transaction version 2 is active. Earlier Produce versions verify partition
+enlistment before their first transactional write when
+`transactionPartitionVerificationEnabled` is enabled; the check and append share
+the partition log queue, preserving marker ordering. The
+coordinator persists producer epochs, retry
 identities, transaction versions, and the enlisted partition set in Kafka's
 `__transaction_state` topic. EndTxn v5 bumps the producer epoch at transaction
 completion and returns the next producer identity. The coordinator records a
@@ -682,7 +721,12 @@ last stable offset. Version 4 adds leader epoch validation, version 6 uses
 flexible encoding, version 7 adds max timestamp lookups, version 8 adds the
 local log start offset, version 9 adds the latest tiered offset, version 10 adds
 a remote lookup timeout, and version 11 adds the earliest pending upload offset.
-Local storage returns unknown offsets for tiered and pending upload lookups.
+Topics with remote storage enabled return their highest committed remote offset
+for latest-tiered lookups. These lookups use finished metadata whose segment is
+present in the provider and whose end offset is visible at the request's
+isolation boundary. Version 11 returns the offset after that highest remote
+offset for earliest-pending-upload lookups. Kafka's unknown offset (`-1`) is
+returned until the broker has a stored remote segment to report.
 
 OffsetForLeaderEpoch v2–v4 returns the exclusive end offset for the largest
 stored leader epoch at or below the requested epoch. Current leader epochs fence
@@ -735,10 +779,26 @@ its availability status.
 StreamsGroupHeartbeat v0–v1 creates Streams group members, persists member and
 topology changes to `__consumer_offsets`, and refreshes member sessions. The
 coordinator provisions repartition and changelog topics from topology metadata,
-then assigns active tasks with a deterministic round-robin policy. Each topology
-update can add up to 10,000 internal partitions across those topics. Version 1
-includes the topology-description flag. Call `streamsGroupHeartbeat(request)`
-from the TypeScript client.
+then assigns tasks with the first registered broker task assignor. The built-in
+`sticky` assignor keeps existing owners where possible and balances tasks by
+process. Applications can register typed assignors through
+`KafkaBrokerServerOptions.groupStreamsAssignors`; each receives member metadata,
+current assignments, task offsets, topology partitions, and resolved assignment
+settings. Returned assignments are checked for complete task coverage and valid
+active and standby placements before they are persisted.
+
+`group.streams.assignors` sets the ordered broker assignor registry, and
+`streams.assignor.name` selects an assignor for one group. The first registered
+assignor is the broker default. Set `group.streams.num.standby.replicas` for the
+broker default or `streams.num.standby.replicas` per group. The matching
+`group.streams.rack.aware.assignment.tags` and
+`streams.rack.aware.assignment.tags` settings pass client tag keys to custom
+assignors. Version 1 heartbeats report `MISSING_CLIENT_TAGS` when a configured
+client tag is absent.
+
+Each topology update can add up to 10,000 internal partitions across its topics.
+Version 1 includes the topology-description flag. Call
+`streamsGroupHeartbeat(request)` from the TypeScript client.
 
 ## Share groups
 
@@ -748,6 +808,10 @@ assignor balances each subscribed topic's partitions across its members.
 ShareGroupDescribe v1 returns group epochs, member details, subscriptions, and
 current assignments. The TypeScript client exposes these requests as
 `shareGroupHeartbeat(request)` and `describeShareGroups({ groupIds })`.
+Use `KafkaClient.shareConsumer({ groupId })` to subscribe, receive records from
+assigned partition leaders, and acknowledge each record with `accept`,
+`release`, `reject`, or `renew`. The consumer maintains share-group heartbeats
+and per-broker ShareFetch sessions.
 
 The broker implements InitializeShareGroupState v0, ReadShareGroupState v0,
 WriteShareGroupState v0–v1, DeleteShareGroupState v0, and

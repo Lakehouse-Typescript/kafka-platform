@@ -1,30 +1,31 @@
 # TypeScript client
 
 Use `KafkaClient` to send and read records, manage consumers, and administer a
-Kafka cluster. The [quickstart](../README.md#quickstart) runs the client and
-broker from this checkout.
+Kafka cluster. The [quickstart](../README.md#quickstart) installs the published
+package in an application directory and runs the broker and client from there.
 
 On this page
 
 - [Connect to a broker](#connect-to-a-broker)
 - [Produce records](#produce-records)
 - [Consume records](#consume-records)
+- [Consume share-group records](#consume-share-group-records)
 - [Write a transaction](#write-a-transaction)
 - [Manage topics and groups](#manage-topics-and-groups)
 
 ## Connect to a broker
 
-Use Node.js 22.15 or later. Install the v0.2.0 release archive:
+Use Node.js 22.15 or later. Install Kafka Platform from npm:
 
 ```sh
-npm install https://github.com/iceberg-capybara/kafka-typescript/releases/download/v0.2.0/kafka-typescript-0.2.0.tgz
+npm install kafka-platform@0.3.0
 ```
 
 To install from this checkout, run `npm ci` and `npm pack` here. Then install
 the archive created by `npm pack` in your application:
 
 ```sh
-npm install /path/to/kafka-typescript-0.2.0.tgz
+npm install /path/to/kafka-platform-0.3.0.tgz
 ```
 
 Give the client one or more broker addresses to bootstrap. The client
@@ -34,8 +35,14 @@ refreshes full metadata every 30 seconds by default. Set
 `metadataRefreshIntervalMs: 0` to disable periodic refresh; explicit
 topic-scoped refreshes retain metadata for other cached topics.
 
+Set `bootstrapResolveTimeoutMs` to opt into asynchronous bootstrap DNS
+resolution. Its default is `0`; a positive value retries DNS resolution until
+the timeout expires. If no bootstrap address resolves within that budget, the
+client raises `KafkaBootstrapResolutionError` on subsequent operations. Close
+the client and create a new one after the DNS records become available.
+
 ```js
-import { KafkaClient } from 'kafka-typescript/client';
+import { KafkaClient } from 'kafka-platform/client';
 
 const kafka = new KafkaClient({
   brokers: ['127.0.0.1:9092'],
@@ -45,10 +52,48 @@ const kafka = new KafkaClient({
 await kafka.connect(); // Optional: send() and poll() connect as needed.
 ```
 
-Use this client for the examples below. Call `kafka.disconnect()` when the
-application shuts down. Close each consumer before disconnecting the client.
-The client supports TLS and SASL PLAIN, SCRAM-SHA-256, and SCRAM-SHA-512.
-[Set up TLS and SCRAM](security.md)
+Use this client for the examples below. Close each consumer before shutting
+down the client, then await `kafka.disconnectAsync()` to send the final
+telemetry push.
+The client supports TLS and SASL PLAIN, SCRAM-SHA-256, SCRAM-SHA-512,
+OAUTHBEARER with an async token provider, and GSSAPI with system Kerberos
+credentials. [Set up TLS and SASL](security.md)
+
+## Client telemetry
+
+Client metrics push follows Kafka's enabled default. The client negotiates
+telemetry with brokers that advertise both telemetry APIs and sends metrics
+when a matching client-metrics subscription is configured. Set
+`enableMetricsPush: false` to turn telemetry off for a client.
+
+The client reports request totals, failures, body bytes, and request duration
+as OTLP MetricsData. It also reports producer and consumer node latency,
+producer queue and throttle time, consumer fetch, offset-commit, and rebalance
+latency, consumer poll idle ratio, and assigned partition counts.
+
+Producer and consumer telemetry includes rolling 60-second connection creation
+rates and totals. On this unified client, a shared socket is attributed once to
+the first producer or consumer path that uses it.
+
+Register application metrics with a value callback:
+
+```js
+const unregisterQueueMetric = kafka.telemetry.registerMetric({
+  name: 'com.example.orders.queue.depth',
+  type: 'gauge',
+  description: 'Orders waiting for processing',
+  unit: '{order}',
+  value: () => orderQueue.length,
+});
+
+const clientInstanceId = await kafka.telemetry.clientInstanceId(5_000);
+```
+
+Metric callbacks run when the active subscription matches their metric name.
+Register up to 256 application-defined metrics per client, and use the returned
+function to unregister each metric. During shutdown, await
+`kafka.disconnectAsync()` to send the final telemetry push before connections
+close.
 
 ## Produce records
 
@@ -78,10 +123,16 @@ Keys and values can be strings, bytes, or `null`. Use the same key to route
 records to the same partition while the partition count stays fixed. Pass
 `partition` on a message to select a partition explicitly. A keyed record
 with a null value is a tombstone on a compacted topic.
+Pass `timestamp` as a safe integer number or a signed 64-bit bigint in
+milliseconds. Bigint preserves the complete Kafka timestamp range.
 
 By default, `send()` uses `acks: -1`, which waits for the broker's
-replication acknowledgement. Configure `idempotent: true` on `KafkaClient`
-to let the broker recognize retries of the same batch.
+replication acknowledgement, and producer idempotence is enabled. The broker
+recognizes retries of the same batch, so a retry does not create a duplicate.
+Set `idempotent: false` on `KafkaClient` to disable idempotence. When
+idempotence was enabled by default, a send using `acks: 0` or `acks: 1`
+automatically uses the non-idempotent path; explicitly setting
+`idempotent: true` requires `acks: -1`.
 The client connects through its bootstrap brokers, refreshes metadata, and
 retries eligible transient transport and Produce errors until the
 `deliveryTimeoutMs` deadline, which defaults to 120 seconds and can be set on
@@ -115,7 +166,7 @@ const consumer = kafka.consumer({
 });
 
 try {
-  consumer.subscribe(['orders']);
+  await consumer.subscribe(['orders']);
   const decoder = new TextDecoder();
 
   for (const record of await consumer.poll()) {
@@ -130,6 +181,7 @@ try {
 ```
 
 The consumer reads uncompressed, gzip, Snappy, LZ4, and Zstandard batches.
+`fetchMaxWaitMs` defaults to `500`, matching Kafka's default fetch wait.
 Call `poll()` repeatedly in a long-running worker. It can return an empty
 array. Save the batch's work before calling `commit()`. The commit saves the
 next position for each assigned partition. If the process restarts before the
@@ -140,11 +192,14 @@ the signal cancels a pending broker request and stops the next poll. If a Fetch
 response has already arrived, the current records are still delivered. The
 consumer remains open, so close it when the worker stops.
 
-Set `autoCommitIntervalMs` to opt into automatic offset commits. The default is
-disabled. When the interval has elapsed, the consumer commits its current
-positions at the start of a later `poll()`. Finish processing the previous
+Grouped consumers automatically commit offsets every 5 seconds by default.
+Set `enableAutoCommit: false` for manual commit control, or set
+`autoCommitIntervalMs` to choose another interval. When the interval has elapsed,
+the consumer commits its current positions at the start of a later `poll()`.
+Set the interval to `0` to commit on every poll. Finish processing the previous
 poll's records before polling again; with `records()`, consume the returned
-records before requesting the next item. Manual `commit()` remains available.
+records before requesting the next item. `close()` makes a final commit attempt
+before leaving the group. Manual `commit()` remains available.
 When Fetch encounters a transient network, leader, epoch, or topic ID error,
 `poll()` refreshes metadata and retries that Fetch once.
 
@@ -152,7 +207,26 @@ Use `seek({ topic, partition }, offset, leaderEpoch?)` to set the next position
 for an assigned partition. Outside a rebalance callback, the seek runs between
 polls; inside a callback, it takes effect for that partition immediately.
 `pause(partitions)` and `resume(partitions)` control which assigned partitions
-subsequent polls fetch.
+subsequent polls fetch. Read `consumer.paused` to inspect the paused partitions.
+With `groupProtocol: 'classic'`, `enforceRebalance(reason?)` requests a new
+group join on the next poll and attaches the optional reason to JoinGroup when
+the broker supports it. Consumer protocol assignments continue through broker
+heartbeats.
+
+Use `position(partition)` to read the next offset for an assigned partition.
+`currentLag(partition)` returns the cached end offset minus the current position,
+or `null` while either value is unknown; it starts a boundary lookup when needed.
+`committed(partitions)` returns the stored offset, leader epoch, and metadata for
+each requested partition; its `offset` is `null` when Kafka has no stored value.
+`beginningOffsets(partitions)` and `endOffsets(partitions)` query retained
+boundaries for any partitions. `offsetsForTimes(queries)` finds the first offset
+at or after each requested timestamp and includes the timestamp Kafka returned.
+These query methods accept the same optional `{ signal }` shape as `poll()`.
+
+`seekToBeginning()` and `seekToEnd()` move every currently assigned partition
+to its corresponding boundary. Pass a partition array to move selected assigned
+partitions. With `isolationLevel: 'read_committed'`, `endOffsets()` and
+`seekToEnd()` use the last stable offset.
 
 Pass explicit positions to `commit()` when processing partitions at different
 rates:
@@ -169,9 +243,45 @@ must identify a currently assigned partition. Explicit commits can include
 consumer's current position for every assigned partition.
 
 The default `autoOffsetReset` is `'latest'`. Use `'earliest'` to start from
-the first retained record when the group has no usable committed offset.
+the first retained record when a partition has no usable committed offset, or
+`'none'` to require a usable committed offset for every assigned partition.
+Use Kafka's `by_duration` policy, such as `'by_duration:PT15M'`, to start at the
+first retained record whose timestamp is at or after the 15-minute lookback.
+This policy applies when a committed offset is missing or out of range, and its
+duration uses non-negative ISO-8601 syntax. When no record meets the lookback,
+the consumer starts at the current end offset. The `kafka-console-consumer`
+command accepts the same policy through `auto.offset.reset` in its consumer
+properties.
 Set `isolationLevel: 'read_committed'` to hide records from uncommitted and
 aborted transactions.
+
+### Assign partitions directly
+
+Use `assign()` when your application owns partition placement. Omit `groupId`
+for a standalone consumer; its initial positions follow `autoOffsetReset`, and
+offsets stay with the application. Add `groupId` when you want Kafka to load
+and store committed offsets while keeping assignment under application control.
+Manual assignment does not join a consumer group or trigger rebalances.
+
+```js
+const consumer = kafka.consumer({ autoOffsetReset: 'earliest' });
+
+try {
+  await consumer.assign([{ topic: 'events', partition: 0 }]);
+  for (const record of await consumer.poll()) {
+    // Process the record before advancing or saving the position.
+  }
+} finally {
+  await consumer.close();
+}
+```
+
+`assign([])` and `subscribe([])` act like `unsubscribe()`. Await
+`unsubscribe()` before switching between manual assignment and group
+subscription. Provide `groupId` to use `commit()` or automatic offset commits.
+`subscription()` returns a snapshot of the subscribed topic names. For a classic
+pattern subscription, it reports the topic names currently resolved from
+metadata; the consumer protocol expands its pattern at the broker.
 
 ### Choose a group protocol
 
@@ -180,15 +290,34 @@ aborted transactions.
 | `groupProtocol: 'classic'` (default) | The elected group member |
 | `groupProtocol: 'consumer'` | The broker's group coordinator |
 
+Classic groups advertise an ordered `partitionAssignmentStrategies` list. The
+Kafka 4.4 default is `['range', 'cooperative-sticky']`; homogeneous groups keep
+Range assignment while supporting a staged move to cooperative sticky. Set
+`partitionAssignmentStrategy` to choose one assignor, or provide an ordered
+list such as `['range', 'sticky']`. The sticky assignor keeps valid existing
+partition ownership where possible while balancing work across members. Set
+`partitionAssignmentStrategies: ['cooperative-sticky']` on every group member
+to keep retained partitions and release only partitions that move; released
+partitions are assigned after the follow-up rebalance. Java consumers can
+select `StickyAssignor` or `CooperativeStickyAssignor` in their consumer
+configuration.
+
+Call `consumer.subscribePattern('orders-.*')` with either group protocol.
+Classic groups resolve matching names from metadata and join with those topics;
+the consumer protocol sends the pattern in ConsumerGroupHeartbeat v1.
+
 Both group protocols support static membership with `groupInstanceId`. With
 the classic protocol, the coordinator keeps a static member registered
 through `close()`, so the same instance ID can resume its membership before
 `sessionTimeoutMs` expires. The consumer protocol also supports rack hints
 with `rackId` and an optional `groupRemoteAssignor`. The broker sets heartbeat
-and session timing. Use `consumer.subscribePattern('orders-.*')` with the
-consumer protocol and ConsumerGroupHeartbeat v1 to subscribe to complete topic
-names matching an RE2 pattern. Call `subscribe(topics)` to switch back to an
-explicit topic list.
+and session timing. `subscribePattern()` uses ConsumerGroupHeartbeat v1 for
+broker-side matching with that protocol. Call `subscribe(topics)` to switch
+back to an explicit topic list.
+
+Classic-group `sessionTimeoutMs` defaults to `45_000`, heartbeat interval to
+`3_000`, and `rebalanceTimeoutMs` to `300_000`. The rebalance timeout follows
+Kafka's `max.poll.interval.ms` default.
 
 Pass a `rebalanceListener` to `kafka.consumer()` to run async work as
 assignments change. `onPartitionsRevoked(partitions)` runs while the previous
@@ -199,19 +328,101 @@ use it to clear local state without committing those offsets. The callbacks
 receive the partitions affected by each event. Assignment changes and their
 callbacks are delivered during `poll()`, so rebalance work runs on the same
 consumer flow as record processing.
+Use `consumer.listTopics()` to inspect available topic metadata, or
+`consumer.partitionsFor(topic)` to inspect one topic. Both return snapshots and
+accept `KafkaConsumerMetadataOptions` for a request timeout and abort signal.
+`partitionsFor()` returns an empty array when the topic is unknown.
 
 Use `shareGroupHeartbeat()` and `describeShareGroups()` to manage share group
 membership and inspect its state. Use `streamsGroupHeartbeat()` and
 `describeStreamsGroups()` to manage Streams group metadata and task assignments.
 [Group protocol details](protocol.md#modern-consumer-groups)
 
+## Consume share-group records
+
+A share group distributes individual records among its members while retaining
+per-record delivery state. Use `shareConsumer()` for workers that process
+records independently and acknowledge each result:
+
+```js
+const consumer = kafka.shareConsumer({
+  groupId: 'orders-workers',
+  acknowledgementMode: 'explicit',
+  shareAcquireMode: 'record_limit',
+  maxRecords: 100,
+});
+
+try {
+  await consumer.subscribe(['orders']);
+  const decoder = new TextDecoder();
+
+  while (true) {
+    const records = await consumer.poll({ maxWaitMs: 1_000 });
+    for (const record of records) {
+      try {
+        if (record.value === null) throw new Error('Order payload is null');
+        await processOrder(decoder.decode(record.value));
+        consumer.acknowledge(record, 'accept');
+      } catch {
+        consumer.acknowledge(record, 'release');
+      }
+    }
+  }
+} finally {
+  await consumer.close();
+}
+```
+
+Implicit acknowledgement is the default; records left unacknowledged by the
+application are accepted when it starts the next poll. Set
+`acknowledgementMode: 'explicit'` to choose each record's outcome. In explicit
+mode, set an acknowledgement outcome for each record before the next poll.
+`accept` completes the record, `release` makes it available for another
+delivery, `reject` marks it as unprocessable, and `renew` extends its
+acquisition lock and returns it in the next poll. Acknowledgements are sent to
+Kafka at the start of the next poll or during `unsubscribe()` and `close()`.
+Call `acknowledge(record, type)` or pass the record's topic, partition, and
+`bigint` offset to `acknowledge(topic, partition, offset, type)`.
+`commitSync()` flushes the latest batch's acknowledgements and resolves when
+Kafka replies. `commitAsync()` starts the same nonblocking operation and returns
+its completion promise. In implicit mode, either method accepts all records
+from the latest poll. Renewed records are returned by the next poll.
+
+`shareAcquireMode` accepts `batch_optimized` or `record_limit`.
+`record_limit` keeps each poll within `maxRecords`; `batch_optimized` can return
+more records when the broker aligns acquisitions with record batches. Poll
+results include `deliveryCount`. `subscription()` returns the subscribed topics,
+and `getAssignment()` returns the current topic-partition assignment.
+`acquisitionLockTimeoutMs()` reports the broker's current record lock timeout
+when it is available. `unsubscribe()` closes active fetch sessions, sends
+pending acknowledgements, and leaves the share group. Subscribe again to rejoin.
+The consumer maintains group heartbeats while it is open.
+`maxPollIntervalMs` sets the
+maximum time between polls before the consumer leaves its share group; its
+default is five minutes. Close the share consumer before disconnecting its
+client.
+
+The default fetch wait is 500 ms, `maxBytes` is 50 MiB, and `maxRecords` is
+500. `batchSize` defaults to `maxRecords`.
+
 ## Write a transaction
 
 Configure a stable `transactionalId` for each logical producer. The broker
 uses it to fence an older producer when another takes over the ID.
+`transactionTimeoutMs` defaults to `60_000` and controls how long the broker
+waits for a transaction update before it aborts an ongoing transaction. The
+broker enforces its configured maximum transaction timeout.
+
+Transactional producers read the finalized `transaction.version` feature from
+ApiVersions. At level 2, the client uses Kafka's transaction V2 flow: Produce
+and transactional offset commits enlist their partitions on the broker, and
+EndTxn returns the producer identity for the next transaction. When a cluster
+finalizes level 2 while a producer is active, the client completes its current
+transaction and bumps the producer epoch before moving to V2. Earlier feature
+levels keep the established partition enrollment flow.
 
 ```js
-import { KafkaClient } from 'kafka-typescript/client';
+import { KafkaClient } from 'kafka-platform/client';
 
 const producer = new KafkaClient({
   brokers: ['127.0.0.1:9092'],
@@ -241,13 +452,46 @@ try {
 When consuming and producing in the same operation, call
 `sendOffsetsToTransaction(groupId, offsets, groupMetadata)` before committing
 the transaction. Each offset is the next input position to read. For an
-active member, pass its generation or member epoch and member ID as
-`KafkaTransactionalGroupMetadata` so the broker can validate membership.
+active member, pass `consumer.groupMetadata()` as `KafkaTransactionalGroupMetadata`
+so the broker can validate its generation or member epoch and member ID.
+Transactional offset commits rediscover a moved group coordinator and retry
+transient connection failures within the `deliveryTimeoutMs` deadline.
 
 For two-phase commit, set `transaction2PcEnabled: true` on
 `KafkaBrokerServer` and `enable2Pc: true` on `KafkaClient`. This mode uses
 InitProducerId v6 and a non-expiring transaction timeout.
 [Transaction protocol details](protocol.md#transactions)
+
+Initialize a transactional producer before beginning transactions. In a
+two-phase commit flow, `prepareTransaction()` flushes pending records and
+returns a `KafkaPreparedTxnState` token. Persist its string form alongside the
+external transaction decision, then call `completeTransaction()` with that
+state to commit when the state matches or abort when it differs:
+
+```ts
+await producer.connect();
+await producer.initTransactions();
+producer.beginTransaction();
+await database.begin();
+await producer.send({ topic: 'orders', messages: [{ value: 'order-43' }] });
+
+const preparedState = await producer.prepareTransaction();
+await database.savePreparedState(preparedState.toString());
+await database.commit();
+await producer.completeTransaction(preparedState);
+```
+
+After a restart, initialize with `keepPreparedTxn: true` and pass the saved
+token to `completeTransaction()`:
+
+```ts
+await producer.connect();
+await producer.initTransactions(true);
+await producer.completeTransaction(savedPreparedState);
+```
+
+`KafkaPreparedTxnState.toString()` returns the portable `producerId:epoch`
+form, and an empty string represents no retained transaction.
 
 ## Manage topics and groups
 
@@ -269,15 +513,36 @@ for (const topic of result.topics) {
 | --- | --- |
 | Inspect topics or paginate partition metadata | `fetchMetadata()`, `admin.topics.describeTopicPartitions()` |
 | Fetch each partition's low and high offsets | `admin.topics.fetchOffsetBounds(topic)` |
+| Find offsets by record timestamp | `admin.topics.fetchOffsetsAtTimestamp(topic, timestamp)` |
+| Query Kafka ListOffsets modes for selected partitions | `admin.topics.listOffsets(options)` |
 | Add partitions or delete topics | `admin.topics.createPartitions()`, `admin.topics.deleteTopics()` |
 | Inspect or update topic settings | `admin.configs.describeConfigs()`, `admin.configs.incrementalAlterConfigs()`, `admin.configs.alterConfigs()` |
 | Find and inspect groups | `admin.groups.listGroups()`, `admin.groups.describeGroups()`, `admin.groups.describeConsumerGroups()` |
-| Remove inactive groups or selected offsets | `admin.groups.deleteGroups()`, `admin.groups.deleteOffsets()` |
-| Inspect producers and transactions | `admin.topics.describeProducers()`, `admin.transactions.describeTransactions()`, `admin.transactions.listTransactions()` |
+| Read, update, or remove committed group offsets | `admin.groups.fetchOffsets()`, `admin.groups.alterOffsets()`, `admin.groups.deleteOffsets()` |
+| Remove group members or inactive groups | `admin.groups.removeMembersFromConsumerGroup()`, `admin.groups.deleteGroups()` |
+| Inspect, abort, or terminate transactions | `admin.topics.describeProducers()`, `admin.transactions.describeTransactions()`, `admin.transactions.listTransactions()`, `admin.transactions.abortTransaction()`, `admin.transactions.forceTerminateTransaction()` |
 
 Topic changes report a result for each requested topic. Use
 `validateOnly: true` on topic creation or partition expansion to check the
 request before applying it.
+
+Read a group's committed offsets, then set offsets for selected topic
+partitions with the admin API:
+
+```js
+const current = await kafka.admin.groups.fetchOffsets({ groupId: 'orders-sink' });
+const result = await kafka.admin.groups.alterOffsets({
+  groupId: 'orders-sink',
+  topics: [{
+    name: 'orders',
+    partitions: [{ partitionIndex: 0, committedOffset: 120n }],
+  }],
+});
+```
+
+The `kafka-consumer-groups` command provides preview-first offset reset flows,
+CSV export and import, member inspection, group state, and lag summaries.
+See the [Kafka command line guide](cli.md#manage-consumer-groups).
 
 `deleteRecords()` advances the first readable offset on a partition. Pass
 `-1n` to advance it to the current high watermark. Each result includes the

@@ -1,6 +1,6 @@
 # Contributing
 
-Thanks for helping improve `kafka-typescript`. The project uses Node.js
+Thanks for helping improve `kafka-platform`. The project uses Node.js
 22.15 or later, TypeScript, and the Apache Kafka protocol.
 
 ## Set up the project
