@@ -1193,6 +1193,55 @@ test('transaction producer identity initializes once and reports unsupported or 
   assert.equal(failed.producerId, undefined);
 });
 
+test('idempotent producer identity retries coordinator startup errors', async (t) => {
+  const client = new KafkaClient({ brokers: ['broker-a:9092'], deliveryTimeoutMs: 5_000 });
+  t.after(() => client.disconnect());
+  client.apiVersionList = [{ apiKey: 22, minVersion: 0, maxVersion: 6 }];
+  let attempts = 0;
+  client.requestBootstrapBroker = async (apiKey, versions, _body, options) => {
+    assert.equal(apiKey, 22);
+    assert.deepEqual(versions, { minimum: 6, maximum: 6 });
+    assert.equal(options.connectionRole, 'producer');
+    assert.ok(options.timeoutMs <= 5_000);
+    const errorCode = [14, 15, 16, 0][attempts];
+    attempts += 1;
+    assert.notEqual(errorCode, undefined);
+    return { body: encodeInitProducerIdResponse(6, {
+      throttleTimeMs: 0,
+      errorCode,
+      producerId: errorCode === 0 ? 29n : -1n,
+      producerEpoch: errorCode === 0 ? 2 : -1,
+      ongoingTxnProducerId: -1n,
+      ongoingTxnProducerEpoch: -1,
+    }) };
+  };
+
+  await client.ensureProducerIdentity();
+
+  assert.equal(attempts, 4);
+  assert.equal(client.producerId, 29n);
+  assert.equal(client.producerEpoch, 2);
+
+  const permanentlyFailed = new KafkaClient({ brokers: ['broker-a:9092'], deliveryTimeoutMs: 5_000 });
+  t.after(() => permanentlyFailed.disconnect());
+  permanentlyFailed.apiVersionList = [{ apiKey: 22, minVersion: 0, maxVersion: 6 }];
+  let permanentErrorAttempts = 0;
+  permanentlyFailed.requestBootstrapBroker = async () => {
+    permanentErrorAttempts += 1;
+    return { body: encodeInitProducerIdResponse(6, {
+      throttleTimeMs: 0,
+      errorCode: 53,
+      producerId: -1n,
+      producerEpoch: -1,
+      ongoingTxnProducerId: -1n,
+      ongoingTxnProducerEpoch: -1,
+    }) };
+  };
+  await assert.rejects(permanentlyFailed.ensureProducerIdentity(),
+    (error) => error instanceof KafkaBrokerError && error.errorCode === 53);
+  assert.equal(permanentErrorAttempts, 1);
+});
+
 test('transaction producer identity retries coordinator startup errors through the delivery deadline', async (t) => {
   const client = new KafkaClient({
     brokers: ['broker-a:9092'],

@@ -1,4 +1,4 @@
-import { concurrentTransactions, fencedLeaderEpoch, kafkaErrorNames as brokerErrorNames, kafkaStorageError, leaderNotAvailable, networkException, notEnoughReplicas, notEnoughReplicasAfterAppend, notLeaderOrFollower, rebootstrapRequired, replicaNotAvailable, requestTimedOut, unknownLeaderEpoch, unknownTopicId, unknownTopicOrPartition } from '../protocol/error-codes.js';
+import { concurrentTransactions, coordinatorLoadInProgress, coordinatorNotAvailable, fencedLeaderEpoch, kafkaErrorNames as brokerErrorNames, kafkaStorageError, leaderNotAvailable, networkException, notCoordinator, notEnoughReplicas, notEnoughReplicasAfterAppend, notLeaderOrFollower, rebootstrapRequired, replicaNotAvailable, requestTimedOut, unknownLeaderEpoch, unknownTopicId, unknownTopicOrPartition } from '../protocol/error-codes.js';
 import { pbkdf2 } from 'node:crypto';
 import { debuglog } from 'node:util';
 import { KafkaBrokerError, KafkaProtocolError, KafkaTransportError } from '../errors.js';
@@ -53,6 +53,27 @@ export const estimatedProduceRecordOverheadBytes = 16;
 export const initialCoordinatorRetryBackoffMs = 25;
 
 export const maxCoordinatorRetryBackoffMs = 1_000;
+
+export function isKafkaCoordinatorError(errorCode: number): boolean {
+  return errorCode === coordinatorLoadInProgress ||
+    errorCode === coordinatorNotAvailable ||
+    errorCode === notCoordinator;
+}
+
+export async function waitForKafkaCoordinatorRetry(
+  attempt: number,
+  deliveryDeadlineMs: number,
+): Promise<void> {
+  const remainingMs = deliveryDeadlineMs - Date.now();
+  if (remainingMs <= 0) {
+    return;
+  }
+  const backoffMs = Math.min(
+    maxCoordinatorRetryBackoffMs,
+    initialCoordinatorRetryBackoffMs * 2 ** Math.min(attempt, 6),
+  );
+  await new Promise((resolve) => setTimeout(resolve, Math.min(backoffMs, remainingMs)));
+}
 
 export const topicMetadataRetryIntervalMs = 50;
 

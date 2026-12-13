@@ -5,7 +5,7 @@ import { decodeAddOffsetsToTxnResponse, decodeAddPartitionsToTxnResponse, decode
 import { decodeInitProducerIdResponse, encodeInitProducerIdRequest, initProducerIdApiKey, initProducerIdApiMaxVersion, initProducerIdApiMinVersion } from '../protocol/producer-id.js';
 import { decodeFindCoordinatorResponseV1, encodeFindCoordinatorRequestV1, findCoordinatorApiKey, type KafkaCoordinator } from '../protocol/consumer.js';
 import { type KafkaResponse } from '../network/kafka-connection.js';
-import { emptyTransactionDescription, groupTransactionalOffsetTopics, initialCoordinatorRetryBackoffMs, maxCoordinatorRetryBackoffMs, minimumTxnOffsetCommitVersion, throwOnTransactionalOffsetError, validateTransactionalGroupMetadata } from './kafka-client-shared.js';
+import { emptyTransactionDescription, groupTransactionalOffsetTopics, isKafkaCoordinatorError, minimumTxnOffsetCommitVersion, throwOnTransactionalOffsetError, validateTransactionalGroupMetadata, waitForKafkaCoordinatorRetry } from './kafka-client-shared.js';
 import type { KafkaDescribeTransactionsOptions, KafkaTransactionalGroupMetadata, KafkaTransactionalOffset } from './kafka-client-shared.js';
 import { KafkaClientAdmin } from './kafka-client-admin.js';
 import { KafkaPreparedTxnState } from './prepared-txn-state.js';
@@ -816,19 +816,11 @@ export abstract class KafkaClientTransactions extends KafkaClientAdmin {
   }
 
   protected async waitForCoordinatorRetry(attempt: number, deliveryDeadlineMs: number): Promise<void> {
-    const remainingMs = deliveryDeadlineMs - Date.now();
-    if (remainingMs <= 0) {
-      return;
-    }
-    const backoffMs = Math.min(
-      maxCoordinatorRetryBackoffMs,
-      initialCoordinatorRetryBackoffMs * 2 ** Math.min(attempt, 6),
-    );
-    await new Promise((resolve) => setTimeout(resolve, Math.min(backoffMs, remainingMs)));
+    await waitForKafkaCoordinatorRetry(attempt, deliveryDeadlineMs);
   }
 
   protected isCoordinatorError(errorCode: number): boolean {
-    return errorCode === 14 || errorCode === 15 || errorCode === 16;
+    return isKafkaCoordinatorError(errorCode);
   }
 
   protected refreshTransactionCoordinator(transactionalId?: string): void {

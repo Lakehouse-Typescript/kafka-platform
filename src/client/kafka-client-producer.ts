@@ -2,9 +2,10 @@ import { duplicateSequenceNumber, kafkaErrorNames as brokerErrorNames, unknownTo
 import { KafkaBrokerError, KafkaProtocolError, KafkaTransportError } from '../errors.js';
 import { negotiateApiVersion } from '../protocol/api-versions.js';
 import { type KafkaBroker, type KafkaMetadata, type KafkaPartitionMetadata } from '../protocol/metadata.js';
+import type { KafkaResponse } from '../network/kafka-connection.js';
 import { decodeProduceResponse, encodeProduceRequest, encodeRecordBatch, produceApiKey, produceApiMaxVersion, produceApiMaxVersionBeforeTransactionV2, produceApiVersion, type KafkaProduceMessage } from '../protocol/produce.js';
 import { decodeInitProducerIdResponse, encodeInitProducerIdRequest, initProducerIdApiKey, initProducerIdApiMaxVersion, initProducerIdApiMinVersion } from '../protocol/producer-id.js';
-import { KafkaBrokerConnectionError, estimateProduceMessagePayloadBytes, estimatedProduceBatchHeaderBytes, estimatedProduceRecordOverheadBytes, estimatedProduceRequestOverheadBytes, isRetriableIdempotentError, retryableProduceErrors, snapshotProduceMessage } from './kafka-client-shared.js';
+import { KafkaBrokerConnectionError, estimateProduceMessagePayloadBytes, estimatedProduceBatchHeaderBytes, estimatedProduceRecordOverheadBytes, estimatedProduceRequestOverheadBytes, isKafkaCoordinatorError, isRetriableIdempotentError, retryableProduceErrors, snapshotProduceMessage, waitForKafkaCoordinatorRetry } from './kafka-client-shared.js';
 import type { BufferedProduceCall, KafkaRecordMetadata, KafkaSendOptions, PendingIdempotentBatch } from './kafka-client-shared.js';
 import { KafkaClientConnection } from './kafka-client-connection.js';
 import { performance } from 'node:perf_hooks';
@@ -740,11 +741,10 @@ export abstract class KafkaClientProducer extends KafkaClientConnection {
     let responseApiVersion: number;
     if (this.transactionalId === undefined) {
       responseApiVersion = negotiateApiVersion(this.apiVersionList, initProducerIdApiKey, supportedVersions);
-      response = await this.requestBootstrapBroker(
-        initProducerIdApiKey,
-        { minimum: responseApiVersion, maximum: responseApiVersion },
+      response = await this.requestIdempotentProducerIdentity(
+        responseApiVersion,
         requestBody(responseApiVersion),
-        { connectionRole: 'producer' },
+        deliveryDeadlineMs,
       );
     } else {
       ({ response, apiVersion: responseApiVersion } = await this.requestTransactionCoordinator(
@@ -773,6 +773,49 @@ export abstract class KafkaClientProducer extends KafkaClientConnection {
       this.transactionV2UpgradePending = false;
     }
     await this.prepareTransactionProtocol(deliveryDeadlineMs);
+  }
+
+  private async requestIdempotentProducerIdentity(
+    apiVersion: number,
+    requestBody: Uint8Array,
+    deliveryDeadlineMs: number,
+  ): Promise<KafkaResponse> {
+    let lastRetryableError: Error | undefined;
+    for (let attempt = 0; Date.now() < deliveryDeadlineMs; attempt += 1) {
+      const remainingTimeoutMs = Math.max(1, Math.floor(deliveryDeadlineMs - Date.now()));
+      let response: KafkaResponse;
+      try {
+        response = await this.requestBootstrapBroker(
+          initProducerIdApiKey,
+          { minimum: apiVersion, maximum: apiVersion },
+          requestBody,
+          {
+            connectionRole: 'producer',
+            timeoutMs: Math.min(this.requestTimeoutMs, remainingTimeoutMs),
+          },
+        );
+      } catch (cause) {
+        if (!(cause instanceof KafkaTransportError)) {
+          throw cause;
+        }
+        lastRetryableError = cause;
+        await waitForKafkaCoordinatorRetry(attempt, deliveryDeadlineMs);
+        continue;
+      }
+      const errorCode = decodeInitProducerIdResponse(apiVersion, response.body).errorCode;
+      if (!isKafkaCoordinatorError(errorCode)) {
+        return response;
+      }
+      const errorName = brokerErrorNames.get(errorCode) ?? `Kafka error ${errorCode}`;
+      lastRetryableError = new KafkaBrokerError(
+        errorCode,
+        `Kafka broker could not initialize an idempotent producer: ${errorName}`,
+      );
+      await waitForKafkaCoordinatorRetry(attempt, deliveryDeadlineMs);
+    }
+    throw lastRetryableError ?? new KafkaTransportError(
+      'Kafka idempotent producer identity delivery deadline expired',
+    );
   }
 
   protected async prepareTransactionProtocol(deliveryDeadlineMs: number): Promise<void> {
