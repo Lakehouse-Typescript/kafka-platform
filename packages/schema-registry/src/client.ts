@@ -257,17 +257,18 @@ export class SchemaRegistryClient {
   }
 
   async getConfig(subject?: string, defaultToGlobal = false): Promise<RegistryConfig> {
-    const path = subject === undefined ? '/config' : `/config/${segment(subject)}`;
-    const requestOptions = subject === undefined && !defaultToGlobal ? undefined : { defaultToGlobal };
+    const globalScope = subject === undefined || subject === '.';
+    const path = globalScope ? '/config' : `/config/${segment(subject)}`;
+    const requestOptions = globalScope && !defaultToGlobal ? undefined : { defaultToGlobal };
     return this.request('GET', path, undefined, requestOptions);
   }
 
   async putConfig(config: Partial<RegistryConfig> & { compatibilityLevel?: CompatibilityLevel }, subject?: string): Promise<RegistryConfig> {
-    return this.request('PUT', subject === undefined ? '/config' : `/config/${segment(subject)}`, config);
+    return this.request('PUT', subject === undefined || subject === '.' ? '/config' : `/config/${segment(subject)}`, config);
   }
 
   async deleteConfig(subject?: string): Promise<CompatibilityLevel> {
-    return this.request('DELETE', subject === undefined ? '/config' : `/config/${segment(subject)}`);
+    return this.request('DELETE', subject === undefined || subject === '.' ? '/config' : `/config/${segment(subject)}`);
   }
 
   async checkCompatibility(subject: string, schema: RegisterSchemaRequest,
@@ -283,7 +284,7 @@ export class SchemaRegistryClient {
 
   async getMode(subject?: string, defaultToGlobal = false): Promise<RegistryMode> {
     const response = await this.request<{ mode: RegistryMode }>(
-      'GET', subject === undefined ? '/mode' : `/mode/${segment(subject)}`,
+      'GET', subject === undefined ? '/mode' : `/mode/${segment(subject === '.' ? ':.:' : subject)}`,
       undefined, subject === undefined ? undefined : { defaultToGlobal },
     );
     return response.mode;
@@ -291,7 +292,7 @@ export class SchemaRegistryClient {
 
   async putMode(mode: RegistryMode, subject?: string, force = false): Promise<RegistryMode> {
     const response = await this.request<{ mode: RegistryMode }>(
-      'PUT', subject === undefined ? '/mode' : `/mode/${segment(subject)}`,
+      'PUT', subject === undefined ? '/mode' : `/mode/${segment(subject === '.' ? ':.:' : subject)}`,
       { mode }, { force },
     );
     return response.mode;
@@ -299,7 +300,7 @@ export class SchemaRegistryClient {
 
   async deleteMode(subject?: string, recursive = false): Promise<RegistryMode | null> {
     const response = await this.request<{ mode: RegistryMode | null }>(
-      'DELETE', subject === undefined ? '/mode' : `/mode/${segment(subject)}`,
+      'DELETE', subject === undefined ? '/mode' : `/mode/${segment(subject === '.' ? ':.:' : subject)}`,
       undefined, { recursive },
     );
     return response.mode;
@@ -310,7 +311,7 @@ export class SchemaRegistryClient {
   }
 
   async deleteContext(context: string): Promise<void> {
-    await this.request('DELETE', `/contexts/${segment(context)}`);
+    await this.request('DELETE', `/contexts/${segment(context === '.' ? ':.:' : context)}`);
   }
 
   private async request<T>(method: string, path: string, body?: unknown,
@@ -357,5 +358,11 @@ export class SchemaRegistryClient {
 }
 
 function segment(value: string): string {
+  if (typeof value !== 'string' || value.length === 0) {
+    throw new TypeError('Schema Registry REST path segments must be non-empty strings');
+  }
+  if (value === '.' || value === '..') {
+    throw new TypeError('Schema Registry REST path segments cannot be dot segments');
+  }
   return encodeURIComponent(value);
 }

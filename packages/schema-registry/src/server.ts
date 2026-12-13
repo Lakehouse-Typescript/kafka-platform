@@ -82,7 +82,12 @@ export class SchemaRegistryHttpServer {
         return;
       }
       const url = new URL(request.url ?? '/', 'http://schema-registry.local');
-      const path = url.pathname.split('/').filter(Boolean).map((part) => decodeURIComponent(part));
+      let path: string[];
+      try {
+        path = url.pathname.split('/').filter(Boolean).map((part) => decodeURIComponent(part));
+      } catch {
+        throw new SchemaRegistryError(400, 400, 'Invalid percent encoding in request path');
+      }
       const method = request.method ?? 'GET';
       const body = method === 'GET' || method === 'HEAD' || method === 'DELETE'
         ? undefined

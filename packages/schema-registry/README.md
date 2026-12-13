@@ -53,9 +53,30 @@ On startup, the server imports an existing TypeScript snapshot from
 preserves schema IDs and versions and upgrades the earlier TypeScript Protobuf representation to
 standard `.proto` schema text.
 
-TLS and SASL credentials are configured with `SCHEMA_REGISTRY_KAFKA_TLS`,
-`SCHEMA_REGISTRY_KAFKA_SASL_MECHANISM`, `SCHEMA_REGISTRY_KAFKA_SASL_USERNAME`,
-and `SCHEMA_REGISTRY_KAFKA_SASL_PASSWORD`. Set
+Configure Kafka TLS and SASL through `SCHEMA_REGISTRY_KAFKA_CONFIG` with a
+standard Kafka client properties file. It supports the Kafka Platform TLS and
+SASL mechanisms, including PEM trust and client certificates, PLAIN, SCRAM,
+OAUTHBEARER, and GSSAPI. The file can also set `bootstrap.servers` and
+`client.id`. Properties-file configuration requires `kafka-platform` 0.3.0 or
+later. For example:
+
+```properties
+bootstrap.servers=broker-1:9093,broker-2:9093
+security.protocol=SASL_SSL
+sasl.mechanism=SCRAM-SHA-512
+sasl.jaas.config=org.apache.kafka.common.security.scram.ScramLoginModule required username="registry" password="secret";
+ssl.truststore.location=/etc/kafka/ca.pem
+ssl.truststore.type=PEM
+```
+
+```sh
+SCHEMA_REGISTRY_KAFKA_CONFIG=/etc/kafka/client.properties npm start
+```
+
+Explicit `SCHEMA_REGISTRY_KAFKA_BROKERS`, `SCHEMA_REGISTRY_KAFKA_CLIENT_ID`,
+`SCHEMA_REGISTRY_KAFKA_TLS`, and `SCHEMA_REGISTRY_KAFKA_SASL_*` variables take
+precedence over the file. The individual SASL environment variables continue
+to configure PLAIN and SCRAM credentials directly. Set
 `SCHEMA_REGISTRY_MODE_MUTABILITY=true` to enable mode updates through the API.
 
 ## Use the client

@@ -5,9 +5,7 @@ export type KafkaConnectConnectorState =
   | 'PAUSED'
   | 'RESTARTING'
   | 'RUNNING'
-  | 'STARTING'
   | 'STOPPED'
-  | 'STOPPING'
   | 'UNASSIGNED';
 
 export interface KafkaConnectRestClientOptions {
@@ -27,6 +25,13 @@ export interface KafkaConnectWorkerInfo {
   readonly worker_id?: string;
 }
 
+export type KafkaConnectWorkerHealthStatus = 'healthy' | 'starting' | 'unhealthy';
+
+export interface KafkaConnectWorkerHealth {
+  readonly status: KafkaConnectWorkerHealthStatus;
+  readonly message: string;
+}
+
 export interface KafkaConnectCreateConnectorRequest {
   readonly name: string;
   readonly config: KafkaConnectConnectorConfig;
@@ -35,33 +40,89 @@ export interface KafkaConnectCreateConnectorRequest {
 
 export interface KafkaConnectConnectorInfo {
   readonly name: string;
-  readonly config?: KafkaConnectConnectorConfig;
-  readonly tasks?: readonly KafkaConnectTaskInfo[];
+  readonly config: KafkaConnectConnectorConfig;
+  readonly tasks: readonly KafkaConnectTaskId[];
+  readonly type: 'sink' | 'source';
+}
+
+export interface KafkaConnectTaskId {
+  readonly connector: string;
+  readonly task: number;
 }
 
 export interface KafkaConnectTaskInfo {
-  readonly id: number;
+  readonly id: KafkaConnectTaskId;
   readonly config: KafkaConnectConnectorConfig;
+}
+
+export interface KafkaConnectWorkerState {
+  readonly state: KafkaConnectConnectorState;
+  readonly worker_id: string | null;
+  readonly trace?: string;
+  readonly version?: string;
+}
+
+export interface KafkaConnectTaskStatus extends KafkaConnectWorkerState {
+  readonly id: number;
 }
 
 export interface KafkaConnectConnectorStatus {
   readonly name: string;
-  readonly connector: KafkaConnectTaskStatus;
+  readonly connector: KafkaConnectWorkerState;
   readonly tasks: readonly KafkaConnectTaskStatus[];
   readonly type: 'sink' | 'source';
 }
 
-export interface KafkaConnectTaskStatus {
-  readonly id?: number;
-  readonly state: KafkaConnectConnectorState;
-  readonly worker_id: string;
-  readonly trace?: string;
-}
-
 export interface KafkaConnectPluginInfo {
   readonly class: string;
-  readonly type: 'sink' | 'source';
-  readonly version: string;
+  readonly type: 'sink' | 'source' | 'converter' | 'header_converter' | 'transformation' | 'predicate';
+  readonly version?: string;
+}
+
+export interface KafkaConnectPluginConfigDefinition {
+  readonly name: string;
+  readonly type: string;
+  readonly required: boolean;
+  readonly default_value: string | null;
+  readonly importance: string;
+  readonly documentation: string | null;
+  readonly group: string | null;
+  readonly order_in_group: number;
+  readonly width: string;
+  readonly display_name: string;
+  readonly dependents: readonly string[];
+}
+
+export interface KafkaConnectPluginListOptions extends KafkaConnectRequestOptions {
+  readonly connectorsOnly?: boolean;
+}
+
+export type KafkaConnectConnectorExpansion = 'info' | 'status';
+
+export interface KafkaConnectExpandedConnectorInfo {
+  readonly info?: KafkaConnectConnectorInfo;
+  readonly status?: KafkaConnectConnectorStatus;
+}
+
+export interface KafkaConnectExpandedConnectorListOptions extends KafkaConnectRequestOptions {
+  readonly expand: readonly KafkaConnectConnectorExpansion[];
+}
+
+export interface KafkaConnectMessage {
+  readonly message: string;
+}
+
+export interface KafkaConnectLoggerLevel {
+  readonly level: string;
+  readonly last_modified: number | null;
+}
+
+export type KafkaConnectLoggerLevels = Readonly<Record<string, KafkaConnectLoggerLevel>>;
+
+export type KafkaConnectLoggerScope = 'worker' | 'cluster';
+
+export interface KafkaConnectSetLoggerLevelOptions extends KafkaConnectRequestOptions {
+  readonly scope?: KafkaConnectLoggerScope;
 }
 
 export type KafkaConnectConfigValidationResponse =
@@ -79,8 +140,16 @@ export type KafkaConnectConfigValidationResponse =
   };
 
 export interface KafkaConnectConfigValidationItem {
-  readonly definition: Readonly<Record<string, unknown>>;
-  readonly value: Readonly<Record<string, unknown>>;
+  readonly definition: KafkaConnectPluginConfigDefinition;
+  readonly value: KafkaConnectConfigValidationValue;
+}
+
+export interface KafkaConnectConfigValidationValue {
+  readonly name: string;
+  readonly value: string | null;
+  readonly recommended_values: readonly string[] | null;
+  readonly errors: readonly string[];
+  readonly visible: boolean;
 }
 
 export interface KafkaConnectConfigValidationError {
@@ -101,10 +170,13 @@ export interface KafkaConnectConfigValidationField {
   readonly errors: readonly string[];
 }
 
-export interface KafkaConnectSourceOffsetEntry {
+export interface KafkaConnectOffsetEntry {
   readonly partition: Readonly<Record<string, unknown>>;
-  readonly offset: Readonly<Record<string, unknown>>;
+  readonly offset: Readonly<Record<string, unknown>> | null;
 }
+
+/** @deprecated Use KafkaConnectOffsetEntry for source and sink connector offsets. */
+export type KafkaConnectSourceOffsetEntry = KafkaConnectOffsetEntry;
 
 export interface KafkaConnectConfigPatch {
   readonly [name: string]: string | null;
@@ -184,8 +256,47 @@ export class KafkaConnectRestClient {
     return this.request('GET', [], undefined, options);
   }
 
+  async getWorkerHealth(options: KafkaConnectRequestOptions = {}): Promise<KafkaConnectWorkerHealth> {
+    try {
+      const health = parseWorkerHealth(await this.request<unknown>('GET', ['health'], undefined, options));
+      if (health.status !== 'healthy') {
+        throw new TypeError('Kafka Connect returned an unexpected worker health status for HTTP 200');
+      }
+      return health;
+    } catch (cause) {
+      if (!(cause instanceof KafkaConnectRestError) || (cause.status !== 500 && cause.status !== 503)) {
+        throw cause;
+      }
+      let health: KafkaConnectWorkerHealth;
+      try {
+        health = parseWorkerHealth(cause.responseBody);
+      } catch {
+        throw cause;
+      }
+      if ((cause.status === 503 && health.status === 'starting') ||
+        (cause.status === 500 && health.status === 'unhealthy')) {
+        return health;
+      }
+      throw cause;
+    }
+  }
+
   listConnectors(options: KafkaConnectRequestOptions = {}): Promise<readonly string[]> {
     return this.request('GET', ['connectors'], undefined, options);
+  }
+
+  listConnectorsExpanded(
+    options: KafkaConnectExpandedConnectorListOptions,
+  ): Promise<Readonly<Record<string, KafkaConnectExpandedConnectorInfo>>> {
+    if (!Array.isArray(options.expand) || options.expand.length === 0 ||
+      options.expand.some((value) => value !== 'info' && value !== 'status')) {
+      throw new TypeError('Kafka Connect expand must include info, status, or both');
+    }
+    const query = new URLSearchParams();
+    for (const value of options.expand) {
+      query.append('expand', value);
+    }
+    return this.request('GET', ['connectors'], undefined, options, query);
   }
 
   createConnector(
@@ -208,7 +319,7 @@ export class KafkaConnectRestClient {
     name: string,
     config: KafkaConnectConnectorConfig,
     options: KafkaConnectRequestOptions = {},
-  ): Promise<KafkaConnectConnectorConfig> {
+  ): Promise<KafkaConnectConnectorInfo> {
     return this.request('PUT', ['connectors', validateConnectorName(name), 'config'], config, options);
   }
 
@@ -216,7 +327,7 @@ export class KafkaConnectRestClient {
     name: string,
     patch: KafkaConnectConfigPatch,
     options: KafkaConnectRequestOptions = {},
-  ): Promise<KafkaConnectConnectorConfig> {
+  ): Promise<KafkaConnectConnectorInfo> {
     return this.request('PATCH', ['connectors', validateConnectorName(name), 'config'], patch, options);
   }
 
@@ -270,8 +381,8 @@ export class KafkaConnectRestClient {
   async getConnectorOffsets(
     name: string,
     options: KafkaConnectRequestOptions = {},
-  ): Promise<readonly KafkaConnectSourceOffsetEntry[]> {
-    const response = await this.request<{ readonly offsets: readonly KafkaConnectSourceOffsetEntry[] }>(
+  ): Promise<readonly KafkaConnectOffsetEntry[]> {
+    const response = await this.request<{ readonly offsets: readonly KafkaConnectOffsetEntry[] }>(
       'GET',
       ['connectors', validateConnectorName(name), 'offsets'],
       undefined,
@@ -282,29 +393,27 @@ export class KafkaConnectRestClient {
 
   async alterConnectorOffsets(
     name: string,
-    offsets: readonly KafkaConnectSourceOffsetEntry[],
+    offsets: readonly KafkaConnectOffsetEntry[],
     options: KafkaConnectRequestOptions = {},
-  ): Promise<readonly KafkaConnectSourceOffsetEntry[]> {
-    const response = await this.request<{ readonly offsets: readonly KafkaConnectSourceOffsetEntry[] }>(
+  ): Promise<KafkaConnectMessage> {
+    return this.request<KafkaConnectMessage>(
       'PATCH',
       ['connectors', validateConnectorName(name), 'offsets'],
       { offsets },
       options,
     );
-    return response.offsets;
   }
 
   async resetConnectorOffsets(
     name: string,
     options: KafkaConnectRequestOptions = {},
-  ): Promise<readonly KafkaConnectSourceOffsetEntry[]> {
-    const response = await this.request<{ readonly offsets: readonly KafkaConnectSourceOffsetEntry[] } | undefined>(
+  ): Promise<KafkaConnectMessage> {
+    return this.request<KafkaConnectMessage>(
       'DELETE',
       ['connectors', validateConnectorName(name), 'offsets'],
       undefined,
       options,
     );
-    return response?.offsets ?? [];
   }
 
   pauseConnector(name: string, options: KafkaConnectRequestOptions = {}): Promise<void> {
@@ -319,7 +428,7 @@ export class KafkaConnectRestClient {
     return this.request<void>('PUT', ['connectors', validateConnectorName(name), 'stop'], undefined, options);
   }
 
-  restartConnector(name: string, options: KafkaConnectRestartOptions = {}): Promise<void> {
+  restartConnector(name: string, options: KafkaConnectRestartOptions = {}): Promise<KafkaConnectConnectorStatus | void> {
     const query = new URLSearchParams();
     if (options.includeTasks !== undefined) {
       query.set('includeTasks', String(options.includeTasks));
@@ -327,7 +436,13 @@ export class KafkaConnectRestClient {
     if (options.onlyFailed !== undefined) {
       query.set('onlyFailed', String(options.onlyFailed));
     }
-    return this.request<void>('POST', ['connectors', validateConnectorName(name), 'restart'], undefined, options, query);
+    return this.request<KafkaConnectConnectorStatus | void>(
+      'POST',
+      ['connectors', validateConnectorName(name), 'restart'],
+      undefined,
+      options,
+      query,
+    );
   }
 
   restartTask(name: string, taskId: number, options: KafkaConnectRequestOptions = {}): Promise<void> {
@@ -335,8 +450,49 @@ export class KafkaConnectRestClient {
     return this.request<void>('POST', ['connectors', validateConnectorName(name), 'tasks', String(taskId), 'restart'], undefined, options);
   }
 
-  listConnectorPlugins(options: KafkaConnectRequestOptions = {}): Promise<readonly KafkaConnectPluginInfo[]> {
-    return this.request('GET', ['connector-plugins'], undefined, options);
+  listConnectorPlugins(options: KafkaConnectPluginListOptions = {}): Promise<readonly KafkaConnectPluginInfo[]> {
+    const query = options.connectorsOnly === false
+      ? new URLSearchParams({ connectorsOnly: 'false' })
+      : undefined;
+    return this.request('GET', ['connector-plugins'], undefined, options, query);
+  }
+
+  getLoggerLevels(options: KafkaConnectRequestOptions = {}): Promise<KafkaConnectLoggerLevels> {
+    return this.request('GET', ['admin', 'loggers'], undefined, options);
+  }
+
+  getLoggerLevel(
+    loggerName: string,
+    options: KafkaConnectRequestOptions = {},
+  ): Promise<KafkaConnectLoggerLevel> {
+    return this.request('GET', ['admin', 'loggers', validateLoggerName(loggerName)], undefined, options);
+  }
+
+  setLoggerLevel(
+    loggerName: string,
+    level: string,
+    options: KafkaConnectSetLoggerLevelOptions = {},
+  ): Promise<readonly string[] | void> {
+    validateLoggerName(loggerName);
+    validateLoggerLevel(level);
+    const query = options.scope === undefined
+      ? undefined
+      : new URLSearchParams({ scope: options.scope });
+    return this.request<readonly string[] | void>(
+      'PUT',
+      ['admin', 'loggers', loggerName],
+      { level },
+      options,
+      query,
+    );
+  }
+
+  getConnectorPluginConfig(
+    pluginClass: string,
+    options: KafkaConnectRequestOptions = {},
+  ): Promise<readonly KafkaConnectPluginConfigDefinition[]> {
+    validatePluginClass(pluginClass);
+    return this.request('GET', ['connector-plugins', pluginClass, 'config'], undefined, options);
   }
 
   validateConnectorConfig(
@@ -344,9 +500,7 @@ export class KafkaConnectRestClient {
     config: KafkaConnectConnectorConfig,
     options: KafkaConnectRequestOptions = {},
   ): Promise<KafkaConnectConfigValidationResponse> {
-    if (pluginClass.trim().length === 0) {
-      throw new TypeError('Kafka Connect plugin class must not be empty');
-    }
+    validatePluginClass(pluginClass);
     return this.request(
       'PUT',
       ['connector-plugins', pluginClass, 'config', 'validate'],
@@ -393,7 +547,12 @@ export class KafkaConnectRestClient {
 
   private endpoint(path: readonly string[], query?: URLSearchParams): string {
     const url = new URL(this.baseUrl);
-    const suffix = path.map((segment) => encodeURIComponent(segment)).join('/');
+    const suffix = path.map((segment) => {
+      if (segment === '.' || segment === '..') {
+        throw new TypeError('Kafka Connect REST path segments cannot be dot segments');
+      }
+      return encodeURIComponent(segment);
+    }).join('/');
     url.pathname = `${url.pathname}${suffix}`;
     url.search = query?.toString() ?? '';
     return url.toString();
@@ -425,9 +584,39 @@ function validateTaskId(taskId: number): void {
   }
 }
 
+function validatePluginClass(pluginClass: string): string {
+  if (typeof pluginClass !== 'string' || pluginClass.trim().length === 0) {
+    throw new TypeError('Kafka Connect plugin class must not be empty');
+  }
+  return pluginClass;
+}
+
+function validateLoggerName(loggerName: string): string {
+  if (typeof loggerName !== 'string' || loggerName.trim().length === 0) {
+    throw new TypeError('Kafka Connect logger name must not be empty');
+  }
+  return loggerName;
+}
+
+function validateLoggerLevel(level: string): void {
+  if (typeof level !== 'string' || level.trim().length === 0) {
+    throw new TypeError('Kafka Connect logger level must not be empty');
+  }
+}
+
 function asRecord(value: unknown): Record<string, unknown> | undefined {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) {
     return undefined;
   }
   return value as Record<string, unknown>;
+}
+
+function parseWorkerHealth(value: unknown): KafkaConnectWorkerHealth {
+  const health = asRecord(value);
+  if (health === undefined ||
+    (health['status'] !== 'healthy' && health['status'] !== 'starting' && health['status'] !== 'unhealthy') ||
+    typeof health['message'] !== 'string') {
+    throw new TypeError('Kafka Connect returned an invalid worker health response');
+  }
+  return { status: health['status'], message: health['message'] };
 }

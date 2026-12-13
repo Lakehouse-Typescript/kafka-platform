@@ -38,6 +38,20 @@ export class KafkaTransportError extends Error {
   }
 }
 
+export class KafkaBootstrapResolutionError extends Error {
+  constructor(
+    readonly addresses: readonly string[],
+    readonly timeoutMs: number,
+    cause?: unknown,
+  ) {
+    super(
+      `Kafka bootstrap address resolution timed out after ${timeoutMs} ms for ${addresses.join(', ')}`,
+      { cause },
+    );
+    this.name = 'KafkaBootstrapResolutionError';
+  }
+}
+
 export interface KafkaBrokerErrorOptions {
   readonly topic?: string;
   readonly partition?: number;
