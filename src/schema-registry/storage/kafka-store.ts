@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { KafkaClient, type KafkaClientOptions } from 'kafka-platform/client';
+import { KafkaClient, type KafkaClientOptions } from '../../client/index.js';
 import { createRegistryState, type RegistryState } from '../domain/types.js';
 import { schemaGuid } from '../schema/identity.js';
 import { upgradeLegacyProtobufSchema } from '../schema/protobuf.js';

@@ -107,7 +107,7 @@ export function applyRegistryRecord(
 function recordsByKey(state: RegistryState): Map<string, string> {
   const records = new Map<string, string>();
   for (const subject of Object.keys(state.subjects).sort()) {
-    for (const version of state.subjects[subject]!.toSorted((left, right) => left.version - right.version)) {
+    for (const version of [...state.subjects[subject]!].sort((left, right) => left.version - right.version)) {
       const schema = state.schemas[schemaStoreKey(version.context, version.id)];
       if (!schema) {continue;}
       const contentGuid = schema.guid || schemaGuid(schema.canonicalSchema || schema.schema,

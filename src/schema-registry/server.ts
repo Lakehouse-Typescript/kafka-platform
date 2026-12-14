@@ -1,4 +1,14 @@
-import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import {
+  createServer as createHttpServer,
+  type IncomingMessage,
+  type Server as HttpServer,
+  type ServerResponse,
+} from 'node:http';
+import {
+  createServer as createHttpsServer,
+  type Server as HttpsServer,
+  type ServerOptions as HttpsServerOptions,
+} from 'node:https';
 import { SchemaRegistryError } from './domain/errors.js';
 import { compatibilityPolicies } from './domain/types.js';
 import type {
@@ -22,28 +32,35 @@ import { type SchemaRegistryService } from './service/registry-service.js';
 const jsonContentType = 'application/vnd.schemaregistry.v1+json';
 
 export interface SchemaRegistryAuthenticator {
+  challenge?: string;
   authenticate(request: IncomingMessage): boolean | Promise<boolean>;
 }
 
 export interface SchemaRegistryServerOptions {
   service: SchemaRegistryService;
   authenticator?: SchemaRegistryAuthenticator;
+  https?: HttpsServerOptions;
   maxRequestBytes?: number;
 }
 
 export class SchemaRegistryHttpServer {
-  readonly server: Server;
+  readonly server: HttpServer | HttpsServer;
   private readonly service: SchemaRegistryService;
   private readonly authenticator: SchemaRegistryAuthenticator | undefined;
   private readonly maxRequestBytes: number;
+  private readonly protocol: 'http' | 'https';
 
   constructor(options: SchemaRegistryServerOptions) {
     this.service = options.service;
     this.authenticator = options.authenticator;
     this.maxRequestBytes = options.maxRequestBytes ?? 1024 * 1024;
-    this.server = createServer((request, response) => {
+    this.protocol = options.https === undefined ? 'http' : 'https';
+    const handleRequest = (request: IncomingMessage, response: ServerResponse): void => {
       void this.handle(request, response);
-    });
+    };
+    this.server = options.https === undefined
+      ? createHttpServer(handleRequest)
+      : createHttpsServer(options.https, handleRequest);
   }
 
   listen(port = 8081, host = '0.0.0.0'): Promise<void> {
@@ -78,6 +95,9 @@ export class SchemaRegistryHttpServer {
     }
     try {
       if (this.authenticator && !await this.authenticator.authenticate(request)) {
+        if (typeof this.authenticator.challenge === 'string') {
+          response.setHeader('WWW-Authenticate', this.authenticator.challenge);
+        }
         this.sendError(response, new SchemaRegistryError(401, 401, 'Authentication required'));
         return;
       }
@@ -564,6 +584,10 @@ export class SchemaRegistryHttpServer {
     response.statusCode = registryError.status;
     response.setHeader('Content-Type', jsonContentType);
     response.end(JSON.stringify({ error_code: registryError.errorCode, message: registryError.message }));
+  }
+
+  get scheme(): 'http' | 'https' {
+    return this.protocol;
   }
 }
 

@@ -1,8 +1,7 @@
-# Schema Registry TypeScript
+# Schema Registry
 
-A TypeScript implementation of core Kafka Schema Registry workflows. It brings
-schema providers, a REST server, durable Kafka storage, and a typed HTTP client
-together in one package.
+Kafka Platform includes schema providers, a REST server, durable Kafka storage,
+and a typed HTTP client in the `kafka-platform` package.
 
 ## Features
 
@@ -20,6 +19,7 @@ together in one package.
   `compatibilityPolicy=LOGICAL`, alongside native compatibility checks.
 - Configure logical compatibility rules with `SCHEMA_LOGICAL_CHECKS`.
 - Store registry state in memory or in a compacted Kafka topic.
+- Serve the REST API over HTTPS with optional mutual TLS and request authentication.
 - Use the typed `SchemaRegistryClient` for HTTP access from TypeScript.
 
 ## Requirements
@@ -31,16 +31,66 @@ Use Node.js 22.15 or later.
 ```sh
 npm install
 npm run build
-SCHEMA_REGISTRY_STORAGE=memory npm start
+SCHEMA_REGISTRY_STORAGE=memory npm run start:schema-registry
 ```
 
-The server listens on `0.0.0.0:8081` by default. Set `SCHEMA_REGISTRY_PORT` and
-`SCHEMA_REGISTRY_HOST` to choose another address.
+An installed `kafka-platform` package also provides the `schema-registry`
+command. It listens on `0.0.0.0:8081` by default. Set
+`SCHEMA_REGISTRY_PORT` and `SCHEMA_REGISTRY_HOST` to choose another address.
+
+### HTTPS and request authentication
+
+Set `SCHEMA_REGISTRY_HTTPS_CERT` and `SCHEMA_REGISTRY_HTTPS_KEY` to PEM files to
+serve the REST API over HTTPS. To verify client certificates, set
+`SCHEMA_REGISTRY_HTTPS_CA` and `SCHEMA_REGISTRY_HTTPS_CLIENT_AUTH` to `requested`
+or `required`:
+
+```sh
+SCHEMA_REGISTRY_HTTPS_CERT=/etc/schema-registry/server.crt \
+SCHEMA_REGISTRY_HTTPS_KEY=/etc/schema-registry/server.key \
+SCHEMA_REGISTRY_HTTPS_CA=/etc/schema-registry/client-ca.crt \
+SCHEMA_REGISTRY_HTTPS_CLIENT_AUTH=required \
+SCHEMA_REGISTRY_STORAGE=memory npm run start:schema-registry
+```
+
+Set `SCHEMA_REGISTRY_AUTH_USERNAME` and `SCHEMA_REGISTRY_AUTH_PASSWORD` to enable
+HTTP Basic authentication. `SCHEMA_REGISTRY_AUTH_REALM` sets the optional
+authentication realm. Pair Basic authentication with HTTPS to encrypt credentials
+in transit:
+
+```sh
+SCHEMA_REGISTRY_HTTPS_CERT=/etc/schema-registry/server.crt \
+SCHEMA_REGISTRY_HTTPS_KEY=/etc/schema-registry/server.key \
+SCHEMA_REGISTRY_AUTH_USERNAME=registry-client \
+SCHEMA_REGISTRY_AUTH_PASSWORD=change-me \
+SCHEMA_REGISTRY_STORAGE=memory npm run start:schema-registry
+```
+
+For token validation or another authentication flow, set
+`SCHEMA_REGISTRY_AUTHENTICATOR_MODULE` to an absolute path, relative path, or
+package name. The module exports a default authenticator or a named
+`authenticator` object with an `authenticate(request)` method; the method returns
+a boolean or promise. An optional `challenge` string is sent as
+`WWW-Authenticate` on authentication failures. For example:
+
+```ts
+import type { SchemaRegistryAuthenticator } from 'kafka-platform/schema-registry/server';
+
+const authenticator: SchemaRegistryAuthenticator = {
+  challenge: 'Bearer realm="Schema Registry"',
+  authenticate: (request) => request.headers.authorization?.startsWith('Bearer ') === true,
+};
+
+export default authenticator;
+```
+
+Use either the built-in Basic authenticator or the custom module for incoming
+requests. The HTTPS listener can be used with either authentication option.
 
 For Kafka-backed storage, start the server with a Kafka broker available:
 
 ```sh
-SCHEMA_REGISTRY_KAFKA_BROKERS=localhost:9092 npm start
+SCHEMA_REGISTRY_KAFKA_BROKERS=localhost:9092 npm run start:schema-registry
 ```
 
 The default compacted topic is `_schemas`, using the standard Schema Registry
@@ -57,8 +107,7 @@ Configure Kafka TLS and SASL through `SCHEMA_REGISTRY_KAFKA_CONFIG` with a
 standard Kafka client properties file. It supports the Kafka Platform TLS and
 SASL mechanisms, including PEM trust and client certificates, PLAIN, SCRAM,
 OAUTHBEARER, and GSSAPI. The file can also set `bootstrap.servers` and
-`client.id`. Properties-file configuration requires `kafka-platform` 0.3.0 or
-later. For example:
+`client.id`. For example:
 
 ```properties
 bootstrap.servers=broker-1:9093,broker-2:9093
@@ -70,7 +119,7 @@ ssl.truststore.type=PEM
 ```
 
 ```sh
-SCHEMA_REGISTRY_KAFKA_CONFIG=/etc/kafka/client.properties npm start
+SCHEMA_REGISTRY_KAFKA_CONFIG=/etc/kafka/client.properties npm run start:schema-registry
 ```
 
 Explicit `SCHEMA_REGISTRY_KAFKA_BROKERS`, `SCHEMA_REGISTRY_KAFKA_CLIENT_ID`,
@@ -82,7 +131,7 @@ to configure PLAIN and SCRAM credentials directly. Set
 ## Use the client
 
 ```ts
-import { SchemaRegistryClient } from 'schema-registry-typescript';
+import { SchemaRegistryClient } from 'kafka-platform/schema-registry';
 
 const registry = new SchemaRegistryClient({ baseUrl: 'http://localhost:8081' });
 const result = await registry.registerSchema('users-value', {
@@ -109,4 +158,4 @@ npm run build
 
 ## License
 
-Apache License 2.0. See [LICENSE](LICENSE).
+Apache License 2.0. See [LICENSE](../LICENSE).

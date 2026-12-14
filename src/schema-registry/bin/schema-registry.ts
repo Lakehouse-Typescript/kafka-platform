@@ -1,8 +1,14 @@
+#!/usr/bin/env node
+import { readFile } from 'node:fs/promises';
+import { isAbsolute, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { InMemoryRegistryStore } from '../storage/store.js';
 import { KafkaRegistryStore } from '../storage/kafka-store.js';
 import { SchemaRegistryService } from '../service/registry-service.js';
-import { SchemaRegistryHttpServer } from '../server.js';
-import type { KafkaClientOptions, KafkaSASLOptions } from 'kafka-platform/client';
+import { BasicSchemaRegistryAuthenticator } from '../basic-authenticator.js';
+import { SchemaRegistryHttpServer, type SchemaRegistryAuthenticator } from '../server.js';
+import type { KafkaClientOptions, KafkaSASLOptions } from '../../client/index.js';
+import type { ServerOptions as HttpsServerOptions } from 'node:https';
 
 type KafkaCommandConfigModule = {
   loadKafkaCommandProperties(path: string | undefined): Promise<ReadonlyMap<string, string>>;
@@ -11,6 +17,8 @@ type KafkaCommandConfigModule = {
   >;
 };
 
+const httpsOptions = await loadHttpsOptions();
+const authenticator = await loadSchemaRegistryAuthenticator();
 const kafkaCommandConfig = await loadKafkaCommandConfigModule(process.env.SCHEMA_REGISTRY_KAFKA_CONFIG);
 const kafkaProperties = kafkaCommandConfig
   ? await kafkaCommandConfig.loadKafkaCommandProperties(process.env.SCHEMA_REGISTRY_KAFKA_CONFIG)
@@ -83,12 +91,16 @@ const service = new SchemaRegistryService({
   store,
   modeMutability: process.env.SCHEMA_REGISTRY_MODE_MUTABILITY === 'true',
 });
-const server = new SchemaRegistryHttpServer({ service });
+const server = new SchemaRegistryHttpServer({
+  service,
+  ...(authenticator === undefined ? {} : { authenticator }),
+  ...(httpsOptions === undefined ? {} : { https: httpsOptions }),
+});
 const port = Number(process.env.SCHEMA_REGISTRY_PORT ?? 8081);
 const host = process.env.SCHEMA_REGISTRY_HOST ?? '0.0.0.0';
 
 await server.listen(port, host);
-process.stdout.write(`Schema Registry listening on http://${host}:${port}\n`);
+process.stdout.write(`Schema Registry listening on ${server.scheme}://${host}:${port}\n`);
 
 const shutdown = async (): Promise<void> => {
   await server.close();
@@ -96,6 +108,78 @@ const shutdown = async (): Promise<void> => {
 };
 process.once('SIGINT', () => { void shutdown().then(() => process.exit(0)); });
 process.once('SIGTERM', () => { void shutdown().then(() => process.exit(0)); });
+
+async function loadHttpsOptions(): Promise<HttpsServerOptions | undefined> {
+  const certPath = process.env.SCHEMA_REGISTRY_HTTPS_CERT;
+  const keyPath = process.env.SCHEMA_REGISTRY_HTTPS_KEY;
+  const caPath = process.env.SCHEMA_REGISTRY_HTTPS_CA;
+  const clientAuth = (process.env.SCHEMA_REGISTRY_HTTPS_CLIENT_AUTH ?? 'none').trim().toLowerCase();
+  if (clientAuth !== 'none' && clientAuth !== 'requested' && clientAuth !== 'required') {
+    throw new Error('SCHEMA_REGISTRY_HTTPS_CLIENT_AUTH must be none, requested, or required');
+  }
+
+  const tlsConfigured = certPath !== undefined || keyPath !== undefined || caPath !== undefined || clientAuth !== 'none';
+  if (!tlsConfigured) {return undefined;}
+  if (certPath === undefined || keyPath === undefined) {
+    throw new Error('Set SCHEMA_REGISTRY_HTTPS_CERT and SCHEMA_REGISTRY_HTTPS_KEY together to enable HTTPS');
+  }
+  if (clientAuth !== 'none' && caPath === undefined) {
+    throw new Error('Set SCHEMA_REGISTRY_HTTPS_CA when client certificate authentication is requested or required');
+  }
+
+  const ca = caPath === undefined ? undefined : await readFile(caPath);
+  return {
+    cert: await readFile(certPath),
+    key: await readFile(keyPath),
+    ...(ca === undefined ? {} : { ca }),
+    ...(clientAuth === 'none' ? {} : {
+      requestCert: true,
+      rejectUnauthorized: clientAuth === 'required',
+    }),
+  };
+}
+
+async function loadSchemaRegistryAuthenticator(): Promise<SchemaRegistryAuthenticator | undefined> {
+  const modulePath = process.env.SCHEMA_REGISTRY_AUTHENTICATOR_MODULE;
+  const username = process.env.SCHEMA_REGISTRY_AUTH_USERNAME;
+  const password = process.env.SCHEMA_REGISTRY_AUTH_PASSWORD;
+  const basicAuthConfigured = username !== undefined || password !== undefined;
+  if (modulePath !== undefined && basicAuthConfigured) {
+    throw new Error('Configure either SCHEMA_REGISTRY_AUTHENTICATOR_MODULE or Schema Registry Basic credentials');
+  }
+
+  if (modulePath !== undefined) {
+    let specifier = modulePath;
+    if (!modulePath.startsWith('file:') && !modulePath.startsWith('node:') &&
+      (isAbsolute(modulePath) || modulePath.startsWith('.'))) {
+      specifier = pathToFileURL(resolve(modulePath)).href;
+    }
+    const loaded = await import(specifier) as Record<string, unknown>;
+    const configuredAuthenticator = loaded.default ?? loaded.authenticator;
+    if (!isSchemaRegistryAuthenticator(configuredAuthenticator)) {
+      throw new Error(
+        'SCHEMA_REGISTRY_AUTHENTICATOR_MODULE must export a default authenticator or named authenticator',
+      );
+    }
+    return configuredAuthenticator;
+  }
+
+  if (!basicAuthConfigured) {return undefined;}
+  if (username === undefined || password === undefined) {
+    throw new Error('Set SCHEMA_REGISTRY_AUTH_USERNAME and SCHEMA_REGISTRY_AUTH_PASSWORD together');
+  }
+  return new BasicSchemaRegistryAuthenticator({
+    username,
+    password,
+    ...(process.env.SCHEMA_REGISTRY_AUTH_REALM === undefined
+      ? {} : { realm: process.env.SCHEMA_REGISTRY_AUTH_REALM }),
+  });
+}
+
+function isSchemaRegistryAuthenticator(value: unknown): value is SchemaRegistryAuthenticator {
+  return typeof value === 'object' && value !== null &&
+    'authenticate' in value && typeof value.authenticate === 'function';
+}
 
 function saslOptions(
   mechanism: string | undefined,
