@@ -9,10 +9,12 @@ import type {
   KafkaStreamsTopologyBranch,
 } from './streams-builder.js';
 import type { KafkaStreamsWindowJoinEntry } from './streams-windows.js';
+import { cloneKafkaRecordHeaders } from './streams-runtime-utils.js';
 
 export interface KafkaStreamsWindowJoinStoredValue {
   readonly value: unknown;
   readonly timestamp: bigint;
+  readonly headers?: readonly KafkaRecordHeader[];
 }
 
 export interface KafkaStreamsWindowJoinBatch {
@@ -327,19 +329,22 @@ export class KafkaStreamsWindowJoinProcessor {
     const sideEntries = this.requireEntries(sideStateStore, sideValues.get(keyId));
     const oppositeEntries = this.requireEntries(oppositeStateStore, oppositeValues.get(keyId));
     const currentEntryId = `${source.topic}\u0000${source.partition}\u0000${source.offset}\u0000${messageIndex}`;
+    const matches = await this.matchEntries(operation, message, oppositeEntries, recordContext);
+    const tracksUnmatched = operation.joinType === 'outer' ||
+      (operation.joinType === 'left' && operation.side === 'left');
     const currentEntry: KafkaStreamsWindowJoinEntry = {
       id: currentEntryId,
       timestamp: message.timestamp,
       value: message.value,
       matched: false,
       outerEmitted: false,
+      ...(sideStateStore.headersAware === true ? {
+        headers: cloneKafkaRecordHeaders(tracksUnmatched && !matches.matched ? [] : message.headers),
+      } : {}),
     };
-    const matches = await this.matchEntries(operation, message, oppositeEntries, recordContext);
     const unmatchedLookahead = operation.side === 'left'
       ? BigInt(operation.windows.afterMs)
       : BigInt(operation.windows.beforeMs);
-    const tracksUnmatched = operation.joinType === 'outer' ||
-      (operation.joinType === 'left' && operation.side === 'left');
     const outerEmittedImmediately = tracksUnmatched && !matches.matched &&
       message.timestamp + unmatchedLookahead + execution.graceMs < streamTime;
     const currentSideEntries = [...sideEntries, {

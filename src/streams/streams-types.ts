@@ -72,11 +72,19 @@ export interface KafkaStreamsProcessorKeyValue<Key, Value> {
 
 export interface KafkaStreamsProcessorStateStore<Key, Value> {
   get(key: Key): Value | null;
+  getWithHeaders(key: Key): KafkaStreamsProcessorStateValueWithHeaders<Value> | null;
   put(key: Key, value: Value | null): void;
+  putWithHeaders(key: Key, value: Value | null, headers: readonly KafkaRecordHeader[]): void;
   delete(key: Key): Value | null;
   all(): readonly KafkaStreamsProcessorKeyValue<Key, Value>[];
   range(from: Key | null, to: Key | null): readonly KafkaStreamsProcessorKeyValue<Key, Value>[];
   approximateNumEntries(): bigint;
+}
+
+export interface KafkaStreamsProcessorStateValueWithHeaders<Value> {
+  readonly value: Value;
+  readonly timestamp: bigint;
+  readonly headers: readonly KafkaRecordHeader[];
 }
 
 export interface KafkaStreamsProcessorContext<Key, Value> {
@@ -86,6 +94,7 @@ export interface KafkaStreamsProcessorContext<Key, Value> {
   appConfigs(): Readonly<Record<string, unknown>>;
   appConfigsWithPrefix(prefix: string): Readonly<Record<string, unknown>>;
   recordMetadata(): KafkaStreamsRecordContext | null;
+  headers(): readonly KafkaRecordHeader[];
   currentStreamTimeMs(): bigint;
   currentSystemTimeMs(): bigint;
   keySerde(): KafkaStreamsSerde<Key>;
@@ -139,6 +148,7 @@ export interface KafkaStreamsProcessorStoreOptions {
   readonly name: string;
   readonly keySerde: KafkaStreamsProcessorSerde;
   readonly valueSerde: KafkaStreamsProcessorSerde;
+  readonly storeFormat?: 'TIMESTAMPED' | 'HEADERS';
   readonly loggingEnabled?: boolean;
   readonly logConfig?: Readonly<Record<string, string>>;
 }
@@ -154,6 +164,8 @@ export interface KafkaStreamsStateStore {
   readonly sourceTopic: string;
   readonly keySerde: KafkaStreamsSerde<unknown>;
   readonly valueSerde: KafkaStreamsSerde<unknown>;
+  readonly storeFormat?: 'DSL' | 'TIMESTAMPED' | 'HEADERS';
+  readonly headersAware?: boolean;
   readonly loggingEnabled?: boolean;
   readonly logConfig?: Readonly<Record<string, string>>;
 }

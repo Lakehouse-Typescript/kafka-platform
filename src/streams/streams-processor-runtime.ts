@@ -21,14 +21,17 @@ import type { KafkaStreamsReadOnlyKeyValueStore } from './streams-table.js';
 import type { KafkaStreamsSerde } from './serde.js';
 import { KafkaStreamsTaskId } from './streams-task-id.js';
 import type { KafkaStreamsMetrics } from './streams-metrics.js';
+import type { KafkaStreamsTaskMetricsRuntime } from './streams-task-metrics-runtime.js';
 import type {
   KafkaStreamsWindowJoinBatch,
   KafkaStreamsWindowJoinStoredValue,
 } from './streams-window-join-runtime.js';
 import { normalizeMappedRecord } from './streams-transform-runtime.js';
 import {
+  cloneKafkaRecordHeaders,
   cloneStateStoreValue,
   compareSerializedKeys,
+  kafkaStreamsApplicationStateDirectory,
   stateKeyFromId,
   stateKeyId,
   stateStoreTopicName,
@@ -59,6 +62,7 @@ export function resolveKafkaStreamsStateDirectory(value: unknown): string {
 export function createKafkaStreamsProcessorBindings(
   topology: KafkaStreamsTopology,
   physicalTopicName: (name: string) => string,
+  branchSubtopologyIds?: readonly number[],
 ): KafkaStreamsProcessorBinding[] {
   const bindings = new Map<ProcessorOperation, {
     operation: ProcessorOperation;
@@ -66,6 +70,7 @@ export function createKafkaStreamsProcessorBindings(
     sourceTopics: Set<string>;
   }>();
   topology.branches.forEach((branch, subtopologyId) => {
+    const taskSubtopologyId = branchSubtopologyIds?.[subtopologyId] ?? subtopologyId;
     const sourceTopics = branch.sourceTopics.map(physicalTopicName);
     for (const operation of branch.operations) {
       if (operation.kind !== 'processor') {
@@ -73,7 +78,7 @@ export function createKafkaStreamsProcessorBindings(
       }
       const binding = bindings.get(operation);
       if (binding === undefined) {
-        bindings.set(operation, { operation, subtopologyId, sourceTopics: new Set(sourceTopics) });
+        bindings.set(operation, { operation, subtopologyId: taskSubtopologyId, sourceTopics: new Set(sourceTopics) });
       } else {
         for (const topic of sourceTopics) {
           binding.sourceTopics.add(topic);
@@ -172,6 +177,7 @@ export class KafkaStreamsProcessorRuntime {
   private readonly streamTimes = new Map<string, bigint>();
   private readonly pendingStreamTimeResults: KafkaStreamsProcessorPunctuationResult[] = [];
   private assignmentSignature = '';
+  private activeTaskIds: ReadonlySet<string> | undefined;
   private initializationPending = false;
   private currentSystemTimeMsValue = BigInt(Date.now());
   private readonly applicationConfig: Readonly<Record<string, unknown>>;
@@ -186,6 +192,7 @@ export class KafkaStreamsProcessorRuntime {
     private readonly metrics: KafkaStreamsMetrics,
     private readonly globalStoreRuntime: KafkaStreamsGlobalStoreRuntime,
     private readonly isRunning: () => boolean,
+    private readonly taskMetrics: KafkaStreamsTaskMetricsRuntime,
   ) {
     this.processorBindings = new Map(processorBindings.map((binding) => [binding.operation, binding]));
     this.processorOperations = processorBindings.map(({ operation }) => operation);
@@ -203,24 +210,35 @@ export class KafkaStreamsProcessorRuntime {
     return this.initializationPending && this.processorOperations.length > 0;
   }
 
+  getTaskStreamTime(taskId: string): bigint | undefined {
+    return this.streamTimes.get(taskId);
+  }
+
   async syncAssignment(
     assignment: readonly { readonly topic: string; readonly partition: number }[],
+    activeTaskIds?: ReadonlySet<string>,
   ): Promise<void> {
-    const signature = JSON.stringify([...assignment]
-      .sort((left, right) => left.topic.localeCompare(right.topic) || left.partition - right.partition));
+    const signature = JSON.stringify({
+      assignment: [...assignment]
+        .sort((left, right) => left.topic.localeCompare(right.topic) || left.partition - right.partition),
+      activeTaskIds: activeTaskIds === undefined ? null : [...activeTaskIds].sort(),
+    });
     if (signature === this.assignmentSignature) {
       return;
     }
     await this.closeInstances();
     this.assignmentSignature = signature;
-    this.initializationPending = assignment.length > 0;
+    this.activeTaskIds = activeTaskIds === undefined ? undefined : new Set(activeTaskIds);
+    this.initializationPending = assignment.length > 0 && this.processorOperations.some((operation) =>
+      this.isOperationAssigned(operation, assignment));
     const assignedTasks = new Set<string>();
     for (const operation of this.processorOperations) {
       const binding = this.processorBindings.get(operation)!;
       const sourceTopics = new Set(binding.sourceTopics);
       for (const { topic, partition } of assignment) {
-        if (sourceTopics.has(topic)) {
-          assignedTasks.add(this.taskId(operation, partition).toString());
+        const taskId = this.taskId(operation, partition).toString();
+        if (sourceTopics.has(topic) && (this.activeTaskIds === undefined || this.activeTaskIds.has(taskId))) {
+          assignedTasks.add(taskId);
         }
       }
     }
@@ -235,9 +253,15 @@ export class KafkaStreamsProcessorRuntime {
     this.currentSystemTimeMsValue = timestampMs;
   }
 
-  hasDueWallClockPunctuation(timestampMs: bigint): boolean {
-    for (const byPartition of this.instances.values()) {
+  hasDueWallClockPunctuation(
+    timestampMs: bigint,
+    assignment?: readonly { readonly topic: string; readonly partition: number }[],
+  ): boolean {
+    for (const [operation, byPartition] of this.instances) {
       for (const instance of byPartition.values()) {
+        if (assignment !== undefined && !this.isOperationAssigned(operation, assignment, instance.taskId.partition)) {
+          continue;
+        }
         if (instance.punctuations.some((punctuation) =>
           !punctuation.cancelled && punctuation.type === 'wall_clock_time' &&
           timestampMs >= punctuation.nextTimeMs)) {
@@ -259,7 +283,9 @@ export class KafkaStreamsProcessorRuntime {
       const sourceTopics = new Set(this.processorBindings.get(operation)!.sourceTopics);
       const partitions = [...new Set(assignment
         .filter(({ topic }) => sourceTopics.has(topic))
-        .map(({ partition }) => partition))].sort((left, right) => left - right);
+        .map(({ partition }) => partition)
+        .filter((partition) => this.activeTaskIds === undefined ||
+          this.activeTaskIds.has(this.taskId(operation, partition).toString())))].sort((left, right) => left - right);
       for (const partition of partitions) {
         const key = this.streamTimeKey(operation, partition);
         const restoredStreamTime = this.readRestoredStreamTime(operation, partition);
@@ -282,7 +308,9 @@ export class KafkaStreamsProcessorRuntime {
   ): void {
     for (const operation of this.processorOperations) {
       const binding = this.processorBindings.get(operation)!;
-      if (!binding.sourceTopics.includes(sourceTopic)) {
+      if (!binding.sourceTopics.includes(sourceTopic) ||
+        (this.activeTaskIds !== undefined &&
+          !this.activeTaskIds.has(this.taskId(operation, partition).toString()))) {
         continue;
       }
       this.advanceOperationStreamTime(operation, partition, timestampMs, outputBatches);
@@ -294,6 +322,7 @@ export class KafkaStreamsProcessorRuntime {
     messages: readonly KafkaStreamsRecord<unknown, unknown>[],
     source: KafkaConsumerRecord,
     outputBatches: OutputBatches,
+    threadIndex: number,
     hasRecordMetadata = true,
   ): Promise<KafkaStreamsRecord<unknown, unknown>[]> {
     const instance = await this.instanceFor(operation, source.partition, outputBatches);
@@ -322,6 +351,7 @@ export class KafkaStreamsProcessorRuntime {
         'stream_time',
         streamTimeMs,
         outputBatches,
+        threadIndex,
       );
       if (punctuated.length > 0) {
         this.pendingStreamTimeResults.push({
@@ -336,15 +366,32 @@ export class KafkaStreamsProcessorRuntime {
     return outputs;
   }
 
-  drainStreamTimePunctuations(): readonly KafkaStreamsProcessorPunctuationResult[] {
-    return this.pendingStreamTimeResults.splice(0);
+  drainStreamTimePunctuations(
+    partitionOrAssignment?: number | readonly { readonly topic: string; readonly partition: number }[],
+  ): readonly KafkaStreamsProcessorPunctuationResult[] {
+    if (partitionOrAssignment === undefined) {
+      return this.pendingStreamTimeResults.splice(0);
+    }
+    const results: KafkaStreamsProcessorPunctuationResult[] = [];
+    for (let index = this.pendingStreamTimeResults.length - 1; index >= 0; index -= 1) {
+      const result = this.pendingStreamTimeResults[index]!;
+      const assigned = typeof partitionOrAssignment === 'number'
+        ? result.partition === partitionOrAssignment
+        : this.isOperationAssigned(result.operation, partitionOrAssignment, result.partition);
+      if (assigned) {
+        results.unshift(result);
+        this.pendingStreamTimeResults.splice(index, 1);
+      }
+    }
+    return results;
   }
 
   async processPendingStreamTimePunctuations(
     processResult: (result: KafkaStreamsProcessorPunctuationResult) => void | Promise<void>,
+    partitionOrAssignment?: number | readonly { readonly topic: string; readonly partition: number }[],
   ): Promise<void> {
     while (true) {
-      const results = this.drainStreamTimePunctuations();
+      const results = this.drainStreamTimePunctuations(partitionOrAssignment);
       if (results.length === 0) {
         return;
       }
@@ -358,6 +405,7 @@ export class KafkaStreamsProcessorRuntime {
     partition: number,
     source: KafkaConsumerRecord,
     outputBatches: OutputBatches,
+    threadIndex: number,
   ): Promise<void> {
     for (const [operation, byPartition] of this.instances) {
       if (!this.processorBindings.get(operation)!.sourceTopics.includes(source.topic)) {
@@ -368,7 +416,7 @@ export class KafkaStreamsProcessorRuntime {
         continue;
       }
       const timestampMs = instance.streamTimeMs;
-      const records = await this.punctuateDue(instance, 'stream_time', timestampMs, outputBatches);
+      const records = await this.punctuateDue(instance, 'stream_time', timestampMs, outputBatches, threadIndex);
       if (records.length > 0) {
         this.pendingStreamTimeResults.push({
           operation,
@@ -448,16 +496,22 @@ export class KafkaStreamsProcessorRuntime {
   async punctuateWallClock(
     timestampMs: bigint,
     outputBatches: OutputBatches,
+    threadIndex: number,
+    assignment?: readonly { readonly topic: string; readonly partition: number }[],
   ): Promise<readonly KafkaStreamsProcessorPunctuationResult[]> {
     this.updateSystemTime(timestampMs);
     const results: KafkaStreamsProcessorPunctuationResult[] = [];
     for (const [operation, byPartition] of this.instances) {
       for (const [partition, instance] of byPartition) {
+        if (assignment !== undefined && !this.isOperationAssigned(operation, assignment, partition)) {
+          continue;
+        }
         const records = await this.punctuateDue(
           instance,
           'wall_clock_time',
           timestampMs,
           outputBatches,
+          threadIndex,
         );
         if (records.length > 0) {
           results.push({ operation, partition, source: instance.latestSource, timestampMs, records });
@@ -535,6 +589,18 @@ export class KafkaStreamsProcessorRuntime {
     return new KafkaStreamsTaskId(binding.subtopologyId, partition);
   }
 
+  private isOperationAssigned(
+    operation: ProcessorOperation,
+    assignment: readonly { readonly topic: string; readonly partition: number }[],
+    taskPartition?: number,
+  ): boolean {
+    const sourceTopics = new Set(this.processorBindings.get(operation)!.sourceTopics);
+    return assignment.some(({ topic, partition }) => sourceTopics.has(topic) &&
+      (taskPartition === undefined || partition === taskPartition) &&
+      (this.activeTaskIds === undefined ||
+        this.activeTaskIds.has(this.taskId(operation, partition).toString())));
+  }
+
   private streamTimeKey(operation: ProcessorOperation, partition: number): string {
     return this.taskId(operation, partition).toString();
   }
@@ -547,8 +613,7 @@ export class KafkaStreamsProcessorRuntime {
   }
 
   private stateDirectoryFor(taskId: KafkaStreamsTaskId): string {
-    const applicationDirectory = encodeURIComponent(this.applicationId).replaceAll('.', '%2E');
-    return join(this.stateDirectory, applicationDirectory, taskId.toString());
+    return join(kafkaStreamsApplicationStateDirectory(this.stateDirectory, this.applicationId), taskId.toString());
   }
 
   private advanceOperationStreamTime(
@@ -673,6 +738,7 @@ export class KafkaStreamsProcessorRuntime {
           leaderEpoch: source.leaderEpoch,
         };
       },
+      headers: (): readonly KafkaRecordHeader[] => cloneKafkaRecordHeaders(active.message?.headers ?? []),
       currentStreamTimeMs: (): bigint => instance.streamTimeMs ?? -1n,
       currentSystemTimeMs: (): bigint => this.currentSystemTimeMsValue,
       keySerde: <Key>(): KafkaStreamsSerde<Key> => operation.keySerde as KafkaStreamsSerde<Key>,
@@ -740,6 +806,7 @@ export class KafkaStreamsProcessorRuntime {
     type: KafkaStreamsPunctuationType,
     timestampMs: bigint,
     outputBatches: OutputBatches,
+    threadIndex: number,
   ): Promise<KafkaStreamsRecord<unknown, unknown>[]> {
     const due = [...instance.punctuations].filter((punctuation) =>
       !punctuation.cancelled && punctuation.type === type && timestampMs >= punctuation.nextTimeMs);
@@ -756,6 +823,7 @@ export class KafkaStreamsProcessorRuntime {
       instance.active.outputs = forwarded;
       instance.active.outputBatches = outputBatches;
       instance.active.punctuationTimestamp = instance.streamTimeMs ?? -1n;
+      const startedAt = process.hrtime.bigint();
       try {
         await punctuation.punctuate(timestampMs);
       } finally {
@@ -764,6 +832,11 @@ export class KafkaStreamsProcessorRuntime {
         instance.active.outputs = undefined;
         instance.active.outputBatches = undefined;
         instance.active.punctuationTimestamp = undefined;
+        this.taskMetrics.recordTaskPunctuation(
+          threadIndex,
+          instance.taskId.toString(),
+          Number(process.hrtime.bigint() - startedAt),
+        );
       }
       records.push(...forwarded);
     }
@@ -799,6 +872,8 @@ export class KafkaStreamsProcessorRuntime {
       return new Uint8Array(encoded);
     };
     const cloneValue = (value: unknown): unknown => cloneStateStoreValue(stateStore, value);
+    const currentHeaders = (): readonly KafkaRecordHeader[] =>
+      stateStore.headersAware ? cloneKafkaRecordHeaders(active.message?.headers ?? []) : Object.freeze([]);
     const requireOutputBatches = (): OutputBatches => {
       const batches = active.outputBatches;
       if (batches === undefined) {
@@ -806,7 +881,11 @@ export class KafkaStreamsProcessorRuntime {
       }
       return batches;
     };
-    const emitChange = (key: Uint8Array, value: Uint8Array | null): void => {
+    const emitChange = (
+      key: Uint8Array,
+      value: Uint8Array | null,
+      headers: readonly KafkaRecordHeader[] = Object.freeze([]),
+    ): void => {
       const batches = requireOutputBatches();
       if (stateStore.loggingEnabled === false) {
         return;
@@ -818,7 +897,7 @@ export class KafkaStreamsProcessorRuntime {
         key,
         value: timestampedValue(value, timestamp),
         timestamp,
-        headers: [] as readonly KafkaRecordHeader[],
+        headers: cloneKafkaRecordHeaders(headers),
         partition,
       });
       batches.set(topic, batch);
@@ -835,30 +914,69 @@ export class KafkaStreamsProcessorRuntime {
       }
       return result.sort((left, right) => compareSerializedKeys(left.serializedKey, right.serializedKey));
     };
+    const putValue = (
+      key: unknown,
+      value: unknown | null,
+      headers: readonly KafkaRecordHeader[],
+      requireHeaders: boolean,
+    ): void => {
+      requireOutputBatches();
+      if (requireHeaders && !stateStore.headersAware) {
+        throw new KafkaProtocolError(
+          `Kafka Streams processor state store ${stateStore.name} is not headers-aware`,
+        );
+      }
+      if (!Array.isArray(headers)) {
+        throw new KafkaProtocolError('Kafka Streams processor state headers must be an array');
+      }
+      const storedHeaders = stateStore.headersAware ? cloneKafkaRecordHeaders(headers) : Object.freeze([]);
+      const keyBytes = serializeKey(key);
+      const keyId = stateKeyId(keyBytes);
+      const values = getPartitionValues();
+      if (value === null) {
+        values.delete(keyId);
+        emitChange(keyBytes, null);
+        return;
+      }
+      const encodedValue = stateStore.valueSerde.serialize(value);
+      if (encodedValue === null) {
+        throw new KafkaProtocolError(
+          `Kafka Streams processor state store ${stateStore.name} serialized a live value to null`,
+        );
+      }
+      const timestamp = active.punctuationTimestamp ?? active.message?.timestamp ?? 0n;
+      values.set(keyId, { value: cloneValue(value), timestamp, headers: storedHeaders });
+      emitChange(keyBytes, encodedValue, storedHeaders);
+    };
     return Object.freeze({
       get: (key: unknown): unknown | null => {
         const stored = getPartitionValues().get(stateKeyId(serializeKey(key)));
         return stored === undefined ? null : cloneValue(stored.value);
       },
-      put: (key: unknown, value: unknown | null): void => {
-        requireOutputBatches();
-        const keyBytes = serializeKey(key);
-        const keyId = stateKeyId(keyBytes);
-        const values = getPartitionValues();
-        if (value === null) {
-          values.delete(keyId);
-          emitChange(keyBytes, null);
-          return;
-        }
-        const encodedValue = stateStore.valueSerde.serialize(value);
-        if (encodedValue === null) {
+      getWithHeaders: (key: unknown) => {
+        if (!stateStore.headersAware) {
           throw new KafkaProtocolError(
-            `Kafka Streams processor state store ${stateStore.name} serialized a live value to null`,
+            `Kafka Streams processor state store ${stateStore.name} is not headers-aware`,
           );
         }
-        const timestamp = active.punctuationTimestamp ?? active.message?.timestamp ?? 0n;
-        values.set(keyId, { value: cloneValue(value), timestamp });
-        emitChange(keyBytes, encodedValue);
+        const stored = getPartitionValues().get(stateKeyId(serializeKey(key)));
+        return stored === undefined
+          ? null
+          : Object.freeze({
+            value: cloneValue(stored.value),
+            timestamp: stored.timestamp,
+            headers: cloneKafkaRecordHeaders(stored.headers ?? []),
+          });
+      },
+      put: (key: unknown, value: unknown | null): void => {
+        putValue(key, value, currentHeaders(), false);
+      },
+      putWithHeaders: (
+        key: unknown,
+        value: unknown | null,
+        headers: readonly KafkaRecordHeader[],
+      ): void => {
+        putValue(key, value, headers, true);
       },
       delete: (key: unknown): unknown | null => {
         requireOutputBatches();

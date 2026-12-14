@@ -1,5 +1,7 @@
 import { KafkaProtocolError } from '../errors.js';
+import type { KafkaRecordHeader } from '../protocol/produce.js';
 import type { KafkaStreamsSerde } from './serde.js';
+import type { KafkaStreamsQueryIsolationLevel } from './streams-query.js';
 import type {
   KafkaStreamsOperation,
   KafkaStreamsBuilder,
@@ -545,12 +547,48 @@ export interface KafkaStreamsKeyValueStoreEntry<Key, Value> {
 export interface KafkaStreamsValueAndTimestamp<Value> {
   readonly value: Value;
   readonly timestamp: bigint;
+  readonly headers?: readonly KafkaRecordHeader[];
 }
 
 export interface KafkaStreamsReadOnlyKeyValueStore<Key, Value> {
+  readOnly(isolationLevel: KafkaStreamsQueryIsolationLevel): KafkaStreamsReadOnlyKeyValueStore<Key, Value>;
   get(key: Key): KafkaStreamsValueAndTimestamp<Value> | null;
   all(): readonly KafkaStreamsKeyValueStoreEntry<Key, Value>[];
   range(from: Key | null, to: Key | null): readonly KafkaStreamsKeyValueStoreEntry<Key, Value>[];
+  reverseAll(): readonly KafkaStreamsKeyValueStoreEntry<Key, Value>[];
+  reverseRange(from: Key | null, to: Key | null): readonly KafkaStreamsKeyValueStoreEntry<Key, Value>[];
+  prefixScan<Prefix>(
+    prefix: Prefix,
+    prefixSerde: KafkaStreamsSerde<Prefix>,
+  ): readonly KafkaStreamsKeyValueStoreEntry<Key, Value>[];
+  approximateNumEntries(): bigint;
+}
+
+export interface KafkaStreamsValueTimestampHeaders<Value> extends KafkaStreamsValueAndTimestamp<Value> {
+  readonly headers: readonly KafkaRecordHeader[];
+}
+
+export interface KafkaStreamsKeyValueStoreEntryWithHeaders<Key, Value> {
+  readonly key: Key;
+  readonly value: KafkaStreamsValueTimestampHeaders<Value>;
+}
+
+export interface KafkaStreamsReadOnlyKeyValueStoreWithHeaders<Key, Value> {
+  readOnly(
+    isolationLevel: KafkaStreamsQueryIsolationLevel,
+  ): KafkaStreamsReadOnlyKeyValueStoreWithHeaders<Key, Value>;
+  get(key: Key): KafkaStreamsValueTimestampHeaders<Value> | null;
+  all(): readonly KafkaStreamsKeyValueStoreEntryWithHeaders<Key, Value>[];
+  range(from: Key | null, to: Key | null): readonly KafkaStreamsKeyValueStoreEntryWithHeaders<Key, Value>[];
+  reverseAll(): readonly KafkaStreamsKeyValueStoreEntryWithHeaders<Key, Value>[];
+  reverseRange(
+    from: Key | null,
+    to: Key | null,
+  ): readonly KafkaStreamsKeyValueStoreEntryWithHeaders<Key, Value>[];
+  prefixScan<Prefix>(
+    prefix: Prefix,
+    prefixSerde: KafkaStreamsSerde<Prefix>,
+  ): readonly KafkaStreamsKeyValueStoreEntryWithHeaders<Key, Value>[];
   approximateNumEntries(): bigint;
 }
 

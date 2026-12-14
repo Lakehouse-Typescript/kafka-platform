@@ -325,7 +325,7 @@ export class KafkaStreamsBuilder {
     valueSerde: KafkaStreamsSerde<unknown>,
     requestedName?: string,
     defaultNamePrefix = 'KSTREAM-AGGREGATE-STATE-STORE',
-    options: Pick<KafkaStreamsProcessorStoreOptions, 'loggingEnabled' | 'logConfig'> = {},
+    options: Pick<KafkaStreamsProcessorStoreOptions, 'loggingEnabled' | 'logConfig' | 'storeFormat'> = {},
   ): KafkaStreamsStateStore {
     this.assertMutable();
     const name = requestedName ??
@@ -338,7 +338,7 @@ export class KafkaStreamsBuilder {
       name,
       sourceTopic,
       keySerde,
-      valueSerde,
+      valueSerde, storeFormat: options.storeFormat ?? 'DSL', headersAware: options.storeFormat === 'HEADERS',
       ...(options.loggingEnabled === undefined ? {} : { loggingEnabled: options.loggingEnabled }),
       ...(options.logConfig === undefined ? {} : { logConfig: Object.freeze({ ...options.logConfig }) }),
     });

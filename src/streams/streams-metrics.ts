@@ -212,6 +212,53 @@ class InvocationCountStat implements KafkaStreamsMetricStat {
   }
 }
 
+class WeightedTotalStat implements KafkaStreamsMetricStat {
+  private total = 0;
+
+  record(value: number): void {
+    this.total += value;
+  }
+
+  measure(): number {
+    return this.total;
+  }
+}
+
+class WeightedRollingRateStat implements KafkaStreamsMetricStat {
+  private readonly samples: { readonly timestampMs: number; readonly value: number }[] = [];
+
+  constructor(private readonly windowMs: number) {}
+
+  record(value: number, timestampMs: number): void {
+    let low = 0;
+    let high = this.samples.length;
+    while (low < high) {
+      const middle = low + ((high - low) >> 1);
+      if (this.samples[middle]!.timestampMs < timestampMs) {
+        low = middle + 1;
+      } else {
+        high = middle;
+      }
+    }
+    this.samples.splice(low, 0, { timestampMs, value });
+    const oldest = this.samples[this.samples.length - 1]!.timestampMs - this.windowMs;
+    let firstRecent = 0;
+    while (firstRecent < this.samples.length && this.samples[firstRecent]!.timestampMs < oldest) {
+      firstRecent += 1;
+    }
+    if (firstRecent > 0) {
+      this.samples.splice(0, firstRecent);
+    }
+  }
+
+  measure(timestampMs: number): number {
+    const oldest = timestampMs - this.windowMs;
+    return this.samples.reduce((total, sample) =>
+      sample.timestampMs >= oldest && sample.timestampMs <= timestampMs ? total + sample.value : total, 0) *
+      1000 / this.windowMs;
+  }
+}
+
 class RollingRateStat implements KafkaStreamsMetricStat {
   private readonly timestamps: number[] = [];
 
@@ -289,6 +336,18 @@ class MaximumStat implements KafkaStreamsMetricStat {
 
   measure(): number {
     return Number.isFinite(this.maximum) ? this.maximum : 0;
+  }
+}
+
+class LatestValueStat implements KafkaStreamsMetricStat {
+  private value = 0;
+
+  record(value: number): void {
+    this.value = value;
+  }
+
+  measure(): number {
+    return this.value;
   }
 }
 
@@ -379,6 +438,139 @@ export class KafkaStreamsMetricsRegistry implements KafkaStreamsMetrics {
     return sensor;
   }
 
+  addWeightedRateTotalSensor(
+    scopeName: string,
+    entityName: string,
+    operationName: string,
+    recordingLevel: KafkaStreamsRecordingLevel,
+    ...tags: string[]
+  ): KafkaStreamsSensor {
+    this.validateScopedSensor(scopeName, entityName, operationName);
+    const metricTags = parseMetricTags(tags, scopeName, entityName);
+    const sensor = this.addSensor(this.sensorKey(scopeName, entityName, operationName, metricTags), recordingLevel);
+    const group = `stream-${scopeName}-metrics`;
+    sensor.add(
+      new KafkaStreamsMetricName(`${operationName}-rate`, group, `The average number of ${operationName} per second`, metricTags),
+      new WeightedRollingRateStat(this.rateWindowMs),
+    );
+    sensor.add(
+      new KafkaStreamsMetricName(`${operationName}-total`, group, `The total number of ${operationName}`, metricTags),
+      new WeightedTotalStat(),
+    );
+    return sensor;
+  }
+
+  addLatencySensor(
+    scopeName: string,
+    entityName: string,
+    operationName: string,
+    recordingLevel: KafkaStreamsRecordingLevel,
+    ...tags: string[]
+  ): KafkaStreamsSensor {
+    return this.addLatencySensorWithUnit(scopeName, entityName, operationName, recordingLevel, 'milliseconds', tags);
+  }
+
+  addNanosecondLatencySensor(
+    scopeName: string,
+    entityName: string,
+    operationName: string,
+    recordingLevel: KafkaStreamsRecordingLevel,
+    ...tags: string[]
+  ): KafkaStreamsSensor {
+    return this.addLatencySensorWithUnit(scopeName, entityName, operationName, recordingLevel, 'nanoseconds', tags);
+  }
+
+  private addLatencySensorWithUnit(
+    scopeName: string,
+    entityName: string,
+    operationName: string,
+    recordingLevel: KafkaStreamsRecordingLevel,
+    unit: 'milliseconds' | 'nanoseconds',
+    tags: readonly string[],
+  ): KafkaStreamsSensor {
+    this.validateScopedSensor(scopeName, entityName, operationName);
+    const metricTags = parseMetricTags(tags, scopeName, entityName);
+    const sensor = this.addSensor(`latency:${this.sensorKey(scopeName, entityName, operationName, metricTags)}`, recordingLevel);
+    const group = `stream-${scopeName}-metrics`;
+    sensor.add(
+      new KafkaStreamsMetricName(`${operationName}-latency-avg`, group, `The average ${operationName} latency in ${unit}`, metricTags),
+      new AverageStat(),
+    );
+    sensor.add(
+      new KafkaStreamsMetricName(`${operationName}-latency-max`, group, `The maximum ${operationName} latency in ${unit}`, metricTags),
+      new MaximumStat(),
+    );
+    return sensor;
+  }
+
+  addAverageMaxSensor(
+    scopeName: string,
+    entityName: string,
+    metricPrefix: string,
+    recordingLevel: KafkaStreamsRecordingLevel,
+    description: string,
+    ...tags: string[]
+  ): KafkaStreamsSensor {
+    this.validateScopedSensor(scopeName, entityName, metricPrefix);
+    const metricTags = parseMetricTags(tags, scopeName, entityName);
+    const sensor = this.addSensor(
+      `average-max:${this.sensorKey(scopeName, entityName, metricPrefix, metricTags)}`,
+      recordingLevel,
+    );
+    const group = `stream-${scopeName}-metrics`;
+    sensor.add(
+      new KafkaStreamsMetricName(`${metricPrefix}-avg`, group, `The average ${description}`, metricTags),
+      new AverageStat(),
+    );
+    sensor.add(
+      new KafkaStreamsMetricName(`${metricPrefix}-max`, group, `The maximum ${description}`, metricTags),
+      new MaximumStat(),
+    );
+    return sensor;
+  }
+
+  addValueSensor(
+    scopeName: string,
+    entityName: string,
+    metricName: string,
+    recordingLevel: KafkaStreamsRecordingLevel,
+    description: string,
+    ...tags: string[]
+  ): KafkaStreamsSensor {
+    this.validateScopedSensor(scopeName, entityName, metricName);
+    const metricTags = parseMetricTags(tags, scopeName, entityName);
+    const sensor = this.addSensor(
+      `value:${this.sensorKey(scopeName, entityName, metricName, metricTags)}`,
+      recordingLevel,
+    );
+    sensor.add(
+      new KafkaStreamsMetricName(metricName, `stream-${scopeName}-metrics`, description, metricTags),
+      new LatestValueStat(),
+    );
+    return sensor;
+  }
+
+  addSumSensor(
+    scopeName: string,
+    entityName: string,
+    metricName: string,
+    recordingLevel: KafkaStreamsRecordingLevel,
+    description: string,
+    ...tags: string[]
+  ): KafkaStreamsSensor {
+    this.validateScopedSensor(scopeName, entityName, metricName);
+    const metricTags = parseMetricTags(tags, scopeName, entityName);
+    const sensor = this.addSensor(
+      `sum:${this.sensorKey(scopeName, entityName, metricName, metricTags)}`,
+      recordingLevel,
+    );
+    sensor.add(
+      new KafkaStreamsMetricName(metricName, `stream-${scopeName}-metrics`, description, metricTags),
+      new WeightedTotalStat(),
+    );
+    return sensor;
+  }
+
   addLatencyRateTotalSensor(
     scopeName: string,
     entityName: string,
@@ -398,6 +590,36 @@ export class KafkaStreamsMetricsRegistry implements KafkaStreamsMetrics {
       new MaximumStat(),
     );
     return sensor;
+  }
+
+  addGaugeMetric(metricName: KafkaStreamsMetricName, value: () => number): void {
+    if (typeof value !== 'function') {
+      throw new KafkaProtocolError('Kafka Streams gauge metrics require a value function');
+    }
+    const sensor = this.addSensor(`gauge:${metricName.toString()}`, 'INFO');
+    if (!sensor.add(metricName, {
+      record: (): void => undefined,
+      measure: (): number => {
+        const current = value();
+        if (!Number.isFinite(current)) {
+          throw new KafkaProtocolError(`Kafka Streams gauge ${metricName.name} returned a non-finite value`);
+        }
+        return current;
+      },
+    })) {
+      throw new KafkaProtocolError(`Kafka Streams metric ${metricName.toString()} is already registered`);
+    }
+  }
+
+  recordGaugeMetric(metricName: KafkaStreamsMetricName, timestampMs = Date.now()): void {
+    if (!Number.isSafeInteger(timestampMs)) {
+      throw new KafkaProtocolError('Kafka Streams metric timestamps must be safe millisecond integers');
+    }
+    const metric = this.metricsByKey.get(metricNameKey(metricName));
+    if (metric === undefined) {
+      throw new KafkaProtocolError(`Kafka Streams metric ${metricName.toString()} is not registered`);
+    }
+    this.emitMetric(metricName, metric.metricValue(timestampMs), timestampMs);
   }
 
   metrics(): ReadonlyMap<KafkaStreamsMetricName, KafkaStreamsMetric> {

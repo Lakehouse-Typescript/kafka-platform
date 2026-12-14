@@ -1,10 +1,30 @@
 export {
   KafkaStreams,
+  type KafkaStreamsCloseOptions,
   type KafkaStreamsOptions,
   type KafkaStreamsProcessingGuarantee,
+  type KafkaStreamsQueryIsolationLevel,
   type KafkaStreamsRunOptions,
   type KafkaStreamsState,
+  type KafkaStreamsStateListener,
+  type KafkaStreamsThreadExceptionResponse,
+  type KafkaStreamsThreadMetadata,
+  type KafkaStreamsUncaughtExceptionHandler,
+  type KafkaStreamsStoreOptions,
 } from './kafka-streams.js';
+export type { KafkaStreamsClientInstanceIds } from './streams-client-runtime.js';
+export type {
+  KafkaStreamsStandbyUpdateListener,
+  KafkaStreamsStandbyUpdateSuspendReason,
+  KafkaStreamsStateRestoreListener,
+} from './streams-restore-listener-runtime.js';
+export type {
+  KafkaStreamsHostInfo,
+  KafkaStreamsKeyQueryMetadata,
+  KafkaStreamsKeyQueryOptions,
+  KafkaStreamsMetadata,
+  KafkaStreamsTopicPartition,
+} from './streams-metadata.js';
 export {
   KafkaKBranchedStream,
   KafkaKStream,
@@ -58,6 +78,7 @@ export {
 export { KafkaKGroupedStream } from './streams-grouped-stream.js';
 export { KafkaKGroupedTable } from './streams-grouped-table.js';
 export type {
+  KafkaStreamsProcessorStateValueWithHeaders,
   KafkaStreamsTableSourceOptions,
   KafkaStreamsWindowBounds,
   KafkaStreamsWindowType,
@@ -75,8 +96,11 @@ export {
   KafkaKGlobalTable,
   KafkaKTable,
   type KafkaStreamsKeyValueStoreEntry,
+  type KafkaStreamsKeyValueStoreEntryWithHeaders,
   type KafkaStreamsReadOnlyKeyValueStore,
+  type KafkaStreamsReadOnlyKeyValueStoreWithHeaders,
   type KafkaStreamsValueAndTimestamp,
+  type KafkaStreamsValueTimestampHeaders,
 } from './streams-table.js';
 export {
   KafkaStreamsJoinWindows,
@@ -85,7 +109,51 @@ export {
   KafkaStreamsTimeWindows,
   kafkaStreamsWindowedKeySerde,
 } from './streams-windows.js';
+export {
+  KafkaStreamsKeyQuery,
+  KafkaStreamsPosition,
+  KafkaStreamsPositionBound,
+  KafkaStreamsQueryRequest,
+  KafkaStreamsQueryRequestBuilder,
+  KafkaStreamsQueryResult,
+  KafkaStreamsRangeQuery,
+  KafkaStreamsStateQueryResult,
+  KafkaStreamsTimestampedKeyQuery,
+  KafkaStreamsTimestampedKeyWithHeadersQuery,
+  KafkaStreamsTimestampedRangeQuery,
+  KafkaStreamsTimestampedRangeWithHeadersQuery,
+  KafkaStreamsTimestampedWindowKeyWithHeadersQuery,
+  KafkaStreamsTimestampedWindowRangeWithHeadersQuery,
+  KeyQuery,
+  Position,
+  PositionBound,
+  QueryResult,
+  RangeQuery,
+  StateQueryRequest,
+  StateQueryResult,
+  TimestampedKeyQuery,
+  TimestampedKeyWithHeadersQuery,
+  TimestampedRangeQuery,
+  TimestampedRangeWithHeadersQuery,
+  TimestampedWindowKeyWithHeadersQuery,
+  TimestampedWindowRangeWithHeadersQuery,
+  KafkaStreamsWindowKeyQuery,
+  KafkaStreamsWindowRangeQuery,
+  WindowKeyQuery,
+  WindowRangeQuery,
+  type KafkaStreamsKeyValueIterator,
+  type KafkaStreamsKeyValueQueryEntry,
+  type KafkaStreamsQuery,
+  type KafkaStreamsQueryFailureReason,
+  type KafkaStreamsQueryResultOrder,
+  type KafkaStreamsReadOnlyRecord,
+  type KafkaStreamsReadOnlyRecordIterator,
+  type FailureReason,
+  type Query,
+  type ResultOrder,
+} from './streams-query.js';
 export { KafkaStreamsTaskId } from './streams-task-id.js';
+export { KafkaStreamsLagInfo } from './streams-lags-runtime.js';
 export {
   KafkaStreamsSuppressionBufferConfig,
   KafkaStreamsSuppressed,

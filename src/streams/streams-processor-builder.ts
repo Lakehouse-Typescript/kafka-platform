@@ -76,6 +76,10 @@ export function createKafkaStreamsProcessorOperation(
     if (requestedStore.loggingEnabled !== undefined && typeof requestedStore.loggingEnabled !== 'boolean') {
       throw new KafkaProtocolError('Kafka Streams processor state store loggingEnabled must be a boolean');
     }
+    if (requestedStore.storeFormat !== undefined && requestedStore.storeFormat !== 'TIMESTAMPED' &&
+      requestedStore.storeFormat !== 'HEADERS') {
+      throw new KafkaProtocolError('Kafka Streams processor state store storeFormat must be TIMESTAMPED or HEADERS');
+    }
     if (requestedStore.logConfig !== undefined) {
       if (requestedStore.loggingEnabled === false || requestedStore.logConfig === null ||
         typeof requestedStore.logConfig !== 'object' || Array.isArray(requestedStore.logConfig) ||
@@ -93,6 +97,7 @@ export function createKafkaStreamsProcessorOperation(
       requestedStore.name,
       'KSTREAM-PROCESSOR-STATE-STORE',
       {
+        storeFormat: requestedStore.storeFormat ?? 'TIMESTAMPED',
         ...(requestedStore.loggingEnabled === undefined
           ? {}
           : { loggingEnabled: requestedStore.loggingEnabled }),

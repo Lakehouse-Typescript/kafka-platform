@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { join } from 'node:path';
 import type {
   KafkaStreamsGlobalStateStore,
   KafkaStreamsRepartitionTopic,
@@ -6,6 +7,7 @@ import type {
 } from './streams-types.js';
 import { KafkaProtocolError } from '../errors.js';
 import { compileKafkaStreamsTopicPattern } from './streams-pattern.js';
+import type { KafkaRecordHeader } from '../protocol/produce.js';
 
 export function validateKafkaStreamsInternalTopicName(topicName: string, topicKind: string): void {
   if (topicName.length > 249 || !/^[a-zA-Z0-9._-]+$/.test(topicName) ||
@@ -65,6 +67,11 @@ export function stateStoreTopicName(applicationId: string, stateStore: KafkaStre
   return `${applicationId}-${stateStore.name}-changelog`;
 }
 
+export function kafkaStreamsApplicationStateDirectory(stateDirectory: string, applicationId: string): string {
+  const applicationDirectory = encodeURIComponent(applicationId).replaceAll('.', '%2E');
+  return join(stateDirectory, applicationDirectory);
+}
+
 export function stateKeyId(key: Uint8Array): string {
   let value = '';
   for (const byte of key) {
@@ -102,6 +109,24 @@ export function cloneStateStoreValue(stateStore: KafkaStreamsStateStore, value: 
     throw new KafkaProtocolError(`Kafka Streams state store ${stateStore.name} deserialized a live value as null`);
   }
   return cloned;
+}
+
+export function cloneKafkaRecordHeaders(headers: readonly KafkaRecordHeader[]): readonly KafkaRecordHeader[] {
+  if (!Array.isArray(headers)) {
+    throw new KafkaProtocolError('Kafka Streams record headers must be an array');
+  }
+  return Object.freeze(headers.map((header) => {
+    if (header === null || typeof header !== 'object' || typeof header.key !== 'string' ||
+      (header.value !== null && typeof header.value !== 'string' && !(header.value instanceof Uint8Array))) {
+      throw new KafkaProtocolError('Kafka Streams record headers contain an invalid entry');
+    }
+    return Object.freeze({
+      key: header.key,
+      value: header.value === null || typeof header.value === 'string'
+        ? header.value
+        : new Uint8Array(header.value),
+    });
+  }));
 }
 
 export function timestampedValue(value: Uint8Array | null, timestamp: bigint): Uint8Array | null {

@@ -1,4 +1,5 @@
 import { KafkaProtocolError } from '../errors.js';
+import type { KafkaRecordHeader } from '../protocol/produce.js';
 import type { KafkaStreamsSerde } from './serde.js';
 import type { KafkaStreamsWindowBounds, KafkaStreamsWindowedKey } from './streams-types.js';
 
@@ -67,6 +68,57 @@ export interface KafkaStreamsWindowJoinEntry {
   readonly value: unknown;
   readonly matched: boolean;
   readonly outerEmitted: boolean;
+  readonly headers?: readonly KafkaRecordHeader[];
+}
+
+interface EncodedKafkaStreamsWindowJoinHeader {
+  readonly key: string;
+  readonly value: string | null;
+  readonly valueEncoding: 'null' | 'string' | 'hex';
+}
+
+function encodeWindowJoinHeaders(headers: readonly KafkaRecordHeader[]): EncodedKafkaStreamsWindowJoinHeader[] {
+  if (!Array.isArray(headers)) {
+    throw new KafkaProtocolError('Kafka Streams window join headers must be an array');
+  }
+  return headers.map(({ key, value }) => {
+    if (typeof key !== 'string') {
+      throw new KafkaProtocolError('Kafka Streams window join state contains an invalid header key');
+    }
+    if (value === null) {
+      return { key, value: null, valueEncoding: 'null' };
+    }
+    if (typeof value === 'string') {
+      return { key, value, valueEncoding: 'string' };
+    }
+    return { key, value: encodeHex(value), valueEncoding: 'hex' };
+  });
+}
+
+function decodeWindowJoinHeaders(value: unknown): readonly KafkaRecordHeader[] {
+  if (!Array.isArray(value)) {
+    throw new KafkaProtocolError('Kafka Streams window join state contains invalid headers');
+  }
+  return Object.freeze(value.map((candidate) => {
+    if (candidate === null || typeof candidate !== 'object') {
+      throw new KafkaProtocolError('Kafka Streams window join state contains an invalid header');
+    }
+    const header = candidate as Record<string, unknown>;
+    if (typeof header.key !== 'string' ||
+      (header.valueEncoding === 'null' && header.value !== null) ||
+      (header.valueEncoding === 'string' && typeof header.value !== 'string') ||
+      (header.valueEncoding === 'hex' && typeof header.value !== 'string') ||
+      (header.valueEncoding !== 'null' && header.valueEncoding !== 'string' && header.valueEncoding !== 'hex')) {
+      throw new KafkaProtocolError('Kafka Streams window join state contains an invalid header');
+    }
+    if (header.valueEncoding === 'null') {
+      return Object.freeze({ key: header.key, value: null });
+    }
+    if (header.valueEncoding === 'string') {
+      return Object.freeze({ key: header.key, value: header.value as string });
+    }
+    return Object.freeze({ key: header.key, value: decodeHex(header.value as string) });
+  }));
 }
 
 function encodeHex(bytes: Uint8Array): string {
@@ -113,6 +165,7 @@ export function kafkaStreamsWindowJoinEntriesSerde(
           value: encodeHex(encodedValue),
           matched: entry.matched,
           outerEmitted: entry.outerEmitted,
+          ...(entry.headers === undefined ? {} : { headers: encodeWindowJoinHeaders(entry.headers) }),
         };
       });
       return encoder.encode(JSON.stringify(entries));
@@ -140,6 +193,7 @@ export function kafkaStreamsWindowJoinEntriesSerde(
           value?: unknown;
           matched?: unknown;
           outerEmitted?: unknown;
+          headers?: unknown;
         };
         if (typeof entry.id !== 'string' || entry.id.length === 0 ||
           typeof entry.timestamp !== 'string' || !/^-?\d+$/.test(entry.timestamp) ||
@@ -163,6 +217,7 @@ export function kafkaStreamsWindowJoinEntriesSerde(
           value: decodedValue,
           matched: entry.matched,
           outerEmitted: entry.outerEmitted,
+          ...(entry.headers === undefined ? {} : { headers: decodeWindowJoinHeaders(entry.headers) }),
         };
       });
     },

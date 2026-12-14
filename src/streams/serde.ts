@@ -1,7 +1,8 @@
 import { KafkaProtocolError } from '../errors.js';
+import type { KafkaRecordHeader } from '../protocol/produce.js';
 
 export interface KafkaStreamsSerde<Value> {
-  serialize(value: Value | null): Uint8Array | null;
+  serialize(value: Value | null, headers?: readonly KafkaRecordHeader[]): Uint8Array | null;
   deserialize(value: Uint8Array | null): Value | null;
 }
 

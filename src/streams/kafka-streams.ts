@@ -1,85 +1,170 @@
 import { KafkaProtocolError } from '../errors.js';
 import type { KafkaClientOptions, KafkaTransactionalOffset } from '../client/kafka-client-shared.js';
 import { KafkaClient } from '../client/kafka-client.js';
-import type { KafkaConsumerOptions, KafkaConsumerPartition, KafkaConsumerRecord } from '../client/kafka-consumer.js';
-import { kafkaConfigResourceTypes } from '../protocol/config-resources.js';
 import type {
-  KafkaStreamsOperation,
-  KafkaStreamsRecord,
+  KafkaConsumerGroupMembershipOperation,
+  KafkaConsumerOptions,
+  KafkaConsumerPartition,
+  KafkaConsumerRecord,
+} from '../client/kafka-consumer.js';
+import type {
   KafkaStreamsRecordContext,
-  KafkaStreamsGlobalStateStore,
-  KafkaStreamsRepartitionTopic,
-  KafkaStreamsStateStore,
-  KafkaStreamsTopology,
-  KafkaStreamsTopologyBranch,
+  KafkaStreamsGlobalStateStore, KafkaStreamsRepartitionTopic, KafkaStreamsStateStore,
+  KafkaStreamsTopology, KafkaStreamsTopologyBranch,
 } from './streams-builder.js';
 import {
   KafkaStreamsWindowJoinProcessor,
   type KafkaStreamsWindowJoinBatch as KafkaStreamsSinkBatch,
   type KafkaStreamsWindowJoinStoredValue as KafkaStreamsStoredValue,
 } from './streams-window-join-runtime.js';
-import { processKafkaStreamsStatelessOperation } from './streams-stateless-runtime.js';
-import { serializeKafkaStreamsBranchSink } from './streams-sink-runtime.js';
 import { emitKafkaLog } from '../observability.js';
 import { KafkaStreamsGlobalStoreRuntime } from './streams-global-store-runtime.js';
 import { KafkaStreamsRepartitionManager } from './streams-repartition-manager.js';
 import { createKafkaStreamsLocalReadOnlyStore } from './streams-local-store-runtime.js';
-import { KafkaStreamsWindowedAggregateProcessor } from './streams-windowed-aggregate-runtime.js';
-import { KafkaStreamsTableGroupByProcessor } from './streams-table-groupby-runtime.js';
 import {
-  createKafkaStreamsProcessorBindings,
-  KafkaStreamsProcessorRuntime,
-  resolveKafkaStreamsStateDirectory,
-  validateKafkaStreamsApplicationId,
-  validateKafkaStreamsProcessingGuarantee,
+  createKafkaStreamsProcessorBindings, KafkaStreamsProcessorRuntime,
+  resolveKafkaStreamsStateDirectory, validateKafkaStreamsApplicationId,
   validateKafkaStreamsReplicationFactor,
-  type KafkaStreamsProcessorPunctuationResult,
 } from './streams-processor-runtime.js';
 import {
-  validateKafkaStreamsCoPartitionTopology,
   validateKafkaStreamsCoPartitionedSources,
 } from './streams-cogrouped-runtime.js';
 import {
   createRunController,
-  cloneStateStoreValue,
-  decodeTimestampedValue,
   offsetKey,
-  stateKeyId,
   stateStoreTopicName,
-  timestampedValue,
-  transactionIdForAssignment,
-  validateKafkaStreamsInternalTopicName,
-  validateKafkaStreamsRepartitionTopicDefinition,
   validateGlobalStoreDefinitions,
 } from './streams-runtime-utils.js';
-import type { KafkaStreamsReadOnlyKeyValueStore } from './streams-table.js';
-import { topicAlreadyExists } from '../protocol/error-codes.js';
+import type { KafkaStreamsReadOnlyKeyValueStore, KafkaStreamsReadOnlyKeyValueStoreWithHeaders } from './streams-table.js';
+import type { KafkaStreamsPartitioner, KafkaStreamsWindowType } from './streams-types.js';
+import { parseKafkaStreamsApplicationServer } from './streams-metadata.js';
+import type { KafkaStreamsHostInfo, KafkaStreamsKeyQueryMetadata, KafkaStreamsKeyQueryOptions, KafkaStreamsMetadata } from './streams-metadata.js';
+import { KafkaStreamsMetadataRuntime } from './streams-metadata-runtime.js';
 import {
   KafkaStreamsMetricsRegistry,
+  type KafkaStreamsMetricName,
+  type KafkaStreamsMetric,
   type KafkaStreamsMetricObserver,
 } from './streams-metrics.js';
 import {
-  compileKafkaStreamsTopicPattern,
+  KafkaStreamsClientMetricsRuntime,
+  registerKafkaStreamsStateStoreMetrics,
+} from './streams-metrics-runtime.js';
+import { KafkaStreamsTaskMetricsRuntime } from './streams-task-metrics-runtime.js';
+import { abortKafkaStreamsTransaction, abortKafkaStreamsTransactions } from './streams-transaction-runtime.js';
+import { KafkaStreamsStateStoreBuffer } from './streams-state-store-buffer.js';
+import { persistCommittedKafkaStreamsStateStoreSnapshots } from './streams-local-state-store.js';
+import {
+  configureKafkaStreamsStateStores, kafkaStreamsStateStoreSettings, queryableStateStoreNames,
+  kafkaStreamsUncommittedStateStoreBytesPerThread,
+  selectGlobalConsumerOptions, stateStoreSourceBranches, validateRepartitionTopology,
+  validateStateStoreTopics, validateTopologyRuntimeOptions, windowedStateStoreTypes,
+} from './streams-runtime-validation.js';
+import {
   kafkaStreamsBranchesForTopic,
   kafkaStreamsSubscriptionPattern,
   sourceTopicPatternsForTopology,
-  validateKafkaStreamsPatternSourceAssignments,
   type KafkaStreamsPatternBranch,
 } from './streams-pattern.js';
+import {
+  createKafkaStreamsGroupMembership,
+  createKafkaStreamsStateRestoreConsumer,
+  createKafkaStreamsTopicPatternBranches,
+  resolveKafkaStreamsGroupSettings,
+  resolveKafkaStreamsProcessingGuarantee,
+  resolveKafkaStreamsThreadCount,
+  createKafkaStreamsControlConsumer,
+  streamsIsolationLevel,
+} from './streams-runtime-options.js';
+import {
+  KafkaStreamsClassicGroupMembership,
+  kafkaStreamsClassicTaskIdsForAssignment,
+} from './streams-classic-assignor.js';
+import type { KafkaStreamsClassicAssignorOptions } from './streams-classic-assignor.js';
+import type { KafkaStreamsQueryRequest, KafkaStreamsStateQueryResult } from './streams-query.js';
+import { executeKafkaStreamsStateQuery, KafkaStreamsStateStorePositionTracker } from './streams-query-runtime.js';
+import { assertKafkaStreamsChangelogTopicCompacted, ensureKafkaStreamsChangelogTopic } from './streams-changelog-runtime.js';
+import {
+  createKafkaStreamsSubtopologyMapping,
+  type KafkaStreamsGroupMembership,
+  type KafkaStreamsSubtopologyMapping,
+  type KafkaStreamsTaskAssignmentMembership,
+} from './streams-group-runtime.js';
+import {
+  kafkaStreamsLocalTaskOffsetSums,
+  readKafkaStreamsGroupTaskOffsets,
+  type KafkaStreamsTaskOffsetRuntimeOptions,
+} from './streams-task-offsets-runtime.js';
+import { readKafkaStreamsLocalStorePartitionLags, type KafkaStreamsLagInfo } from './streams-lags-runtime.js';
+import type { KafkaStreamsTaskId } from './streams-task-id.js';
+import {
+  mergeKafkaStreamsOutputBatches,
+  processKafkaStreamsRecordsInLanes,
+} from './streams-processing-lanes.js';
+import { KafkaStreamsProcessingControl } from './streams-processing-control.js';
+import { createKafkaStreamsWorkerConsumer } from './streams-worker-consumer-runtime.js';
+import {
+  claimKafkaStreamsStateDirectory,
+  cleanUpKafkaStreamsStateDirectory,
+  initializeKafkaStreamsProcessId,
+} from './streams-state-directory-runtime.js';
+import { KafkaStreamsStateRuntime } from './streams-state-runtime.js';
+import { KafkaStreamsAssignedStateRuntime } from './streams-assigned-state-runtime.js';
+import { KafkaStreamsTopologyExecutor } from './streams-topology-executor.js';
+import { KafkaStreamsThreadRuntime } from './streams-thread-runtime.js';
+import { KafkaStreamsThreadScalingRuntime } from './streams-thread-scaling-runtime.js';
+import { KafkaStreamsApplicationShutdownError } from './streams-errors.js';
+import { closeKafkaStreamsResources } from './streams-close-runtime.js';
+import { kafkaStreamsLocalThreadMetadata } from './streams-thread-metadata.js';
+import {
+  createKafkaStreamsClientPools,
+  readKafkaStreamsClientInstanceIds,
+  type KafkaStreamsClientInstanceIds,
+} from './streams-client-runtime.js';
+import {
+  KafkaStreamsRestoreListenerRuntime,
+  type KafkaStreamsStandbyUpdateListener,
+  type KafkaStreamsStateRestoreListener,
+} from './streams-restore-listener-runtime.js';
 
 export type KafkaStreamsProcessingGuarantee = 'at_least_once' | 'exactly_once_v2';
 
-export type KafkaStreamsState = 'created' | 'running' | 'stopping' | 'stopped' | 'failed';
+export type KafkaStreamsQueryIsolationLevel = 'READ_UNCOMMITTED' | 'READ_COMMITTED';
+
+export interface KafkaStreamsStoreOptions {
+  readonly isolationLevel?: KafkaStreamsQueryIsolationLevel;
+}
+
+export type KafkaStreamsState = 'created' | 'rebalancing' | 'running' | 'stopping' | 'stopped' | 'failed';
+
+export type KafkaStreamsStateListener = (newState: KafkaStreamsState, oldState: KafkaStreamsState) => void;
+
+export type KafkaStreamsThreadExceptionResponse =
+  | 'REPLACE_THREAD'
+  | 'SHUTDOWN_CLIENT'
+  | 'SHUTDOWN_APPLICATION';
+
+export type KafkaStreamsUncaughtExceptionHandler = (cause: unknown) => KafkaStreamsThreadExceptionResponse;
+
+export interface KafkaStreamsThreadMetadata {
+  readonly threadName: string;
+  readonly threadState: KafkaStreamsState;
+  readonly activeTasks: readonly KafkaStreamsTaskId[];
+  readonly standbyTasks: readonly KafkaStreamsTaskId[];
+  readonly warmupTasks: readonly KafkaStreamsTaskId[];
+}
 
 export interface KafkaStreamsOptions extends Omit<KafkaClientOptions, 'brokers' | 'transactionalId' | 'enable2Pc'> {
   readonly applicationId: string;
   readonly applicationConfig?: Readonly<Record<string, unknown>>;
   readonly brokers: readonly string[];
+  readonly groupProtocol?: 'classic' | 'streams';
+  readonly topologyDescriptionPushEnabled?: boolean;
   readonly onStreamsMetric?: KafkaStreamsMetricObserver;
   readonly stateDir?: string;
   readonly autoOffsetReset?: NonNullable<KafkaConsumerOptions['autoOffsetReset']>;
   readonly consumer?: Omit<KafkaConsumerOptions,
-    'groupId' | 'isolationLevel' | 'enableAutoCommit' | 'autoCommitIntervalMs' | 'autoOffsetReset'>;
+    'groupId' | 'groupProtocol' | 'isolationLevel' | 'enableAutoCommit' | 'autoCommitIntervalMs' | 'autoOffsetReset'>;
   readonly processingGuarantee?: KafkaStreamsProcessingGuarantee;
   readonly stateChangelogReplicationFactor?: number;
   readonly repartitionTopicReplicationFactor?: number;
@@ -89,203 +174,48 @@ export interface KafkaStreamsRunOptions {
   readonly signal?: AbortSignal;
 }
 
-type KafkaStreamsAggregateOperation = Extract<
-  KafkaStreamsTopologyBranch['operations'][number],
-  { readonly kind: 'aggregate' }
->;
-
-type KafkaStreamsTableTableJoinOperation = Extract<
-  KafkaStreamsTopologyBranch['operations'][number],
-  { readonly kind: 'table-table-join' }
->;
+export interface KafkaStreamsCloseOptions {
+  readonly timeoutMs?: number;
+  readonly groupMembershipOperation?: KafkaConsumerGroupMembershipOperation;
+}
 
 const defaultExactlyOnceTransactionTimeoutMs = 10_000;
 
-function validateRepartitionTopology(
-  topology: KafkaStreamsTopology,
-  applicationId: string,
-): { readonly topics: readonly KafkaStreamsRepartitionTopic[]; readonly names: ReadonlySet<string> } {
-  const topics = topology.repartitionTopics ?? [];
-  const names = new Set(topics.map(({ name }) => name));
-  const sourceTopicPatterns = sourceTopicPatternsForTopology(topology);
-  const knownSourcePatterns = new Set(sourceTopicPatterns);
-  if (names.size !== topics.length) {
-    throw new KafkaProtocolError('Kafka Streams repartition topic names must be unique');
-  }
-  for (const topic of topics) {
-    validateKafkaStreamsInternalTopicName(`${applicationId}-${topic.name}`, 'repartition');
-    validateKafkaStreamsRepartitionTopicDefinition(topic);
-    if (topic.sourceTopics.some((sourceTopic) => !topology.sourceTopics.includes(sourceTopic))) {
-      throw new KafkaProtocolError(`Kafka Streams repartition topic ${topic.name} references unknown sources`);
-    }
-    if ((topic.sourceTopicPatterns ?? []).some((pattern) => !knownSourcePatterns.has(pattern))) {
-      throw new KafkaProtocolError(`Kafka Streams repartition topic ${topic.name} references unknown source patterns`);
-    }
-    if (topic.partitionCountSourceTopic !== undefined &&
-      !topology.sourceTopics.includes(topic.partitionCountSourceTopic) &&
-      !sourceTopicPatterns.some((pattern) => compileKafkaStreamsTopicPattern(pattern)
-        .matches(topic.partitionCountSourceTopic!))) {
-      throw new KafkaProtocolError(
-        `Kafka Streams repartition topic ${topic.name} references an unknown partition-count source`,
-      );
-    }
-  }
-  const physicalNames = new Set(topics.map(({ name }) => `${applicationId}-${name}`));
-  const externalSourceTopics = [
-    ...topology.sourceTopics,
-    ...(topology.globalStores ?? []).map(({ sourceTopic }) => sourceTopic),
-  ];
-  const hasExternalSourceCollision = externalSourceTopics.some((sourceTopic) =>
-    !names.has(sourceTopic) && physicalNames.has(sourceTopic));
-  const hasGlobalSourceCollision = (topology.globalStores ?? []).some(({ sourceTopic }) =>
-    names.has(sourceTopic) || physicalNames.has(sourceTopic));
-  const hasExternalSinkCollision = topology.branches.some((branch) => branch.sinkTopic !== null &&
-    branch.internalSink !== true && physicalNames.has(branch.sinkTopic));
-  const hasUnknownInternalSink = topology.branches.some((branch) => branch.internalSink === true &&
-    (branch.sinkTopic === null || !names.has(branch.sinkTopic)));
-  if (hasExternalSourceCollision || hasGlobalSourceCollision || hasExternalSinkCollision || hasUnknownInternalSink) {
-    throw new KafkaProtocolError('Kafka Streams repartition topics conflict with an external source or sink');
-  }
-  return { topics, names };
-}
-
-function stateStoresForTopology(topology: KafkaStreamsTopology): readonly KafkaStreamsStateStore[] {
-  if (topology.stateStores !== undefined) {
-    return topology.stateStores;
-  }
-  const stateStores = new Map<string, KafkaStreamsStateStore>();
-  for (const branch of topology.branches) {
-    for (const operation of branch.operations) {
-      let stores: readonly KafkaStreamsStateStore[];
-      switch (operation.kind) {
-        case 'aggregate':
-        case 'table-update':
-        case 'table-transform':
-        case 'table-join':
-          stores = [operation.stateStore];
-          break;
-        case 'windowed-aggregate':
-          stores = [operation.stateStore, operation.streamTimeStore];
-          break;
-        case 'table-table-join':
-          stores = [operation.leftStateStore, operation.rightStateStore, operation.resultStateStore];
-          break;
-        case 'stream-stream-join':
-          stores = [operation.leftStateStore, operation.rightStateStore, operation.streamTimeStore];
-          break;
-        case 'processor':
-          stores = [...operation.stateStores, ...operation.streamTimeStores];
-          break;
-        default:
-          stores = [];
-      }
-      for (const stateStore of stores) {
-        const existing = stateStores.get(stateStore.name);
-        if (existing !== undefined && existing !== stateStore) {
-          throw new KafkaProtocolError(`Kafka Streams state store name ${stateStore.name} is used more than once`);
-        }
-        stateStores.set(stateStore.name, stateStore);
-      }
-    }
-  }
-  return [...stateStores.values()];
-}
-
-function queryableStateStoreNames(topology: KafkaStreamsTopology): ReadonlySet<string> {
-  const names = new Set<string>();
-  for (const branch of topology.branches) {
-    for (const operation of branch.operations) {
-      switch (operation.kind) {
-        case 'aggregate':
-        case 'table-update':
-        case 'table-transform':
-        case 'table-join':
-          names.add(operation.stateStore.name);
-          break;
-        case 'windowed-aggregate':
-          names.add(operation.stateStore.name);
-          break;
-        case 'table-table-join':
-          names.add(operation.leftStateStore.name);
-          names.add(operation.rightStateStore.name);
-          names.add(operation.resultStateStore.name);
-          break;
-        default:
-          break;
-      }
-    }
-  }
-  return names;
-}
-
-function validateStateStoreTopics(
-  topology: KafkaStreamsTopology,
-  applicationId: string,
-  stateStores: readonly KafkaStreamsStateStore[],
-  globalStores: readonly KafkaStreamsGlobalStateStore[],
-  repartitionTopics: readonly KafkaStreamsRepartitionTopic[],
-  repartitionTopicNames: ReadonlySet<string>,
-): void {
-  const stateTopics = new Set<string>();
-  const physicalTopicName = (name: string): string =>
-    repartitionTopicNames.has(name) ? `${applicationId}-${name}` : name;
-  for (const store of stateStores) {
-    if (!topology.sourceTopics.includes(store.sourceTopic)) {
-      throw new KafkaProtocolError(
-        `Kafka Streams state store ${store.name} references unknown source topic ${store.sourceTopic}`,
-      );
-    }
-    if (store.loggingEnabled === false) {
-      continue;
-    }
-    const changelogTopic = stateStoreTopicName(applicationId, store);
-    const conflicts = stateTopics.has(changelogTopic) ||
-      topology.sourceTopics.some((sourceTopic) => physicalTopicName(sourceTopic) === changelogTopic) ||
-      repartitionTopics.some(({ name }) => physicalTopicName(name) === changelogTopic) ||
-      globalStores.some(({ sourceTopic }) => sourceTopic === changelogTopic) ||
-      topology.branches.some((branch) => branch.sinkTopic !== null &&
-        physicalTopicName(branch.sinkTopic) === changelogTopic);
-    if (conflicts) {
-      throw new KafkaProtocolError(`Kafka Streams changelog topic ${changelogTopic} conflicts with the topology`);
-    }
-    stateTopics.add(changelogTopic);
-  }
-}
-
-function validateTopologyRuntimeOptions(
-  topology: KafkaStreamsTopology,
-  options: KafkaStreamsOptions,
-  consumerOptions: KafkaStreamsOptions['consumer'],
-): void {
-  if (!Array.isArray(options.brokers) || options.brokers.length === 0 ||
-    options.brokers.some((broker) => typeof broker !== 'string' || broker.trim().length === 0)) {
-    throw new KafkaProtocolError('Kafka Streams requires one or more bootstrap broker addresses');
-  }
-  const sourceTopicPatterns = sourceTopicPatternsForTopology(topology);
-  if ((topology.sourceTopics.length === 0 && sourceTopicPatterns.length === 0) || topology.branches.length === 0) {
-    throw new KafkaProtocolError('Kafka Streams requires a built source-to-sink topology');
-  }
-  for (const pattern of sourceTopicPatterns) {
-    compileKafkaStreamsTopicPattern(pattern);
-  }
-  validateKafkaStreamsCoPartitionTopology(topology, consumerOptions);
-}
-
 export class KafkaStreams {
+  private readonly topology: KafkaStreamsTopology;
+  private readonly applicationConfig: Readonly<Record<string, unknown>>;
+  private readonly groupProtocol: 'classic' | 'streams';
+  private readonly topologyDescriptionPushEnabled: boolean;
+  private readonly groupInstanceId: string | null;
+  private readonly subtopologyMapping: KafkaStreamsSubtopologyMapping;
+  private readonly numStandbyReplicas: number;
+  private readonly clientTags: readonly { readonly key: string; readonly value: string }[];
+  private readonly rackAwareAssignmentTags: readonly string[];
+  private readonly classicAssignmentMembership: KafkaStreamsClassicGroupMembership | undefined;
+  private readonly streamsGroupMembership: KafkaStreamsGroupMembership | undefined;
+  private readonly metadataRuntime: KafkaStreamsMetadataRuntime;
   private readonly clientOptions: KafkaClientOptions;
   private readonly globalConsumerOptions: Pick<
     KafkaConsumerOptions,
-    'fetchMaxWaitMs' | 'fetchMinBytes' | 'fetchMaxBytes' | 'partitionFetchMaxBytes'
+    'rackId' | 'fetchMaxWaitMs' | 'fetchMinBytes' | 'fetchMaxBytes' | 'partitionFetchMaxBytes' | 'maxPollRecords'
   >;
   private readonly client: KafkaClient;
+  private readonly workerClients: KafkaClient[];
+  private readonly producerClients: KafkaClient[];
+  private readonly globalStoreClients: ReadonlyMap<string, KafkaClient>;
+  private readonly stateRestoreClient: KafkaClient | undefined;
+  private readonly consumers: ReturnType<KafkaClient['consumer']>[];
   private readonly consumer: ReturnType<KafkaClient['consumer']>;
+  private readonly processingControl: KafkaStreamsProcessingControl;
+  private readonly threadRuntime: KafkaStreamsThreadRuntime;
+  private readonly threadScalingRuntime: KafkaStreamsThreadScalingRuntime;
   private readonly stateRestoreConsumer: ReturnType<KafkaClient['consumer']> | undefined;
   private readonly stateStores: readonly KafkaStreamsStateStore[];
   private readonly queryableStateStoreNames: ReadonlySet<string>;
+  private readonly windowedStoreTypes: ReadonlyMap<string, KafkaStreamsWindowType>;
+  private readonly stateStoreSourceBranches: ReadonlyMap<string, readonly KafkaStreamsTopologyBranch[]>;
   private readonly globalStores: readonly KafkaStreamsGlobalStateStore[];
   private readonly globalStoreRuntime: KafkaStreamsGlobalStoreRuntime;
-  private readonly windowedAggregateProcessor = new KafkaStreamsWindowedAggregateProcessor();
-  private readonly tableGroupByProcessor = new KafkaStreamsTableGroupByProcessor();
   private readonly repartitionManager: KafkaStreamsRepartitionManager;
   private readonly repartitionTopics: readonly KafkaStreamsRepartitionTopic[];
   private readonly repartitionTopicNames: ReadonlySet<string>;
@@ -294,31 +224,63 @@ export class KafkaStreams {
   private readonly internalPhysicalTopicNames: ReadonlySet<string>;
   private readonly stateChangelogReplicationFactor: number;
   private readonly repartitionTopicReplicationFactor: number;
-  private readonly stateValues = new Map<string, Map<number, Map<string, KafkaStreamsStoredValue>>>();
+  private readonly committedStateValues = new Map<string, Map<number, Map<string, KafkaStreamsStoredValue>>>();
+  private readonly stateValues: Map<string, Map<number, Map<string, KafkaStreamsStoredValue>>>;
+  private readonly stateStoreBuffer: KafkaStreamsStateStoreBuffer;
   private readonly windowJoinProcessor = new KafkaStreamsWindowJoinProcessor();
+  private readonly topologyExecutor: KafkaStreamsTopologyExecutor;
   private readonly processorRuntime: KafkaStreamsProcessorRuntime;
   private readonly processorMetrics: KafkaStreamsMetricsRegistry;
+  private readonly clientMetrics: KafkaStreamsClientMetricsRuntime;
+  private readonly taskMetrics: KafkaStreamsTaskMetricsRuntime;
   private readonly stateStorePartitionCounts = new Map<string, number>();
+  private readonly stateStoreTopicIds = new Map<string, string | null>();
+  private readonly stateStoreChangelogOffsets = new Map<string, Map<number, bigint>>();
+  private readonly stateStoreSnapshotOffsets = new Map<string, Map<number, bigint>>();
+  private readonly stateStorePositionTracker = new KafkaStreamsStateStorePositionTracker();
   private readonly repartitionPartitionCounts = new Map<string, number>();
   private readonly sinkPartitionCounts = new Map<string, number>();
-  private restoredStateAssignment = '';
-  private transactionClient: KafkaClient | undefined;
-  private transactionClientId: string | undefined;
+  private readonly transactionClients = new Map<number, {
+    readonly client: KafkaClient;
+    readonly id: string;
+    active: boolean;
+  }>();
   private readonly applicationId: string;
+  private processId: string | undefined;
+  private readonly configuredStreamThreadCount: number;
+  private streamThreadCount: number;
+  private streamConsumerOptions: KafkaStreamsOptions['consumer'];
+  private streamAutoOffsetReset: KafkaStreamsOptions['autoOffsetReset'];
+  private readonly applicationServer: KafkaStreamsHostInfo | null;
   private readonly stateDirectory: string;
+  private readonly stateDirectoryClaimToken = Symbol();
   private readonly processingGuarantee: KafkaStreamsProcessingGuarantee;
-  private stateValue: KafkaStreamsState = 'created';
+  private readonly enableTransactionalStateStores: boolean;
+  private readonly maxUncommittedStateStoreBytes: number;
+  private maxUncommittedStateStoreBytesPerThread: number;
+  private readonly defaultQueryIsolationLevel: KafkaStreamsQueryIsolationLevel;
+  private streamsGroupHeartbeatTask: Promise<void> | undefined;
+  private readonly stateRuntime: KafkaStreamsStateRuntime;
+  private readonly restoreListenerRuntime: KafkaStreamsRestoreListenerRuntime;
+  private readonly assignedStateRuntime: KafkaStreamsAssignedStateRuntime;
   private runController: AbortController | undefined;
   private runTask: Promise<void> | undefined;
   private cleanupTask: Promise<void> | undefined;
-  private transactionActive = false;
+  private closeMembershipOperation: KafkaConsumerGroupMembershipOperation = 'DEFAULT';
+  private closeMembershipOperationChosen = false;
   private readonly readinessPromise: Promise<void>;
   private resolveReadiness!: () => void;
   private rejectReadiness!: (cause: unknown) => void;
   private readinessSettled = false;
+  private uncaughtExceptionHandler: KafkaStreamsUncaughtExceptionHandler | undefined;
+  private shutdownApplicationRequested = false;
+  private readonly requestApplicationShutdown = (): void => {
+    this.shutdownApplicationRequested = true;
+    this.streamsGroupMembership?.requestApplicationShutdown();
+  };
 
   constructor(
-    private readonly topology: KafkaStreamsTopology,
+    topology: KafkaStreamsTopology,
     options: KafkaStreamsOptions,
   ) {
     this.readinessPromise = new Promise<void>((resolve, reject) => {
@@ -328,24 +290,44 @@ export class KafkaStreams {
     void this.readinessPromise.catch(() => undefined);
     validateKafkaStreamsApplicationId(options.applicationId);
     this.applicationId = options.applicationId;
+    const groupSettings = resolveKafkaStreamsGroupSettings(options);
+    this.groupProtocol = groupSettings.groupProtocol; this.applicationConfig = groupSettings.applicationConfig;
+    this.numStandbyReplicas = groupSettings.numStandbyReplicas; this.clientTags = groupSettings.clientTags;
+    this.rackAwareAssignmentTags = groupSettings.rackAwareAssignmentTags;
+    this.configuredStreamThreadCount = resolveKafkaStreamsThreadCount(this.applicationConfig);
+    this.streamThreadCount = this.configuredStreamThreadCount;
+    this.applicationServer = parseKafkaStreamsApplicationServer(this.applicationConfig['application.server']);
+    this.topologyDescriptionPushEnabled = groupSettings.topologyDescriptionPushEnabled;
+    this.groupInstanceId = options.consumer?.groupInstanceId ?? null;
+    this.subtopologyMapping = createKafkaStreamsSubtopologyMapping(topology);
     this.stateDirectory = resolveKafkaStreamsStateDirectory(options.stateDir);
     this.processorMetrics = new KafkaStreamsMetricsRegistry(options.applicationConfig, options.onStreamsMetric);
-    this.processingGuarantee = options.processingGuarantee ?? 'at_least_once';
-    validateKafkaStreamsProcessingGuarantee(this.processingGuarantee);
-    this.stateStores = stateStoresForTopology(topology);
-    this.queryableStateStoreNames = queryableStateStoreNames(topology);
-    this.globalStores = topology.globalStores ?? [];
-    const repartitionValidation = validateRepartitionTopology(topology, this.applicationId);
+    this.processingGuarantee = resolveKafkaStreamsProcessingGuarantee(options.processingGuarantee);
+    const stateStoreSettings = kafkaStreamsStateStoreSettings(options.applicationConfig);
+    this.topology = configureKafkaStreamsStateStores(topology, stateStoreSettings.dslStoreFormat, options.applicationConfig?.['windowstore.changelog.additional.retention.ms']);
+    this.classicAssignmentMembership = this.groupProtocol === 'classic'
+      ? new KafkaStreamsClassicGroupMembership(this.topology, this.subtopologyMapping)
+      : undefined;
+    this.stateStores = this.topology.stateStores ?? [];
+    this.enableTransactionalStateStores = stateStoreSettings.enabled;
+    this.maxUncommittedStateStoreBytes = stateStoreSettings.maxUncommittedBytes;
+    this.maxUncommittedStateStoreBytesPerThread = kafkaStreamsUncommittedStateStoreBytesPerThread(
+      this.maxUncommittedStateStoreBytes,
+      this.streamThreadCount,
+    );
+    this.defaultQueryIsolationLevel = stateStoreSettings.queryIsolationLevel;
+    this.stateStoreBuffer = new KafkaStreamsStateStoreBuffer(this.stateStores);
+    this.stateValues = this.stateStoreBuffer.wrap(this.committedStateValues);
+    registerKafkaStreamsStateStoreMetrics(this.processorMetrics, this.applicationId, this.stateStores, this.stateStoreBuffer);
+    this.queryableStateStoreNames = queryableStateStoreNames(this.topology);
+    this.windowedStoreTypes = windowedStateStoreTypes(this.topology);
+    this.stateStoreSourceBranches = stateStoreSourceBranches(this.topology);
+    this.globalStores = this.topology.globalStores ?? [];
+    const repartitionValidation = validateRepartitionTopology(this.topology, this.applicationId);
     this.repartitionTopics = repartitionValidation.topics;
     this.repartitionTopicNames = repartitionValidation.names;
-    this.sourceTopicPatterns = sourceTopicPatternsForTopology(topology);
-    this.topicPatternBranches = topology.branches.flatMap((branch) => {
-      const patterns = branch.sourceTopicPatterns ?? [];
-      return patterns.length === 0 ? [] : [{
-        branch,
-        matchers: patterns.map(compileKafkaStreamsTopicPattern),
-      }];
-    });
+    this.sourceTopicPatterns = sourceTopicPatternsForTopology(this.topology);
+    this.topicPatternBranches = createKafkaStreamsTopicPatternBranches(this.topology);
     this.internalPhysicalTopicNames = new Set([
       ...this.repartitionTopics.map(({ name }) => this.physicalTopicName(name)),
       ...this.stateStores.filter(({ loggingEnabled }) => loggingEnabled !== false)
@@ -357,7 +339,7 @@ export class KafkaStreams {
     validateKafkaStreamsReplicationFactor(this.repartitionTopicReplicationFactor, 'repartition topic');
     validateGlobalStoreDefinitions(this.globalStores, this.stateStores);
     validateStateStoreTopics(
-      topology,
+      this.topology,
       this.applicationId,
       this.stateStores,
       this.globalStores,
@@ -367,6 +349,8 @@ export class KafkaStreams {
     const {
       applicationId: _applicationId,
       applicationConfig: _applicationConfig,
+      groupProtocol: _groupProtocol,
+      topologyDescriptionPushEnabled: _topologyDescriptionPushEnabled,
       onStreamsMetric: _onStreamsMetric,
       stateDir: _stateDir,
       brokers,
@@ -377,7 +361,8 @@ export class KafkaStreams {
       repartitionTopicReplicationFactor: _repartitionTopicReplicationFactor,
       ...clientOptions
     } = options;
-    validateTopologyRuntimeOptions(topology, options, consumerOptions);
+    this.streamConsumerOptions = consumerOptions; this.streamAutoOffsetReset = autoOffsetReset;
+    validateTopologyRuntimeOptions(this.topology, options, consumerOptions);
     // These controls stay owned by the Streams runtime even for untyped callers.
     const safeClientOptions = { ...clientOptions } as Record<string, unknown>;
     delete safeClientOptions.transactionalId;
@@ -387,50 +372,68 @@ export class KafkaStreams {
       brokers,
       clientId: (safeClientOptions.clientId as string | undefined) ?? this.applicationId + '-streams',
     };
-    this.globalConsumerOptions = {
-      ...(consumerOptions?.fetchMaxWaitMs === undefined ? {} : { fetchMaxWaitMs: consumerOptions.fetchMaxWaitMs }),
-      ...(consumerOptions?.fetchMinBytes === undefined ? {} : { fetchMinBytes: consumerOptions.fetchMinBytes }),
-      ...(consumerOptions?.fetchMaxBytes === undefined ? {} : { fetchMaxBytes: consumerOptions.fetchMaxBytes }),
-      ...(consumerOptions?.partitionFetchMaxBytes === undefined
-        ? {}
-        : { partitionFetchMaxBytes: consumerOptions.partitionFetchMaxBytes }),
-    };
-    this.client = new KafkaClient(this.clientOptions);
+    this.clientMetrics = new KafkaStreamsClientMetricsRuntime(
+      this.processorMetrics,
+      this.applicationId,
+      this.clientOptions.clientId ?? `${this.applicationId}-streams`,
+      () => this.processId,
+      () => this.stateRuntime.state,
+      () => this.threadRuntime.liveWorkerCount,
+      (this.applicationConfig['metrics.recording.level'] ?? 'INFO') as 'INFO' | 'DEBUG' | 'TRACE',
+    );
+    this.taskMetrics = new KafkaStreamsTaskMetricsRuntime({
+      registry: this.processorMetrics,
+      clientId: this.clientOptions.clientId ?? `${this.applicationId}-streams`,
+      topology: this.topology,
+      mapping: this.subtopologyMapping,
+      topicPatternBranches: this.topicPatternBranches,
+      internalPhysicalTopicNames: this.internalPhysicalTopicNames,
+      getConsumers: () => this.consumers, getMembership: () => this.taskAssignmentMembership(),
+      getClassicMembership: () => this.classicAssignmentMembership,
+      physicalTopicName: (topicName) => this.physicalTopicName(topicName),
+    });
+    this.stateRuntime = new KafkaStreamsStateRuntime(this.clientOptions.onLog, () => this.clientMetrics.recordState());
+    this.restoreListenerRuntime = new KafkaStreamsRestoreListenerRuntime();
+    this.globalConsumerOptions = selectGlobalConsumerOptions(consumerOptions);
+    const clientPools = createKafkaStreamsClientPools({
+      clientOptions: this.clientOptions,
+      streamThreadCount: this.configuredStreamThreadCount,
+      processingGuarantee: this.processingGuarantee,
+      globalStoreTopics: this.globalStores.map(({ sourceTopic }) => sourceTopic),
+      hasStateStores: this.stateStores.length > 0,
+    });
+    this.client = clientPools.client; this.workerClients = [...clientPools.workerClients];
+    this.producerClients = [...clientPools.producerClients]; this.globalStoreClients = clientPools.globalStoreClients;
+    this.stateRestoreClient = clientPools.stateRestoreClient;
     this.globalStoreRuntime = new KafkaStreamsGlobalStoreRuntime(
-      this.client,
+      this.globalStoreClients,
       this.globalStores,
       this.globalConsumerOptions,
-      this.processingGuarantee === 'exactly_once_v2' ? 'read_committed' : 'read_uncommitted',
+      streamsIsolationLevel(this.processingGuarantee),
+      this.restoreListenerRuntime,
     );
-    const bindings = createKafkaStreamsProcessorBindings(this.topology, (topic) => this.physicalTopicName(topic));
-    this.processorRuntime = new KafkaStreamsProcessorRuntime(
-      this.applicationId, this.stateValues,
-      bindings,
-      options.applicationConfig,
-      Object.freeze({
-        'application.id': this.applicationId,
-        'bootstrap.servers': Object.freeze([...brokers]),
-        'processing.guarantee': this.processingGuarantee,
-        'state.dir': this.stateDirectory,
-        'metrics.recording.level': options.applicationConfig?.['metrics.recording.level'] ?? 'INFO',
-        'metrics.sample.window.ms': options.applicationConfig?.['metrics.sample.window.ms'] ?? 30_000,
-        'metrics.num.samples': options.applicationConfig?.['metrics.num.samples'] ?? 2,
-      }),
-      this.stateDirectory,
-      this.processorMetrics,
-      this.globalStoreRuntime,
-      () => this.stateValue === 'running',
+    this.processorRuntime = this.createProcessorRuntime(options, brokers, stateStoreSettings.dslStoreFormat);
+    this.topologyExecutor = this.createTopologyExecutor();
+    this.consumer = createKafkaStreamsControlConsumer(
+      this.client,
+      this.applicationId,
+      this.streamConsumerOptions,
+      this.streamAutoOffsetReset,
+      this.processingGuarantee,
     );
-    const safeConsumerOptions = { ...consumerOptions } as Record<string, unknown>;
-    delete safeConsumerOptions.enableAutoCommit;
-    delete safeConsumerOptions.autoCommitIntervalMs;
-    this.consumer = this.client.consumer({
-      ...safeConsumerOptions,
-      groupId: this.applicationId,
-      autoOffsetReset: autoOffsetReset ?? 'earliest',
-      isolationLevel: this.processingGuarantee === 'exactly_once_v2' ? 'read_committed' : 'read_uncommitted',
-      enableAutoCommit: false,
-    } as KafkaConsumerOptions);
+    this.consumers = this.workerClients.map((workerClient, threadIndex) => this.createConsumer(workerClient, threadIndex));
+    this.processingControl = new KafkaStreamsProcessingControl(this.consumers);
+    this.streamsGroupMembership = this.createGroupMembership(consumerOptions);
+    this.metadataRuntime = new KafkaStreamsMetadataRuntime({
+      isReady: () => this.readinessSettled && this.stateValue === 'running',
+      endpointPartitions: () => this.streamsGroupMembership?.partitionsByUserEndpoint ??
+        this.classicAssignmentMembership?.partitionsByUserEndpoint ?? [],
+      stateStores: this.stateStores,
+      globalStores: this.globalStores,
+      stateStorePartitionCounts: this.stateStorePartitionCounts,
+      applicationServer: this.applicationServer,
+      physicalTopicName: (topicName) => this.physicalTopicName(topicName),
+    });
     this.repartitionManager = new KafkaStreamsRepartitionManager(
       this.client,
       this.consumer,
@@ -440,18 +443,303 @@ export class KafkaStreams {
       this.internalPhysicalTopicNames,
       this.topology.coPartitionGroups ?? [],
     );
-    this.stateRestoreConsumer = this.stateStores.length === 0
-      ? undefined
-      : this.client.consumer({ autoOffsetReset: 'earliest', isolationLevel: 'read_committed' });
+    this.stateRestoreConsumer = createKafkaStreamsStateRestoreConsumer(
+      this.stateRestoreClient ?? this.client,
+      this.stateStores.length,
+    );
+    this.assignedStateRuntime = this.createAssignedStateRuntime();
+    this.threadRuntime = this.createThreadRuntime();
+    this.threadScalingRuntime = new KafkaStreamsThreadScalingRuntime(this.configuredStreamThreadCount, {
+      applicationId: this.applicationId,
+      clientOptions: this.clientOptions,
+      groupProtocol: this.groupProtocol,
+      processingGuarantee: this.processingGuarantee,
+      sourceTopics: this.topology.sourceTopics,
+      sourceTopicPatterns: this.sourceTopicPatterns,
+      physicalTopicName: (topicName) => this.physicalTopicName(topicName),
+      workerClients: this.workerClients,
+      producerClients: this.producerClients,
+      consumers: this.consumers,
+      transactionClients: this.transactionClients,
+      processingControl: this.processingControl,
+      threadRuntime: this.threadRuntime,
+      groupMembership: this.streamsGroupMembership,
+      canScale: () => (this.stateValue === 'running' || this.stateValue === 'rebalancing') &&
+        this.threadRuntime.isRunning,
+      getUncaughtExceptionHandler: () => this.uncaughtExceptionHandler,
+      createConsumer: (workerClient, threadIndex) => this.createConsumer(workerClient, threadIndex),
+      consumerAssignments: () => this.consumerAssignments(),
+      createTransactionClient: (threadIndex) => this.createTransactionClient(threadIndex),
+      abortTransaction: (threadIndex) => abortKafkaStreamsTransaction(this.transactionClients, threadIndex),
+      requestApplicationShutdown: this.requestApplicationShutdown,
+      onThreadCountChanged: (threadCount) => {
+        this.streamThreadCount = threadCount;
+        this.maxUncommittedStateStoreBytesPerThread =
+          kafkaStreamsUncommittedStateStoreBytesPerThread(this.maxUncommittedStateStoreBytes, threadCount);
+      },
+    });
+    this.clientMetrics.recordAll();
   }
 
-  get state(): KafkaStreamsState {
-    return this.stateValue;
+  private createThreadRuntime(): KafkaStreamsThreadRuntime {
+    return new KafkaStreamsThreadRuntime({
+      consumers: this.consumers,
+      getMembership: () => this.streamsGroupMembership,
+      consumerAssignments: () => this.consumerAssignments(),
+      applyGroupAssignment: (signal) => this.applyStreamsGroupAssignment(signal),
+      processorRuntime: this.processorRuntime,
+      assignedStateRuntime: this.assignedStateRuntime,
+      processingControl: this.processingControl,
+      topicPatternBranches: this.topicPatternBranches,
+      internalPhysicalTopicNames: this.internalPhysicalTopicNames,
+      processBatch: (records, consumer, threadIndex, assignment) =>
+        this.processBatch(records, consumer, threadIndex, assignment),
+      handleThreadException: (cause, threadIndex) => this.threadScalingRuntime.handleThreadException(cause, threadIndex),
+      replaceThread: (threadIndex) => this.threadScalingRuntime.replaceThread(threadIndex),
+      onWorkerCountChanged: () => this.clientMetrics.recordLiveThreads(),
+      recordThreadLatency: (threadIndex, operation, durationMs) =>
+        this.clientMetrics.recordThreadLatency(threadIndex, operation, durationMs),
+      recordThreadRecords: (threadIndex, operation, recordCount) =>
+        this.clientMetrics.recordThreadRecords(threadIndex, operation, recordCount),
+      onThreadFailure: () => this.clientMetrics.recordFailedThread(),
+      onThreadStateChanged: (threadIndex, state) => {
+        this.clientMetrics.setThreadState(threadIndex, state);
+        this.taskMetrics.setThreadState(threadIndex, state);
+      },
+      onAssignmentUpdated: () => {
+        this.taskMetrics.syncAssignments();
+        this.clientMetrics.setThreadStates('PARTITIONS_REVOKED');
+        this.stateRuntime.transition('rebalancing');
+        this.stateStorePositionTracker.clearQueryablePartitions();
+        this.assignedStateRuntime.invalidateAssignment();
+      },
+      onAssignmentRestoring: () => this.taskMetrics.syncAssignments(), onAssignmentRestored: () => {
+        this.taskMetrics.syncAssignments();
+        this.clientMetrics.setThreadStates('PARTITIONS_ASSIGNED');
+      },
+      markReady: () => {
+        this.clientMetrics.setThreadStates('RUNNING');
+        this.markRuntimeReady();
+      },
+    });
   }
 
-  get guarantee(): KafkaStreamsProcessingGuarantee {
-    return this.processingGuarantee;
+  private createProcessorRuntime(
+    options: KafkaStreamsOptions,
+    brokers: readonly string[],
+    storeFormat: string,
+  ): KafkaStreamsProcessorRuntime {
+    const bindings = createKafkaStreamsProcessorBindings(
+      this.topology,
+      (topic) => this.physicalTopicName(topic),
+      this.groupProtocol === 'streams' ? this.subtopologyMapping.branchIds : undefined,
+    );
+    return new KafkaStreamsProcessorRuntime(
+      this.applicationId,
+      this.stateValues,
+      bindings,
+      options.applicationConfig,
+      Object.freeze({
+        'application.id': this.applicationId,
+        'bootstrap.servers': Object.freeze([...brokers]),
+        'num.stream.threads': this.configuredStreamThreadCount,
+        'processing.guarantee': this.processingGuarantee,
+        'enable.transactional.statestores': this.enableTransactionalStateStores,
+        'statestore.uncommitted.max.bytes': this.maxUncommittedStateStoreBytes,
+        'default.interactive.query.isolation.level': this.defaultQueryIsolationLevel,
+        'dsl.store.format': storeFormat,
+        'state.dir': this.stateDirectory,
+        'metrics.recording.level': options.applicationConfig?.['metrics.recording.level'] ?? 'INFO',
+        'metrics.sample.window.ms': options.applicationConfig?.['metrics.sample.window.ms'] ?? 30_000,
+        'metrics.num.samples': options.applicationConfig?.['metrics.num.samples'] ?? 2,
+      }),
+      this.stateDirectory,
+      this.processorMetrics,
+      this.globalStoreRuntime, () => this.stateValue === 'running', this.taskMetrics,
+    );
   }
+
+  private createTopologyExecutor(): KafkaStreamsTopologyExecutor {
+    return new KafkaStreamsTopologyExecutor({
+      applicationId: this.applicationId,
+      topology: this.topology,
+      stateValues: this.stateValues,
+      processorRuntime: this.processorRuntime,
+      stateStorePositionTracker: this.stateStorePositionTracker,
+      globalStoreRuntime: this.globalStoreRuntime,
+      windowJoinProcessor: this.windowJoinProcessor,
+      repartitionTopics: this.repartitionTopics,
+      repartitionPartitionCounts: this.repartitionPartitionCounts,
+      physicalTopicName: (topicName) => this.physicalTopicName(topicName),
+      sinkPartitionCount: (topicName) => this.sinkPartitionCount(topicName),
+      isInternalTopic: (topicName) => this.isInternalTopic(topicName),
+    });
+  }
+
+  private createConsumer(
+    workerClient: KafkaClient,
+    threadIndex: number,
+  ): ReturnType<KafkaClient['consumer']> {
+    const classicAssignorOptions: Omit<KafkaStreamsClassicAssignorOptions, 'uniqueField'> = {
+        shutdownRequested: () => this.shutdownApplicationRequested,
+        processId: () => this.processId,
+        onRebalanceStart: () => this.classicAssignmentMembership?.clearThreadAssignment(threadIndex),
+        previousActiveTasks: () => this.classicAssignmentMembership?.previousActiveTasksForThread(threadIndex) ?? [],
+        previousStandbyTasks: () => this.classicAssignmentMembership?.previousStandbyTasksForThread(threadIndex) ?? [],
+        previousStandbyTaskOffsetSums: () => kafkaStreamsLocalTaskOffsetSums(
+          this.taskOffsetRuntimeOptions(),
+          this.classicAssignmentMembership?.previousStandbyTasksForThread(threadIndex) ?? [],
+        ),
+        numStandbyReplicas: this.numStandbyReplicas,
+        clientTags: this.clientTags,
+        rackAwareAssignmentTags: this.rackAwareAssignmentTags,
+        applicationServer: this.applicationServer,
+        topology: this.topology,
+        mapping: this.subtopologyMapping,
+        topicPatternBranches: this.topicPatternBranches,
+        internalPhysicalTopicNames: this.internalPhysicalTopicNames,
+        physicalTopicName: (topicName) => this.physicalTopicName(topicName),
+    };
+    return createKafkaStreamsWorkerConsumer({
+      workerClient,
+      threadIndex,
+      applicationId: this.applicationId,
+      groupProtocol: this.groupProtocol,
+      consumerOptions: this.streamConsumerOptions,
+      autoOffsetReset: this.streamAutoOffsetReset,
+      processingGuarantee: this.processingGuarantee,
+      classicAssignorOptions,
+      stateRuntime: this.stateRuntime,
+      clearQueryablePartitions: () => this.stateStorePositionTracker.clearQueryablePartitions(),
+      processingControl: this.processingControl,
+      classicAssignmentMembership: this.classicAssignmentMembership,
+    });
+  }
+
+  private createGroupMembership(
+    consumerOptions: KafkaStreamsOptions['consumer'],
+  ): KafkaStreamsGroupMembership | undefined {
+    return createKafkaStreamsGroupMembership(this.groupProtocol, {
+        client: this.client,
+        consumer: this.consumer,
+        getConsumer: () => this.consumer,
+        getProcessId: () => this.processId,
+        getAssignment: () => this.consumerAssignments(),
+        assignPartitions: async (partitions) => {
+          await Promise.all(this.consumers.map((consumer, threadIndex) =>
+            consumer.assign(partitions.filter(({ partition }) =>
+              partition % this.streamThreadCount === threadIndex))));
+        },
+        setConsumerGroupMetadata: (memberId, memberEpoch) => {
+          for (const consumer of this.consumers) {
+            consumer.setStreamsGroupMetadata(memberId, memberEpoch);
+          }
+        },
+        clearConsumerGroupMetadata: () => {
+          for (const consumer of this.consumers) {
+            consumer.clearStreamsGroupMetadata();
+          }
+        },
+        applicationId: this.applicationId,
+        topology: this.topology,
+        mapping: this.subtopologyMapping,
+        topicPatternBranches: this.topicPatternBranches,
+        internalPhysicalTopicNames: this.internalPhysicalTopicNames,
+        stateChangelogReplicationFactor: this.stateChangelogReplicationFactor,
+        rebalanceTimeoutMs: consumerOptions?.rebalanceTimeoutMs ?? consumerOptions?.maxPollIntervalMs ?? 300_000,
+        groupInstanceId: this.groupInstanceId,
+        rackId: this.globalConsumerOptions.rackId ?? null,
+        applicationServer: this.applicationServer,
+        applicationConfig: this.applicationConfig,
+        topologyDescriptionPushEnabled: this.topologyDescriptionPushEnabled,
+        readTaskOffsets: (signal) => readKafkaStreamsGroupTaskOffsets(this.taskOffsetRuntimeOptions(), signal),
+        physicalTopicName: (topicName) => this.physicalTopicName(topicName),
+        onLog: this.clientOptions.onLog,
+        onApplicationShutdown: () => this.runController?.abort(new KafkaStreamsApplicationShutdownError()),
+      });
+  }
+
+  get state(): KafkaStreamsState { return this.stateRuntime.state; }
+  get guarantee(): KafkaStreamsProcessingGuarantee { return this.processingGuarantee; }
+  metrics(): ReadonlyMap<KafkaStreamsMetricName, KafkaStreamsMetric> { return this.processorMetrics.metrics(); }
+
+  setUncaughtExceptionHandler(handler: KafkaStreamsUncaughtExceptionHandler): void {
+    if (this.stateValue !== 'created') {
+      throw new KafkaProtocolError('Kafka Streams uncaught exception handler must be set before run');
+    }
+    if (typeof handler !== 'function') {
+      throw new KafkaProtocolError('Kafka Streams uncaught exception handler must be a function');
+    }
+    this.uncaughtExceptionHandler = handler;
+  }
+
+  async clientInstanceIds(
+    timeoutMs = this.clientOptions.requestTimeoutMs ?? 30_000,
+  ): Promise<KafkaStreamsClientInstanceIds> {
+    return readKafkaStreamsClientInstanceIds({
+      state: this.stateValue,
+      clientId: this.clientOptions.clientId ?? `${this.applicationId}-streams`,
+      timeoutMs,
+      processingGuarantee: this.processingGuarantee,
+      client: this.client,
+      workerClients: this.workerClients,
+      producerClients: this.producerClients,
+      globalStoreClients: this.globalStoreClients,
+      stateRestoreClient: this.stateRestoreClient,
+      transactionClients: this.transactionClients,
+    });
+  }
+
+  setStateListener(listener: KafkaStreamsStateListener): void { this.stateRuntime.setListener(listener); }
+
+  setGlobalStateRestoreListener(listener: KafkaStreamsStateRestoreListener): void {
+    if (this.stateValue !== 'created') {
+      throw new KafkaProtocolError('Kafka Streams state restore listener must be set before run');
+    }
+    this.restoreListenerRuntime.setStateRestoreListener(listener);
+  }
+
+  setStandbyUpdateListener(listener: KafkaStreamsStandbyUpdateListener): void {
+    if (this.stateValue !== 'created') {
+      throw new KafkaProtocolError('Kafka Streams standby update listener must be set before run');
+    }
+    this.restoreListenerRuntime.setStandbyUpdateListener(listener);
+  }
+
+  private createAssignedStateRuntime(): KafkaStreamsAssignedStateRuntime {
+    return new KafkaStreamsAssignedStateRuntime({
+      applicationId: this.applicationId,
+      stateStores: this.stateStores,
+      sourceTopicPatterns: this.sourceTopicPatterns,
+      stateStoreSourceBranches: this.stateStoreSourceBranches,
+      topicPatternBranches: this.topicPatternBranches,
+      consumer: this.consumer,
+      getConsumer: () => this.consumer,
+      getAssignment: () => this.consumerAssignments(),
+      stateRestoreConsumer: this.stateRestoreConsumer,
+      stateDirectory: this.stateDirectory,
+      topicIds: this.stateStoreTopicIds,
+      stateValues: this.stateValues,
+      stateStoreChangelogOffsets: this.stateStoreChangelogOffsets,
+      stateStoreSnapshotOffsets: this.stateStoreSnapshotOffsets,
+      positionTracker: this.stateStorePositionTracker,
+      windowJoinProcessor: this.windowJoinProcessor, restoreListeners: this.restoreListenerRuntime,
+      onLog: this.clientOptions.onLog,
+      isPaused: () => this.processingControl.isPaused,
+      getMembership: () => this.taskAssignmentMembership(),
+      taskOffsetRuntimeOptions: () => this.taskOffsetRuntimeOptions(),
+      onTaskRestoreBatch: (taskId, recordCount) => this.taskMetrics.recordTaskRestoration(taskId, recordCount), onTaskUpdateBatch: (taskId, recordCount) => this.taskMetrics.recordTaskUpdate(taskId, recordCount),
+      onTaskRestoreOffsetProgress: (taskId, offsetSlotsDelta) => this.taskMetrics.recordTaskRestoreOffsetProgress(taskId, offsetSlotsDelta),
+      physicalTopicName: (topicName) => this.physicalTopicName(topicName),
+      isStateStorePartitionAssigned: (storeName, partition) =>
+        this.isStateStorePartitionAssigned(storeName, partition),
+      inputPartitionsForStateStore: (storeName, topicName) =>
+        this.inputPartitionsForStateStore(storeName, topicName),
+      prepareStateStores: (signal) => this.prepareStateStores(signal),
+    });
+  }
+
+  private get stateValue(): KafkaStreamsState { return this.stateRuntime.state; }
 
   waitUntilReady(): Promise<void> {
     if (this.stateValue === 'created') {
@@ -460,7 +748,17 @@ export class KafkaStreams {
     return this.readinessPromise;
   }
 
-  store<Key, Value>(storeName: string): KafkaStreamsReadOnlyKeyValueStore<Key, Value> {
+  store<Key, Value>(
+    storeName: string,
+    options: KafkaStreamsStoreOptions = {},
+  ): KafkaStreamsReadOnlyKeyValueStore<Key, Value> {
+    if (options === null || typeof options !== 'object' || Array.isArray(options)) {
+      throw new KafkaProtocolError('Kafka Streams store options must be a property record');
+    }
+    const isolationLevel = options.isolationLevel ?? this.defaultQueryIsolationLevel;
+    if (isolationLevel !== 'READ_COMMITTED' && isolationLevel !== 'READ_UNCOMMITTED') {
+      throw new KafkaProtocolError('Kafka Streams store isolationLevel must be READ_UNCOMMITTED or READ_COMMITTED');
+    }
     if (this.globalStores.some((store) => store.name === storeName)) {
       return this.globalStoreRuntime.store(storeName, () => this.stateValue === 'running');
     }
@@ -471,19 +769,123 @@ export class KafkaStreams {
     if (!this.queryableStateStoreNames.has(storeName)) {
       throw new KafkaProtocolError(`Kafka Streams state store ${storeName} does not expose key-value queries`);
     }
-    return createKafkaStreamsLocalReadOnlyStore(
-      stateStore,
-      () => this.stateValues.get(storeName),
-      () => {
-        if (!this.readinessSettled || this.stateValue !== 'running') {
-          throw new KafkaProtocolError(`Kafka Streams state store ${storeName} is not available`);
-        }
-      },
-    );
+    const assertAvailable = (): void => {
+      if (!this.readinessSettled || this.stateValue !== 'running') {
+        throw new KafkaProtocolError(`Kafka Streams state store ${storeName} is not available`);
+      }
+    };
+    const createReadOnlyStore = (storeIsolationLevel: KafkaStreamsQueryIsolationLevel): KafkaStreamsReadOnlyKeyValueStore<Key, Value> =>
+      createKafkaStreamsLocalReadOnlyStore(
+        stateStore,
+        () => storeIsolationLevel === 'READ_COMMITTED'
+          ? this.committedStateValues.get(storeName)
+          : this.stateValues.get(storeName),
+        assertAvailable,
+        createReadOnlyStore,
+      );
+    return createReadOnlyStore(isolationLevel);
   }
 
+  storeWithHeaders<Key, Value>(
+    storeName: string,
+    options: KafkaStreamsStoreOptions = {},
+  ): KafkaStreamsReadOnlyKeyValueStoreWithHeaders<Key, Value> {
+    const stateStore = this.stateStores.find((store) => store.name === storeName);
+    if (stateStore === undefined) {
+      throw new KafkaProtocolError(`Kafka Streams headers-aware state store ${storeName} does not exist`);
+    }
+    if (stateStore.headersAware !== true) {
+      throw new KafkaProtocolError(`Kafka Streams state store ${storeName} is not headers-aware`);
+    }
+    return this.store<Key, Value>(storeName, options) as KafkaStreamsReadOnlyKeyValueStoreWithHeaders<Key, Value>;
+  }
+
+  query<Result>(request: KafkaStreamsQueryRequest<Result>): KafkaStreamsStateQueryResult<Result> {
+    return executeKafkaStreamsStateQuery(request, {
+      isReady: this.readinessSettled && this.stateValue === 'running',
+      stateStores: this.stateStores,
+      queryableStateStoreNames: this.queryableStateStoreNames,
+      stateStorePartitionCounts: this.stateStorePartitionCounts,
+      windowedStateStoreTypes: this.windowedStoreTypes,
+      globalStoreNames: this.globalStores.map(({ name }) => name),
+      getGlobalStore: (storeName) => this.globalStoreRuntime.store(
+        storeName,
+        () => this.stateValue === 'running',
+      ),
+      getGlobalStorePosition: (storeName) => this.globalStoreRuntime.position(storeName),
+      queryablePartitionsForStore: (storeName) => this.stateStorePositionTracker.queryablePartitions(storeName),
+      defaultIsolationLevel: this.defaultQueryIsolationLevel,
+      committedStateValues: this.committedStateValues,
+      stateValues: this.stateValues,
+      committedStateStorePositions: this.stateStorePositionTracker.committedStateStorePositions,
+      stateStorePositions: this.stateStorePositionTracker.stateStorePositions,
+    });
+  }
+
+  allLocalStorePartitionLags(): Promise<ReadonlyMap<string, ReadonlyMap<number, KafkaStreamsLagInfo>>> {
+    if (!this.readinessSettled || this.stateValue !== 'running') {
+      return Promise.resolve(new Map());
+    }
+    return readKafkaStreamsLocalStorePartitionLags({
+      applicationId: this.applicationId,
+      stateStores: this.stateStores,
+      stateStoreChangelogOffsets: this.stateStoreChangelogOffsets,
+      client: this.client,
+      queryablePartitionsForStore: (storeName) => this.stateStorePositionTracker.queryablePartitions(storeName),
+    });
+  }
+
+  metadataForAllStreamsClients(): readonly KafkaStreamsMetadata[] { return this.metadataRuntime.metadataForAllStreamsClients(); }
+  metadataForLocalThreads(): readonly KafkaStreamsThreadMetadata[] {
+    return kafkaStreamsLocalThreadMetadata({
+      state: this.stateValue,
+      clientId: this.clientOptions.clientId ?? `${this.applicationId}-streams`,
+      threadCount: this.streamThreadCount,
+      consumers: this.consumers,
+      membership: this.streamsGroupMembership,
+      classicMembership: this.classicAssignmentMembership,
+      activeClassicTaskIds: (assignment) => kafkaStreamsClassicTaskIdsForAssignment({
+        assignment,
+        topology: this.topology,
+        mapping: this.subtopologyMapping,
+        topicPatternBranches: this.topicPatternBranches,
+        internalPhysicalTopicNames: this.internalPhysicalTopicNames,
+        physicalTopicName: (topicName) => this.physicalTopicName(topicName),
+      }),
+    });
+  }
+  streamsMetadataForStore(storeName: string): readonly KafkaStreamsMetadata[] { return this.metadataRuntime.streamsMetadataForStore(storeName); }
+  queryMetadataForKey<Key, Value = unknown>(storeName: string, key: Key, options?: KafkaStreamsKeyQueryOptions<Key, Value> | KafkaStreamsPartitioner<Key, Value>): KafkaStreamsKeyQueryMetadata { return this.metadataRuntime.queryMetadataForKey(storeName, key, options); }
+  cleanUp(): Promise<void> { return cleanUpKafkaStreamsStateDirectory(this.stateDirectory, this.applicationId, this.stateValue, this.cleanupTask); }
   private physicalTopicName(topicName: string): string {
     return this.repartitionTopicNames.has(topicName) ? `${this.applicationId}-${topicName}` : topicName;
+  }
+
+  private taskOffsetRuntimeOptions(): KafkaStreamsTaskOffsetRuntimeOptions {
+    return {
+      applicationId: this.applicationId,
+      topology: this.topology,
+      mapping: this.subtopologyMapping,
+      membership: this.taskAssignmentMembership(),
+      stateStores: this.stateStores,
+      stateStoreSourceBranches: this.stateStoreSourceBranches,
+      stateStoreChangelogOffsets: this.stateStoreChangelogOffsets,
+      client: this.client,
+      physicalTopicName: (topicName) => this.physicalTopicName(topicName),
+    };
+  }
+
+  private taskAssignmentMembership(): KafkaStreamsTaskAssignmentMembership | undefined { return this.streamsGroupMembership ?? this.classicAssignmentMembership; }
+
+  private consumerAssignments(): readonly KafkaConsumerPartition[] {
+    const assignments = new Map<string, KafkaConsumerPartition>();
+    for (const consumer of this.consumers) {
+      for (const partition of consumer.assignment) {
+        assignments.set(offsetKey(partition.topic, partition.partition), partition);
+      }
+    }
+    return [...assignments.values()].sort((left, right) =>
+      left.topic.localeCompare(right.topic) || left.partition - right.partition);
   }
 
   private async sinkPartitionCount(topicName: string): Promise<number> {
@@ -505,6 +907,22 @@ export class KafkaStreams {
         store.loggingEnabled !== false && stateStoreTopicName(this.applicationId, store) === topicName);
   }
 
+  pause(): void { this.processingControl.pause(); }
+  resume(): void { this.processingControl.resume(); }
+  isPaused(): boolean { return this.processingControl.isPaused; }
+
+  addStreamThread(): Promise<string | undefined> {
+    return this.threadScalingRuntime.addStreamThread();
+  }
+
+  removeStreamThread(): Promise<string | undefined>;
+  removeStreamThread(timeoutMs: number): Promise<string | undefined>;
+  removeStreamThread(timeoutMs?: number): Promise<string | undefined> {
+    return timeoutMs === undefined
+      ? this.threadScalingRuntime.removeStreamThread()
+      : this.threadScalingRuntime.removeStreamThread(timeoutMs);
+  }
+
   run(options: KafkaStreamsRunOptions = {}): Promise<void> {
     if (this.stateValue !== 'created') {
       throw new KafkaProtocolError('Kafka Streams runtime can only run once');
@@ -516,65 +934,112 @@ export class KafkaStreams {
     return task;
   }
 
-  async close(): Promise<void> {
-    if (this.stateValue === 'created') {
-      this.stateValue = 'stopped';
-      await this.closeResources();
-      return;
+  close(): Promise<void>;
+  close(timeoutMs: number): Promise<boolean>;
+  close(options: KafkaStreamsCloseOptions): Promise<boolean>;
+  async close(timeoutOrOptions?: number | KafkaStreamsCloseOptions): Promise<void | boolean> {
+    const optionsProvided = typeof timeoutOrOptions === 'object' && timeoutOrOptions !== null;
+    let timeoutMs: number | undefined;
+    let groupMembershipOperation: KafkaConsumerGroupMembershipOperation = 'DEFAULT';
+    if (typeof timeoutOrOptions === 'number') {
+      timeoutMs = timeoutOrOptions;
+    } else if (timeoutOrOptions !== undefined) {
+      if (timeoutOrOptions === null || typeof timeoutOrOptions !== 'object' || Array.isArray(timeoutOrOptions)) {
+        throw new KafkaProtocolError('Kafka Streams close options must be an object');
+      }
+      timeoutMs = timeoutOrOptions.timeoutMs;
+      groupMembershipOperation = timeoutOrOptions.groupMembershipOperation ?? 'DEFAULT';
+      if (groupMembershipOperation !== 'DEFAULT' && groupMembershipOperation !== 'LEAVE_GROUP' &&
+        groupMembershipOperation !== 'REMAIN_IN_GROUP') {
+        throw new KafkaProtocolError(
+          'Kafka Streams groupMembershipOperation must be DEFAULT, LEAVE_GROUP, or REMAIN_IN_GROUP',
+        );
+      }
     }
-    if (this.stateValue === 'running') {
-      this.stateValue = 'stopping';
+    if (timeoutMs !== undefined &&
+      (!Number.isSafeInteger(timeoutMs) || timeoutMs < 0 || timeoutMs > 0x7fff_ffff)) {
+      throw new KafkaProtocolError('Kafka Streams close timeout must be a non-negative INT32');
+    }
+    const closeTask = this.requestClose(groupMembershipOperation);
+    if (timeoutMs === undefined) {
+      await closeTask;
+      return optionsProvided ? true : undefined;
+    }
+    return this.waitForClose(closeTask, timeoutMs);
+  }
+
+  private requestClose(groupMembershipOperation: KafkaConsumerGroupMembershipOperation): Promise<void> {
+    if (!this.closeMembershipOperationChosen && this.cleanupTask === undefined) {
+      this.closeMembershipOperation = groupMembershipOperation;
+      this.closeMembershipOperationChosen = true;
+    }
+    if (this.stateValue === 'created') {
+      this.stateRuntime.transition('stopped');
+      return this.closeResources();
+    }
+    if (this.stateValue === 'running' || this.stateValue === 'rebalancing') {
+      this.stateRuntime.transition('stopping');
       this.runController?.abort();
     }
     if (this.runTask !== undefined) {
-      await this.runTask;
-    } else {
-      await this.closeResources();
+      return this.runTask;
     }
+    return this.closeResources();
+  }
+
+  private waitForClose(closeTask: Promise<void>, timeoutMs: number): Promise<boolean> {
+    return new Promise((resolve, reject) => {
+      let timedOut = false;
+      const timer = setTimeout(() => {
+        timedOut = true;
+        resolve(false);
+      }, timeoutMs);
+      void closeTask.then(() => {
+        if (!timedOut) {
+          clearTimeout(timer);
+          resolve(true);
+        }
+      }, (cause: unknown) => {
+        if (timedOut) {
+          emitKafkaLog(this.clientOptions.onLog, {
+            level: 'error',
+            component: 'client',
+            loggerName: 'KafkaStreams',
+            message: 'Kafka Streams shutdown failed after close timed out',
+            cause,
+          });
+          return;
+        }
+        clearTimeout(timer);
+        reject(cause);
+      });
+    });
   }
 
   private async runLoop(
     controller: AbortController,
     removeExternalAbortListener: () => void,
   ): Promise<void> {
-    this.stateValue = 'running';
     let failed = false;
     let failure: unknown;
     try {
-      await this.prepareStateStores(controller.signal);
-      await this.globalStoreRuntime.prepare(controller.signal);
-      this.globalStoreRuntime.start(controller);
-      const sourceTopics = this.topology.sourceTopics.map((topic) => this.physicalTopicName(topic));
-      if (this.sourceTopicPatterns.length === 0) {
-        await this.consumer.subscribe(sourceTopics);
-      } else {
-        this.consumer.subscribePattern(kafkaStreamsSubscriptionPattern(sourceTopics, this.sourceTopicPatterns));
+      this.stateRuntime.transition('rebalancing');
+      claimKafkaStreamsStateDirectory(this.stateDirectory, this.applicationId, this.stateDirectoryClaimToken);
+      this.processId = await initializeKafkaStreamsProcessId(this.stateDirectory, this.applicationId);
+      if (this.processingGuarantee === 'exactly_once_v2') {
+        await Promise.all(this.workerClients.map((_, threadIndex) => this.createTransactionClient(threadIndex)));
       }
-      while (!controller.signal.aborted) {
-        const records = await this.consumer.poll({ signal: controller.signal });
-        const assignment = this.consumer.assignment;
-        validateKafkaStreamsPatternSourceAssignments(
-          assignment.map(({ topic }) => topic),
-          this.topicPatternBranches,
-          this.internalPhysicalTopicNames,
-        );
-        await this.processorRuntime.syncAssignment(assignment);
-        await this.restoreAssignedState(controller.signal);
-        const currentSystemTimeMs = BigInt(Date.now());
-        this.processorRuntime.updateSystemTime(currentSystemTimeMs);
-        if (!this.readinessSettled) {
-          this.globalStoreRuntime.markReady();
-          this.readinessSettled = true;
-          this.resolveReadiness();
-        }
-        if (records.length > 0 || this.processorRuntime.needsInitialization ||
-          this.processorRuntime.hasDueWallClockPunctuation(currentSystemTimeMs)) {
-          await this.processBatch(records);
-        }
+      await this.initializeRun(controller);
+      await this.threadRuntime.run(controller);
+      if (controller.signal.reason instanceof KafkaStreamsApplicationShutdownError) {
+        throw controller.signal.reason;
       }
     } catch (cause) {
       if (controller.signal.aborted && cause === controller.signal.reason) {
-        if (this.globalStoreRuntime.error !== undefined) {
+        if (cause instanceof KafkaStreamsApplicationShutdownError) {
+          failed = true;
+          failure = cause;
+        } else if (this.globalStoreRuntime.error !== undefined) {
           failed = true;
           failure = this.globalStoreRuntime.error;
         }
@@ -584,6 +1049,7 @@ export class KafkaStreams {
       }
     } finally {
       removeExternalAbortListener();
+      await this.threadScalingRuntime.waitForPendingScaleChanges();
       if (!this.readinessSettled) {
         this.readinessSettled = true;
         this.rejectReadiness(failed ? failure : new KafkaProtocolError(
@@ -593,8 +1059,27 @@ export class KafkaStreams {
       if (!controller.signal.aborted) {
         controller.abort(failure);
       }
+      if (this.streamsGroupHeartbeatTask !== undefined) {
+        try {
+          await this.streamsGroupHeartbeatTask;
+        } catch (cause) {
+          if (!failed) {
+            failed = true;
+            failure = cause;
+          }
+        }
+        this.streamsGroupHeartbeatTask = undefined;
+      }
       try {
-        await this.abortActiveTransaction();
+        await abortKafkaStreamsTransactions(this.transactionClients);
+      } catch (cause) {
+        if (!failed) {
+          failed = true;
+          failure = cause;
+        }
+      }
+      try {
+        this.restoreListenerRuntime.suspendAllStandbyUpdates();
       } catch (cause) {
         if (!failed) {
           failed = true;
@@ -609,11 +1094,64 @@ export class KafkaStreams {
           failure = cause;
         }
       }
-      this.stateValue = failed ? 'failed' : 'stopped';
+      this.stateRuntime.transition(failed ? 'failed' : 'stopped');
     }
     if (failed) {
       throw failure;
     }
+  }
+
+  private async initializeRun(controller: AbortController): Promise<void> {
+    const signal = controller.signal;
+    await this.prepareStateStores(signal);
+    await this.globalStoreRuntime.prepare(signal);
+    this.globalStoreRuntime.start(controller);
+    const membership = this.streamsGroupMembership;
+    if (membership !== undefined) {
+      await membership.prepare();
+      await membership.join(signal);
+      await this.applyStreamsGroupAssignment(signal);
+      this.streamsGroupHeartbeatTask = membership.startHeartbeatLoop(signal);
+      return;
+    }
+    const sourceTopics = this.topology.sourceTopics.map((topic) => this.physicalTopicName(topic));
+    if (this.sourceTopicPatterns.length === 0) {
+      await Promise.all(this.consumers.map((consumer) => consumer.subscribe(sourceTopics)));
+    } else {
+      const pattern = kafkaStreamsSubscriptionPattern(sourceTopics, this.sourceTopicPatterns);
+      for (const consumer of this.consumers) {
+        consumer.subscribePattern(pattern);
+      }
+    }
+  }
+
+  private markRuntimeReady(): void {
+    if (!this.readinessSettled) {
+      this.globalStoreRuntime.markReady();
+      this.readinessSettled = true;
+      this.resolveReadiness();
+    }
+    if (this.stateValue === 'rebalancing') {
+      this.stateRuntime.transition('running');
+    }
+  }
+
+  private async applyStreamsGroupAssignment(signal: AbortSignal): Promise<boolean> {
+    const membership = this.streamsGroupMembership;
+    if (membership === undefined) {
+      return false;
+    }
+    const assignmentChanged = await membership.applyAssignment(signal);
+    if (assignmentChanged) {
+      this.stateRuntime.transition('rebalancing');
+      this.stateStorePositionTracker.clearQueryablePartitions();
+      this.assignedStateRuntime.invalidateAssignment();
+    }
+    return assignmentChanged;
+  }
+
+  private isStreamsGroupBranchTaskActive(branch: KafkaStreamsTopologyBranch, partition: number): boolean {
+    return this.streamsGroupMembership?.isBranchTaskActive(branch, partition) ?? true;
   }
 
   private async prepareStateStores(signal: AbortSignal): Promise<void> {
@@ -643,15 +1181,31 @@ export class KafkaStreams {
         changelogTopic === '.' || changelogTopic === '..') {
         throw new KafkaProtocolError(`Kafka Streams changelog topic name ${changelogTopic} is invalid`);
       }
-      await this.ensureChangelogTopic(
+      await ensureKafkaStreamsChangelogTopic({
+        client: this.client,
+        consumer: this.consumer,
         changelogTopic,
-        sourcePartitions.length,
-        sourceTopic,
+        partitionCount: sourcePartitions.length,
+        replicationFactor: this.stateChangelogReplicationFactor,
         signal,
-        stateStore.logConfig,
-      );
-      await this.assertChangelogTopicCompacted(changelogTopic);
+        ...(stateStore.logConfig === undefined ? {} : { logConfig: stateStore.logConfig }),
+      });
+      await assertKafkaStreamsChangelogTopicCompacted(this.client, changelogTopic);
       this.stateStorePartitionCounts.set(stateStore.name, sourcePartitions.length);
+    }
+    const loggedStateStores = this.stateStores.filter(({ loggingEnabled }) => loggingEnabled !== false);
+    if (loggedStateStores.length > 0) {
+      const changelogTopics = loggedStateStores.map((stateStore) => stateStoreTopicName(this.applicationId, stateStore));
+      const metadata = await this.client.fetchMetadata(changelogTopics);
+      for (const [index, stateStore] of loggedStateStores.entries()) {
+        const topic = metadata.topics.find(({ name }) => name === changelogTopics[index]);
+        if (topic === undefined || topic.errorCode !== 0) {
+          throw new KafkaProtocolError(
+            `Kafka Streams could not read metadata for changelog topic ${changelogTopics[index]}`,
+          );
+        }
+        this.stateStoreTopicIds.set(stateStore.name, topic.topicId ?? null);
+      }
     }
     for (const branch of this.topology.branches) {
       for (const operation of branch.operations) {
@@ -693,170 +1247,25 @@ export class KafkaStreams {
     }
   }
 
-  private async ensureChangelogTopic(
-    changelogTopic: string,
-    partitionCount: number,
-    sourceTopic: string,
-    signal: AbortSignal,
-    logConfig: Readonly<Record<string, string>> | undefined,
-  ): Promise<void> {
-    let changelogPartitions = await this.consumer.partitionsFor(changelogTopic, { signal });
-    if (changelogPartitions.length === 0) {
-      const created = await this.client.admin.topics.createTopics({
-        topics: [{
-          name: changelogTopic,
-          numPartitions: partitionCount,
-          replicationFactor: this.stateChangelogReplicationFactor,
-          configs: Object.entries({
-            'cleanup.policy': 'compact',
-            ...logConfig,
-          }).map(([name, value]) => ({ name, value })),
-        }],
-      });
-      const result = created.topics.find((topic) => topic.name === changelogTopic);
-      if (result === undefined || (result.errorCode !== 0 && result.errorCode !== topicAlreadyExists)) {
-        throw new KafkaProtocolError(
-          `Kafka Streams could not create changelog topic ${changelogTopic}: ${result?.errorMessage ??
-            `Kafka error ${result?.errorCode ?? 'unknown'}`}`,
-        );
-      }
-      changelogPartitions = await this.consumer.partitionsFor(changelogTopic, { signal });
+  private inputPartitionsForStateStore(
+    storeName: string,
+    fallbackTopic: string,
+  ): readonly KafkaConsumerPartition[] {
+    const branches = this.stateStoreSourceBranches.get(storeName);
+    if (branches === undefined) {
+      return this.consumerAssignments().filter((partition) => partition.topic === fallbackTopic);
     }
-    if (changelogPartitions.length !== partitionCount) {
-      throw new KafkaProtocolError(
-        `Kafka Streams internal topic ${changelogTopic} has invalid partitions: expected ${partitionCount}; ` +
-          `actual ${changelogPartitions.length}. Run kafka-streams-application-reset and restart the application ` +
-          'to rebuild its internal topics.',
-      );
-    }
+    return this.consumerAssignments().filter(({ topic, partition }) => branches.some((branch) =>
+      this.isStreamsGroupBranchTaskActive(branch, partition) && (
+        branch.sourceTopics.some((sourceTopic) => this.physicalTopicName(sourceTopic) === topic) ||
+        this.topicPatternBranches.some(({ branch: patternBranch, matchers }) =>
+          patternBranch === branch && matchers.some((matcher) => matcher.matches(topic))))));
   }
 
-  private async assertChangelogTopicCompacted(changelogTopic: string): Promise<void> {
-    const configs = await this.client.admin.configs.describeConfigs({
-        resources: [{
-          resourceType: kafkaConfigResourceTypes.topic,
-          resourceName: changelogTopic,
-          configurationKeys: ['cleanup.policy'],
-        }],
-      });
-    const config = configs.results.find((resource) => resource.resourceName === changelogTopic);
-    if (config === undefined || config.errorCode !== 0) {
-      throw new KafkaProtocolError(
-        `Kafka Streams could not inspect changelog topic ${changelogTopic}: ${config?.errorMessage ??
-          `Kafka error ${config?.errorCode ?? 'unknown'}`}`,
-      );
-    }
-    const cleanupPolicy = config.configs.find(({ name }) => name === 'cleanup.policy')?.value ?? '';
-    if (!cleanupPolicy.split(',').map((policy) => policy.trim()).includes('compact')) {
-      throw new KafkaProtocolError(
-        `Kafka Streams changelog topic ${changelogTopic} must include compact in cleanup.policy`,
-      );
-    }
-  }
-
-  private async restoreAssignedState(signal: AbortSignal): Promise<void> {
-    if (this.stateStores.length === 0 && this.sourceTopicPatterns.length === 0) {
-      return;
-    }
-    const assignment = this.consumer.assignment;
-    const stateAssignment = this.stateStores.map((stateStore) => [
-      stateStore.name,
-      assignment
-        .filter((partition) => partition.topic === this.physicalTopicName(stateStore.sourceTopic))
-        .map(({ partition }) => partition)
-        .sort((left, right) => left - right),
-    ]);
-    const patternAssignment = this.sourceTopicPatterns.length === 0
-      ? null
-      : assignment
-        .map(({ topic, partition }) => ({ topic, partition }))
-        .sort((left, right) => left.topic.localeCompare(right.topic) || left.partition - right.partition);
-    const signature = JSON.stringify({ stateAssignment, patternAssignment });
-    if (signature === this.restoredStateAssignment) {
-      return;
-    }
-    await this.prepareStateStores(signal);
-    if (this.stateStores.length === 0) {
-      this.restoredStateAssignment = signature;
-      return;
-    }
-    this.windowJoinProcessor.reset();
-    for (const stateStore of this.stateStores) {
-      const sourcePartitions = assignment
-        .filter((partition) => partition.topic === this.physicalTopicName(stateStore.sourceTopic))
-        .map(({ partition }) => partition);
-      this.stateValues.set(stateStore.name, new Map());
-      if (sourcePartitions.length > 0 && stateStore.loggingEnabled !== false) {
-        await this.restoreStateStore(
-          stateStore,
-          sourcePartitions.map((partition) => ({
-            topic: stateStoreTopicName(this.applicationId, stateStore),
-            partition,
-          })),
-          signal,
-        );
-      }
-    }
-    this.restoredStateAssignment = signature;
-  }
-
-  private async restoreStateStore(
-    stateStore: KafkaStreamsStateStore,
-    partitions: readonly KafkaConsumerPartition[],
-    signal: AbortSignal,
-  ): Promise<void> {
-    const restoreConsumer = this.stateRestoreConsumer;
-    if (restoreConsumer === undefined) {
-      throw new KafkaProtocolError('Kafka Streams state restore consumer is not available');
-    }
-    const valuesByPartition = this.stateValues.get(stateStore.name)!;
-    for (const { partition } of partitions) {
-      valuesByPartition.set(partition, new Map());
-    }
-    await restoreConsumer.assign(partitions);
-    await restoreConsumer.seekToBeginning(partitions, { signal });
-    const endOffsets = await restoreConsumer.endOffsets(partitions, { signal });
-    const targets = new Map(endOffsets.map(({ topic, partition, offset }) => [
-      offsetKey(topic, partition),
-      offset,
-    ]));
-    while (true) {
-      let complete = true;
-      for (const partition of partitions) {
-        const key = offsetKey(partition.topic, partition.partition);
-        if (await restoreConsumer.position(partition, { signal }) < (targets.get(key) ?? 0n)) {
-          complete = false;
-          break;
-        }
-      }
-      if (complete) {
-        return;
-      }
-      const records = await restoreConsumer.poll({ signal });
-      for (const record of records) {
-        const recordKey = offsetKey(record.topic, record.partition);
-        const target = targets.get(recordKey);
-        if (target === undefined || record.offset >= target) {
-          continue;
-        }
-        if (record.key === null) {
-          throw new KafkaProtocolError(`Kafka Streams changelog ${record.topic} contains a null key`);
-        }
-        const partitionValues = valuesByPartition.get(record.partition)!;
-        const keyId = stateKeyId(record.key);
-        if (record.value === null) {
-          partitionValues.delete(keyId);
-          continue;
-        }
-        const decoded = decodeTimestampedValue(record.value);
-        const value = stateStore.valueSerde.deserialize(decoded.value);
-        if (value === null) {
-          partitionValues.delete(keyId);
-          continue;
-        }
-        partitionValues.set(keyId, { value, timestamp: decoded.timestamp });
-      }
-    }
+  private isStateStorePartitionAssigned(storeName: string, partition: number): boolean {
+    const branches = this.stateStoreSourceBranches.get(storeName);
+    return branches === undefined || branches.some((branch) =>
+      this.isStreamsGroupBranchTaskActive(branch, partition));
   }
 
   private async purgeCommittedRepartitionRecords(
@@ -884,16 +1293,119 @@ export class KafkaStreams {
     }
   }
 
-  private async processBatch(records: readonly KafkaConsumerRecord[]): Promise<void> {
+  private processBatch(
+    records: readonly KafkaConsumerRecord[],
+    consumer: ReturnType<KafkaClient['consumer']>,
+    threadIndex: number,
+    assignment: readonly KafkaConsumerPartition[],
+  ): Promise<void> {
+    return this.taskMetrics.measureProcessBatch(threadIndex, () =>
+      this.clientMetrics.measureThreadOperation(threadIndex, 'process', () =>
+        this.stateStoreBuffer.runInTransaction(() => this.stateStorePositionTracker.runInTransaction(
+          () => this.processBatchInTransaction(records, consumer, threadIndex, assignment))), records.length));
+  }
+
+  private async processBatchInTransaction(
+    records: readonly KafkaConsumerRecord[],
+    consumer: ReturnType<KafkaClient['consumer']>,
+    threadIndex: number,
+    assignment: readonly KafkaConsumerPartition[],
+  ): Promise<void> {
     const exactlyOnce = this.processingGuarantee === 'exactly_once_v2';
-    if (exactlyOnce) {
-      const producer = await this.getTransactionClient();
-      producer.beginTransaction();
-      this.transactionActive = true;
-    }
-    const producer = exactlyOnce ? this.transactionClient! : this.client;
     try {
-      this.sinkPartitionCounts.clear();
+      const beginSegment = async (): Promise<void> => {
+        if (exactlyOnce) {
+          const producer = await this.getTransactionClient(threadIndex, assignment);
+          producer.beginTransaction();
+          this.transactionClients.get(threadIndex)!.active = true;
+        }
+        if (this.enableTransactionalStateStores) {
+          this.stateStoreBuffer.begin();
+        }
+      };
+
+      const outputBatches = new Map<string, KafkaStreamsSinkBatch>();
+      const offsets = new Map<string, KafkaTransactionalOffset>();
+      const commitSegment = async (): Promise<void> => this.clientMetrics.measureThreadOperation(
+        threadIndex,
+        'commit',
+        async () => {
+        const transaction = this.transactionClients.get(threadIndex);
+        const producer = exactlyOnce ? transaction!.client : this.producerClients[threadIndex];
+        if (producer === undefined) {
+          throw new KafkaProtocolError(`Kafka Streams producer for stream thread ${threadIndex + 1} is unavailable`);
+        }
+        const committedChangelogOffsets = new Map<string, Map<number, bigint>>();
+        for (const batch of outputBatches.values()) {
+          const metadata = await producer.send({ topic: batch.topic, messages: batch.messages });
+          const stateStore = this.stateStores.find((candidate) => candidate.loggingEnabled !== false &&
+            stateStoreTopicName(this.applicationId, candidate) === batch.topic);
+          if (stateStore === undefined) {
+            continue;
+          }
+          const messageCounts = new Map<number, bigint>();
+          for (const message of batch.messages) {
+            if (message.partition !== undefined) {
+              messageCounts.set(message.partition, (messageCounts.get(message.partition) ?? 0n) + 1n);
+            }
+          }
+          const partitionOffsets = committedChangelogOffsets.get(stateStore.name) ?? new Map<number, bigint>();
+          for (const result of metadata) {
+            const count = messageCounts.get(result.partition);
+            if (result.baseOffset !== null && count !== undefined && count > 0n) {
+              partitionOffsets.set(result.partition, result.baseOffset + count);
+            }
+          }
+          committedChangelogOffsets.set(stateStore.name, partitionOffsets);
+        }
+        const committedOffsets = [...offsets.values()];
+        if (exactlyOnce) {
+          if (committedOffsets.length > 0) {
+            await producer.sendOffsetsToTransaction(
+              this.applicationId,
+              committedOffsets,
+              consumer.groupMetadata(),
+            );
+          }
+          await producer.commitTransaction();
+          transaction!.active = false;
+        } else if (committedOffsets.length > 0) {
+          await consumer.commit(committedOffsets);
+        }
+        if (this.enableTransactionalStateStores) {
+          this.stateStoreBuffer.commit();
+        }
+        this.stateStorePositionTracker.commit();
+        try {
+          await persistCommittedKafkaStreamsStateStoreSnapshots({
+            consumer: this.stateRestoreConsumer, stateDirectory: this.stateDirectory,
+            applicationId: this.applicationId,
+            stateStores: this.stateStores,
+            topicIds: this.stateStoreTopicIds,
+            committedStateValues: this.committedStateValues,
+            stateStoreChangelogOffsets: this.stateStoreChangelogOffsets,
+            stateStoreSnapshotOffsets: this.stateStoreSnapshotOffsets,
+            committedOffsets: committedChangelogOffsets,
+          });
+        } catch (cause) {
+          emitKafkaLog(this.clientOptions.onLog, {
+            level: 'warn',
+            component: 'client',
+            loggerName: 'KafkaStreams',
+            message: 'Kafka Streams could not write local state-store snapshots',
+            cause,
+          });
+        }
+        await this.purgeCommittedRepartitionRecords(committedOffsets);
+        outputBatches.clear();
+        offsets.clear();
+        },
+      );
+    const uncommittedLimitExceeded = (): boolean =>
+        this.enableTransactionalStateStores && this.maxUncommittedStateStoreBytesPerThread !== -1 &&
+        this.stateStoreBuffer.uncommittedBytes > this.maxUncommittedStateStoreBytesPerThread;
+
+      await beginSegment();
       const branchesBySourceTopic = new Map<string, KafkaStreamsTopologyBranch[]>();
       for (const branch of this.topology.branches) {
         for (const topic of branch.sourceTopics) {
@@ -903,12 +1415,26 @@ export class KafkaStreams {
           branchesBySourceTopic.set(physicalTopic, branches);
         }
       }
-
-      const outputBatches = new Map<string, KafkaStreamsSinkBatch>();
-      const offsets = new Map<string, KafkaTransactionalOffset>();
-      await this.processorRuntime.initializeAssigned(this.consumer.assignment, outputBatches);
-      for (const source of records) {
-        this.processorRuntime.advanceStreamTime(source.topic, source.partition, source.timestamp, outputBatches);
+      const sourceBranchesForRecord = (source: KafkaConsumerRecord) =>
+        kafkaStreamsBranchesForTopic(source.topic, branchesBySourceTopic, this.topicPatternBranches, this.internalPhysicalTopicNames);
+      this.taskMetrics.beginRecordBatch(threadIndex, records.map((source) => [...sourceBranchesForRecord(source)]
+        .filter((branch) => this.isStreamsGroupBranchTaskActive(branch, source.partition))
+        .map((branch) => this.taskMetrics.taskIdForBranch(branch, source.partition))));
+      await this.processorRuntime.initializeAssigned(assignment, outputBatches);
+      if (uncommittedLimitExceeded()) {
+        await commitSegment();
+        await beginSegment();
+      }
+      const processSourceRecord = async (
+        source: KafkaConsumerRecord,
+      ): Promise<Map<string, KafkaStreamsSinkBatch>> => {
+        const sourceOutputBatches = new Map<string, KafkaStreamsSinkBatch>();
+        this.processorRuntime.advanceStreamTime(
+          source.topic,
+          source.partition,
+          source.timestamp,
+          sourceOutputBatches,
+        );
         offsets.set(offsetKey(source.topic, source.partition), {
           topic: source.topic,
           partition: source.partition,
@@ -921,624 +1447,118 @@ export class KafkaStreams {
           offset: source.offset,
           leaderEpoch: source.leaderEpoch,
         };
-        const operationResults = new Map<object, readonly KafkaStreamsRecord<unknown, unknown>[]>();
-        const branchResults = new Map<object, readonly number[]>();
-        const sourceBranches = kafkaStreamsBranchesForTopic(
-          source.topic,
-          branchesBySourceTopic,
-          this.topicPatternBranches,
-          this.internalPhysicalTopicNames,
-        );
-        for (const branch of sourceBranches) {
-          const outputs = await this.processBranch(
-            branch,
-            source,
-            context,
-            operationResults,
-            branchResults,
-            outputBatches,
-          );
-          for (const output of outputs) {
-            const batch = outputBatches.get(output.topic) ?? { topic: output.topic, messages: [] };
-            batch.messages.push(...output.messages);
-            outputBatches.set(output.topic, batch);
+        const sourceBranches = sourceBranchesForRecord(source);
+        await this.topologyExecutor.processSourceBranches({
+          source,
+          sourceBranches,
+          context,
+          threadIndex,
+          assignment,
+          isBranchTaskActive: (branch, partition) => this.isStreamsGroupBranchTaskActive(branch, partition),
+          taskMetrics: this.taskMetrics,
+          outputBatches: sourceOutputBatches,
+        });
+        return sourceOutputBatches;
+      };
+      await processKafkaStreamsRecordsInLanes(
+        records,
+        1,
+        processSourceRecord,
+        async (waveOutputs) => {
+          mergeKafkaStreamsOutputBatches(outputBatches, waveOutputs);
+          if (uncommittedLimitExceeded()) {
+            await commitSegment();
+            await beginSegment();
           }
-        }
-        await this.processorRuntime.punctuatePendingStreamTime(source.partition, source, outputBatches);
-        await this.processorRuntime.processPendingStreamTimePunctuations((result) =>
-          this.processPunctuationResult(result, outputBatches));
-      }
+        },
+      );
 
-      const punctuationResults = await this.processorRuntime.punctuateWallClock(BigInt(Date.now()), outputBatches);
+      const punctuationResults = await this.processorRuntime.punctuateWallClock(
+        BigInt(Date.now()),
+        outputBatches,
+        threadIndex,
+        assignment,
+      );
       for (const result of punctuationResults) {
-        await this.processPunctuationResult(result, outputBatches);
+        await this.topologyExecutor.processPunctuationResult(result, outputBatches, threadIndex);
       }
       await this.processorRuntime.processPendingStreamTimePunctuations((result) =>
-        this.processPunctuationResult(result, outputBatches));
+        this.topologyExecutor.processPunctuationResult(result, outputBatches, threadIndex), assignment);
 
-      for (const batch of outputBatches.values()) {
-        await producer.send({ topic: batch.topic, messages: batch.messages });
-      }
-      const committedOffsets = [...offsets.values()];
-      if (exactlyOnce) {
-        if (committedOffsets.length > 0) {
-          await producer.sendOffsetsToTransaction(
-            this.applicationId,
-            committedOffsets,
-            this.consumer.groupMetadata(),
-          );
-        }
-        await producer.commitTransaction();
-        this.transactionActive = false;
-      } else if (committedOffsets.length > 0) {
-        await this.consumer.commit(committedOffsets);
-      }
-      await this.purgeCommittedRepartitionRecords(committedOffsets);
+      await commitSegment();
     } catch (cause) {
       try {
-        await this.abortActiveTransaction();
+        await abortKafkaStreamsTransaction(this.transactionClients, threadIndex);
       } catch {}
+      if (this.enableTransactionalStateStores) {
+        this.stateStoreBuffer.abort();
+      }
+      this.stateStorePositionTracker.rollback();
       throw cause;
     }
   }
 
-  private async processBranch(
-    branch: KafkaStreamsTopologyBranch,
-    source: KafkaConsumerRecord,
-    context: KafkaStreamsRecordContext | null,
-    operationResults: Map<object, readonly KafkaStreamsRecord<unknown, unknown>[]>,
-    branchResults: Map<object, readonly number[]>,
-    outputBatches: Map<string, KafkaStreamsSinkBatch>,
-  ): Promise<readonly KafkaStreamsSinkBatch[]> {
-    const messages: KafkaStreamsRecord<unknown, unknown>[] = [{
-      key: branch.sourceKeySerde.deserialize(source.key),
-      value: branch.sourceValueSerde.deserialize(source.value),
-      timestamp: source.timestamp,
-      headers: source.headers,
-      recordContext: context,
-    }];
-    return this.processBranchMessages(
-      branch,
-      messages,
-      source,
-      context,
-      operationResults,
-      branchResults,
-      outputBatches,
-      0,
-    );
-  }
-
-  private async processBranchMessages(
-    branch: KafkaStreamsTopologyBranch,
-    initialMessages: readonly KafkaStreamsRecord<unknown, unknown>[],
-    source: KafkaConsumerRecord,
-    context: KafkaStreamsRecordContext | null,
-    operationResults: Map<object, readonly KafkaStreamsRecord<unknown, unknown>[]>,
-    branchResults: Map<object, readonly number[]>,
-    outputBatches: Map<string, KafkaStreamsSinkBatch>,
-    startIndex: number,
-  ): Promise<readonly KafkaStreamsSinkBatch[]> {
-    let messages = [...initialMessages];
-    for (let index = startIndex; index < branch.operations.length; index += 1) {
-      const operation = branch.operations[index]!;
-      const previousResult = operationResults.get(operation);
-      if (previousResult !== undefined) {
-        messages = [...previousResult];
-        continue;
-      }
-      if (operation.kind === 'processor') {
-        const processorMessages: KafkaStreamsRecord<unknown, unknown>[] = [];
-        for (const message of messages) {
-          processorMessages.push(...await this.processorRuntime.process(
-            operation,
-            [message],
-            source,
-            outputBatches,
-            context !== null,
-          ));
-        }
-        messages = processorMessages;
-        operationResults.set(operation, messages);
-        continue;
-      }
-      const tableMessages = await this.tableGroupByProcessor.process(
-        operation,
-        messages,
-        source,
-        context,
-        outputBatches,
-        this.stateValues,
-        this.applicationId,
-        (topicName) => this.physicalTopicName(topicName),
-      );
-      messages = tableMessages ?? await this.processNonTableOperation(
-        operation,
-        messages,
-        source,
-        context,
-        outputBatches,
-        branchResults,
-      );
-      operationResults.set(operation, messages);
-    }
-    return serializeKafkaStreamsBranchSink(branch, messages, context, {
-      repartitionTopics: this.repartitionTopics,
-      repartitionPartitionCounts: this.repartitionPartitionCounts,
-      physicalTopicName: (topicName) => this.physicalTopicName(topicName),
-      partitionCountForTopic: (topicName) => this.sinkPartitionCount(topicName),
-      isInternalTopic: (topicName) => this.isInternalTopic(topicName),
-    });
-  }
-
-  private async processPunctuationResult(
-    result: KafkaStreamsProcessorPunctuationResult,
-    outputBatches: Map<string, KafkaStreamsSinkBatch>,
-  ): Promise<void> {
-    const operationResults = new Map<object, readonly KafkaStreamsRecord<unknown, unknown>[]>([
-      [result.operation, result.records],
-    ]);
-    const branchResults = new Map<object, readonly number[]>();
-    for (const branch of this.topology.branches) {
-      const operationIndex = branch.operations.indexOf(result.operation);
-      if (operationIndex < 0 || result.records.length === 0) {
-        continue;
-      }
-      const source: KafkaConsumerRecord = result.source ?? {
-        topic: this.physicalTopicName(branch.sourceTopics[0]!),
-        partition: result.partition,
-        offset: 0n,
-        leaderEpoch: 0,
-        timestamp: result.timestampMs,
-        key: null,
-        value: null,
-        headers: [],
-      };
-      const outputs = await this.processBranchMessages(
-        branch,
-        result.records,
-        source,
-        null,
-        operationResults,
-        branchResults,
-        outputBatches,
-        operationIndex + 1,
-      );
-      for (const output of outputs) {
-        const batch = outputBatches.get(output.topic) ?? { topic: output.topic, messages: [] };
-        batch.messages.push(...output.messages);
-        outputBatches.set(output.topic, batch);
-      }
-    }
-  }
-
-  private async processNonTableOperation(
-    operation: KafkaStreamsOperation,
-    messages: readonly KafkaStreamsRecord<unknown, unknown>[],
-    source: KafkaConsumerRecord,
-    context: KafkaStreamsRecordContext | null,
-    outputBatches: Map<string, KafkaStreamsSinkBatch>,
-    branchResults: Map<object, readonly number[]>,
-  ): Promise<KafkaStreamsRecord<unknown, unknown>[]> {
-    const statelessResult = await processKafkaStreamsStatelessOperation(
-      operation,
-      messages,
-      context,
-      branchResults,
-    );
-    if (statelessResult !== null) {
-      return statelessResult;
-    }
-    switch (operation.kind) {
-      case 'processor':
-        return this.processorRuntime.process(operation, messages, source, outputBatches, context !== null);
-      case 'aggregate':
-        return this.processAggregate(operation, messages, source, context, outputBatches);
-      case 'windowed-aggregate':
-        return this.windowedAggregateProcessor.process(
-          operation,
-          messages,
-          source,
-          context,
-          outputBatches,
-          this.stateValues,
-          this.applicationId,
-          (topicName) => this.physicalTopicName(topicName),
-        );
-      case 'table-join':
-        return this.processTableJoin(operation, messages, source, context);
-      case 'global-table-join':
-        return this.processGlobalTableJoin(operation, messages, context);
-      case 'table-table-join':
-        return this.processTableTableJoin(operation, messages, source, context, outputBatches);
-      case 'stream-stream-join':
-        return this.windowJoinProcessor.process(
-          operation,
-          messages,
-          source,
-          context,
-          outputBatches,
-          {
-            applicationId: this.applicationId,
-            stateValues: this.stateValues,
-            physicalTopicName: (topicName) => this.physicalTopicName(topicName),
-          },
-        );
-      default:
-        throw new KafkaProtocolError(`Kafka Streams could not process operation ${operation.kind}`);
-    }
-  }
-
-  private async processAggregate(
-    operation: KafkaStreamsAggregateOperation,
-    messages: readonly KafkaStreamsRecord<unknown, unknown>[],
-    source: KafkaConsumerRecord,
-    context: KafkaStreamsRecordContext | null,
-    outputBatches: Map<string, KafkaStreamsSinkBatch>,
-  ): Promise<KafkaStreamsRecord<unknown, unknown>[]> {
-    const stateStore = operation.stateStore;
-    if (source.topic !== this.physicalTopicName(stateStore.sourceTopic)) {
-      throw new KafkaProtocolError(
-        `Kafka Streams state store ${stateStore.name} received a record from ${source.topic}`,
-      );
-    }
-    const valuesByPartition = this.stateValues.get(stateStore.name) ?? new Map();
-    const partitionValues = valuesByPartition.get(source.partition) ?? new Map<string, KafkaStreamsStoredValue>();
-    valuesByPartition.set(source.partition, partitionValues);
-    this.stateValues.set(stateStore.name, valuesByPartition);
-    const nextMessages: KafkaStreamsRecord<unknown, unknown>[] = [];
-    const changelogTopic = stateStoreTopicName(this.applicationId, stateStore);
-    for (const message of messages) {
-      if (message.key === null || message.value === null) {
-        continue;
-      }
-      const recordContext = message.recordContext === undefined ? context : message.recordContext;
-      const keyBytes = stateStore.keySerde.serialize(message.key);
-      if (keyBytes === null) {
-        throw new KafkaProtocolError(
-          `Kafka Streams state store ${stateStore.name} serialized a non-null key to null`,
-        );
-      }
-      const keyId = stateKeyId(keyBytes);
-      const previous = partitionValues.get(keyId);
-      const currentValue = previous === undefined
-        ? await operation.initialize()
-        : cloneStateStoreValue(stateStore, previous.value);
-      const value = await operation.aggregate(message.key, message.value, currentValue, recordContext);
-      const timestamp = previous === undefined || message.timestamp > previous.timestamp
-        ? message.timestamp
-        : previous.timestamp;
-      const encodedValue = stateStore.valueSerde.serialize(value);
-      const batch = outputBatches.get(changelogTopic) ?? { topic: changelogTopic, messages: [] };
-      batch.messages.push({
-        key: keyBytes,
-        value: timestampedValue(encodedValue, timestamp),
-        timestamp,
-        headers: [],
-        partition: source.partition,
-      });
-      outputBatches.set(changelogTopic, batch);
-      if (value === null || encodedValue === null) {
-        partitionValues.delete(keyId);
-      } else {
-        partitionValues.set(keyId, { value, timestamp });
-      }
-      nextMessages.push({ ...message, value, timestamp });
-    }
-    return nextMessages;
-  }
-
-  private async processTableJoin(
-    operation: Extract<KafkaStreamsTopologyBranch['operations'][number], { readonly kind: 'table-join' }>,
-    messages: readonly KafkaStreamsRecord<unknown, unknown>[],
-    source: KafkaConsumerRecord,
-    context: KafkaStreamsRecordContext | null,
-  ): Promise<KafkaStreamsRecord<unknown, unknown>[]> {
-    const partitionValues = this.stateValues.get(operation.stateStore.name)?.get(source.partition);
-    const joinedMessages: KafkaStreamsRecord<unknown, unknown>[] = [];
-    for (const message of messages) {
-      if (message.value === null || (message.key === null && !operation.left)) {
-        continue;
-      }
-      const recordContext = message.recordContext === undefined ? context : message.recordContext;
-      let storedValue: KafkaStreamsStoredValue | undefined;
-      if (message.key !== null) {
-        const keyBytes = operation.stateStore.keySerde.serialize(message.key);
-        if (keyBytes === null) {
-          throw new KafkaProtocolError(
-            `Kafka Streams state store ${operation.stateStore.name} serialized a non-null join key to null`,
-          );
-        }
-        storedValue = partitionValues?.get(stateKeyId(keyBytes));
-      }
-      if (storedValue === undefined && !operation.left) {
-        continue;
-      }
-      joinedMessages.push({
-        ...message,
-        value: await operation.joiner(message.key, message.value, storedValue?.value ?? null, recordContext),
-      });
-    }
-    return joinedMessages;
-  }
-
-  private async processGlobalTableJoin(
-    operation: Extract<
-      KafkaStreamsTopologyBranch['operations'][number],
-      { readonly kind: 'global-table-join' }
-    >,
-    messages: readonly KafkaStreamsRecord<unknown, unknown>[],
-    context: KafkaStreamsRecordContext | null,
-  ): Promise<KafkaStreamsRecord<unknown, unknown>[]> {
-    const joinedMessages: KafkaStreamsRecord<unknown, unknown>[] = [];
-    for (const message of messages) {
-      if (message.value === null) {
-        continue;
-      }
-      const recordContext = message.recordContext === undefined ? context : message.recordContext;
-      const tableKey = await operation.keySelector(message.key, message.value, recordContext);
-      if (tableKey === null && !operation.left) {
-        continue;
-      }
-      let storedValue: KafkaStreamsStoredValue | undefined;
-      if (tableKey !== null) {
-        const keyBytes = operation.stateStore.keySerde.serialize(tableKey);
-        if (keyBytes === null) {
-          throw new KafkaProtocolError(
-            `Kafka Streams global store ${operation.stateStore.name} serialized a non-null lookup key to null`,
-          );
-        }
-        storedValue = this.globalStoreRuntime.lookup(operation.stateStore.name, keyBytes);
-      }
-      if (storedValue === undefined && !operation.left) {
-        continue;
-      }
-      joinedMessages.push({
-        ...message,
-        value: await operation.joiner(
-          message.key,
-          tableKey,
-          message.value,
-          storedValue?.value ?? null,
-          recordContext,
-        ),
-      });
-    }
-    return joinedMessages;
-  }
-
-  private async processTableTableJoin(
-    operation: KafkaStreamsTableTableJoinOperation,
-    messages: readonly KafkaStreamsRecord<unknown, unknown>[],
-    source: KafkaConsumerRecord,
-    context: KafkaStreamsRecordContext | null,
-    outputBatches: Map<string, KafkaStreamsSinkBatch>,
-  ): Promise<KafkaStreamsRecord<unknown, unknown>[]> {
-    const expectedSourceTopic = operation.side === 'left'
-      ? operation.leftStateStore.sourceTopic
-      : operation.rightStateStore.sourceTopic;
-    if (source.topic !== this.physicalTopicName(expectedSourceTopic)) {
-      throw new KafkaProtocolError(
-        `Kafka Streams table join received a record from unexpected source ${source.topic}`,
-      );
-    }
-    const resultValuesByPartition = this.stateValues.get(operation.resultStateStore.name) ?? new Map();
-    const resultValues = resultValuesByPartition.get(source.partition) ?? new Map<string, KafkaStreamsStoredValue>();
-    resultValuesByPartition.set(source.partition, resultValues);
-    this.stateValues.set(operation.resultStateStore.name, resultValuesByPartition);
-
-    const joinedMessages: KafkaStreamsRecord<unknown, unknown>[] = [];
-    const changelogTopic = stateStoreTopicName(this.applicationId, operation.resultStateStore);
-    for (const message of messages) {
-      if (message.key === null) {
-        continue;
-      }
-      const recordContext = message.recordContext === undefined ? context : message.recordContext;
-      const resultKeyBytes = this.serializeTableJoinKey(operation.resultStateStore, message.key);
-      const keyId = stateKeyId(resultKeyBytes);
-      const leftValue = this.getTableJoinStateValue(operation.leftStateStore, source.partition, message.key);
-      const rightValue = this.getTableJoinStateValue(operation.rightStateStore, source.partition, message.key);
-      const hasLeft = leftValue !== undefined;
-      const hasRight = rightValue !== undefined;
-      const shouldJoin = this.shouldProduceTableJoin(operation.joinType, hasLeft, hasRight);
-      const previousResult = resultValues.get(keyId);
-      if (!shouldJoin && previousResult === undefined) {
-        continue;
-      }
-      const oppositeValue = operation.side === 'left' ? rightValue : leftValue;
-      const resultTimestamp = oppositeValue === undefined || message.timestamp >= oppositeValue.timestamp
-        ? message.timestamp
-        : oppositeValue.timestamp;
-
-      const value = shouldJoin
-        ? await operation.joiner(
-          message.key,
-          leftValue?.value ?? null,
-          rightValue?.value ?? null,
-          recordContext,
-        )
-        : null;
-      const encodedValue = operation.resultStateStore.valueSerde.serialize(value);
-      const emittedValue = value === null || encodedValue === null ? null : value;
-      if (!this.writeTableJoinResult(
-        resultValues,
-        keyId,
-        resultKeyBytes,
-        emittedValue,
-        encodedValue,
-        resultTimestamp,
-        source.partition,
-        changelogTopic,
-        outputBatches,
-        previousResult,
-      )) {
-        continue;
-      }
-      joinedMessages.push({ ...message, value: emittedValue, timestamp: resultTimestamp });
-    }
-    return joinedMessages;
-  }
-
-  private serializeTableJoinKey(stateStore: KafkaStreamsStateStore, key: unknown): Uint8Array {
-    const keyBytes = stateStore.keySerde.serialize(key);
-    if (keyBytes === null) {
-      throw new KafkaProtocolError(
-        `Kafka Streams state store ${stateStore.name} serialized a non-null join key to null`,
-      );
-    }
-    return keyBytes;
-  }
-
-  private getTableJoinStateValue(
-    stateStore: KafkaStreamsStateStore,
-    partition: number,
-    key: unknown,
-  ): KafkaStreamsStoredValue | undefined {
-    const keyBytes = this.serializeTableJoinKey(stateStore, key);
-    return this.stateValues.get(stateStore.name)?.get(partition)?.get(stateKeyId(keyBytes));
-  }
-
-  private shouldProduceTableJoin(
-    joinType: KafkaStreamsTableTableJoinOperation['joinType'],
-    hasLeft: boolean,
-    hasRight: boolean,
-  ): boolean {
-    if (joinType === 'inner') {
-      return hasLeft && hasRight;
-    }
-    if (joinType === 'left') {
-      return hasLeft;
-    }
-    return hasLeft || hasRight;
-  }
-
-  private writeTableJoinResult(
-    resultValues: Map<string, KafkaStreamsStoredValue>,
-    keyId: string,
-    keyBytes: Uint8Array,
-    value: unknown | null,
-    encodedValue: Uint8Array | null,
-    timestamp: bigint,
-    partition: number,
-    changelogTopic: string,
-    outputBatches: Map<string, KafkaStreamsSinkBatch>,
-    previousResult: KafkaStreamsStoredValue | undefined,
-  ): boolean {
-    if ((value === null || encodedValue === null) && previousResult === undefined) {
-      return false;
-    }
-    const batch = outputBatches.get(changelogTopic) ?? { topic: changelogTopic, messages: [] };
-    batch.messages.push({
-      key: keyBytes,
-      value: timestampedValue(encodedValue, timestamp),
-      timestamp,
-      headers: [],
-      partition,
-    });
-    outputBatches.set(changelogTopic, batch);
-    if (value === null || encodedValue === null) {
-      resultValues.delete(keyId);
-    } else {
-      resultValues.set(keyId, { value, timestamp });
-    }
-    return true;
-  }
-
-  private async abortActiveTransaction(): Promise<void> {
-    if (!this.transactionActive) {
-      return;
-    }
-    try {
-      await this.transactionClient?.abortTransaction();
-    } finally {
-      this.transactionActive = false;
-    }
-  }
-
-  private async getTransactionClient(): Promise<KafkaClient> {
-    const assignment = this.consumer.assignment;
+  private async getTransactionClient(
+    threadIndex: number,
+    assignment: readonly KafkaConsumerPartition[],
+  ): Promise<KafkaClient> {
     if (assignment.length === 0) {
       throw new KafkaProtocolError('Kafka Streams cannot open a transaction without assigned source partitions');
     }
-    const transactionId = transactionIdForAssignment(this.applicationId, assignment);
-    if (this.transactionClient !== undefined && this.transactionClientId === transactionId) {
-      return this.transactionClient;
+    return this.createTransactionClient(threadIndex);
+  }
+
+  private async createTransactionClient(threadIndex: number): Promise<KafkaClient> {
+    const processId = this.processId;
+    if (processId === undefined) {
+      throw new KafkaProtocolError('Kafka Streams process identity is not initialized');
     }
-    if (this.transactionClient !== undefined) {
-      await this.transactionClient.disconnectAsync();
+    const transactionId = `${this.applicationId}-${processId}-${threadIndex + 1}`;
+    const existing = this.transactionClients.get(threadIndex);
+    if (existing?.id === transactionId) {
+      return existing.client;
     }
-    this.transactionClient = new KafkaClient({
+    if (existing?.active === true) {
+      throw new KafkaProtocolError('Kafka Streams cannot change a stream-thread transaction during an active transaction');
+    }
+    if (existing !== undefined) {
+      await existing.client.disconnectAsync();
+    }
+    const client = new KafkaClient({
       ...this.clientOptions,
-      clientId: this.clientOptions.clientId + '-producer',
+      clientId: `${this.clientOptions.clientId}-producer-StreamThread-${threadIndex + 1}`,
       transactionalId: transactionId,
       transactionTimeoutMs: this.clientOptions.transactionTimeoutMs ?? defaultExactlyOnceTransactionTimeoutMs,
       idempotent: true,
     });
-    this.transactionClientId = transactionId;
-    return this.transactionClient;
+    this.transactionClients.set(threadIndex, { client, id: transactionId, active: false });
+    return client;
   }
 
   private closeResources(): Promise<void> {
     if (this.cleanupTask !== undefined) {
       return this.cleanupTask;
     }
-    const cleanup = (async (): Promise<void> => {
-      let failed = false;
-      let failure: unknown;
-      try {
-        await this.processorRuntime.close();
-      } catch (cause) {
-        failed = true;
-        failure = cause;
-      }
-      try {
-        await this.globalStoreRuntime.close();
-      } catch (cause) {
-        if (!failed) {
-          failed = true;
-          failure = cause;
-        }
-      }
-      if (this.transactionClient !== undefined) {
-        try {
-          await this.transactionClient.disconnectAsync();
-        } catch (cause) {
-          if (!failed) {
-            failed = true;
-            failure = cause;
-          }
-        }
-      }
-      if (this.stateRestoreConsumer !== undefined) {
-        try {
-          await this.stateRestoreConsumer.close();
-        } catch (cause) {
-          if (!failed) {
-            failed = true;
-            failure = cause;
-          }
-        }
-      }
-      try {
-        await this.consumer.close();
-      } catch (cause) {
-        if (!failed) {
-          failed = true;
-          failure = cause;
-        }
-      }
-      try {
-        await this.client.disconnectAsync();
-      } catch (cause) {
-        if (!failed) {
-          failed = true;
-          failure = cause;
-        }
-      }
-      if (failed) {
-        throw failure;
-      }
-    })();
+    const cleanup = closeKafkaStreamsResources({
+      processorRuntime: this.processorRuntime,
+      globalStoreRuntime: this.globalStoreRuntime,
+      stateRestoreConsumer: this.stateRestoreConsumer,
+      controlConsumer: this.consumer,
+      groupProtocol: this.groupProtocol,
+      closeMembershipOperation: this.closeMembershipOperation,
+      groupMembership: this.streamsGroupMembership,
+      consumers: this.consumers,
+      transactionClients: this.transactionClients,
+      workerClients: this.workerClients,
+      producerClients: this.producerClients,
+      globalStoreClients: this.globalStoreClients,
+      stateRestoreClient: this.stateRestoreClient,
+      client: this.client,
+      clientOptions: this.clientOptions,
+      stateDirectory: this.stateDirectory,
+      applicationId: this.applicationId,
+      stateDirectoryClaimToken: this.stateDirectoryClaimToken,
+    });
     this.cleanupTask = cleanup;
     return cleanup;
   }
