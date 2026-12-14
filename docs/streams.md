@@ -196,6 +196,90 @@ builder.stream<string, Event>('events', {
 }).to('counted-events');
 ~~~
 
+Set `storeFormat: 'HEADERS'` on a processor state store to retain its record
+headers with the value and timestamp. `context.headers()` returns a safe copy of
+the current input headers, and `put()` records those headers automatically;
+`putWithHeaders()` chooses headers explicitly. Read the saved records through
+`getWithHeaders()` in the processor or `runtime.storeWithHeaders()` for an
+interactive read. Header aware stores restore headers from their Kafka changelog
+and local state snapshots.
+
+~~~ts
+const eventCounts = runtime.storeWithHeaders<string, bigint>('event-counts');
+const count = eventCounts.get('event-42');
+console.log(count?.value, count?.timestamp, count?.headers);
+~~~
+
+For IQv2-style queries, build a request with `KeyQuery`, `RangeQuery`, either
+window query, or one of the timestamped query types. Window query bounds use
+bigint epoch milliseconds, and window-start ranges include both endpoints.
+Results keep each local partition's status and position separate. Use
+`PositionBound.at(result.getPosition())` on a later request when it must observe
+at least the same input offsets:
+
+~~~ts
+const request = StateQueryRequest.inStore('event-counts')
+  .withQuery(TimestampedKeyWithHeadersQuery.withKey('event-42'));
+const result = runtime.query(request).getOnlyPartitionResult();
+if (result.isSuccess()) {
+  const record = result.getResult();
+  console.log(record?.value, record?.timestamp, record?.headers);
+}
+~~~
+
+`TimestampedKeyQuery` and `TimestampedRangeQuery` return values with timestamps.
+Use their `WithHeaders` counterparts when query results should include headers.
+Queries include local active and standby partitions after each store has
+restored. Call `requireActive()` to restrict a request to active partitions;
+during a rebalance, each partition becomes queryable as its local state is ready.
+
+Range queries return closeable iterators. Close each iterator after reading it
+to release its local query resources.
+
+Global store requests return their result through `getGlobalResult()`. Its
+position covers the source topic partitions consumed by that instance.
+
+`WindowKeyQuery` reads one key across a closed window-start range. Use
+`WindowRangeQuery.withKey()` for all windows of one key, or
+`WindowRangeQuery.withWindowStartRange()` to scan every key in a time range.
+The header-aware timestamped equivalents return windowed keys, event-time, and
+headers; `TimestampedWindowRangeWithHeadersQuery.withKey()` reads sessions from
+a session store:
+
+~~~ts
+const request = StateQueryRequest.inStore('event-counts-by-window')
+  .withQuery(TimestampedWindowRangeWithHeadersQuery.withWindowStartRange(0n, BigInt(Date.now())));
+for (const partitionResult of runtime.query(request).getPartitionResults().values()) {
+  if (partitionResult.isSuccess()) {
+    const records = partitionResult.getResult();
+    try {
+      for (const record of records) {
+        console.log(record.key, record.value, record.timestamp, record.headers);
+      }
+    } finally {
+      records.close();
+    }
+  }
+}
+~~~
+
+Enable the format on the Processor API store declaration:
+
+~~~ts
+stateStores: [{
+  name: 'event-counts',
+  keySerde: kafkaStreamsStringSerde,
+  valueSerde: kafkaStreamsLongSerde,
+  storeFormat: 'HEADERS',
+}]
+~~~
+
+Set `applicationConfig['dsl.store.format']` to `'HEADERS'` to use header aware
+state stores for supported DSL materializations. The default is `'DEFAULT'`,
+which preserves each operator's existing plain or timestamped store format.
+DSL aggregation and table materializations keep empty headers, and stream-stream
+join state retains source headers for records kept in its join windows.
+
 Processor contexts expose exact `bigint` stream-time and system-time values.
 Schedule periodic callbacks with `stream_time` or `wall_clock_time`; each
 callback receives the current time and can forward records, update local state,
@@ -218,7 +302,50 @@ processing guarantee, and state directory alongside `applicationConfig`.
 read current values through `metrics()`. Set `onStreamsMetric` to observe
 updates. Recording level and rate windows use Kafka's
 `metrics.recording.level`, `metrics.sample.window.ms`, and `metrics.num.samples`
-properties from `applicationConfig`.
+properties from `applicationConfig`. The same registered metrics are available
+through `KafkaStreams.metrics()`; call `metricValue()` to sample a metric.
+The client also registers `client-state`, `alive-stream-threads`,
+`failed-stream-threads`, and `recording-level` gauges in `stream-metrics`, with
+the `client-id` tag. `client-state` also includes `application-id` and reports
+Kafka state ordinals: created `0`, rebalancing `1`, running `2`, stopping `3`,
+stopped `4`, and failed `6`. `recording-level` reports INFO `0`, DEBUG `1`, or
+TRACE `2`. The gauges are included in `metrics()` and emit observer updates
+when their values change.
+Each running thread adds a numeric `thread-state` metric in
+`stream-thread-metrics`, tagged with its `thread-id` and `process-id`. Its values
+follow Kafka's thread-state ordinals: CREATED `0`, STARTING `1`,
+PARTITIONS_REVOKED `2`, PARTITIONS_ASSIGNED `3`, RUNNING `4`, PENDING_SHUTDOWN
+`5`, and DEAD `6`. `thread-start-time` reports the thread's start timestamp in
+milliseconds. These gauges update during assignment, recovery, scaling, and
+shutdown.
+Thread sensors also report poll, process, commit, and punctuation rates, totals,
+and average and maximum latency in milliseconds through `stream-thread-metrics`.
+`process-rate` and `process-total` count processed records, while poll and
+commit rate and total metrics count calls. Punctuation metrics count processor
+punctuator calls. The `poll-records-avg/max` and
+`process-records-avg/max` metrics report the record count in each corresponding
+iteration. `task-created-rate/total` and `task-closed-rate/total` count task
+lifecycle changes on each thread.
+At INFO recording level, `active-process-ratio` reports each active task's
+share of its stream thread's active-task processing time for the latest worker
+batch. At DEBUG recording level, active tasks also report `process-rate` and
+`process-total` in `stream-task-metrics`, plus process and punctuation latency
+averages and maxima in nanoseconds. Task punctuation metrics also report the
+punctuation rate and total, and `record-lateness-avg/max` reports the observed
+event-time lateness in milliseconds. `active-buffer-count` reports the number
+of polled records waiting to be processed by each active task. These metrics
+include `task-id` and `thread-id` tags and follow task assignments as they move
+between threads. Active tasks also expose `restore-rate` and `restore-total` for
+records restored from their changelog. At INFO level,
+`restore-remaining-records-total` tracks changelog offset slots from the local
+snapshot or restore start through the target offset, including compacted and
+transactional gaps, and reaches zero when restoration completes. Standby and
+warm-up tasks expose `update-rate` and `update-total` for records loaded into
+their local state.
+Source processor nodes report `process-rate` and `process-total` in
+`stream-processor-node-metrics` at DEBUG recording level. They count each input
+record at its source node and include `processor-node-id`, `task-id`, and
+`thread-id` tags generated from the topology description.
 
 ~~~ts
 import type {
@@ -298,9 +425,248 @@ process.once('SIGTERM', () => stop.abort());
 await streams.run({ signal: stop.signal });
 ~~~
 
+Kafka Streams uses the classic group protocol by default. Set `groupProtocol` to
+`'streams'`, or set `group.protocol: 'streams'` in `applicationConfig`, to use
+Kafka's Streams rebalance protocol. The runtime sends its topology, applies the
+active, standby, and warmup task assignments returned by the broker, restores
+inactive task state from changelogs, and reports per-task changelog progress.
+These reports let Kafka coordinate standby placement and warmup promotion.
+Topology description push is enabled by default; when a broker topology
+description plugin requests the topology, the runtime publishes it. Set
+`topologyDescriptionPushEnabled` or `topology.description.push.enabled` to
+`false` to turn off topology descriptions.
+
+~~~ts
+const streams = new KafkaStreams(topology, {
+  applicationId: 'order-enricher',
+  brokers: ['localhost:9092'],
+  groupProtocol: 'streams',
+});
+~~~
+
 Use the same application ID for instances that share the topology. Kafka assigns
-source partitions across the instances. Call close to stop a running instance;
-run also accepts an AbortSignal and resolves after a graceful stop.
+source partitions across the instances. Call `close()` to wait for a graceful
+stop, or pass a timeout in milliseconds to receive `true` when shutdown
+finishes within that time and `false` when the wait expires. A zero timeout
+starts shutdown without waiting. `run()` also accepts an AbortSignal and resolves
+after a graceful stop.
+
+The classic group protocol uses Kafka's `StreamsPartitionAssignor` metadata and
+keeps the source partitions for each task together when it assigns work across
+application instances and local stream threads. Set
+`applicationConfig['num.standby.replicas']` to configure the number of classic
+standby replicas for stateful tasks; it defaults to zero. Classic standbys restore
+from changelogs and appear in local thread metadata, state queries, and host
+metadata. The Streams group protocol uses broker-coordinated task assignments
+with `group.streams.num.standby.replicas` and
+`group.streams.max.standby.replicas` from broker group configuration.
+Set `applicationConfig['client.tag.<key>']` and list selected keys in
+`applicationConfig['rack.aware.assignment.tags']` to spread classic standby
+replicas across matching client tag values.
+
+While the runtime is active, `metadataForLocalThreads()` reports each local
+stream thread's state and active, standby, and warm-up task IDs. Set
+`applicationConfig['num.stream.threads']` to choose the number of stream
+threads; the default is one. Each stream thread owns a consumer and polls and
+processes its assigned tasks independently. Records for a task stay ordered,
+and asynchronous callbacks on different threads can overlap on the Node event
+loop while Processor API callbacks keep their closures:
+
+~~~ts
+const streams = new KafkaStreams(topology, {
+  applicationId: 'order-enricher',
+  brokers: ['localhost:9092'],
+  applicationConfig: { 'num.stream.threads': 4 },
+});
+
+for (const thread of streams.metadataForLocalThreads()) {
+  console.log(
+    thread.threadName,
+    thread.threadState,
+    thread.activeTasks.map((taskId) => taskId.toString()),
+  );
+}
+~~~
+
+Add or remove threads while the instance is running. Both methods resolve to
+the Kafka thread name, or `undefined` when the instance cannot make the change.
+Removing the last thread is supported; add another thread to resume local
+processing. `removeStreamThread(timeoutMs)` rejects if the selected thread does
+not finish within the requested time. Calls made from a processor callback
+return the thread name while the scale change completes after that batch.
+
+~~~ts
+const addedThread = await streams.addStreamThread();
+const removedThread = await streams.removeStreamThread(30_000);
+~~~
+
+`num.stream.threads` sets the initial pool size. `metadataForLocalThreads()`
+reports the current pool after runtime changes.
+
+Give each process its own local `stateDir`. Kafka Streams stores this
+application's local state beneath its application-specific subdirectory. Call
+`cleanUp()` before `run()` or after the instance closes to remove that local
+state and restore from Kafka on the next run.
+
+~~~ts
+await streams.cleanUp();
+~~~
+
+Pause processing on this instance with `pause()` and resume it with `resume()`.
+`pause()` can be called before `run()`. The runtime continues polling so Kafka
+group membership stays active, while new records and wall-clock punctuation
+wait until processing resumes. A batch already returned by `poll()` completes
+before the pause takes effect. Check the transient local state with
+`isPaused()`.
+
+Register a state listener before `run()` to observe `rebalancing`, `running`,
+and shutdown transitions. The callback receives the new state and the previous
+state:
+
+~~~ts
+streams.setStateListener((state, previousState) => {
+  console.log(previousState, '->', state);
+});
+~~~
+
+Set an uncaught exception handler before `run()` to choose how Kafka Streams
+recovers when a stream thread encounters an error. The handler is synchronous
+and returns `REPLACE_THREAD`, `SHUTDOWN_CLIENT`, or `SHUTDOWN_APPLICATION`.
+The default policy shuts down this client when a thread fails.
+
+`REPLACE_THREAD` starts a fresh thread client and restores processing from its
+Kafka assignment. `SHUTDOWN_CLIENT` stops this instance. `SHUTDOWN_APPLICATION`
+coordinates shutdown with the other members that use this application ID:
+
+~~~ts
+streams.setUncaughtExceptionHandler((cause) => {
+  console.error('Stream thread failed', cause);
+  return 'REPLACE_THREAD';
+});
+~~~
+
+Register a restore listener before `run()` to track active local stores and
+global tables by topic partition. Offsets and record counts use `bigint` so
+large Kafka offsets retain their full precision. Add the optional
+`onRestoreSuspended` callback to observe an active restore that stops early:
+
+~~~ts
+streams.setGlobalStateRestoreListener({
+  onRestoreStart(topicPartition, storeName, startingOffset, endingOffset) {
+    console.log('restoring', storeName, topicPartition, startingOffset, endingOffset);
+  },
+  onBatchRestored(topicPartition, storeName, batchEndOffset, numRestored) {
+    console.log('restored', storeName, topicPartition, batchEndOffset, numRestored);
+  },
+  onRestoreEnd(topicPartition, storeName, totalRestored) {
+    console.log('restored', storeName, topicPartition, totalRestored);
+  },
+});
+~~~
+
+Use a standby update listener for standby and warm-up tasks. `taskId` is a
+`KafkaStreamsTaskId`; the suspend reason is `PROMOTED` when the task becomes
+active and `MIGRATED` when it leaves this instance:
+
+~~~ts
+streams.setStandbyUpdateListener({
+  onUpdateStart(topicPartition, storeName, startingOffset) {
+    console.log('updating', storeName, topicPartition, startingOffset);
+  },
+  onBatchLoaded(topicPartition, storeName, taskId, batchEndOffset, batchSize, currentEndOffset) {
+    console.log('loaded', storeName, taskId.toString(), batchEndOffset, batchSize, currentEndOffset);
+  },
+  onUpdateSuspended(topicPartition, storeName, storeOffset, currentEndOffset, reason) {
+    console.log('suspended', storeName, topicPartition, reason, storeOffset, currentEndOffset);
+  },
+});
+~~~
+
+Restore and standby listener callbacks are synchronous and run on the restore
+path. If a callback throws, the Streams run reports that failure.
+
+After `run()` starts, retrieve client telemetry IDs with `clientInstanceIds()`.
+The result contains the admin client ID and consumer and producer maps keyed by
+their Streams thread role. The optional timeout defaults
+to the configured Kafka request timeout. The admin ID is `null` when telemetry
+is disabled or unavailable; maps include clients that reported an ID.
+
+~~~ts
+const running = streams.run();
+await streams.waitUntilReady();
+const ids = await streams.clientInstanceIds(5_000);
+console.log(ids.adminInstanceId);
+console.log([...ids.consumerInstanceIds]);
+console.log([...ids.producerInstanceIds]);
+~~~
+
+~~~ts
+streams.pause();
+const running = streams.run();
+await streams.waitUntilReady();
+console.log(streams.isPaused());
+streams.resume();
+await streams.close();
+await running;
+~~~
+
+`close()` accepts `KafkaStreamsCloseOptions` with a timeout and group
+membership operation. Its default keeps classic-protocol members registered;
+with the Streams protocol, dynamic members leave and static members remain.
+Set `groupMembershipOperation: 'LEAVE_GROUP'` to explicitly leave with either
+protocol, or `'REMAIN_IN_GROUP'` to retain membership until the session timeout.
+`close(options)` returns `true` when shutdown completes; when `timeoutMs` is set,
+it returns `false` if that wait expires. Without options, `close()` waits until
+shutdown completes and returns no value. The numeric `close(timeoutMs)` overload
+also returns whether shutdown completed within that wait.
+
+~~~ts
+await streams.close({
+  timeoutMs: 10_000,
+  groupMembershipOperation: 'REMAIN_IN_GROUP',
+});
+~~~
+
+## Interactive query routing
+
+Set `application.server` to the host and port where the application exposes its
+query service, and use `groupProtocol: 'streams'` so Kafka can publish the
+endpoint with the instance's active and standby partitions:
+
+~~~ts
+const streams = new KafkaStreams(topology, {
+  applicationId: 'order-enricher',
+  brokers: ['localhost:9092'],
+  groupProtocol: 'streams',
+  applicationConfig: {
+    'application.server': 'localhost:8080',
+  },
+});
+~~~
+
+After `waitUntilReady()` resolves, `metadataForAllStreamsClients()` returns
+current instance and partition metadata, and `streamsMetadataForStore(name)`
+filters it to instances with that store as an active or standby replica. Use
+`queryMetadataForKey(name, key)` to find the active host and standby hosts for a
+key. The default uses the store key serde and Kafka's Murmur2 partition hash.
+Pass a `partitioner` in the third argument to use custom partitioning; `headers`
+and `value` are forwarded so the partitioner can match the record's routing.
+These methods return a point-in-time view, so read them again after a rebalance.
+The application provides and runs the HTTP or RPC service at the configured
+endpoint.
+
+`allLocalStorePartitionLags()` reports the current changelog position, broker
+end offset, and offset lag for each restored local partition of a logged state
+store. Active tasks use the broker end offset as their current position; standby
+tasks report their restored changelog position. Offsets are `bigint` values.
+
+~~~ts
+const lagByStore = await streams.allLocalStorePartitionLags();
+const partitionLag = lagByStore.get('order-counts')?.get(0);
+if (partitionLag) {
+  console.log(partitionLag.currentOffsetPosition, partitionLag.endOffsetPosition, partitionLag.offsetLag);
+}
+~~~
 
 For a new consumer group, source offset reset defaults to `earliest`, matching
 Kafka Streams. Set `autoOffsetReset` to choose another Kafka offset reset policy.
@@ -311,10 +677,46 @@ processingGuarantee defaults to at_least_once. The runtime writes sink and state
 changelog records before committing source offsets.
 
 Set processingGuarantee to exactly_once_v2 to commit Kafka output records and
-state changelog records with source offsets in one Kafka transaction. The runtime
-reads committed records and uses Kafka transactional producers for each assigned
-partition set. Keep external callback side effects idempotent, using the source
-topic, partition, and offset as an operation key when needed.
+state changelog records with source offsets in one Kafka transaction. Each stream
+thread uses its own transactional producer, and its identity stays stable when
+the process restarts with the same `stateDir`. The runtime reads committed
+records. Keep external callback side effects idempotent, using the source topic,
+partition, and offset as an operation key when needed.
+
+Local task state stores can buffer writes until the corresponding batch commits.
+Enable this Kafka Streams behavior with `enable.transactional.statestores` in
+`applicationConfig`; it defaults to `false`. Processor reads see buffered values
+immediately. Interactive queries default to `READ_UNCOMMITTED`, which also sees
+buffered values, or can select `READ_COMMITTED` to see values after they commit.
+Pass `default.interactive.query.isolation.level` as `READ_COMMITTED` to make
+committed reads the default, or choose an isolation level for one store handle:
+
+~~~ts
+const committedCounts = runtime.store<string, bigint>(
+  orderCounts.queryableStoreName(),
+  { isolationLevel: 'READ_COMMITTED' },
+);
+~~~
+
+`statestore.uncommitted.max.bytes` sets the instance buffer budget, divided
+across the configured stream threads. Its default is `67108864` (64 MiB); `-1`
+leaves the buffer unlimited. When a thread reaches its share, the runtime
+commits the current segment and continues with the next source record. The
+registry reports each local store's `uncommitted-bytes` gauge in the
+`stream-state-metrics` group.
+
+~~~ts
+const runtime = new KafkaStreams(topology, {
+  applicationId: 'order-counter',
+  brokers: ['localhost:9092'],
+  processingGuarantee: 'exactly_once_v2',
+  applicationConfig: {
+    'enable.transactional.statestores': true,
+    'statestore.uncommitted.max.bytes': 67_108_864,
+    'default.interactive.query.isolation.level': 'READ_COMMITTED',
+  },
+});
+~~~
 
 ## Stateful processing
 
@@ -524,9 +926,14 @@ table updates to a sink or process them with the regular stream operators.
 
 Materialized tables and aggregates expose their store name through
 `queryableStoreName()`. After `waitUntilReady()`, query the read-only store with
-`get()`, `all()`, `range()`, and `approximateNumEntries()`. Values include the
-latest record timestamp. A runtime exposes the partitions assigned to that
-instance; `GlobalKTable` stores expose the full source table on every instance.
+`get()`, `all()`, `range()`, `reverseAll()`, `reverseRange()`, `prefixScan()`,
+and `approximateNumEntries()`. Range and prefix scans compare serialized key
+bytes, and reverse methods return descending byte order. Pass a prefix serde to
+`prefixScan()` to encode the prefix for matching. Values include the latest
+record timestamp. Call `readOnly('READ_COMMITTED')` or
+`readOnly('READ_UNCOMMITTED')` to select the transactional view. A runtime
+exposes the partitions assigned to that instance; `GlobalKTable` stores expose
+the full source table on every instance.
 
 ~~~ts
 const orderCounts = builder
@@ -681,11 +1088,22 @@ Pass a stable `storeName` to match a Kafka Streams `Materialized.as(...)` store.
 The runtime creates a compacted changelog named
 `<applicationId>-<storeName>-changelog`, aligned to the source partition count.
 Count changelog values use Kafka's timestamped value encoding and the standard
-big-endian `Long` serde. Assigned state is restored from committed changelog
-records after startup and partition reassignment. The runtime keeps active keys
-in memory and uses Kafka for durable recovery. Set
+big-endian `Long` serde. The runtime writes checksummed local snapshots and
+their committed changelog offsets under `stateDir`. At startup and partition
+reassignment, it uses a snapshot when its offset matches the current committed
+changelog end. If the changelog has advanced, it rebuilds the local store from
+the compacted changelog and refreshes the snapshot. It refreshes a snapshot
+after the committed changelog advances by more than 10,000 offsets. Set
+`stateDir` to a persistent local path to retain snapshots across restarts.
+Kafka changelogs remain the durable source for recovery. Set
 `stateChangelogReplicationFactor` to choose the topic replication factor; `-1`
 uses the broker default.
+
+New regular state-store changelogs use `cleanup.policy=compact`. New windowed
+aggregate and stream-join changelogs use `compact,delete` with retention based
+on the window duration and grace period, plus the additional retention
+configured by `windowstore.changelog.additional.retention.ms` (one day by
+default). Per-store `logConfig` values can override these topic defaults.
 
 Join a stream to a table with `join()` or `leftJoin()`. Stream
 records trigger the lookup and output; table records update the lookup state.
@@ -782,8 +1200,11 @@ builder
 
 Each global table exposes its local store name. Wait for the runtime's startup
 bootstrap before querying it; the read-only store supports `get()`, `all()`,
-`range()`, and `approximateNumEntries()`. Read values include the source record
-timestamp.
+`range()`, `reverseAll()`, `reverseRange()`, `prefixScan()`, and
+`approximateNumEntries()`. Range and prefix scans compare serialized key bytes;
+reverse methods return descending byte order. Pass a prefix serde to
+`prefixScan()` to encode the prefix for matching. Read values include the source
+record timestamp.
 
 ~~~ts
 const runtime = new KafkaStreams(builder.build(), {

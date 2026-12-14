@@ -39,6 +39,7 @@ export interface KafkaFetchApiHandlerContext {
     readonly port: number;
     readonly rack?: string | null;
   }[];
+  readonly replicaSelector: () => 'leader' | 'rack-aware';
   readonly hasCurrentMetadataLeader: () => boolean;
   readonly isAuthorized: (
     principal: string,
@@ -54,6 +55,7 @@ export interface KafkaFetchApiHandlerContext {
     topic: string,
     partition: number,
     replicaId: number,
+    replicaEpoch: bigint,
     fetchOffset: bigint,
     logStartOffset: bigint,
     metadata: KafkaTopicPartitionMetadata,
@@ -77,6 +79,7 @@ interface KafkaFetchPartitionProcessing {
   readonly topicName: string | null;
   readonly metadata: KafkaTopicPartitionMetadata | undefined;
   readonly partitionLog: KafkaPartitionLog | undefined;
+  readonly brokerRacks: ReadonlyMap<number, string | null | undefined>;
   readonly requested: KafkaFetchPartitionInput;
   readonly totalBytes: number;
   readonly responseDataBytesLimit: number;
@@ -231,6 +234,7 @@ async function fetchPartitionOutcome(
       topicName,
       requested.partitionIndex,
       request.replicaId,
+      request.replicaEpoch,
       requested.fetchOffset,
       requested.logStartOffset,
       metadata,
@@ -286,13 +290,29 @@ async function fetchPartitionOutcome(
       lastStableOffset: result.lastStableOffset,
       logStartOffset: result.logStartOffset,
       abortedTransactions: result.abortedTransactions,
-      preferredReadReplica: -1,
+      preferredReadReplica: preferredReadReplica(context, request.rackId, metadata, processing.brokerRacks),
       records: result.records ?? new Uint8Array(0),
     },
     bytes: result.records?.byteLength ?? 0,
     hasError: false,
     hasLeaderEndpoint: false,
   };
+}
+
+function preferredReadReplica(
+  context: KafkaFetchApiHandlerContext,
+  clientRack: string,
+  metadata: KafkaTopicPartitionMetadata,
+  brokerRacks: ReadonlyMap<number, string | null | undefined>,
+): number {
+  if (context.replicaSelector() !== 'rack-aware' || clientRack.length === 0) {
+    return metadata.leaderId;
+  }
+  if (brokerRacks.get(metadata.leaderId) === clientRack) {
+    return metadata.leaderId;
+  }
+  return metadata.isr.find((replicaId) => replicaId !== metadata.leaderId &&
+    brokerRacks.get(replicaId) === clientRack) ?? metadata.leaderId;
 }
 
 async function fetchPartitionRecords(
@@ -411,6 +431,8 @@ export async function fetchApiResponse(
     return encodeFetchResponse(apiVersion, [], { errorCode: fetchSessionIdNotFound });
   }
   const replicaFetch = request.replicaId >= 0;
+  const brokerMetadata = context.brokerMetadata();
+  const brokerRacks = new Map(brokerMetadata.map(({ nodeId, rack }) => [nodeId, rack]));
   const replicaFetchAuthorized = !replicaFetch || context.isAuthorized(
     principal,
     clientHost,
@@ -451,6 +473,7 @@ export async function fetchApiResponse(
           topicName,
           metadata: topicMetadata[requested.partitionIndex],
           partitionLog: topicLogs?.[requested.partitionIndex],
+          brokerRacks,
           requested,
           totalBytes,
           responseDataBytesLimit,
@@ -476,7 +499,7 @@ export async function fetchApiResponse(
       }
       return encodeFetchResponse(apiVersion, topics, {
         throttleTimeMs: quotaContext.throttleTimeMs,
-        ...(apiVersion >= 16 && hasLeaderEndpoint ? { nodeEndpoints: context.brokerMetadata() } : {}),
+        ...(apiVersion >= 16 && hasLeaderEndpoint ? { nodeEndpoints: brokerMetadata } : {}),
       });
     }
     const waitStartedAt = performance.now();

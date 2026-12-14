@@ -252,13 +252,24 @@ export abstract class KafkaLogManagerRemote extends KafkaLogManagerRecovery {
       return;
     }
     const activeTopicIds = new Set(this.topicNamesById.keys());
+    const deleteDisabledRemoteTopicIds = new Set([...this.topicNamesById]
+      .filter(([, topicName]) => {
+        if (!this.isTopicMetadataCommitted(topicName)) {
+          return false;
+        }
+        const configs = this.getTopicConfigValues(topicName);
+        return configs.get('remote.storage.enable')?.trim().toLowerCase() !== 'true' &&
+          configs.get('remote.log.delete.on.disable')?.trim().toLowerCase() === 'true';
+      })
+      .map(([topicId]) => topicId));
     const uncommittedDeleteIds = new Set([...this.pendingTopicDeletes]
       .filter(([, deletion]) => deletion.offset > this.metadataLogHighWatermarkValue)
       .map(([topicId]) => topicId));
     let segmentsVisited = 0;
     for (const history of this.remoteLogSegmentHistory.values()) {
       const metadata = this.committedRemoteLogSegmentMetadata(history);
-      if (!metadata || activeTopicIds.has(metadata.topicId) || uncommittedDeleteIds.has(metadata.topicId) ||
+      if (!metadata || (activeTopicIds.has(metadata.topicId) &&
+        !deleteDisabledRemoteTopicIds.has(metadata.topicId)) || uncommittedDeleteIds.has(metadata.topicId) ||
         metadata.state === 'DELETE_SEGMENT_FINISHED') {
         continue;
       }

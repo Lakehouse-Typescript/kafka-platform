@@ -1,8 +1,10 @@
-import { gzipSync, gunzipSync, zstdCompressSync, zstdDecompressSync } from 'node:zlib';
-import { KafkaCorruptMessageError, KafkaProtocolError } from '../errors.js';
+import { constants as zlibConstants, gzipSync, gunzipSync, zstdCompressSync, zstdDecompressSync } from 'node:zlib';
+import { KafkaCorruptMessageError, KafkaInvalidRecordError, KafkaProtocolError } from '../errors.js';
 import { KafkaDecoder, KafkaEncoder } from './codec.js';
+import { defaultKafkaGzipCompressionLevel, defaultKafkaLz4CompressionLevel, defaultKafkaZstdCompressionLevel, isKafkaCompressionType, type KafkaCompressionLevels } from './compression.js';
 import { crc32c } from './crc32c.js';
 import { decodeKafkaLz4, encodeKafkaLz4 } from './lz4.js';
+import { maxKafkaDecompressedMessageBytes } from './record-limits.js';
 import { decodeKafkaSnappy, encodeKafkaSnappy } from './snappy.js';
 
 export interface KafkaConsumedHeader {
@@ -39,6 +41,7 @@ export interface KafkaDecodedRecordBatch {
   readonly checksum: number;
   readonly isTransactional: boolean;
   readonly isControlBatch: boolean;
+  readonly usesLogAppendTime: boolean;
   readonly deleteHorizonMs: bigint | null;
   readonly controlRecordType?: number;
   readonly coordinatorEpoch?: number;
@@ -50,6 +53,7 @@ interface DecodeRecordSetOptions {
   readonly skipOrdinaryRecordParsing?: boolean;
   /** @internal Payload arrays alias the input and must not outlive its validation call. */
   readonly borrowRecordPayloads?: boolean;
+  readonly maxDecompressedMessageBytes?: number;
 }
 
 interface RecordBatchEnvelope {
@@ -98,7 +102,7 @@ interface RetainedCompactionRecord {
 }
 
 const maximumRecordsPerBatch = 1_000_000;
-const maximumDecompressedBytes = 100 * 1024 * 1024;
+const maximumDecompressedRecordBatchBytes = maxKafkaDecompressedMessageBytes;
 const textDecoder = new TextDecoder('utf-8', { fatal: true });
 
 function readVarBytes(decoder: KafkaDecoder, label: string, borrow = false): Uint8Array | null {
@@ -218,7 +222,7 @@ function decompressRecords(compressionType: number, bytes: Uint8Array): Uint8Arr
   }
   if (compressionType === 1) {
     try {
-      return gunzipSync(bytes, { maxOutputLength: maximumDecompressedBytes });
+      return gunzipSync(bytes, { maxOutputLength: maximumDecompressedRecordBatchBytes });
     } catch (cause) {
       throw new KafkaProtocolError(
         'Kafka record batch has invalid gzip data or exceeds the decompressed size limit',
@@ -227,14 +231,14 @@ function decompressRecords(compressionType: number, bytes: Uint8Array): Uint8Arr
     }
   }
   if (compressionType === 2) {
-    return decodeKafkaSnappy(bytes, maximumDecompressedBytes);
+    return decodeKafkaSnappy(bytes, maximumDecompressedRecordBatchBytes);
   }
   if (compressionType === 3) {
-    return decodeKafkaLz4(bytes, maximumDecompressedBytes);
+    return decodeKafkaLz4(bytes, maximumDecompressedRecordBatchBytes);
   }
   if (compressionType === 4) {
     try {
-      return zstdDecompressSync(bytes, { maxOutputLength: maximumDecompressedBytes });
+      return zstdDecompressSync(bytes, { maxOutputLength: maximumDecompressedRecordBatchBytes });
     } catch (cause) {
       throw new KafkaProtocolError(
         'Kafka record batch has invalid Zstandard data or exceeds the decompressed size limit',
@@ -247,22 +251,30 @@ function decompressRecords(compressionType: number, bytes: Uint8Array): Uint8Arr
   );
 }
 
-export function compressRecords(compressionType: number, bytes: Uint8Array): Uint8Array {
+export function compressRecords(
+  compressionType: number,
+  bytes: Uint8Array,
+  levels: KafkaCompressionLevels = {},
+): Uint8Array {
   try {
     if (compressionType === 0) {
       return bytes;
     }
     if (compressionType === 1) {
-      return gzipSync(bytes);
+      return gzipSync(bytes, { level: levels.compressionGzipLevel ?? defaultKafkaGzipCompressionLevel });
     }
     if (compressionType === 2) {
       return encodeKafkaSnappy(bytes);
     }
     if (compressionType === 3) {
-      return encodeKafkaLz4(bytes);
+      return encodeKafkaLz4(bytes, levels.compressionLz4Level ?? defaultKafkaLz4CompressionLevel);
     }
     if (compressionType === 4) {
-      return zstdCompressSync(bytes);
+      return zstdCompressSync(bytes, {
+        params: {
+          [zlibConstants.ZSTD_c_compressionLevel]: levels.compressionZstdLevel ?? defaultKafkaZstdCompressionLevel,
+        },
+      });
     }
   } catch (cause) {
     throw new KafkaProtocolError(`Kafka record batch could not be re-encoded with compression codec ${compressionType}`, {
@@ -270,6 +282,86 @@ export function compressRecords(compressionType: number, bytes: Uint8Array): Uin
     });
   }
   throw new KafkaProtocolError(`Kafka record batch uses unsupported compression codec ${compressionType}`);
+}
+
+/** @internal */
+export function rewriteRecordSetCompression(
+  bytes: Uint8Array,
+  compressionType = 'producer',
+  levels: KafkaCompressionLevels = {},
+): Uint8Array {
+  if (!isKafkaCompressionType(compressionType)) {
+    throw new KafkaProtocolError(`Kafka topic has unsupported compression.type '${compressionType}'`);
+  }
+  if (compressionType === 'producer') {
+    return bytes;
+  }
+  let targetCompressionType: number;
+  switch (compressionType) {
+    case 'uncompressed': targetCompressionType = 0; break;
+    case 'gzip': targetCompressionType = 1; break;
+    case 'snappy': targetCompressionType = 2; break;
+    case 'lz4': targetCompressionType = 3; break;
+    case 'zstd': targetCompressionType = 4; break;
+  }
+  const decoded = decodeRecordSetWithPosition(bytes, {
+    includeControlRecords: true,
+    skipOrdinaryRecordParsing: true,
+  });
+  if (!decoded.batches.some((batch) => !batch.isControlBatch)) {
+    return bytes;
+  }
+
+  const rewrittenBatches: Uint8Array[] = [];
+  let position = 0;
+  let changed = false;
+  for (const batch of decoded.batches) {
+    const view = new DataView(bytes.buffer, bytes.byteOffset + position, bytes.byteLength - position);
+    const batchLength = view.getInt32(8, false);
+    const byteLength = 12 + batchLength;
+    const attributes = view.getInt16(21, false);
+    const sourceCompressionType = attributes & 0x07;
+    if (batch.isControlBatch || sourceCompressionType === targetCompressionType) {
+      rewrittenBatches.push(bytes.subarray(position, position + byteLength));
+      position += byteLength;
+      continue;
+    }
+
+    const recordPayload = bytes.subarray(position + 61, position + byteLength);
+    const compressedPayload = compressRecords(
+      targetCompressionType,
+      decompressRecords(sourceCompressionType, recordPayload),
+      levels,
+    );
+    if (compressedPayload.byteLength > 0x7fff_ffff - 49) {
+      throw new KafkaProtocolError('Kafka compressed record batch exceeds the supported INT32 size');
+    }
+    const rewrittenBatch = new Uint8Array(61 + compressedPayload.byteLength);
+    rewrittenBatch.set(bytes.subarray(position, position + 61));
+    rewrittenBatch.set(compressedPayload, 61);
+    const rewrittenView = new DataView(rewrittenBatch.buffer);
+    rewrittenView.setInt32(8, rewrittenBatch.byteLength - 12, false);
+    rewrittenView.setInt16(21, (attributes & ~0x07) | targetCompressionType, false);
+    rewrittenView.setUint32(17, crc32c(rewrittenBatch.subarray(21)), false);
+    rewrittenBatches.push(rewrittenBatch);
+    position += byteLength;
+    changed = true;
+  }
+  if (!changed) {
+    return bytes;
+  }
+
+  const totalLength = rewrittenBatches.reduce((total, batch) => total + batch.byteLength, 0);
+  if (!Number.isSafeInteger(totalLength)) {
+    throw new KafkaProtocolError('Kafka compressed record set exceeds the supported size');
+  }
+  const rewritten = new Uint8Array(totalLength);
+  position = 0;
+  for (const batch of rewrittenBatches) {
+    rewritten.set(batch, position);
+    position += batch.byteLength;
+  }
+  return rewritten;
 }
 
 export function decodeRecordSetWithPosition(
@@ -365,6 +457,7 @@ function parseRecordBatch(envelope: RecordBatchEnvelope): ParsedRecordBatch {
     checksum,
     isTransactional,
     isControlBatch,
+    usesLogAppendTime: (attributes & 0x08) !== 0,
     deleteHorizonMs: (attributes & 0x40) !== 0 ? baseTimestamp : null,
   };
   const recordPayloadStart = envelope.bytes.byteLength - batch.remaining;
@@ -410,10 +503,21 @@ function decodeBatchRecords(parsed: ParsedRecordBatch, options: DecodeRecordSetO
   const records: KafkaDecodedRecord[] = [];
   let controlRecordType: number | undefined;
   let coordinatorEpoch: number | undefined;
+  const maxDecompressedMessageBytes = options.maxDecompressedMessageBytes;
+  if (maxDecompressedMessageBytes !== undefined &&
+    (!Number.isSafeInteger(maxDecompressedMessageBytes) || maxDecompressedMessageBytes < 1 ||
+      maxDecompressedMessageBytes > maxKafkaDecompressedMessageBytes)) {
+    throw new KafkaProtocolError('Kafka maximum decompressed record size must be a positive INT32');
+  }
   for (let index = 0; index < parsed.recordCount; index += 1) {
     const recordLength = decoder.readVarInt();
     if (recordLength < 0) {
       throw new KafkaProtocolError('Kafka record has a negative length');
+    }
+    if (maxDecompressedMessageBytes !== undefined && recordLength > maxDecompressedMessageBytes) {
+      throw new KafkaInvalidRecordError(
+        `Kafka record size ${recordLength} exceeds the configured decompressed record limit of ${maxDecompressedMessageBytes} bytes`,
+      );
     }
     const record = decodeRecord(
       decoder.readRawBytesView(recordLength),
@@ -473,6 +577,40 @@ function decodeTransactionMarker(
 
 export function decodeRecordSet(bytes: Uint8Array): readonly KafkaDecodedRecord[] {
   return decodeRecordSetWithPosition(bytes).records;
+}
+
+/** @internal */
+export function rewriteRecordSetToLogAppendTime(bytes: Uint8Array, timestamp: bigint): Uint8Array {
+  if (timestamp < 0n || timestamp > 0x7fff_ffff_ffff_ffffn) {
+    throw new KafkaProtocolError('Kafka log append timestamp is outside the supported INT64 range');
+  }
+  const decoded = decodeRecordSetWithPosition(bytes, {
+    includeControlRecords: true,
+    skipOrdinaryRecordParsing: true,
+  });
+  if (!decoded.batches.some((batch) => !batch.isControlBatch)) {
+    return bytes;
+  }
+  const rewritten = Uint8Array.from(bytes);
+  const view = new DataView(rewritten.buffer, rewritten.byteOffset, rewritten.byteLength);
+  let position = 0;
+  let changed = false;
+  for (const batch of decoded.batches) {
+    const batchLength = view.getInt32(position + 8, false);
+    const byteLength = 12 + batchLength;
+    const attributes = view.getInt16(position + 21, false);
+    if (!batch.isControlBatch) {
+      if ((attributes & 0x08) !== 0) {
+        throw new KafkaProtocolError('Kafka producer record batches cannot set the LogAppendTime attribute');
+      }
+      view.setInt16(position + 21, attributes | 0x08, false);
+      view.setBigInt64(position + 35, timestamp, false);
+      view.setUint32(position + 17, crc32c(rewritten.subarray(position + 21, position + byteLength)), false);
+      changed = true;
+    }
+    position += byteLength;
+  }
+  return changed ? rewritten : bytes;
 }
 
 export function filterRecordBatchFromOffset(
@@ -558,7 +696,7 @@ export function filterRecordBatchRange(
   for (const record of retainedRecords) {
     encodedRecords.writeVarInt(record.byteLength).writeRawBytes(record);
   }
-  const attributesAndRecords = new KafkaEncoder(maximumDecompressedBytes + 2 * 1024 * 1024)
+  const attributesAndRecords = new KafkaEncoder(maximumDecompressedRecordBatchBytes + 2 * 1024 * 1024)
     .writeInt16(attributes)
     .writeInt32(rewrittenLastOffsetDelta)
     .writeInt64(baseTimestamp)
@@ -570,7 +708,7 @@ export function filterRecordBatchRange(
     .writeRawBytes(compressRecords(attributes & 0x07, encodedRecords.toUint8Array()))
     .toUint8Array();
   const rewrittenBatchLength = 9 + attributesAndRecords.byteLength;
-  return new KafkaEncoder(maximumDecompressedBytes + 2 * 1024 * 1024)
+  return new KafkaEncoder(maximumDecompressedRecordBatchBytes + 2 * 1024 * 1024)
     .writeInt64(baseOffset)
     .writeInt32(rewrittenBatchLength)
     .writeInt32(partitionLeaderEpoch)
@@ -583,14 +721,18 @@ export function filterRecordBatchRange(
 export function filterRecordBatchByRemovedOffsets(
   bytes: Uint8Array,
   removedOffsets: ReadonlySet<bigint>,
-  options: { readonly deleteHorizonMs?: bigint } = {},
+  options: { readonly deleteHorizonMs?: bigint; readonly maxDecompressedMessageBytes?: number } = {},
 ): Uint8Array {
-  if (removedOffsets.size === 0 && options.deleteHorizonMs === undefined) {
+  if (removedOffsets.size === 0 && options.deleteHorizonMs === undefined &&
+    options.maxDecompressedMessageBytes === undefined) {
     return bytes;
   }
   const decoded = decodeRecordSetWithPosition(bytes, {
     includeControlRecords: true,
     borrowRecordPayloads: true,
+    ...(options.maxDecompressedMessageBytes === undefined ? {} : {
+      maxDecompressedMessageBytes: options.maxDecompressedMessageBytes,
+    }),
   });
   if (decoded.batches.length !== 1) {
     throw new KafkaProtocolError('Kafka record batch compaction requires exactly one batch');
@@ -718,7 +860,7 @@ function encodeCompactedRecordBatch(
   const encodedRecords = encodeCompactedRecords(retainedRecords, usesLogAppendTime,
     header.baseTimestamp, rewrittenBaseTimestamp);
   const rewrittenAttributes = deleteHorizonMs === undefined ? header.attributes : header.attributes | 0x40;
-  const attributesAndRecords = new KafkaEncoder(maximumDecompressedBytes + 2 * 1024 * 1024)
+  const attributesAndRecords = new KafkaEncoder(maximumDecompressedRecordBatchBytes + 2 * 1024 * 1024)
     .writeInt16(rewrittenAttributes)
     .writeInt32(header.lastOffsetDelta)
     .writeInt64(rewrittenBaseTimestamp)
@@ -730,7 +872,7 @@ function encodeCompactedRecordBatch(
     .writeRawBytes(compressRecords(header.attributes & 0x07, encodedRecords))
     .toUint8Array();
   const rewrittenBatchLength = 9 + attributesAndRecords.byteLength;
-  return new KafkaEncoder(maximumDecompressedBytes + 2 * 1024 * 1024)
+  return new KafkaEncoder(maximumDecompressedRecordBatchBytes + 2 * 1024 * 1024)
     .writeInt64(header.baseOffset)
     .writeInt32(rewrittenBatchLength)
     .writeInt32(header.partitionLeaderEpoch)

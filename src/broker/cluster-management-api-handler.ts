@@ -14,7 +14,12 @@ import { describeQuorumApiKey, describeQuorumMaxVersion, describeQuorumMinVersio
 import { addRaftVoterApiKey, addRaftVoterMaxVersion, encodeAddRaftVoterResponse, encodeRemoveRaftVoterResponse, removeRaftVoterApiKey, removeRaftVoterMaxVersion, encodeUpdateRaftVoterResponse, updateRaftVoterApiKey, updateRaftVoterMaxVersion } from '../protocol/raft-voters.js';
 import { type KafkaSaslSession } from './scram-authenticator.js';
 import { allocateProducerIdsApiKey, allocateProducerIdsApiVersion } from '../protocol/producer-id.js';
-import { alterPartitionApiKey, decodeAlterPartitionRequestV2, encodeAlterPartitionResponseV2 } from '../raft/alter-partition-protocol.js';
+import {
+  alterPartitionApiKey,
+  decodeAlterPartitionRequestV2,
+  decodeAlterPartitionRequestV3,
+  encodeAlterPartitionResponseV2,
+} from '../raft/alter-partition-protocol.js';
 import { beginQuorumEpochApiKey, decodeBeginQuorumEpochRequest, decodeEndQuorumEpochRequest, endQuorumEpochApiKey, encodeBeginQuorumEpochResponse, encodeEndQuorumEpochResponse } from '../raft/epoch-protocol.js';
 import { decodeVoteRequest, encodeVoteResponse, voteApiKey } from '../raft/protocol.js';
 import { type decodeBrokerRequest } from './protocol.js';
@@ -275,7 +280,7 @@ const dispatchClusterManagementApiRequestHandlers: ReadonlyMap<number, dispatchC
   }],
   [alterPartitionApiKey, async (...args) => {
     const [context, request, , clientHost, saslSession] = args;
-    if (request.apiVersion !== 2) {
+    if (request.apiVersion !== 2 && request.apiVersion !== 3) {
             throw new KafkaProtocolError(`AlterPartition API version ${request.apiVersion} is not supported`);
           }
           if (!context.isAuthorized(
@@ -287,8 +292,11 @@ const dispatchClusterManagementApiRequestHandlers: ReadonlyMap<number, dispatchC
           )) {
             return encodeAlterPartitionResponseV2({ errorCode: context.errors.clusterAuthorizationFailed, topics: [] });
           }
-          return context.requireController().handleAlterPartitionRequestV2(
-            decodeAlterPartitionRequestV2(request.body),
+          return context.requireController().handleAlterPartitionRequest(
+            request.apiVersion,
+            request.apiVersion === 3
+              ? decodeAlterPartitionRequestV3(request.body)
+              : decodeAlterPartitionRequestV2(request.body),
           );
   }],
   [allocateProducerIdsApiKey, async (...args) => {

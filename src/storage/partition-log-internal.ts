@@ -25,6 +25,7 @@ import {
   filterRecordBatchByRemovedOffsets,
   filterRecordBatchFromOffset,
 } from '../protocol/record-batch.js';
+import { maxKafkaDecompressedMessageBytes } from '../protocol/record-limits.js';
 
 import { StoredBatchIndex, type StoredBatch } from './stored-batch-index.js';
 import type { KafkaRemoteLogSegmentSources } from './remote-log-storage.js';
@@ -53,6 +54,7 @@ import {
   encodeTransactionIndex,
   highWatermarkBytes,
   highWatermarkMagic,
+  indexHeaderBytes,
   indexChecksumBytes,
   leaderEpochEntryBytes,
   legacyHighWatermarkBytes,
@@ -80,21 +82,37 @@ export const defaultSegmentBytes = 1024 * 1024 * 1024;
 
 export const defaultSegmentMs = 604_800_000n;
 
+export const defaultSegmentJitterMs = 0n;
+
+export const defaultSegmentDeleteDelayMs = 60_000n;
+
 export const defaultMinCleanableDirtyRatio = 0.5;
 
 export const defaultMinCompactionLagMs = 0n;
 
 export const defaultMaxCompactionLagMs = 0x7fff_ffff_ffff_ffffn;
 
+export const defaultLogFlushIntervalMessages = 0x7fff_ffff_ffff_ffffn;
+
+export const defaultLogFlushIntervalMs = 0x7fff_ffff_ffff_ffffn;
+
 export const defaultProducerIdExpirationMs = 86_400_000;
 
 export const defaultIndexIntervalBytes = 4096;
+
+export const defaultIndexSizeMaxBytes = 10 * 1024 * 1024;
+
+export const offsetIndexEntryBytes = 12;
+
+export const timeIndexEntryBytes = 20;
 
 export const appendBatchWindowBypassBytes = 8 * 1024;
 
 export const maxBatchedAppendBytes = 4 * 1024 * 1024;
 
 export const maxBatchedAppendRequests = 256;
+
+export const maxRecordBatchBytes = 0x7fff_ffff;
 
 export const maxBuffersPerWrite = 64;
 
@@ -116,6 +134,7 @@ export interface LogSegment {
   readonly path: string;
   file: FileHandle;
   readonly createdAtMs: number;
+  readonly rollJitterMs: bigint;
   readonly offsetIndexEntries: OffsetIndexEntry[];
   readonly timeIndexEntries: TimeIndexEntry[];
   readonly transactionIndexEntries: AbortedTransaction[];
@@ -237,12 +256,14 @@ export function createLogSegment(
   file: FileHandle,
   size: number,
   createdAtMs = Date.now(),
+  rollJitterMs = defaultSegmentJitterMs,
 ): LogSegment {
   return {
     baseOffset,
     path,
     file,
     createdAtMs,
+    rollJitterMs,
     size,
     offsetIndexEntries: [],
     timeIndexEntries: [],
@@ -552,9 +573,15 @@ export interface KafkaPartitionLogOptions {
   readonly topic: string;
   readonly partition: number;
   readonly maxBatchBytes: number;
+  readonly maxMessageBytes?: number;
+  readonly maxDecompressedMessageBytes?: number;
   readonly producerIdExpirationMs?: number;
   readonly logSegmentBytes?: number;
+  readonly logIndexIntervalBytes?: number;
+  readonly logIndexSizeMaxBytes?: number;
   readonly logSegmentMs?: bigint;
+  readonly logSegmentJitterMs?: bigint;
+  readonly fileDeleteDelayMs?: bigint;
   readonly retentionMs?: bigint;
   readonly retentionBytes?: bigint;
   readonly localRetentionMs?: bigint;
@@ -567,13 +594,23 @@ export interface KafkaPartitionLogOptions {
   readonly minCompactionLagMs?: bigint;
   readonly maxCompactionLagMs?: bigint;
   readonly singleReplica?: boolean;
+  /** @internal */
+  readonly replicaHighWatermarkCheckpointIntervalMs?: number;
   readonly initialLogStartOffset?: bigint;
   readonly appendBatchWindowMs?: number;
+  readonly flushMessages?: bigint;
+  readonly flushMs?: bigint;
 }
 
 export interface KafkaPartitionLogRuntimeConfig {
+  readonly maxMessageBytes?: number;
+  readonly maxDecompressedMessageBytes: number;
   readonly logSegmentBytes: number;
+  readonly logIndexIntervalBytes?: number;
+  readonly logIndexSizeMaxBytes?: number;
   readonly logSegmentMs: bigint;
+  readonly logSegmentJitterMs: bigint;
+  readonly fileDeleteDelayMs: bigint;
   readonly retentionMs: bigint;
   readonly retentionBytes: bigint;
   readonly localRetentionMs: bigint;
@@ -585,7 +622,18 @@ export interface KafkaPartitionLogRuntimeConfig {
   readonly minCleanableDirtyRatio: number;
   readonly minCompactionLagMs: bigint;
   readonly maxCompactionLagMs: bigint;
+  readonly flushMessages: bigint;
+  readonly flushMs: bigint;
 }
+
+export type KafkaPartitionLogResolvedRuntimeConfig = Omit<
+  KafkaPartitionLogRuntimeConfig,
+  'maxMessageBytes' | 'logIndexIntervalBytes' | 'logIndexSizeMaxBytes'
+> & {
+  readonly maxMessageBytes: number;
+  readonly logIndexIntervalBytes: number;
+  readonly logIndexSizeMaxBytes: number;
+};
 
 export interface KafkaFetchedBatches {
   readonly records: Uint8Array | null;
@@ -636,9 +684,28 @@ export interface AbortedTransaction {
   readonly markerOffset: bigint;
 }
 
-export function hasInvalidLogStorageOptions(options: KafkaPartitionLogOptions): boolean {
+function hasInvalidLogSegmentOption(options: KafkaPartitionLogOptions): boolean {
   const logSegmentBytes = options.logSegmentBytes ?? defaultSegmentBytes;
   return !Number.isSafeInteger(logSegmentBytes) || logSegmentBytes < 1 || logSegmentBytes > 0x7fff_ffff;
+}
+
+function hasInvalidLogIndexOptions(options: KafkaPartitionLogOptions): boolean {
+  const logIndexIntervalBytes = options.logIndexIntervalBytes ?? defaultIndexIntervalBytes;
+  const logIndexSizeMaxBytes = options.logIndexSizeMaxBytes ?? defaultIndexSizeMaxBytes;
+  return !Number.isSafeInteger(logIndexIntervalBytes) || logIndexIntervalBytes < 0 ||
+    logIndexIntervalBytes > 0x7fff_ffff || !Number.isSafeInteger(logIndexSizeMaxBytes) ||
+    logIndexSizeMaxBytes < 4 || logIndexSizeMaxBytes > 0x7fff_ffff;
+}
+
+export function hasInvalidLogStorageOptions(options: KafkaPartitionLogOptions): boolean {
+  return hasInvalidLogSegmentOption(options) || hasInvalidLogIndexOptions(options);
+}
+
+export function randomSegmentRollJitter(maximumJitterMs: bigint): bigint {
+  if (maximumJitterMs <= 1n) {
+    return 0n;
+  }
+  return randomBytes(8).readBigUInt64BE() % maximumJitterMs;
 }
 
 const maximumKafkaInt64 = 0x7fff_ffff_ffff_ffffn;
@@ -654,6 +721,8 @@ function isInvalidOptionalKafkaInt64(value: bigint | undefined, minimum: bigint)
 function hasInvalidRetentionOptionBounds(options: KafkaPartitionLogOptions): boolean {
   const limits: readonly (readonly [bigint | undefined, bigint])[] = [
     [options.logSegmentMs, 1n],
+    [options.logSegmentJitterMs, 0n],
+    [options.fileDeleteDelayMs, 0n],
     [options.retentionMs, -1n],
     [options.retentionBytes, -1n],
     [options.localRetentionMs, -1n],
@@ -662,6 +731,11 @@ function hasInvalidRetentionOptionBounds(options: KafkaPartitionLogOptions): boo
     [options.remoteCopyLagBytes, -1n],
   ];
   return limits.some(([value, minimum]) => isInvalidOptionalKafkaInt64(value, minimum));
+}
+
+function hasInvalidFlushOptions(options: KafkaPartitionLogOptions): boolean {
+  return isInvalidOptionalKafkaInt64(options.flushMessages, 1n) ||
+    isInvalidOptionalKafkaInt64(options.flushMs, 0n);
 }
 
 function hasInvalidRemoteRetentionOptions(options: KafkaPartitionLogOptions): boolean {
@@ -703,14 +777,26 @@ export function hasInvalidAppendBatchWindow(options: KafkaPartitionLogOptions): 
 }
 
 export function validatePartitionLogOptions(options: KafkaPartitionLogOptions): void {
-  if (hasInvalidLogStorageOptions(options)) {
+  if (hasInvalidLogSegmentOption(options)) {
     throw new KafkaProtocolError('Kafka log segment size must be a positive INT32');
+  }
+  if (hasInvalidLogIndexOptions(options)) {
+    throw new KafkaProtocolError('Kafka log index interval and size limits are invalid');
+  }
+  const maxMessageBytes = options.maxMessageBytes ?? options.maxBatchBytes;
+  if (!Number.isSafeInteger(maxMessageBytes) || maxMessageBytes < 0 || maxMessageBytes > maxRecordBatchBytes) {
+    throw new KafkaProtocolError('Kafka maximum record batch size must be a non-negative INT32');
+  }
+  const maxDecompressedMessageBytes = options.maxDecompressedMessageBytes ?? maxKafkaDecompressedMessageBytes;
+  if (!Number.isSafeInteger(maxDecompressedMessageBytes) || maxDecompressedMessageBytes < 1 ||
+    maxDecompressedMessageBytes > maxKafkaDecompressedMessageBytes) {
+    throw new KafkaProtocolError('Kafka maximum decompressed record size must be between 1 and 2147483639 bytes');
   }
   const producerIdExpirationMs = options.producerIdExpirationMs ?? defaultProducerIdExpirationMs;
   if (!Number.isSafeInteger(producerIdExpirationMs) || producerIdExpirationMs < 1 ||
     producerIdExpirationMs > 0x7fff_ffff || hasInvalidRetentionOptions(options) ||
     hasInvalidCompactionOptions(options) || hasInvalidInitialLogStartOffset(options) ||
-    hasInvalidAppendBatchWindow(options)) {
+    hasInvalidAppendBatchWindow(options) || hasInvalidFlushOptions(options)) {
     throw new KafkaProtocolError('Kafka log segment, retention, and compaction limits are invalid');
   }
 }
@@ -718,6 +804,8 @@ export function validatePartitionLogOptions(options: KafkaPartitionLogOptions): 
 function hasInvalidRuntimeRetentionBounds(config: KafkaPartitionLogRuntimeConfig): boolean {
   const limits: readonly (readonly [bigint, bigint])[] = [
     [config.logSegmentMs, 1n],
+    [config.logSegmentJitterMs, 0n],
+    [config.fileDeleteDelayMs, 0n],
     [config.retentionMs, -1n],
     [config.retentionBytes, -1n],
     [config.localRetentionMs, -1n],
@@ -748,16 +836,35 @@ function hasInvalidRuntimeCompactionConfig(config: KafkaPartitionLogRuntimeConfi
 
 export function hasInvalidRuntimeConfig(config: KafkaPartitionLogRuntimeConfig): boolean {
   const logSegmentBytes = config.logSegmentBytes;
-  return !Number.isSafeInteger(logSegmentBytes) || logSegmentBytes < 1 || logSegmentBytes > 0x7fff_ffff ||
+  const logIndexIntervalBytes = config.logIndexIntervalBytes ?? defaultIndexIntervalBytes;
+  const logIndexSizeMaxBytes = config.logIndexSizeMaxBytes ?? defaultIndexSizeMaxBytes;
+  const maxMessageBytes = config.maxMessageBytes;
+  return maxMessageBytes === undefined || !Number.isSafeInteger(maxMessageBytes) || maxMessageBytes < 0 ||
+    maxMessageBytes > 0x7fff_ffff ||
+    !Number.isSafeInteger(config.maxDecompressedMessageBytes) || config.maxDecompressedMessageBytes < 1 ||
+    config.maxDecompressedMessageBytes > maxKafkaDecompressedMessageBytes ||
+    !Number.isSafeInteger(logSegmentBytes) || logSegmentBytes < 1 || logSegmentBytes > 0x7fff_ffff ||
+    !Number.isSafeInteger(logIndexIntervalBytes) || logIndexIntervalBytes < 0 ||
+    logIndexIntervalBytes > 0x7fff_ffff || !Number.isSafeInteger(logIndexSizeMaxBytes) ||
+    logIndexSizeMaxBytes < 4 || logIndexSizeMaxBytes > 0x7fff_ffff ||
+    isOutsideKafkaInt64(config.flushMessages, 1n) || isOutsideKafkaInt64(config.flushMs, 0n) ||
     hasInvalidRuntimeRetentionBounds(config) || hasInvalidRuntimeRemoteRetention(config) ||
     hasInvalidRuntimeCompactionConfig(config);
+}
+
+export function sparseIndexMaxEntries(indexSizeMaxBytes: number, entrySizeBytes: number): number {
+  const availableEntryBytes = indexSizeMaxBytes - indexHeaderBytes - indexChecksumBytes;
+  return availableEntryBytes > 0 ? Math.floor(availableEntryBytes / entrySizeBytes) : 0;
 }
 
 export function hasChangedRuntimeConfig(
   next: KafkaPartitionLogRuntimeConfig,
   current: KafkaPartitionLogRuntimeConfig,
 ): boolean {
-  return next.logSegmentBytes !== current.logSegmentBytes || next.logSegmentMs !== current.logSegmentMs ||
+  return next.maxDecompressedMessageBytes !== current.maxDecompressedMessageBytes ||
+    next.flushMessages !== current.flushMessages || next.flushMs !== current.flushMs ||
+    next.logSegmentBytes !== current.logSegmentBytes || next.logSegmentMs !== current.logSegmentMs ||
+    next.fileDeleteDelayMs !== current.fileDeleteDelayMs ||
     next.retentionMs !== current.retentionMs || next.retentionBytes !== current.retentionBytes ||
     next.localRetentionMs !== current.localRetentionMs || next.localRetentionBytes !== current.localRetentionBytes ||
     next.remoteCopyLagMs !== current.remoteCopyLagMs || next.remoteCopyLagBytes !== current.remoteCopyLagBytes ||

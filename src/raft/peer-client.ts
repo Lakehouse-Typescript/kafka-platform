@@ -39,13 +39,33 @@ import {
   type KafkaDescribeQuorumResponse,
 } from '../protocol/describe-quorum.js';
 import {
+  addRaftVoterApiKey,
+  decodeAddRaftVoterResponse,
+  decodeRemoveRaftVoterResponse,
+  decodeUpdateRaftVoterResponse,
+  encodeAddRaftVoterRequest,
+  encodeRemoveRaftVoterRequest,
+  encodeUpdateRaftVoterRequest,
+  removeRaftVoterApiKey,
+  updateRaftVoterApiKey,
+  type KafkaAddRaftVoterRequest,
+  type KafkaAddRaftVoterResponse,
+  type KafkaRemoveRaftVoterRequest,
+  type KafkaRemoveRaftVoterResponse,
+  type KafkaUpdateRaftVoterRequest,
+  type KafkaUpdateRaftVoterResponse,
+} from '../protocol/raft-voters.js';
+import {
   decodeApiVersionsResponseBody,
   encodeApiVersionsRequestBodyV3,
+  negotiateApiVersion,
+  type KafkaApiVersion,
   type KafkaSupportedFeature,
 } from '../protocol/api-versions.js';
+import { decodeFetchResponse, encodeFetchRequest, fetchApiKey, fetchApiMaxVersion } from '../protocol/fetch.js';
 import {
-  decodeRaftFetchResponseV12,
-  encodeRaftFetchRequestV12,
+  metadataTopicId,
+  raftFetchApiVersion,
   type KafkaRaftFetchRequest,
   type KafkaRaftFetchResponse,
 } from './fetch-protocol.js';
@@ -75,6 +95,7 @@ import {
 import {
   decodeAlterPartitionResponseV2,
   encodeAlterPartitionRequestV2,
+  encodeAlterPartitionRequestV3,
   type KafkaAlterPartitionRequest,
   type KafkaAlterPartitionResponse,
 } from './alter-partition-protocol.js';
@@ -128,6 +149,38 @@ export class KafkaRaftPeerClient {
     return decodeDescribeQuorumResponse(apiVersion, body);
   }
 
+  async addRaftVoter(request: KafkaAddRaftVoterRequest): Promise<KafkaAddRaftVoterResponse> {
+    const apiVersion = 1;
+    const body = await this.request(
+      addRaftVoterApiKey,
+      apiVersion,
+      encodeAddRaftVoterRequest(apiVersion, request),
+      1,
+      Math.max(this.options.requestTimeoutMs ?? 5_000, request.timeoutMs + 1_000),
+    );
+    return decodeAddRaftVoterResponse(apiVersion, body);
+  }
+
+  async removeRaftVoter(request: KafkaRemoveRaftVoterRequest): Promise<KafkaRemoveRaftVoterResponse> {
+    const body = await this.request(
+      removeRaftVoterApiKey,
+      0,
+      encodeRemoveRaftVoterRequest(request),
+      1,
+    );
+    return decodeRemoveRaftVoterResponse(body);
+  }
+
+  async updateRaftVoter(request: KafkaUpdateRaftVoterRequest): Promise<KafkaUpdateRaftVoterResponse> {
+    const body = await this.request(
+      updateRaftVoterApiKey,
+      0,
+      encodeUpdateRaftVoterRequest(0, request),
+      1,
+    );
+    return decodeUpdateRaftVoterResponse(0, body);
+  }
+
   async requestVote(request: KafkaVoteRequest): Promise<KafkaVoteResponse> {
     const body = await this.request(52, request.apiVersion, encodeVoteRequest(request), 1);
     return decodeVoteResponse(request.apiVersion, body);
@@ -146,14 +199,67 @@ export class KafkaRaftPeerClient {
   }
 
   async fetchMetadataLog(request: KafkaRaftFetchRequest): Promise<KafkaRaftFetchResponse> {
+    let apiVersion = raftFetchApiVersion;
     const body = await this.request(
-      1,
-      12,
-      encodeRaftFetchRequestV12(request),
+      fetchApiKey,
+      (versions) => {
+        apiVersion = negotiateApiVersion(versions, fetchApiKey, {
+          minimum: raftFetchApiVersion,
+          maximum: fetchApiMaxVersion,
+        });
+        return apiVersion;
+      },
+      (version) => encodeFetchRequest(version, {
+        replicaId: request.replicaId,
+        replicaEpoch: -1n,
+        maxWaitMs: request.maxWaitMs,
+        minBytes: request.minBytes,
+        maxBytes: request.maxBytes,
+        isolationLevel: request.isolationLevel as 0 | 1,
+        sessionId: request.sessionId,
+        sessionEpoch: request.sessionEpoch,
+        topics: request.topics.map((topic) => ({
+          name: topic.name,
+          topicId: metadataTopicId,
+          partitions: topic.partitions.map((partition) => ({
+            partitionIndex: partition.partitionIndex,
+            currentLeaderEpoch: partition.currentLeaderEpoch,
+            fetchOffset: partition.fetchOffset,
+            lastFetchedEpoch: partition.lastFetchedEpoch,
+            logStartOffset: partition.logStartOffset,
+            maxBytes: partition.maxBytes,
+            ...(partition.replicaDirectoryId === undefined
+              ? {}
+              : { replicaDirectoryId: partition.replicaDirectoryId }),
+            ...(partition.highWatermark === undefined ? {} : { highWatermark: partition.highWatermark }),
+          })),
+        })),
+        clusterId: request.clusterId,
+      }),
       1,
       Math.max(this.options.requestTimeoutMs ?? 5_000, request.maxWaitMs + 1_000),
     );
-    return decodeRaftFetchResponseV12(body);
+    const response = decodeFetchResponse(apiVersion, body);
+    return {
+      errorCode: response.errorCode,
+      sessionId: response.sessionId,
+      topics: response.topics.map((topic) => ({
+        name: topic.name ?? '__cluster_metadata',
+        partitions: topic.partitions.map((partition) => ({
+          partitionIndex: partition.partitionIndex,
+          errorCode: partition.errorCode,
+          highWatermark: partition.highWatermark,
+          lastStableOffset: partition.lastStableOffset,
+          logStartOffset: partition.logStartOffset,
+          currentLeaderId: partition.currentLeader?.leaderId ?? -1,
+          currentLeaderEpoch: partition.currentLeader?.leaderEpoch ?? -1,
+          preferredReadReplica: partition.preferredReadReplica,
+          records: partition.records,
+          ...(partition.divergingEpoch === undefined ? {} : { divergingEpoch: partition.divergingEpoch }),
+          ...(partition.snapshotId === undefined ? {} : { snapshotId: partition.snapshotId }),
+        })),
+      })),
+    };
   }
 
   async fetchMetadataSnapshot(
@@ -170,7 +276,14 @@ export class KafkaRaftPeerClient {
   }
 
   async alterPartition(request: KafkaAlterPartitionRequest): Promise<KafkaAlterPartitionResponse> {
-    const body = await this.request(56, 2, encodeAlterPartitionRequestV2(request), 1);
+    const body = await this.request(
+      56,
+      (versions) => negotiateApiVersion(versions, 56, { minimum: 2, maximum: 3 }),
+      (apiVersion) => apiVersion === 3
+        ? encodeAlterPartitionRequestV3(request)
+        : encodeAlterPartitionRequestV2(request),
+      1,
+    );
     return decodeAlterPartitionResponseV2(body);
   }
 
@@ -212,8 +325,8 @@ export class KafkaRaftPeerClient {
 
   private async request(
     apiKey: number,
-    apiVersion: number,
-    body: Uint8Array,
+    apiVersion: number | ((versions: readonly KafkaApiVersion[]) => number),
+    body: Uint8Array | ((apiVersion: number) => Uint8Array),
     responseHeaderVersion: 0 | 1,
     requestTimeoutMs = this.options.requestTimeoutMs ?? 5_000,
   ): Promise<Uint8Array> {
@@ -228,14 +341,20 @@ export class KafkaRaftPeerClient {
     });
     try {
       await connection.connect();
+      const apiVersions = this.options.sasl !== undefined || typeof apiVersion === 'function'
+        ? await requestApiVersions(connection)
+        : undefined;
+      const versions = apiVersions?.versions ?? [];
       if (this.options.sasl !== undefined) {
-        const apiVersions = await requestApiVersions(connection);
-        await authenticateKafkaConnection(connection, apiVersions.versions, this.options.sasl);
+        await authenticateKafkaConnection(connection, versions, this.options.sasl);
       }
+      const selectedApiVersion = typeof apiVersion === 'function'
+        ? apiVersion(versions)
+        : apiVersion;
       const response = await connection.request({
         apiKey,
-        apiVersion,
-        body,
+        apiVersion: selectedApiVersion,
+        body: typeof body === 'function' ? body(selectedApiVersion) : body,
         requestHeaderVersion: 2,
         responseHeaderVersion,
       });

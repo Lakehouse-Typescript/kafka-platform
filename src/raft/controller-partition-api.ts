@@ -10,27 +10,46 @@ import { KafkaRaftControllerQuorumApi } from './controller-quorum-api.js';
 
 export class KafkaRaftControllerPartitionApi extends KafkaRaftControllerQuorumApi {
   async handleAlterPartitionRequestV2(request: KafkaAlterPartitionRequest): Promise<Uint8Array> {
-      const logManager = this.logManager;
-      if (!logManager || !this.isLeader || !this.hasCurrentMetadataLeader) {
-        return encodeAlterPartitionResponseV2({ errorCode: notController, topics: [] });
-      }
-      const registration = logManager.getBrokerRegistration(request.brokerId);
-      if (!registration || registration.brokerEpoch !== request.brokerEpoch) {
-        return encodeAlterPartitionResponseV2({ errorCode: staleBrokerEpoch, topics: [] });
-      }
+    return this.handleAlterPartitionRequest(2, request);
+  }
+
+  async handleAlterPartitionRequestV3(request: KafkaAlterPartitionRequest): Promise<Uint8Array> {
+    return this.handleAlterPartitionRequest(3, request);
+  }
+
+  async handleAlterPartitionRequest(
+    apiVersion: 2 | 3,
+    request: KafkaAlterPartitionRequest,
+  ): Promise<Uint8Array> {
+    const logManager = this.logManager;
+    if (!logManager || !this.isLeader || !this.hasCurrentMetadataLeader) {
+      return encodeAlterPartitionResponseV2({ errorCode: notController, topics: [] });
+    }
+    const registration = logManager.getBrokerRegistration(request.brokerId);
+    if (!registration || registration.brokerEpoch !== request.brokerEpoch) {
+      return encodeAlterPartitionResponseV2({ errorCode: staleBrokerEpoch, topics: [] });
+    }
     const responseTopics: KafkaAlterPartitionResponse['topics'][number][] = [];
     const seen = new Set<string>();
     for (const topic of request.topics) {
       const partitions: KafkaAlterPartitionResponse['topics'][number]['partitions'][number][] = [];
       for (const partition of topic.partitions) {
-        partitions.push(await this.applyAlterPartitionRequest(request, topic.topicId, partition, seen, logManager));
+        partitions.push(await this.applyAlterPartitionRequest(
+          apiVersion,
+          request,
+          topic.topicId,
+          partition,
+          seen,
+          logManager,
+        ));
       }
       responseTopics.push({ topicId: topic.topicId, partitions });
     }
-      return encodeAlterPartitionResponseV2({ topics: responseTopics });
-    }
+    return encodeAlterPartitionResponseV2({ topics: responseTopics });
+  }
 
   private async applyAlterPartitionRequest(
+    apiVersion: 2 | 3,
     request: KafkaAlterPartitionRequest,
     topicId: string,
     partition: KafkaAlterPartitionRequest['topics'][number]['partitions'][number],
@@ -56,18 +75,31 @@ export class KafkaRaftControllerPartitionApi extends KafkaRaftControllerQuorumAp
         current,
       );
     }
-    if (!this.isValidAlterPartitionIsr(partition, current, logManager)) {
+    if (!this.isValidAlterPartitionIsr(apiVersion, partition, current, logManager)) {
       return alterPartitionResult(partition.partitionIndex, ineligibleReplica, current);
     }
     return this.commitAlterPartitionIsr(request, topicId, partition, current, logManager);
   }
 
   private isValidAlterPartitionIsr(
+    apiVersion: 2 | 3,
     partition: KafkaAlterPartitionRequest['topics'][number]['partitions'][number],
     current: KafkaPartitionRecord,
     logManager: KafkaLogManager,
   ): boolean {
-    return partition.leaderRecoveryState === current.leaderRecoveryState &&
+    const brokerStates = partition.newIsrWithEpochs;
+    const validBrokerEpochs = apiVersion === 2 || (brokerStates !== undefined &&
+      brokerStates.length === partition.newIsr.length &&
+      brokerStates.every(({ brokerId, brokerEpoch }, index) => {
+        if (brokerId !== partition.newIsr[index] || brokerEpoch < -1n) {
+          return false;
+        }
+        if (brokerEpoch === -1n) {
+          return true;
+        }
+        return logManager.getBrokerRegistration(brokerId)?.brokerEpoch === brokerEpoch;
+      }));
+    return validBrokerEpochs && partition.leaderRecoveryState === current.leaderRecoveryState &&
       partition.newIsr.length > 0 && new Set(partition.newIsr).size === partition.newIsr.length &&
       partition.newIsr.every((replica) => current.replicas.includes(replica)) &&
       partition.newIsr.includes(current.leader) &&

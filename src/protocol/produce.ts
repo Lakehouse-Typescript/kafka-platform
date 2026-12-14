@@ -2,6 +2,7 @@ import { KafkaProtocolError } from '../errors.js';
 import { KafkaDecoder, KafkaEncoder } from './codec.js';
 import { crc32c } from './crc32c.js';
 import { compressRecords } from './record-batch.js';
+import { isKafkaGzipCompressionLevel, isKafkaLz4CompressionLevel, isKafkaZstdCompressionLevel, type KafkaCompressionLevels } from './compression.js';
 
 export const produceApiKey = 0;
 export const produceApiVersion = 3;
@@ -54,7 +55,7 @@ export interface KafkaProduceRequest {
   readonly topics: readonly KafkaProduceTopic[];
 }
 
-export interface KafkaRecordBatchOptions {
+export interface KafkaRecordBatchOptions extends KafkaCompressionLevels {
   readonly compression?: KafkaCompressionCodec;
   readonly partitionLeaderEpoch?: number;
   readonly baseOffset?: bigint;
@@ -222,7 +223,7 @@ export function encodeRecordBatch(
   messages.forEach((message, offsetDelta) => {
     encodeRecordBody(records, message, offsetDelta, baseTimestamp);
   });
-  const encodedRecords = compressRecords(compressionType, records.toUint8Array());
+  const encodedRecords = compressRecords(compressionType, records.toUint8Array(), options);
 
   const attributesAndRecords = new KafkaEncoder(maxBytes)
     .writeInt16(compressionType | (options.isTransactional ? 0x10 : 0) | (options.isControlBatch ? 0x20 : 0))
@@ -247,6 +248,15 @@ export function encodeRecordBatch(
 }
 
 function validateRecordBatchProducerOptions(options: KafkaRecordBatchOptions): void {
+  if (options.compressionGzipLevel !== undefined && !isKafkaGzipCompressionLevel(options.compressionGzipLevel)) {
+    throw new KafkaProtocolError('Kafka record batch gzip compression level must be -1 or between 1 and 9');
+  }
+  if (options.compressionLz4Level !== undefined && !isKafkaLz4CompressionLevel(options.compressionLz4Level)) {
+    throw new KafkaProtocolError('Kafka record batch LZ4 compression level must be between 1 and 17');
+  }
+  if (options.compressionZstdLevel !== undefined && !isKafkaZstdCompressionLevel(options.compressionZstdLevel)) {
+    throw new KafkaProtocolError('Kafka record batch Zstandard compression level must be between -131072 and 22');
+  }
   const producerFieldsPresent = options.producerId !== undefined ||
     options.producerEpoch !== undefined || options.baseSequence !== undefined;
   const coordinatorGenerated = options.coordinatorGenerated ?? false;

@@ -500,6 +500,29 @@ export function encodeConsumerSubscriptionV1(
     .toUint8Array();
 }
 
+export function encodeConsumerSubscriptionV3(
+  topics: readonly string[],
+  userData: Uint8Array | null,
+  ownedPartitions: readonly KafkaTopicPartitions[],
+  generationId: number,
+  rackId: string | null,
+): Uint8Array {
+  if (!Number.isInteger(generationId) || generationId < -1 || generationId > 0x7fff_ffff) {
+    throw new KafkaProtocolError('Consumer subscription generation ID must be a Kafka group generation');
+  }
+  return new KafkaEncoder()
+    .writeInt16(3)
+    .writeArray([...topics].sort(), (topic, output) => output.writeString(topic))
+    .writeNullableBytes(userData)
+    .writeArray([...ownedPartitions].sort((left, right) => left.topic.localeCompare(right.topic)), (topic, output) => {
+      output.writeString(topic.topic)
+        .writeArray([...topic.partitions].sort((left, right) => left - right), (partition, item) => item.writeInt32(partition));
+    })
+    .writeInt32(generationId)
+    .writeNullableString(rackId)
+    .toUint8Array();
+}
+
 export function decodeConsumerSubscription(bytes: Uint8Array): KafkaGroupSubscription {
   const { topics } = decodeConsumerSubscriptionDetails(bytes);
   return { topics };

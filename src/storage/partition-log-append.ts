@@ -99,7 +99,10 @@ export class PartitionLogAppend extends PartitionLogFetch {
       return this.enqueueBatchedAppend(recordSet, leaderEpoch, offsetSpan);
     }
     this.sealPendingAppendGroup();
-    const operation = this.appendTail.then(() => this.appendBatches(recordSet, true, leaderEpoch));
+    const operation = this.appendTail.then(() => {
+      this.validateClientRecordSet(recordSet);
+      return this.appendBatches(recordSet, true, leaderEpoch);
+    });
     this.appendTail = operation.then(() => undefined, () => undefined);
     return operation;
   }
@@ -125,7 +128,8 @@ export class PartitionLogAppend extends PartitionLogFetch {
           recordSet.byteLength - position,
         );
         const batchLength = view.getInt32(8, false);
-        if (batchLength < minimumBatchLength || batchLength > this.options.maxBatchBytes - batchHeaderBytes) {
+        if (batchLength < minimumBatchLength ||
+          batchLength > this.runtimeConfig.maxMessageBytes - batchHeaderBytes) {
           return undefined;
         }
         const batchBytesLength = batchHeaderBytes + batchLength;
@@ -169,9 +173,9 @@ export class PartitionLogAppend extends PartitionLogFetch {
       if (batchLength < minimumBatchLength) {
         throw new KafkaProtocolError(`Kafka Produce record batch has invalid length ${batchLength}`);
       }
-      if (batchLength > this.options.maxBatchBytes - batchHeaderBytes) {
+      if (batchLength > this.runtimeConfig.maxMessageBytes - batchHeaderBytes) {
         throw new KafkaProduceError(messageTooLarge,
-          `Kafka Produce record batch size exceeds the configured limit of ${this.options.maxBatchBytes} bytes`);
+          `Kafka Produce record batch size exceeds the configured limit of ${this.runtimeConfig.maxMessageBytes} bytes`);
       }
       const batchBytesLength = batchHeaderBytes + batchLength;
       if (batchBytesLength > remainingBytes) {
@@ -242,9 +246,21 @@ export class PartitionLogAppend extends PartitionLogFetch {
     if (group.requests.length === 0) {
       return;
     }
-    if (group.requests.length > 1 && group.requests.some(({ recordSet }) =>
+    const validRequests: typeof group.requests = [];
+    for (const request of group.requests) {
+      try {
+        this.validateClientRecordSet(request.recordSet);
+        validRequests.push(request);
+      } catch (cause) {
+        request.reject(cause);
+      }
+    }
+    if (validRequests.length === 0) {
+      return;
+    }
+    if (validRequests.length > 1 && validRequests.some(({ recordSet }) =>
       !this.isValidBatchedAppendRequest(recordSet))) {
-      for (const request of group.requests) {
+      for (const request of validRequests) {
         try {
           request.resolve(await this.appendBatches(request.recordSet, true, group.leaderEpoch,
             false, true));
@@ -255,17 +271,18 @@ export class PartitionLogAppend extends PartitionLogFetch {
       return;
     }
     try {
-      const firstRequest = group.requests[0];
-      const recordSet = group.requests.length === 1 && firstRequest
+      const firstRequest = validRequests[0];
+      const byteLength = validRequests.reduce((total, request) => total + request.recordSet.byteLength, 0);
+      const recordSet = validRequests.length === 1 && firstRequest
         ? firstRequest.recordSet
-        : Buffer.concat(group.requests.map(({ recordSet: bytes }) => Buffer.from(bytes)), group.byteLength);
+        : Buffer.concat(validRequests.map(({ recordSet: bytes }) => Buffer.from(bytes)), byteLength);
       let nextOffset = await this.appendBatches(recordSet, true, group.leaderEpoch, false, true);
-      for (const request of group.requests) {
+      for (const request of validRequests) {
         request.resolve(nextOffset);
         nextOffset += request.offsetSpan;
       }
     } catch (cause) {
-      for (const request of group.requests) {
+      for (const request of validRequests) {
         request.reject(cause);
       }
     }
@@ -333,6 +350,7 @@ export class PartitionLogAppend extends PartitionLogFetch {
     }
     this.sealPendingAppendGroup();
     const operation = this.appendTail.then(async () => {
+      this.validateClientRecordSet(recordSet);
       const decoded = decodeRecordSetWithPosition(recordSet);
       if (decoded.batches.length === 0 || decoded.batches.some((batch) =>
         !batch.isTransactional || batch.isControlBatch || batch.producerId !== producerId ||

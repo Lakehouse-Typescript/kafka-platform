@@ -601,7 +601,9 @@ export class PartitionLogFetch extends PartitionLogRecovery {
           continue;
         }
         const bytes = await this.readAt(segment, batch.position, batch.byteLength);
-        const record = decodeRecordSetWithPosition(bytes).records.find((entry) =>
+        const record = decodeRecordSetWithPosition(bytes, {
+          maxDecompressedMessageBytes: this.runtimeConfig.maxDecompressedMessageBytes,
+        }).records.find((entry) =>
           entry.offset >= this.logStartOffsetValue && entry.offset < maxOffset && entry.timestamp >= timestamp);
         if (record) {
           return {
@@ -638,7 +640,9 @@ export class PartitionLogFetch extends PartitionLogRecovery {
       }
       const segment = this.segmentFor(batch.segmentBaseOffset);
       const bytes = await this.readAt(segment, batch.position, batch.byteLength);
-      for (const record of decodeRecordSetWithPosition(bytes).records) {
+      for (const record of decodeRecordSetWithPosition(bytes, {
+        maxDecompressedMessageBytes: this.runtimeConfig.maxDecompressedMessageBytes,
+      }).records) {
         if (record.offset < this.logStartOffsetValue || record.offset >= maxOffset || record.timestamp < 0n) {
           continue;
         }

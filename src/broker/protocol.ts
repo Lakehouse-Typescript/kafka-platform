@@ -227,7 +227,7 @@ export const brokerApiVersions = [
 
 export const controllerApiVersions = [
   { apiKey: 17, minVersion: 0, maxVersion: 1 },
-  { apiKey: 1, minVersion: 12, maxVersion: 12 },
+  { apiKey: 1, minVersion: 4, maxVersion: 18 },
   { apiKey: 18, minVersion: 0, maxVersion: 5 },
   { apiKey: 19, minVersion: 2, maxVersion: 7 },
   { apiKey: 20, minVersion: 1, maxVersion: 6 },
@@ -250,7 +250,7 @@ export const controllerApiVersions = [
   { apiKey: addRaftVoterApiKey, minVersion: 0, maxVersion: addRaftVoterMaxVersion },
   { apiKey: removeRaftVoterApiKey, minVersion: 0, maxVersion: removeRaftVoterMaxVersion },
   { apiKey: updateRaftVoterApiKey, minVersion: 0, maxVersion: updateRaftVoterMaxVersion },
-  { apiKey: 56, minVersion: 2, maxVersion: 2 },
+  { apiKey: 56, minVersion: 2, maxVersion: 3 },
   { apiKey: 57, minVersion: 0, maxVersion: 2 },
   { apiKey: 58, minVersion: 0, maxVersion: 0 },
   { apiKey: assignReplicasToDirsApiKey, minVersion: 0, maxVersion: 0 },
@@ -262,7 +262,7 @@ export const controllerApiVersions = [
   { apiKey: 51, minVersion: 0, maxVersion: 0 },
   { apiKey: 67, minVersion: 0, maxVersion: 0 },
   { apiKey: 49, minVersion: 0, maxVersion: 1 },
-  { apiKey: 36, minVersion: 0, maxVersion: 0 },
+  { apiKey: 36, minVersion: 0, maxVersion: 2 },
   { apiKey: brokerRegistrationApiKey, minVersion: 0, maxVersion: brokerRegistrationMaxVersion },
   { apiKey: brokerHeartbeatApiKey, minVersion: 0, maxVersion: brokerHeartbeatMaxVersion },
   { apiKey: unregisterBrokerApiKey, minVersion: 0, maxVersion: unregisterBrokerMaxVersion },

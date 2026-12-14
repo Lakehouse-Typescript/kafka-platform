@@ -1,5 +1,5 @@
 import { debuglog } from 'node:util';
-import { type AbortedTransaction, KafkaProduceError, KafkaProtocolError, type LogSegment, type LogTruncationPlan, type ProducerState, type StoredBatch, advanceProducerState, batchHeaderBytes, compareOrderedScalars, createLogSegment, decodeRecordSetWithPosition, dirname, duplicateSequenceNumber, invalidRecord, invalidTransactionState, messageTooLarge, minimumBatchLength, open, outOfOrderSequenceNumber, recoveryReadBufferBytes, replaceArrayContents, unlink, writeBufferVectors } from './partition-log-internal.js';
+import { type AbortedTransaction, KafkaProduceError, KafkaProtocolError, type LogSegment, type LogTruncationPlan, type ProducerState, type StoredBatch, advanceProducerState, batchHeaderBytes, compareOrderedScalars, createLogSegment, decodeRecordSetWithPosition, dirname, duplicateSequenceNumber, invalidRecord, invalidTransactionState, maxRecordBatchBytes, minimumBatchLength, offsetIndexEntryBytes, open, outOfOrderSequenceNumber, randomSegmentRollJitter, recoveryReadBufferBytes, replaceArrayContents, sparseIndexMaxEntries, timeIndexEntryBytes, unlink, writeBufferVectors } from './partition-log-internal.js';
 import { PartitionLogRuntime } from './partition-log-runtime.js';
 
 const producerIdDebug = debuglog('kafka:producer-id');
@@ -26,9 +26,18 @@ interface AppendSegmentPlanningState {
   baseOffset: bigint;
   size: number;
   createdAtMs: number;
+  rollJitterMs: bigint;
   firstBatchTimestamp: bigint | null | undefined;
+  offsetIndexEntryCount: number;
+  timeIndexEntryCount: number;
+  lastOffsetIndexOffset: bigint | undefined;
+  lastTimeIndexTimestamp: bigint | undefined;
+  lastTimeIndexOffset: bigint | undefined;
+  bytesSinceLastIndexEntry: number;
+  maxTimestampSoFar: bigint;
+  maxTimestampOffset: bigint;
 }
-type PreparedAppendBatch = StoredBatch & { readonly bytes: Buffer };
+type PreparedAppendBatch = StoredBatch & { readonly bytes: Buffer; readonly rollJitterMs: bigint };
 interface AppendBatchPlan {
   readonly prepared: PreparedAppendBatch[];
   readonly plannedProducerStates: Map<bigint, ProducerState>;
@@ -243,7 +252,7 @@ export class PartitionLogRecovery extends PartitionLogRuntime {
 
   /** @internal */
   protected isRecoverableBatchLength(batchLength: number, segment: LogSegment, isLastSegment: boolean): boolean {
-    const isValid = batchLength >= minimumBatchLength && batchLength <= this.options.maxBatchBytes - batchHeaderBytes;
+    const isValid = batchLength >= minimumBatchLength && batchLength <= maxRecordBatchBytes - batchHeaderBytes;
     if (isValid || isLastSegment) {
       return isValid;
     }
@@ -327,7 +336,7 @@ export class PartitionLogRecovery extends PartitionLogRuntime {
     const appendedBatches = await this.commitPreparedAppendBatches(plan);
     await this.persistAppendBatchIndexes(appendedBatches);
     if (this.options.singleReplica) {
-      await this.advanceSingleReplicaHighWatermark(plan.nextOffset);
+      await this.advanceHighWatermarkInMemory(plan.nextOffset);
     }
     return plan.prepared[0]?.baseOffset ?? plan.nextOffset;
   }
@@ -362,7 +371,16 @@ export class PartitionLogRecovery extends PartitionLogRuntime {
       baseOffset: activeSegment.baseOffset,
       size: activeSegment.size,
       createdAtMs: activeSegment.createdAtMs,
+      rollJitterMs: activeSegment.rollJitterMs,
       firstBatchTimestamp: activeSegment.firstBatchTimestamp,
+      offsetIndexEntryCount: activeSegment.offsetIndexEntries.length,
+      timeIndexEntryCount: activeSegment.timeIndexEntries.length,
+      lastOffsetIndexOffset: activeSegment.offsetIndexEntries.at(-1)?.offset,
+      lastTimeIndexTimestamp: activeSegment.timeIndexEntries.at(-1)?.timestamp,
+      lastTimeIndexOffset: activeSegment.timeIndexEntries.at(-1)?.offset,
+      bytesSinceLastIndexEntry: activeSegment.bytesSinceLastIndexEntry,
+      maxTimestampSoFar: activeSegment.maxTimestampSoFar,
+      maxTimestampOffset: activeSegment.maxTimestampOffset,
     };
     let nextOffset = this.nextOffsetValue;
     let position = 0;
@@ -374,6 +392,7 @@ export class PartitionLogRecovery extends PartitionLogRuntime {
       parsed.view.setBigInt64(0, baseOffset, false);
       this.updateAppendSegmentState(parsed, baseOffset, segmentState);
       prepared.push(this.createPreparedAppendBatch(parsed, baseOffset, segmentState));
+      this.updateAppendSegmentIndexState(parsed, baseOffset, segmentState);
       nextOffset = baseOffset + BigInt(parsed.lastOffsetDelta) + 1n;
       segmentState.size += parsed.byteLength;
       position += parsed.byteLength;
@@ -391,9 +410,8 @@ export class PartitionLogRecovery extends PartitionLogRuntime {
     if (batchLength < minimumBatchLength) {
       throw new KafkaProtocolError('Kafka Produce record batch has invalid length ' + batchLength);
     }
-    if (batchLength > this.options.maxBatchBytes - batchHeaderBytes) {
-      throw new KafkaProduceError(messageTooLarge,
-        'Kafka Produce record batch size exceeds the configured limit of ' + this.options.maxBatchBytes + ' bytes');
+    if (batchLength > maxRecordBatchBytes - batchHeaderBytes) {
+      throw new KafkaProtocolError('Kafka Produce record batch exceeds the supported INT32 size');
     }
     const byteLength = batchHeaderBytes + batchLength;
     if (byteLength > recordSet.byteLength - position) {
@@ -512,11 +530,55 @@ export class PartitionLogRecovery extends PartitionLogRuntime {
       state.baseOffset = baseOffset;
       state.size = 0;
       state.createdAtMs = Date.now();
+      state.rollJitterMs = randomSegmentRollJitter(this.runtimeConfig.logSegmentJitterMs);
       state.firstBatchTimestamp = undefined;
+      state.offsetIndexEntryCount = 0;
+      state.timeIndexEntryCount = 0;
+      state.lastOffsetIndexOffset = undefined;
+      state.lastTimeIndexTimestamp = undefined;
+      state.lastTimeIndexOffset = undefined;
+      state.bytesSinceLastIndexEntry = 0;
+      state.maxTimestampSoFar = -1n;
+      state.maxTimestampOffset = -1n;
     }
     if (state.size === 0) {
       state.firstBatchTimestamp = batchTimestamp >= 0n ? batchTimestamp : null;
     }
+  }
+
+  /** @internal */
+  protected updateAppendSegmentIndexState(
+    parsed: ParsedAppendBatch,
+    baseOffset: bigint,
+    state: AppendSegmentPlanningState,
+  ): void {
+    const maxTimestamp = parsed.view.getBigInt64(35, false);
+    const endOffset = baseOffset + BigInt(parsed.lastOffsetDelta) + 1n;
+    if (maxTimestamp > state.maxTimestampSoFar) {
+      state.maxTimestampSoFar = maxTimestamp;
+      state.maxTimestampOffset = endOffset - 1n;
+    }
+    if (state.bytesSinceLastIndexEntry > this.runtimeConfig.logIndexIntervalBytes) {
+      const offset = endOffset - 1n;
+      if (state.offsetIndexEntryCount <
+        sparseIndexMaxEntries(this.runtimeConfig.logIndexSizeMaxBytes, offsetIndexEntryBytes) &&
+        (state.lastOffsetIndexOffset === undefined || offset > state.lastOffsetIndexOffset)) {
+        state.offsetIndexEntryCount += 1;
+        state.lastOffsetIndexOffset = offset;
+      }
+      if (state.timeIndexEntryCount <
+        sparseIndexMaxEntries(this.runtimeConfig.logIndexSizeMaxBytes, timeIndexEntryBytes) &&
+        state.maxTimestampSoFar >= 0n &&
+        (state.lastTimeIndexTimestamp === undefined ||
+          (state.maxTimestampSoFar > state.lastTimeIndexTimestamp &&
+            state.maxTimestampOffset > (state.lastTimeIndexOffset ?? -1n)))) {
+        state.timeIndexEntryCount += 1;
+        state.lastTimeIndexTimestamp = state.maxTimestampSoFar;
+        state.lastTimeIndexOffset = state.maxTimestampOffset;
+      }
+      state.bytesSinceLastIndexEntry = 0;
+    }
+    state.bytesSinceLastIndexEntry += parsed.byteLength;
   }
 
   /** @internal */
@@ -541,9 +603,14 @@ export class PartitionLogRecovery extends PartitionLogRuntime {
       : BigInt(state.createdAtMs);
     const shouldRollForCompactionLag = this.runtimeConfig.compactionEnabled &&
       BigInt(Date.now()) - currentSegmentCompactionTimestamp >= this.runtimeConfig.maxCompactionLagMs;
+    const segmentRollMs = this.runtimeConfig.logSegmentMs - state.rollJitterMs;
+    const shouldRollForIndexSize = state.offsetIndexEntryCount >=
+      sparseIndexMaxEntries(this.runtimeConfig.logIndexSizeMaxBytes, offsetIndexEntryBytes) ||
+      state.timeIndexEntryCount >=
+      sparseIndexMaxEntries(this.runtimeConfig.logIndexSizeMaxBytes, timeIndexEntryBytes);
     return state.size > 0 && (state.size + batchBytesLength > this.runtimeConfig.logSegmentBytes ||
-      timeSinceSegmentStarted >= this.runtimeConfig.logSegmentMs || shouldRollForRetentionTime ||
-      shouldRollForZeroByteRetention || shouldRollForCompactionLag);
+      timeSinceSegmentStarted >= segmentRollMs || shouldRollForRetentionTime ||
+      shouldRollForZeroByteRetention || shouldRollForCompactionLag || shouldRollForIndexSize);
   }
 
   /** @internal */
@@ -567,6 +634,7 @@ export class PartitionLogRecovery extends PartitionLogRuntime {
       ...(batch.controlRecordType === undefined ? {} : { controlRecordType: batch.controlRecordType }),
       ...(batch.coordinatorEpoch === undefined ? {} : { coordinatorEpoch: batch.coordinatorEpoch }),
       segmentBaseOffset: state.baseOffset,
+      rollJitterMs: state.rollJitterMs,
       position: state.size,
       byteLength: parsed.byteLength,
       bytes: parsed.bytes,
@@ -579,16 +647,28 @@ export class PartitionLogRecovery extends PartitionLogRuntime {
     appendWindowElapsed: boolean,
   ): Promise<void> {
     const outputBySegment = this.groupAppendBatchesBySegment(prepared);
+    const rollJitterBySegment = new Map(prepared.map(({ segmentBaseOffset, rollJitterMs }) =>
+      [segmentBaseOffset, rollJitterMs] as const));
     const createdSegments: LogSegment[] = [];
     const initialSegmentSizes = new Map<LogSegment, number>();
     const writtenBytesBySegment = new Map<LogSegment, number>();
+    const messageCountsBySegment = new Map<bigint, bigint>();
+    for (const batch of prepared) {
+      const previousCount = messageCountsBySegment.get(batch.segmentBaseOffset) ?? 0n;
+      messageCountsBySegment.set(batch.segmentBaseOffset, previousCount + BigInt(batch.lastOffsetDelta + 1));
+    }
     try {
-      await this.createAppendOutputSegments(outputBySegment, createdSegments);
+      await this.createAppendOutputSegments(outputBySegment, rollJitterBySegment, createdSegments);
       this.segments.sort((left, right) => compareOrderedScalars(left.baseOffset, right.baseOffset));
       this.activeSegment = this.segments[this.segments.length - 1];
-      await this.writeAppendOutputSegments(outputBySegment, initialSegmentSizes, writtenBytesBySegment, appendWindowElapsed);
+      await this.writeAppendOutputSegments(outputBySegment, initialSegmentSizes, writtenBytesBySegment);
       this.updateAppendSegmentSizes(writtenBytesBySegment);
       await this.syncAppendSegmentDirectory(createdSegments);
+      const messageCountsByFile = new Map([...writtenBytesBySegment.keys()].map((segment) => [
+        segment.file,
+        messageCountsBySegment.get(segment.baseOffset) ?? 0n,
+      ]));
+      await this.recordAppendFilesForFlush(messageCountsByFile, appendWindowElapsed);
     } catch (cause) {
       await this.rollbackAppendWrite(cause, createdSegments, initialSegmentSizes);
     }
@@ -610,6 +690,7 @@ export class PartitionLogRecovery extends PartitionLogRuntime {
   /** @internal */
   protected async createAppendOutputSegments(
     outputBySegment: ReadonlyMap<bigint, readonly Buffer[]>,
+    rollJitterBySegment: ReadonlyMap<bigint, bigint>,
     createdSegments: LogSegment[],
   ): Promise<void> {
     for (const baseOffset of outputBySegment.keys()) {
@@ -618,7 +699,8 @@ export class PartitionLogRecovery extends PartitionLogRuntime {
       }
       const path = this.options.path + '.segment.' + baseOffset.toString().padStart(20, '0');
       const file = await open(path, 'ax+');
-      const segment = createLogSegment(baseOffset, path, file, 0);
+      const segment = createLogSegment(baseOffset, path, file, 0, Date.now(),
+        rollJitterBySegment.get(baseOffset) ?? this.runtimeConfig.logSegmentJitterMs);
       this.segments.push(segment);
       createdSegments.push(segment);
     }
@@ -629,7 +711,6 @@ export class PartitionLogRecovery extends PartitionLogRuntime {
     outputBySegment: ReadonlyMap<bigint, readonly Buffer[]>,
     initialSegmentSizes: Map<LogSegment, number>,
     writtenBytesBySegment: Map<LogSegment, number>,
-    appendWindowElapsed: boolean,
   ): Promise<void> {
     for (const [baseOffset, batches] of outputBySegment) {
       const segment = this.segmentFor(baseOffset);
@@ -637,7 +718,6 @@ export class PartitionLogRecovery extends PartitionLogRuntime {
       const outputBytes = await writeBufferVectors(segment.file, batches);
       writtenBytesBySegment.set(segment, outputBytes);
     }
-    await this.syncAppendFiles([...writtenBytesBySegment.keys()].map((segment) => segment.file), appendWindowElapsed);
   }
 
   /** @internal */
@@ -704,6 +784,7 @@ export class PartitionLogRecovery extends PartitionLogRuntime {
 
   /** @internal */
   protected async closeAndUnlinkAppendSegment(segment: LogSegment, failures: unknown[]): Promise<void> {
+    this.forgetDirtyAppendFile(segment.file);
     try {
       await segment.file.close();
     } catch (cause) {
@@ -806,7 +887,7 @@ export class PartitionLogRecovery extends PartitionLogRuntime {
       const view = new DataView(recordSet.buffer, recordSet.byteOffset + position, recordSet.byteLength - position);
       const baseOffset = view.getBigInt64(0, false);
       const batchLength = view.getInt32(8, false);
-      if (batchLength < minimumBatchLength || batchLength > this.options.maxBatchBytes - batchHeaderBytes) {
+      if (batchLength < minimumBatchLength || batchLength > maxRecordBatchBytes - batchHeaderBytes) {
         throw new KafkaProtocolError(`Kafka replicated record batch has invalid length ${batchLength}`);
       }
       const batchBytesLength = batchHeaderBytes + batchLength;
@@ -891,7 +972,9 @@ export class PartitionLogRecovery extends PartitionLogRuntime {
     try {
       await targetSegment.file.truncate(truncatePosition);
       await targetSegment.file.sync();
+      this.forgetDirtyAppendFile(targetSegment.file);
       for (const segment of this.segments.slice(keepSegmentCount)) {
+        this.forgetDirtyAppendFile(segment.file);
         await segment.file.close();
         await unlink(segment.path);
         await this.deleteSegmentIndexes(segment);

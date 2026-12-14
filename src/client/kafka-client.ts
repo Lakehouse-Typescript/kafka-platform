@@ -1,4 +1,5 @@
 import { KafkaProtocolError } from '../errors.js';
+import { defaultKafkaGzipCompressionLevel, defaultKafkaLz4CompressionLevel, defaultKafkaZstdCompressionLevel, isKafkaGzipCompressionLevel, isKafkaLz4CompressionLevel, isKafkaZstdCompressionLevel } from '../protocol/compression.js';
 import { type KafkaDescribeTopicPartitionsRequest } from '../protocol/topic-partitions.js';
 import { type KafkaDescribeClusterRequest } from '../protocol/describe-cluster.js';
 import { type KafkaDescribeProducersRequest } from '../protocol/describe-producers.js';
@@ -95,6 +96,7 @@ function normalizeProducerOptions(options: KafkaClientOptions) {
     compression === 'lz4' || compression === 'zstd')) {
     throw new KafkaProtocolError('Kafka producer compression codec must be none, gzip, snappy, lz4, or zstd');
   }
+  const compressionLevels = normalizeCompressionLevels(options);
   const lingerMs = options.lingerMs ?? defaultProducerLingerMs;
   if (!Number.isSafeInteger(lingerMs) || lingerMs < 0 || lingerMs > 0x7fff_ffff) {
     throw new KafkaProtocolError('Kafka producer linger time must be a non-negative INT32');
@@ -125,6 +127,7 @@ function normalizeProducerOptions(options: KafkaClientOptions) {
   const saslOptions = options.sasl;
   return {
     compression,
+    ...compressionLevels,
     lingerMs,
     idempotent,
     idempotentExplicitlyEnabled,
@@ -134,6 +137,25 @@ function normalizeProducerOptions(options: KafkaClientOptions) {
     tlsOptions,
     saslOptions,
   };
+}
+
+function normalizeCompressionLevels(options: KafkaClientOptions): Required<Pick<
+  KafkaClientOptions,
+  'compressionGzipLevel' | 'compressionLz4Level' | 'compressionZstdLevel'
+>> {
+  const gzip = options.compressionGzipLevel ?? defaultKafkaGzipCompressionLevel;
+  const lz4 = options.compressionLz4Level ?? defaultKafkaLz4CompressionLevel;
+  const zstd = options.compressionZstdLevel ?? defaultKafkaZstdCompressionLevel;
+  if (!isKafkaGzipCompressionLevel(gzip)) {
+    throw new KafkaProtocolError('compressionGzipLevel must be -1 or between 1 and 9');
+  }
+  if (!isKafkaLz4CompressionLevel(lz4)) {
+    throw new KafkaProtocolError('compressionLz4Level must be between 1 and 17');
+  }
+  if (!isKafkaZstdCompressionLevel(zstd)) {
+    throw new KafkaProtocolError('compressionZstdLevel must be between -131072 and 22');
+  }
+  return { compressionGzipLevel: gzip, compressionLz4Level: lz4, compressionZstdLevel: zstd };
 }
 
 function normalizeTlsOptions(tls: KafkaClientOptions['tls']) {

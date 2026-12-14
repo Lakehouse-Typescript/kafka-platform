@@ -1,5 +1,6 @@
 import {
   fencedLeaderEpoch,
+  invalidRecord,
   invalidRequest,
   kafkaStorageError,
   leaderNotAvailable,
@@ -10,6 +11,7 @@ import {
   unknownTopicOrPartition,
   unsupportedVersion,
 } from '../protocol/error-codes.js';
+import { KafkaInvalidRecordError } from '../errors.js';
 import {
   decodeListOffsetsRequest,
   encodeListOffsetsResponse,
@@ -329,16 +331,24 @@ async function resolveListOffsetsPartition(
   if (epochError !== null) {
     return listOffsetsErrorResponse(partition.partitionIndex, epochError);
   }
-  const match = await findListOffsetsMatch(
-    apiVersion,
-    request,
-    partition,
-    isolationLevel,
-    route.log,
-    context.logManager,
-    topicName,
-    leaderEpoch,
-  );
+  let match: ListOffsetsMatch | null;
+  try {
+    match = await findListOffsetsMatch(
+      apiVersion,
+      request,
+      partition,
+      isolationLevel,
+      route.log,
+      context.logManager,
+      topicName,
+      leaderEpoch,
+    );
+  } catch (cause) {
+    if (cause instanceof KafkaInvalidRecordError) {
+      return listOffsetsErrorResponse(partition.partitionIndex, invalidRecord);
+    }
+    throw cause;
+  }
   if (partition.timestamp < 0n && match === null &&
     partition.timestamp !== listOffsetsMaxTimestamp &&
     partition.timestamp !== listOffsetsLatestTieredTimestamp &&

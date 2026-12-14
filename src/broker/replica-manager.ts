@@ -20,6 +20,15 @@ import { saslAuthenticateApiKey, saslHandshakeApiKey } from '../protocol/sasl.js
 import { emitKafkaLog, type KafkaLogHandler } from '../observability.js';
 import type { KafkaLogManager, KafkaTopicPartitionMetadata } from '../storage/log-manager.js';
 import type { KafkaPartitionLog } from '../storage/partition-log.js';
+import {
+  defaultNumReplicaFetchers,
+  defaultReplicaFetchBackoffMs,
+  defaultReplicaFetchMaxBytes,
+  defaultReplicaFetchMinBytes,
+  defaultReplicaFetchResponseMaxBytes,
+  defaultReplicaFetchWaitMaxMs,
+  defaultReplicaSocketTimeoutMs,
+} from './server-api-constants.js';
 
 export interface KafkaReplicaBroker {
   readonly nodeId: number;
@@ -31,7 +40,13 @@ export interface KafkaReplicaManagerOptions {
   readonly nodeId: number;
   readonly brokers: readonly KafkaReplicaBroker[];
   readonly logManager: KafkaLogManager;
-  readonly maxBatchBytes: number;
+  readonly numReplicaFetchers?: number;
+  readonly replicaFetchMaxBytes?: number;
+  readonly replicaFetchResponseMaxBytes?: number;
+  readonly replicaFetchMinBytes?: number;
+  readonly replicaFetchWaitMaxMs?: number;
+  readonly replicaFetchBackoffMs?: number;
+  readonly replicaSocketTimeoutMs?: number;
   readonly onLog?: KafkaLogHandler;
   readonly tls?: KafkaTLSOptions;
   readonly sasl?: KafkaSASLOptions;
@@ -92,8 +107,6 @@ interface ReplicaFetchTopic {
 }
 
 const reconcileIntervalMs = 200;
-const retryDelayMs = 250;
-const fetchMaxWaitMs = 500;
 const maxFetchPartitionsPerRequest = 1_000;
 const replicaDebug = debuglog('kafka:replica');
 const interBrokerSaslApiVersions: readonly KafkaApiVersion[] = [
@@ -105,10 +118,39 @@ export class KafkaReplicaManager {
   private readonly brokersById: ReadonlyMap<number, KafkaReplicaBroker>;
   private readonly workers = new Map<string, ReplicaWorker>();
   private closing = false;
+  private inControlledShutdown = false;
   private runTask: Promise<void> | undefined;
 
   constructor(private readonly options: KafkaReplicaManagerOptions) {
     this.brokersById = new Map(options.brokers.map((broker) => [broker.nodeId, broker]));
+  }
+
+  private get replicaFetcherCount(): number {
+    return this.options.numReplicaFetchers ?? defaultNumReplicaFetchers;
+  }
+
+  private get replicaFetchMaxBytes(): number {
+    return this.options.replicaFetchMaxBytes ?? defaultReplicaFetchMaxBytes;
+  }
+
+  private get replicaFetchResponseMaxBytes(): number {
+    return this.options.replicaFetchResponseMaxBytes ?? defaultReplicaFetchResponseMaxBytes;
+  }
+
+  private get replicaFetchMinBytes(): number {
+    return this.options.replicaFetchMinBytes ?? defaultReplicaFetchMinBytes;
+  }
+
+  private get replicaFetchWaitMaxMs(): number {
+    return this.options.replicaFetchWaitMaxMs ?? defaultReplicaFetchWaitMaxMs;
+  }
+
+  private get replicaFetchBackoffMs(): number {
+    return this.options.replicaFetchBackoffMs ?? defaultReplicaFetchBackoffMs;
+  }
+
+  private get replicaSocketTimeoutMs(): number {
+    return this.options.replicaSocketTimeoutMs ?? defaultReplicaSocketTimeoutMs;
   }
 
   start(): void {
@@ -116,6 +158,11 @@ export class KafkaReplicaManager {
       return;
     }
     this.runTask = this.run();
+  }
+
+  beginControlledShutdown(): void {
+    this.inControlledShutdown = true;
+    this.reconcileWorkers();
   }
 
   async close(): Promise<void> {
@@ -143,38 +190,67 @@ export class KafkaReplicaManager {
   }
 
   private reconcileWorkers(): void {
-    const desired = new Map<number, Map<string, ReplicaPartitionTarget>>();
+    const partitionsByLeader = new Map<number, Map<string, ReplicaPartitionTarget>>();
     for (const topic of this.options.logManager.listTopics()) {
       const metadata = this.options.logManager.getTopicPartitionMetadata(topic.name);
       for (let partition = 0; partition < topic.partitions.length; partition += 1) {
         const localLog = topic.partitions[partition];
         const partitionMetadata = metadata[partition];
         if (!localLog || !partitionMetadata || partitionMetadata.leaderId < 0 ||
+          (this.inControlledShutdown && !partitionMetadata.isr.includes(this.options.nodeId)) ||
           partitionMetadata.leaderId === this.options.nodeId ||
           !partitionMetadata.replicas.includes(this.options.nodeId) ||
           !this.brokersById.has(partitionMetadata.leaderId)) {
           continue;
         }
         const key = `${topic.name}\u0000${partition}`;
-        const partitions = desired.get(partitionMetadata.leaderId) ?? new Map<string, ReplicaPartitionTarget>();
+        const partitions = partitionsByLeader.get(partitionMetadata.leaderId) ?? new Map<string, ReplicaPartitionTarget>();
         partitions.set(key, { key, topic: topic.name, partition, leaderId: partitionMetadata.leaderId });
-        desired.set(partitionMetadata.leaderId, partitions);
+        partitionsByLeader.set(partitionMetadata.leaderId, partitions);
+      }
+    }
+
+    const desired = new Map<string, {
+      readonly leaderId: number;
+      readonly partitions: Map<string, ReplicaPartitionTarget>;
+    }>();
+    for (const [leaderId, partitions] of partitionsByLeader) {
+      const fetcherCount = Math.min(this.replicaFetcherCount, partitions.size);
+      const assignments = Array.from({ length: fetcherCount }, () => new Map<string, ReplicaPartitionTarget>());
+      const targets = [...partitions.values()].sort((left, right) => {
+        if (left.topic !== right.topic) {
+          return left.topic < right.topic ? -1 : 1;
+        }
+        return left.partition - right.partition;
+      });
+      for (let index = 0; index < targets.length; index += 1) {
+        const target = targets[index];
+        const assignment = assignments[index % fetcherCount];
+        if (target && assignment) {
+          assignment.set(target.key, target);
+        }
+      }
+      for (let fetcher = 0; fetcher < fetcherCount; fetcher += 1) {
+        const assignment = assignments[fetcher];
+        if (assignment) {
+          desired.set(leaderId + ':' + fetcher, { leaderId, partitions: assignment });
+        }
       }
     }
 
     for (const [key, worker] of this.workers) {
-      const partitions = desired.get(worker.leaderId);
-      if (partitions && partitions.size > 0) {
+      const assignment = desired.get(key);
+      if (assignment) {
         worker.partitions?.clear();
         if (worker.partitions) {
-          for (const [partitionKey, target] of partitions) {
+          for (const [partitionKey, target] of assignment.partitions) {
             worker.partitions.set(partitionKey, target);
           }
         }
         worker.partitionFailuresReported = new Set(
-          [...worker.partitionFailuresReported].filter((partitionKey) => partitions.has(partitionKey)),
+          [...worker.partitionFailuresReported].filter((partitionKey) => assignment.partitions.has(partitionKey)),
         );
-        desired.delete(worker.leaderId);
+        desired.delete(key);
         continue;
       }
       worker.controller.abort();
@@ -182,8 +258,8 @@ export class KafkaReplicaManager {
       this.workers.delete(key);
     }
 
-    for (const [leaderId, partitions] of desired) {
-      const key = String(leaderId);
+    for (const [key, assignment] of desired) {
+      const { leaderId, partitions } = assignment;
       const worker: ReplicaWorker = {
         key,
         leaderId,
@@ -262,7 +338,7 @@ export class KafkaReplicaManager {
           const selected = this.selectReplicaTargets(worker, eligible.targets);
           const batch = this.buildReplicaFetchBatch(worker, fetchApiVersion, selected, retryAfter);
           if (batch.candidates.length === 0) {
-            await delay(retryDelayMs, signal);
+            await delay(this.replicaFetchBackoffMs, signal);
             continue;
           }
 
@@ -278,7 +354,7 @@ export class KafkaReplicaManager {
           );
         } catch (cause) {
           this.handleReplicaFetchFailure(worker, cause);
-          await delay(retryDelayMs, signal);
+          await delay(this.replicaFetchBackoffMs, signal);
         }
       }
     } finally {
@@ -298,7 +374,7 @@ export class KafkaReplicaManager {
         port: broker.port,
         clientId: `kafka-platform-replica-${this.options.nodeId}`,
         connectionTimeoutMs: 1_000,
-        requestTimeoutMs: fetchMaxWaitMs + 4_000,
+        requestTimeoutMs: this.replicaSocketTimeoutMs,
         ...(this.options.tls === undefined ? {} : { tls: this.options.tls }),
       });
       worker.connection = connection;
@@ -411,7 +487,7 @@ export class KafkaReplicaManager {
     const topicId = this.options.logManager.getTopicId(target.topic);
     if (fetchApiVersion >= 13 && topicId === undefined) {
       this.reportPartitionFailure(worker, target, new Error(`Kafka replica topic ${target.topic} has no topic ID`));
-      retryAfter.set(target.key, Date.now() + retryDelayMs);
+      retryAfter.set(target.key, Date.now() + this.replicaFetchBackoffMs);
       return undefined;
     }
     const topicKey = fetchApiVersion >= 13 ? `id:${topicId}` : `name:${target.topic}`;
@@ -426,7 +502,7 @@ export class KafkaReplicaManager {
       fetchOffset: log.logEndOffset,
       lastFetchedEpoch: log.latestLeaderEpoch ?? -1,
       logStartOffset: log.logStartOffset,
-      maxBytes: this.options.maxBatchBytes,
+      maxBytes: this.replicaFetchMaxBytes,
     });
     topics.set(topicKey, topic);
     return { target, metadata, log, topicId, topicKey };
@@ -442,10 +518,10 @@ export class KafkaReplicaManager {
       apiVersion: fetchApiVersion,
       body: encodeFetchRequest(fetchApiVersion, {
         replicaId: this.options.nodeId,
-        replicaEpoch: -1n,
-        maxWaitMs: fetchMaxWaitMs,
-        minBytes: 1,
-        maxBytes: this.options.maxBatchBytes,
+        replicaEpoch: this.options.logManager.getBrokerRegistration(this.options.nodeId)?.brokerEpoch ?? -1n,
+        maxWaitMs: this.replicaFetchWaitMaxMs,
+        minBytes: this.replicaFetchMinBytes,
+        maxBytes: this.replicaFetchResponseMaxBytes,
         rackId: '',
         clusterId: null,
         topics: [...topics.values()],
@@ -505,7 +581,7 @@ export class KafkaReplicaManager {
         `Kafka replica Fetch response omitted ${candidate.target.topic}-${candidate.target.partition}`,
       );
       this.reportPartitionFailure(worker, candidate.target, cause);
-      retryAfter.set(candidate.target.key, Date.now() + retryDelayMs);
+      retryAfter.set(candidate.target.key, Date.now() + this.replicaFetchBackoffMs);
       return;
     }
     try {
@@ -514,7 +590,7 @@ export class KafkaReplicaManager {
       retryAfter.delete(candidate.target.key);
     } catch (cause) {
       this.reportPartitionFailure(worker, candidate.target, cause);
-      retryAfter.set(candidate.target.key, Date.now() + retryDelayMs);
+      retryAfter.set(candidate.target.key, Date.now() + this.replicaFetchBackoffMs);
     }
   }
 

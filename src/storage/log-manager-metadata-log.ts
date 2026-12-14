@@ -1,5 +1,6 @@
-import { type KafkaBootstrapVoter, type KafkaFetchedBatches, KafkaMetadataCommitTimeoutError, type KafkaPartitionChangeRecord, type KafkaPartitionChangeRequest, type KafkaPartitionChangeResult, type KafkaPartitionLog, type KafkaPartitionRecord, KafkaProtocolError, type KafkaTopicCreationResult, type KafkaTopicPartitionExpansionResult, encodeKafkaControlRecordKey, encodeKafkaLeaderChangeControlRecord, encodeKafkaVotersRecord, encodeRecordBatch, join, kafkaVotersControlRecordType, rm, validateKafkaBootstrapVoters, validateTopicName } from './log-manager-internal.js';
+import { type KafkaBootstrapVoter, type KafkaFetchedBatches, KafkaMetadataCommitTimeoutError, type KafkaPartitionChangeRecord, type KafkaPartitionChangeRequest, type KafkaPartitionChangeResult, type KafkaPartitionLog, type KafkaPartitionRecord, KafkaProtocolError, type KafkaTopicCreationResult, type KafkaTopicPartitionExpansionResult, encodeKafkaControlRecordKey, encodeKafkaLeaderChangeControlRecord, encodeKafkaVotersRecord, encodeRecordBatch, join, kafkaVotersControlRecordType, syncDirectory, validateKafkaBootstrapVoters, validateTopicName } from './log-manager-internal.js';
 import { KafkaLogManagerMetadata } from './log-manager-metadata.js';
+import { moveToDelayedDeletion, scheduleDelayedDeletion } from './delayed-file-deletion.js';
 
 interface PreparedPartitionChange {
   readonly resultIndex: number;
@@ -345,6 +346,7 @@ export abstract class KafkaLogManagerMetadataLog extends KafkaLogManagerMetadata
   }
 
   override setMetadataLogHighWatermark(offset: bigint): void {
+    const previousTopicDefaults = this.topicDefaultConfigValuesSnapshot();
     if (offset < this.metadataLogHighWatermarkValue || offset > this.metadataLogEndOffset) {
       throw new KafkaProtocolError('Kafka metadata log high watermark must advance within the log bounds');
     }
@@ -358,6 +360,13 @@ export abstract class KafkaLogManagerMetadataLog extends KafkaLogManagerMetadata
       this.reconcileCommittedTopicChanges(offset);
       this.notifyRecordsAppended();
       this.scheduleCommittedTopicDeleteCleanup();
+    }
+    const changedTopicConfigs = this.changedTopicDefaultConfigNames(
+      previousTopicDefaults,
+      this.topicDefaultConfigValuesSnapshot(),
+    );
+    if (changedTopicConfigs.size > 0) {
+      void this.queueTopicDefaultRuntimeRefresh(changedTopicConfigs).catch(() => undefined);
     }
   }
 
@@ -466,9 +475,14 @@ export abstract class KafkaLogManagerMetadataLog extends KafkaLogManagerMetadata
       await Promise.all(partitions.map((partition) => partition?.close()));
       this.topics.delete(deletion.name);
       this.topicLogIds.delete(deletion.name);
-      await Promise.all(this.storageDirectories.map((directory) =>
-        rm(join(directory.path, 'topics', Buffer.from(deletion.name, 'utf8').toString('hex')),
-          { recursive: true, force: true })));
+      await Promise.all(this.storageDirectories.map(async (directory) => {
+        const topicPath = join(directory.path, 'topics', Buffer.from(deletion.name, 'utf8').toString('hex'));
+        const pendingDeletion = await moveToDelayedDeletion(topicPath, deletion.fileDeleteDelayMs);
+        if (pendingDeletion) {
+          await syncDirectory(join(directory.path, 'topics'));
+          scheduleDelayedDeletion(pendingDeletion.path, pendingDeletion.deleteAfterMs);
+        }
+      }));
       this.pendingTopicDeletes.delete(topicId);
       if (directoryStateChanged) {
         await this.persistDirectoryState();

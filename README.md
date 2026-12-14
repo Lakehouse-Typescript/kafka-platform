@@ -29,22 +29,23 @@ including multi-broker replication and crash recovery.
 
 ## Schema Registry
 
-The Kafka platform also includes a standalone Schema Registry package at
-`packages/schema-registry`. Build and typecheck it from the repository root:
+Schema Registry is available in the `kafka-platform` package. Import its typed
+API from `kafka-platform/schema-registry`, or install the `schema-registry`
+command with the same package:
 
 ```sh
-npm run typecheck:schema-registry
-npm run typecheck:schema-registry:local
-npm run build:schema-registry
+npm install kafka-platform@0.4.0
+SCHEMA_REGISTRY_STORAGE=memory npx schema-registry
 ```
 
-The regular typecheck checks the published Kafka Platform compatibility range.
-The local check rebuilds this checkout and checks Schema Registry against the
-current client declarations.
+The service listens on `0.0.0.0:8081` by default. See the
+[Schema Registry guide](docs/schema-registry.md) for Kafka-backed storage,
+authentication, TLS, and client usage.
 
 Start it with in-memory storage for local development:
 
 ```sh
+npm run build
 SCHEMA_REGISTRY_STORAGE=memory npm run start:schema-registry
 ```
 
@@ -53,63 +54,37 @@ SCHEMA_REGISTRY_STORAGE=memory npm run start:schema-registry
 Use Node.js 22.15 or later. Install Kafka Platform from npm:
 
 ```sh
-npm install kafka-platform@0.3.0
+npm install kafka-platform@0.4.0
 ```
 
 ## Quickstart
 
-This quickstart runs a broker and controller on your computer, then sends and
-reads a record with the TypeScript client from an npm project.
+Start a local broker from this repository with Docker Compose. In a first
+terminal, clone the repository and run:
 
-### Prepare storage
+```sh
+git clone https://github.com/iceberg-capybara/kafka-platform.git
+cd kafka-platform
+docker compose up --build
+```
 
-Create a project, install the published package, and format a new data
-directory. The package includes the broker and storage commands.
+The broker listens on `localhost:9092`. Compose prepares its KRaft storage and
+controller certificate on first start, then keeps broker data in a named
+volume across restarts. For direct host setup, see [Run a broker](docs/broker.md).
+
+### Produce and consume a record
+
+In a second terminal, create an npm project and install the package:
 
 ```sh
 mkdir kafka-platform-quickstart
 cd kafka-platform-quickstart
 npm init -y
-npm install kafka-platform@0.3.0
-mkdir -p ./data/kafka
-CLUSTER_ID=$(./node_modules/.bin/kafka-storage random-uuid)
-./node_modules/.bin/kafka-storage format --cluster-id "$CLUSTER_ID" --log-dir ./data/kafka
+npm install kafka-platform@0.4.0
 ```
 
-### Create a local controller certificate
-
-The controller listener uses mutual TLS. This self-signed certificate is for
-the single-node quickstart. For a multi-node cluster, use a shared cluster CA
-and issue a certificate for each controller.
-
-```sh
-openssl req -x509 -newkey rsa:2048 -nodes -sha256 -days 365 \
-  -keyout ./data/kafka/controller.key -out ./data/kafka/controller.crt \
-  -subj '/CN=localhost' \
-  -addext 'subjectAltName=IP:127.0.0.1,DNS:localhost' \
-  -addext 'basicConstraints=critical,CA:TRUE' \
-  -addext 'keyUsage=critical,digitalSignature,keyEncipherment,keyCertSign' \
-  -addext 'extendedKeyUsage=serverAuth,clientAuth'
-```
-
-### Start the broker
-
-In the first terminal, start the broker. It listens on `127.0.0.1:9092`; the
-controller listens on `127.0.0.1:9093`.
-
-```sh
-./node_modules/.bin/kafka-server --log-dir ./data/kafka \
-  --host 127.0.0.1 --controller-bind-host 127.0.0.1 \
-  --controller-tls-cert-file ./data/kafka/controller.crt \
-  --controller-tls-key-file ./data/kafka/controller.key \
-  --controller-tls-ca-file ./data/kafka/controller.crt
-```
-
-### Produce and consume a record
-
-In a second terminal, change to `kafka-platform-quickstart`, save this as
-`example.mjs`, and run `node example.mjs`. The broker creates the `orders`
-topic on first use.
+Save the following as `example.mjs` and run `node example.mjs`. The broker
+creates the `orders` topic on first use.
 
 ```js
 import { KafkaClient } from 'kafka-platform/client';
@@ -142,8 +117,8 @@ The program prints:
 Order created
 ```
 
-Stop the broker with Ctrl+C. Start it again with the same data directory to
-recover the records and consumer offsets.
+Stop the broker with Ctrl+C. Run `docker compose down` to stop it while
+keeping its data, or `docker compose down --volumes` to remove the data too.
 
 ## Guides
 

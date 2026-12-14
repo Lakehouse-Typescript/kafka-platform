@@ -1,4 +1,4 @@
-import { concurrentTransactions, kafkaErrorNames as brokerErrorNames } from '../protocol/error-codes.js';
+import { concurrentTransactions, kafkaErrorNames as brokerErrorNames, unknownTopicId } from '../protocol/error-codes.js';
 import { KafkaBrokerError, KafkaProtocolError, KafkaTransportError } from '../errors.js';
 import { decodeDescribeTransactionsResponse, describeTransactionsApiKey, describeTransactionsMaxVersion, describeTransactionsMinVersion, encodeDescribeTransactionsRequest, type KafkaDescribeTransactionsResponse } from '../protocol/transaction-admin.js';
 import { decodeAddOffsetsToTxnResponse, decodeAddPartitionsToTxnResponse, decodeEndTxnResponse, decodeTxnOffsetCommitResponse, decodeWriteTxnMarkersResponse, encodeAddOffsetsToTxnRequest, encodeAddPartitionsToTxnRequest, encodeEndTxnRequest, encodeTxnOffsetCommitRequest, encodeWriteTxnMarkersRequest, addOffsetsToTxnApiKey, addOffsetsToTxnApiMaxVersion, addPartitionsToTxnApiKey, addPartitionsToTxnClientApiMaxVersion, endTxnApiKey, endTxnApiMaxVersion, endTxnApiMaxVersionBeforeTransactionV2, txnOffsetCommitApiKey, txnOffsetCommitApiMaxVersion, txnOffsetCommitApiMaxVersionBeforeTransactionV2, writeTxnMarkersApiKey, writeTxnMarkersApiMaxVersion, writeTxnMarkersApiMinVersion, type KafkaTxnOffsetCommitTopic, type KafkaTxnOffsetCommitTopicV0 } from '../protocol/transaction.js';
@@ -9,6 +9,13 @@ import { emptyTransactionDescription, groupTransactionalOffsetTopics, isKafkaCoo
 import type { KafkaDescribeTransactionsOptions, KafkaTransactionalGroupMetadata, KafkaTransactionalOffset } from './kafka-client-shared.js';
 import { KafkaClientAdmin } from './kafka-client-admin.js';
 import { KafkaPreparedTxnState } from './prepared-txn-state.js';
+
+class KafkaTxnOffsetCommitTopicIdUnavailableError extends Error {
+  constructor() {
+    super('Kafka metadata did not provide topic IDs for transactional offsets');
+    this.name = 'KafkaTxnOffsetCommitTopicIdUnavailableError';
+  }
+}
 
 export abstract class KafkaClientTransactions extends KafkaClientAdmin {
   private preparedTransactionState: KafkaPreparedTxnState | undefined;
@@ -440,15 +447,15 @@ export abstract class KafkaClientTransactions extends KafkaClientAdmin {
       .map((topic) => [topic.name!, topic]));
     const transactionTopics = topics.map(({ name, partitions }) => {
       const topicMetadata = metadataByName.get(name);
+      const topicId = topicMetadata?.topicId;
+      if (!topicId || topicId === 'AAAAAAAAAAAAAAAAAAAAAA') {
+        throw new KafkaTxnOffsetCommitTopicIdUnavailableError();
+      }
       if (topicMetadata?.errorCode) {
         throwOnTransactionalOffsetError(
           topicMetadata.errorCode,
           `Kafka Metadata failed for transactional offset topic ${name}`,
         );
-      }
-      const topicId = topicMetadata?.topicId;
-      if (!topicId || topicId === 'AAAAAAAAAAAAAAAAAAAAAA') {
-        throw new KafkaProtocolError(`Kafka Metadata omitted a valid topic ID for transactional offset topic ${name}`);
       }
       topicNamesById.set(topicId, name);
       return { topicId, partitions };
@@ -484,38 +491,60 @@ export abstract class KafkaClientTransactions extends KafkaClientAdmin {
             return Math.max(1, Math.min(client.requestTimeoutMs, deliveryDeadlineMs - Date.now()));
           },
         };
-        const { response, apiVersion } = await this.requestBrokerWithVersion(
-          coordinator,
-          txnOffsetCommitApiKey,
-          { minimum: minimumVersion, maximum: maximumVersion },
-          async (requestApiVersion) => {
-            const convertedTopics = await this.transactionOffsetCommitTopics(
-              topics,
-              requestApiVersion,
-              deliveryDeadlineMs,
-            );
-            for (const [topicId, name] of convertedTopics.topicNamesById) {
-              topicNamesById.set(topicId, name);
-            }
-            if (Date.now() >= deliveryDeadlineMs) {
-              throw new KafkaTransportError('Kafka group coordinator delivery deadline expired');
-            }
-            this.transactionHasOperations = true;
-            return encodeTxnOffsetCommitRequest(requestApiVersion, {
-              transactionalId,
-              groupId,
-              producerId,
-              producerEpoch,
-              ...(groupMetadata === undefined ? {} : {
-                generationIdOrMemberEpoch: groupMetadata.generationIdOrMemberEpoch,
-                memberId: groupMetadata.memberId,
-                groupInstanceId: groupMetadata.groupInstanceId ?? null,
-              }),
-              topics: convertedTopics.topics,
-            });
-          },
-          requestOptions,
-        );
+        const encodeRequestForVersion = async (requestApiVersion: number): Promise<Uint8Array> => {
+          const convertedTopics = await this.transactionOffsetCommitTopics(
+            topics,
+            requestApiVersion,
+            deliveryDeadlineMs,
+          );
+          for (const [topicId, name] of convertedTopics.topicNamesById) {
+            topicNamesById.set(topicId, name);
+          }
+          if (Date.now() >= deliveryDeadlineMs) {
+            throw new KafkaTransportError('Kafka group coordinator delivery deadline expired');
+          }
+          this.transactionHasOperations = true;
+          return encodeTxnOffsetCommitRequest(requestApiVersion, {
+            transactionalId,
+            groupId,
+            producerId,
+            producerEpoch,
+            ...(groupMetadata === undefined ? {} : {
+              generationIdOrMemberEpoch: groupMetadata.generationIdOrMemberEpoch,
+              memberId: groupMetadata.memberId,
+              groupInstanceId: groupMetadata.groupInstanceId ?? null,
+            }),
+            topics: convertedTopics.topics,
+          });
+        };
+        let response: KafkaResponse;
+        let apiVersion: number;
+        try {
+          const result = await this.requestBrokerWithVersion(
+            coordinator,
+            txnOffsetCommitApiKey,
+            { minimum: minimumVersion, maximum: maximumVersion },
+            encodeRequestForVersion,
+            requestOptions,
+          );
+          response = result.response;
+          apiVersion = result.apiVersion;
+        } catch (cause) {
+          if (!(cause instanceof KafkaTxnOffsetCommitTopicIdUnavailableError) ||
+            maximumVersion < 6 || minimumVersion > 5) {
+            throw cause;
+          }
+          topicNamesById.clear();
+          const result = await this.requestBrokerWithVersion(
+            coordinator,
+            txnOffsetCommitApiKey,
+            { minimum: minimumVersion, maximum: Math.min(maximumVersion, 5) },
+            encodeRequestForVersion,
+            requestOptions,
+          );
+          response = result.response;
+          apiVersion = result.apiVersion;
+        }
         this.throwOnTransactionalOffsetCommitErrors(apiVersion, response.body, topicNamesById);
         return;
       } catch (cause) {
@@ -535,24 +564,26 @@ export abstract class KafkaClientTransactions extends KafkaClientAdmin {
     topicNamesById: ReadonlyMap<string, string>,
   ): void {
     const result = decodeTxnOffsetCommitResponse(apiVersion, body);
-    for (const topic of result.topics) {
-      const failed = topic.partitions.find((partition) => partition.errorCode !== 0);
-      if (!failed) {
-        continue;
-      }
-      const topicName = 'name' in topic ? topic.name : topicNamesById.get(topic.topicId) ?? topic.topicId;
-      const errorName = brokerErrorNames.get(failed.errorCode) ?? `Kafka error ${failed.errorCode}`;
-      throw new KafkaBrokerError(
-        failed.errorCode,
-        `Kafka TxnOffsetCommit failed for ${topicName} partition ${failed.partitionIndex}: ${errorName}`,
-        { topic: topicName, partition: failed.partitionIndex },
-      );
+    const partitionResults = result.topics.flatMap((topic) =>
+      topic.partitions.map((partition) => ({ topic, partition })));
+    const failed = partitionResults.find(({ partition }) => partition.errorCode === unknownTopicId) ??
+      partitionResults.find(({ partition }) => partition.errorCode !== 0);
+    if (!failed) {
+      return;
     }
+    const { topic, partition } = failed;
+    const topicName = 'name' in topic ? topic.name : topicNamesById.get(topic.topicId) ?? topic.topicId;
+    const errorName = brokerErrorNames.get(partition.errorCode) ?? `Kafka error ${partition.errorCode}`;
+    throw new KafkaBrokerError(
+      partition.errorCode,
+      `Kafka TxnOffsetCommit failed for ${topicName} partition ${partition.partitionIndex}: ${errorName}`,
+      { topic: topicName, partition: partition.partitionIndex },
+    );
   }
 
   protected isRetryableCoordinatorFailure(cause: unknown): cause is Error {
     return cause instanceof KafkaTransportError || (cause instanceof KafkaBrokerError &&
-      this.isCoordinatorError(cause.errorCode));
+      (this.isCoordinatorError(cause.errorCode) || cause.errorCode === unknownTopicId));
   }
 
   commitTransaction(): Promise<void> {

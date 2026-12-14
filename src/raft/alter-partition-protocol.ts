@@ -3,6 +3,11 @@ import { KafkaDecoder, KafkaEncoder } from '../protocol/codec.js';
 
 export const alterPartitionApiKey = 56;
 
+export interface KafkaAlterPartitionBrokerState {
+  readonly brokerId: number;
+  readonly brokerEpoch: bigint;
+}
+
 export interface KafkaAlterPartitionRequest {
   readonly brokerId: number;
   readonly brokerEpoch: bigint;
@@ -12,6 +17,7 @@ export interface KafkaAlterPartitionRequest {
       readonly partitionIndex: number;
       readonly leaderEpoch: number;
       readonly newIsr: readonly number[];
+      readonly newIsrWithEpochs?: readonly KafkaAlterPartitionBrokerState[];
       readonly leaderRecoveryState: number;
       readonly partitionEpoch: number;
     }[];
@@ -50,6 +56,22 @@ function readUuid(decoder: KafkaDecoder): string {
 }
 
 export function encodeAlterPartitionRequestV2(request: KafkaAlterPartitionRequest): Uint8Array {
+  return encodeAlterPartitionRequest(2, request);
+}
+
+export function encodeAlterPartitionRequestV3(request: KafkaAlterPartitionRequest): Uint8Array {
+  return encodeAlterPartitionRequest(3, request);
+}
+
+function encodeAlterPartitionRequest(
+  apiVersion: 2 | 3,
+  request: KafkaAlterPartitionRequest,
+): Uint8Array {
+  if (apiVersion === 3 && request.topics.some(({ partitions }) => partitions.some(({ newIsr, newIsrWithEpochs }) =>
+    newIsrWithEpochs === undefined || newIsrWithEpochs.length !== newIsr.length ||
+    newIsrWithEpochs.some(({ brokerId }, index) => brokerId !== newIsr[index])))) {
+    throw new KafkaProtocolError('AlterPartition v3 requires broker epochs for every ISR member in order');
+  }
   const encoder = new KafkaEncoder()
     .writeInt32(request.brokerId)
     .writeInt64(request.brokerEpoch)
@@ -57,9 +79,17 @@ export function encodeAlterPartitionRequestV2(request: KafkaAlterPartitionReques
       topicEncoder.writeRawBytes(uuidBytes(topic.topicId))
         .writeCompactArray(topic.partitions, (partition, partitionEncoder) => {
           partitionEncoder.writeInt32(partition.partitionIndex)
-            .writeInt32(partition.leaderEpoch)
-            .writeCompactArray(partition.newIsr, (replica, output) => output.writeInt32(replica))
-            .writeInt8(partition.leaderRecoveryState)
+            .writeInt32(partition.leaderEpoch);
+          if (apiVersion === 3) {
+            partitionEncoder.writeCompactArray(partition.newIsrWithEpochs!, (broker, output) => {
+              output.writeInt32(broker.brokerId)
+                .writeInt64(broker.brokerEpoch)
+                .writeTaggedFields();
+            });
+          } else {
+            partitionEncoder.writeCompactArray(partition.newIsr, (replica, output) => output.writeInt32(replica));
+          }
+          partitionEncoder.writeInt8(partition.leaderRecoveryState)
             .writeInt32(partition.partitionEpoch)
             .writeTaggedFields();
         })
@@ -70,16 +100,40 @@ export function encodeAlterPartitionRequestV2(request: KafkaAlterPartitionReques
 }
 
 export function decodeAlterPartitionRequestV2(body: Uint8Array): KafkaAlterPartitionRequest {
+  return decodeAlterPartitionRequest(2, body);
+}
+
+export function decodeAlterPartitionRequestV3(body: Uint8Array): KafkaAlterPartitionRequest {
+  return decodeAlterPartitionRequest(3, body);
+}
+
+function decodeAlterPartitionRequest(
+  apiVersion: 2 | 3,
+  body: Uint8Array,
+): KafkaAlterPartitionRequest {
   const decoder = new KafkaDecoder(body);
   const brokerId = decoder.readInt32();
   const brokerEpoch = decoder.readInt64();
   const topics = decoder.readCompactArray((topicInput) => {
     const topicId = readUuid(topicInput);
     const partitions = topicInput.readCompactArray((partitionInput) => {
+      const partitionIndex = partitionInput.readInt32();
+      const leaderEpoch = partitionInput.readInt32();
+      const newIsrWithEpochs = apiVersion === 3
+        ? partitionInput.readCompactArray((input) => {
+          const broker = { brokerId: input.readInt32(), brokerEpoch: input.readInt64() };
+          input.readTaggedFields();
+          return broker;
+        })
+        : undefined;
+      const newIsr = apiVersion === 3
+        ? newIsrWithEpochs!.map(({ brokerId }) => brokerId)
+        : partitionInput.readCompactArray((input) => input.readInt32());
       const partition = {
-        partitionIndex: partitionInput.readInt32(),
-        leaderEpoch: partitionInput.readInt32(),
-        newIsr: partitionInput.readCompactArray((input) => input.readInt32()),
+        partitionIndex,
+        leaderEpoch,
+        newIsr,
+        ...(newIsrWithEpochs === undefined ? {} : { newIsrWithEpochs }),
         leaderRecoveryState: partitionInput.readInt8(),
         partitionEpoch: partitionInput.readInt32(),
       };
@@ -90,7 +144,7 @@ export function decodeAlterPartitionRequestV2(body: Uint8Array): KafkaAlterParti
     return { topicId, partitions };
   });
   decoder.readTaggedFields();
-  decoder.expectEnd('AlterPartition v2 request');
+  decoder.expectEnd(`AlterPartition v${apiVersion} request`);
   return { brokerId, brokerEpoch, topics };
 }
 

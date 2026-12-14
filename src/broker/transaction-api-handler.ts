@@ -166,6 +166,7 @@ interface KafkaTxnOffsetCommitPreflight {
   readonly routeErrors: Array<Array<number | undefined>>;
   readonly authorizedTopics: Array<{
     readonly name: string;
+    readonly topicId?: string;
     readonly partitions: KafkaTxnOffsetCommitPartitionV0[];
   }>;
   readonly authorizedTopicIndexes: number[];
@@ -270,7 +271,11 @@ function prepareTxnOffsetCommit(
     });
     if (validPartitions.length > 0) {
       authorizedTopicIndexes.push(topicIndex);
-      authorizedTopics.push({ name, partitions: validPartitions });
+      authorizedTopics.push({
+        name,
+        ...(topicId === undefined ? {} : { topicId }),
+        partitions: validPartitions,
+      });
     }
   });
   return { logManager, resolvedTopics, routeErrors, authorizedTopics, authorizedTopicIndexes };

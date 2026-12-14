@@ -1,6 +1,7 @@
 import { KafkaProtocolError } from '../errors.js';
 import type { KafkaClientOptions } from '../client/kafka-client-shared.js';
 import type { KafkaClientRequestEvent } from '../observability.js';
+import { defaultKafkaGzipCompressionLevel, defaultKafkaLz4CompressionLevel, defaultKafkaZstdCompressionLevel, isKafkaGzipCompressionLevel, isKafkaLz4CompressionLevel, isKafkaZstdCompressionLevel } from '../protocol/compression.js';
 import { kafka44ApiNames } from '../protocol/api-names.js';
 import { parseBrokerAddress } from '../client/kafka-client.js';
 import { kafkaCommandConnectionOptions, loadKafkaCommandProperties } from './command-config.js';
@@ -113,6 +114,19 @@ export function parsePerfCompression(value: string | undefined): NonNullable<Kaf
   }
 }
 
+function parsePerfCompressionLevel(
+  value: string | undefined,
+  name: string,
+  fallback: number,
+  isValid: (level: number) => boolean,
+): number {
+  const parsed = value === undefined ? fallback : Number(value);
+  if ((value !== undefined && !/^-?\d+$/u.test(value)) || !isValid(parsed)) {
+    throw new KafkaProtocolError(name + ' is outside its supported range');
+  }
+  return parsed;
+}
+
 export interface PerfClientSettings {
   readonly properties: ReadonlyMap<string, string>;
   readonly options: KafkaClientOptions;
@@ -165,6 +179,18 @@ export async function loadPerfClientSettings(options: {
     batchSizeBytes: parsePerfInteger(properties.get('batch.size'), 'batch.size', 16_384, 1),
     lingerMs: parsePerfInteger(properties.get('linger.ms'), 'linger.ms', 5, 0),
     compression: parsePerfCompression(properties.get('compression.type')),
+    compressionGzipLevel: parsePerfCompressionLevel(
+      properties.get('compression.gzip.level'), 'compression.gzip.level',
+      defaultKafkaGzipCompressionLevel, isKafkaGzipCompressionLevel,
+    ),
+    compressionLz4Level: parsePerfCompressionLevel(
+      properties.get('compression.lz4.level'), 'compression.lz4.level',
+      defaultKafkaLz4CompressionLevel, isKafkaLz4CompressionLevel,
+    ),
+    compressionZstdLevel: parsePerfCompressionLevel(
+      properties.get('compression.zstd.level'), 'compression.zstd.level',
+      defaultKafkaZstdCompressionLevel, isKafkaZstdCompressionLevel,
+    ),
     idempotent: parsePerfBoolean(properties.get('enable.idempotence'), 'enable.idempotence', true),
     enableMetricsPush: parsePerfBoolean(properties.get('enable.metrics.push'), 'enable.metrics.push', true),
     ...(transactionalId === undefined ? {} : { transactionalId }),

@@ -20,6 +20,7 @@ export interface KafkaGroupCoordinatorOptions {
   readonly consumerHeartbeatIntervalMs?: number;
   readonly consumerSessionTimeoutMs?: number;
   readonly consumerAssignors?: readonly ('uniform' | 'range')[];
+  readonly consumerRackAwareAssignmentEnabled?: boolean;
   readonly consumerMaxGroupSize?: number;
   readonly classicGroupMaxSize?: number;
   readonly consumerGroupMigrationPolicy?: KafkaConsumerGroupMigrationPolicy;

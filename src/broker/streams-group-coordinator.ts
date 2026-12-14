@@ -60,6 +60,8 @@ import {
   streamsGroupMetadataWrite,
   streamsHeartbeatError,
   streamsHeartbeatSuccess,
+  streamsGroupHeartbeatEndpointInformation,
+  streamsGroupHeartbeatUserEndpoint,
   streamsMemberMetadataEqual,
   streamsOwnedTasksFitAssignment,
   streamsOwnedTasksFromHeartbeat,
@@ -70,6 +72,11 @@ import {
   validateStreamsGroupTopology,
   resetStreamsAssignmentEpochs,
 } from './streams-group-state.js';
+import {
+  copyStreamsGroupShutdownRequest,
+  kafkaStreamsGroupHeartbeatStatus,
+  recordStreamsGroupShutdownRequest,
+} from './streams-group-heartbeat-status.js';
 import type {
   StreamsGroupMemberAssignment,
   StreamsGroupMemberState,
@@ -80,7 +87,6 @@ import type {
 const storedDescriptionTopologyEpochUncertain = -2;
 const topologyDescriptionInitialRetryMs = 30_000;
 const topologyDescriptionMaxRetryMs = 60 * 60 * 1_000;
-const missingClientTagsStatusCode = 6;
 
 function parseStreamsGroupRackTags(value: string, fallback: readonly string[]): readonly string[] {
   if (value.length === 0) {
@@ -166,6 +172,11 @@ function validateExistingStreamsGroupMemberHeartbeat(
 }
 
 type StreamsGroupHeartbeatTarget = ReturnType<typeof computeStreamsGroupTargetAssignments>;
+
+function nextStreamsEndpointInformationEpoch(epoch: number): number {
+  return epoch >= 0x7fff_ffff ? 0 : epoch + 1;
+}
+
 interface StreamsGroupAssignmentSelection {
   readonly assignor: KafkaStreamsGroupTaskAssignor;
   readonly configs: KafkaStreamsGroupAssignmentConfigs;
@@ -177,6 +188,7 @@ type StreamsGroupHeartbeatUpdatePlan =
     readonly errorCode: null;
     readonly writes: StreamsGroupRecordWrite[];
     readonly previousCurrentAssignment: StreamsGroupMemberAssignment | null | undefined;
+    readonly endpointInformationEpoch: number;
   };
 
 function applyStreamsGroupHeartbeatTopology(
@@ -211,10 +223,7 @@ function createStreamsGroupHeartbeatMemberMetadata(
   priorMetadata: KafkaStreamsGroupMemberMetadataRecord | null | undefined,
   existingTopology: StreamsGroupState['topology'],
 ): KafkaStreamsGroupMemberMetadataRecord {
-  let userEndpoint = priorMetadata?.userEndpoint ? { ...priorMetadata.userEndpoint } : null;
-  if (request.userEndpoint) {
-    userEndpoint = { ...request.userEndpoint };
-  }
+  const userEndpoint = streamsGroupHeartbeatUserEndpoint(request, priorMetadata);
   return {
     type: 'streams-group-member-metadata',
     groupId: request.groupId,
@@ -849,24 +858,12 @@ export class KafkaStreamsGroupCoordinator {
     member: StreamsGroupMemberState | undefined,
     apiVersion: number,
   ): readonly KafkaStreamsGroupStatus[] {
-    if (apiVersion < 1 || !member?.metadata) {
-      return [];
-    }
-    let requiredTags: readonly string[];
-    try {
-      requiredTags = this.streamsGroupAssignmentSelection(groupId).configs.rackAwareAssignmentTags;
-    } catch {
-      return [];
-    }
-    if (requiredTags.length === 0) {
-      return [];
-    }
-    const clientTags = new Set(member.metadata.clientTags.flatMap(({ key }) => [key, `client.tag.${key}`]));
-    const missingTags = requiredTags.filter((tag) => !clientTags.has(tag) && !clientTags.has(`client.tag.${tag}`));
-    return missingTags.length === 0 ? [] : [{
-      statusCode: missingClientTagsStatusCode,
-      statusDetail: `Missing required client tags for rack-aware standby assignment: [${missingTags.join(', ')}]`,
-    }];
+    return kafkaStreamsGroupHeartbeatStatus({
+      apiVersion,
+      member,
+      shutdownRequested: this.streamsGroups.get(groupId)?.shutdownRequestMemberId !== undefined,
+      requiredRackAwareTags: () => this.streamsGroupAssignmentSelection(groupId).configs.rackAwareAssignmentTags,
+    });
   }
 
   private async prepareStreamsGroupHeartbeatUpdate(
@@ -931,6 +928,9 @@ export class KafkaStreamsGroupCoordinator {
       next.members.get(request.memberId)?.currentAssignment,
       updatedCurrentAssignment,
     );
+    if (groupChanged || currentAssignmentChanged) {
+      next.endpointInformationEpoch = nextStreamsEndpointInformationEpoch(next.endpointInformationEpoch);
+    }
     const writes = createStreamsGroupHeartbeatRecordWrites(
       request,
       next,
@@ -943,7 +943,12 @@ export class KafkaStreamsGroupCoordinator {
       memberMetadataChanged,
       currentAssignmentChanged,
     );
-    return { errorCode: null, writes, previousCurrentAssignment };
+    return {
+      errorCode: null,
+      writes,
+      previousCurrentAssignment,
+      endpointInformationEpoch: next.endpointInformationEpoch,
+    };
   }
 
   async updateStreamsGroupHeartbeat(
@@ -973,6 +978,7 @@ export class KafkaStreamsGroupCoordinator {
     }
 
     const next = previous ? cloneStreamsGroupState(previous) : newStreamsGroupState(request.groupId);
+    recordStreamsGroupShutdownRequest(next, request);
     if (staticReplacement) {
       next.members.delete(staticReplacement[0]);
       next.targetAssignments.delete(staticReplacement[0]);
@@ -1005,10 +1011,13 @@ export class KafkaStreamsGroupCoordinator {
     }
     const { writes, previousCurrentAssignment } = updatePlan;
     if (writes.length === 0) {
+      const existingGroup = this.streamsGroups.get(request.groupId);
       const existingMember = this.streamsGroups.get(request.groupId)?.members.get(request.memberId);
       if (existingMember) {
         this.touchStreamsGroupMember(request.groupId, request.memberId, existingMember);
       }
+      copyStreamsGroupShutdownRequest(existingGroup, next);
+      const endpointInformation = streamsGroupHeartbeatEndpointInformation(request, existingGroup, this.logManager);
       return streamsHeartbeatSuccess(
         request.memberId,
         existingMember?.currentAssignment ?? null,
@@ -1017,6 +1026,8 @@ export class KafkaStreamsGroupCoordinator {
         joining || request.memberEpoch < (existingMember?.currentAssignment?.memberEpoch ?? 0),
         undefined,
         this.streamsGroupHeartbeatStatus(request.groupId, existingMember, apiVersion),
+        endpointInformation.endpointInformationEpoch,
+        endpointInformation.partitionsByUserEndpoint,
       );
     }
     if (!await this.context.appendStreamsGroupRecords(partition, writes)) {
@@ -1026,7 +1037,11 @@ export class KafkaStreamsGroupCoordinator {
     if (!committedMember) {
       return streamsHeartbeatError(coordinatorNotAvailable, request.memberId, request.memberEpoch);
     }
+    const committedGroup = this.streamsGroups.get(request.groupId)!;
+    committedGroup.endpointInformationEpoch = updatePlan.endpointInformationEpoch;
+    copyStreamsGroupShutdownRequest(committedGroup, next);
     this.touchStreamsGroupMember(request.groupId, request.memberId, committedMember);
+    const endpointInformation = streamsGroupHeartbeatEndpointInformation(request, committedGroup, this.logManager);
     return streamsHeartbeatSuccess(
       request.memberId,
       committedMember.currentAssignment,
@@ -1035,6 +1050,8 @@ export class KafkaStreamsGroupCoordinator {
       joining || !streamsCurrentAssignmentsEqual(previousCurrentAssignment, committedMember.currentAssignment),
       undefined,
       this.streamsGroupHeartbeatStatus(request.groupId, committedMember, apiVersion),
+      endpointInformation.endpointInformationEpoch,
+      endpointInformation.partitionsByUserEndpoint,
     );
   }
 
@@ -1088,6 +1105,10 @@ export class KafkaStreamsGroupCoordinator {
     }
     next.members.delete(request.memberId);
     next.targetAssignments.delete(request.memberId);
+    if (next.members.size === 0) {
+      next.shutdownRequestMemberId = undefined;
+    }
+    next.endpointInformationEpoch = nextStreamsEndpointInformationEpoch(next.endpointInformationEpoch);
     let target: StreamsGroupHeartbeatTarget;
     try {
       const selection = this.streamsGroupAssignmentSelection(request.groupId);
@@ -1141,6 +1162,11 @@ export class KafkaStreamsGroupCoordinator {
     }
     if (!await this.context.appendStreamsGroupRecords(partition, writes)) {
       return streamsHeartbeatError(coordinatorNotAvailable, request.memberId, request.memberEpoch);
+    }
+    const committedGroup = this.streamsGroups.get(request.groupId);
+    if (committedGroup) {
+      committedGroup.endpointInformationEpoch = next.endpointInformationEpoch;
+      committedGroup.shutdownRequestMemberId = next.shutdownRequestMemberId;
     }
     return streamsHeartbeatSuccess(request.memberId, null, 0, apiVersion, false, -1);
   }

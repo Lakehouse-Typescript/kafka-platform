@@ -55,6 +55,8 @@ export abstract class KafkaConsumerBase {
 
   protected readonly rebalanceTimeoutMs: number;
 
+  protected readonly maxPollIntervalMs: number;
+
   protected readonly joinGroupMinimumTimeoutMs: number;
 
   protected readonly heartbeatIntervalMs: number;
@@ -67,12 +69,16 @@ export abstract class KafkaConsumerBase {
 
   protected readonly partitionFetchMaxBytes: number;
 
+  protected readonly maxPollRecords: number;
+
   protected readonly autoOffsetReset: KafkaAutoOffsetReset;
 
   protected partitionAssignmentStrategy: NonNullable<KafkaConsumerOptions['partitionAssignmentStrategy']>;
 
   protected readonly partitionAssignmentStrategies:
     readonly NonNullable<KafkaConsumerOptions['partitionAssignmentStrategy']>[];
+
+  protected readonly classicGroupAssignor: KafkaConsumerOptions['classicGroupAssignor'];
 
   protected readonly cooperativeClassicGroupProtocol: boolean;
 
@@ -105,6 +111,8 @@ export abstract class KafkaConsumerBase {
 
   protected memberEpoch = 0;
 
+  protected streamsGroupMetadataActive = false;
+
   protected consumerGroupAssignment: KafkaConsumerGroupTopicPartitions[] = [];
 
   protected unresolvedConsumerGroupAssignment: KafkaConsumerGroupTopicPartitions[] = [];
@@ -114,6 +122,8 @@ export abstract class KafkaConsumerBase {
   protected consumerHeartbeatIntervalMs = defaultHeartbeatIntervalMs;
 
   protected currentAssignment: readonly KafkaConsumerPartition[] = [];
+
+  protected currentAssignmentUserData: Uint8Array | null = null;
 
   protected assignmentRevision = 0;
 
@@ -172,6 +182,7 @@ export abstract class KafkaConsumerBase {
     this.groupProtocol = validated.groupProtocol;
     this.partitionAssignmentStrategy = validated.partitionAssignmentStrategy;
     this.partitionAssignmentStrategies = validated.partitionAssignmentStrategies;
+    this.classicGroupAssignor = validated.classicGroupAssignor;
     this.cooperativeClassicGroupProtocol = this.groupProtocol === 'classic' &&
       this.partitionAssignmentStrategies.length === 1 &&
       this.partitionAssignmentStrategies[0] === 'cooperative-sticky';
@@ -184,12 +195,14 @@ export abstract class KafkaConsumerBase {
     }
     this.sessionTimeoutMs = validated.sessionTimeoutMs;
     this.rebalanceTimeoutMs = validated.rebalanceTimeoutMs;
+    this.maxPollIntervalMs = validated.maxPollIntervalMs;
     this.joinGroupMinimumTimeoutMs = validated.joinGroupMinimumTimeoutMs;
     this.heartbeatIntervalMs = validated.heartbeatIntervalMs;
     this.fetchMaxWaitMs = validated.fetchMaxWaitMs;
     this.fetchMinBytes = validated.fetchMinBytes;
     this.fetchMaxBytes = validated.fetchMaxBytes;
     this.partitionFetchMaxBytes = validated.partitionFetchMaxBytes;
+    this.maxPollRecords = validated.maxPollRecords;
     this.autoOffsetReset = validated.autoOffsetReset;
     this.isolationLevel = validated.isolationLevel;
     this.autoCommitEnabled = validated.autoCommitEnabled;
@@ -224,6 +237,15 @@ export abstract class KafkaConsumerBase {
 
   get assignment(): readonly KafkaConsumerPartition[] {
     return this.currentAssignment.map(({ topic, partition }) => ({ topic, partition }));
+  }
+
+  get assignmentUserData(): Uint8Array | null {
+    return this.currentAssignmentUserData?.slice() ?? null;
+  }
+
+  clientInstanceId(timeoutMs?: number): Promise<string | null> {
+    this.assertOpen();
+    return this.client.telemetry.clientInstanceId(timeoutMs);
   }
 
   subscription(): readonly string[] {
@@ -354,6 +376,29 @@ export abstract class KafkaConsumerBase {
       memberId: this.memberId,
       groupInstanceId: this.groupInstanceId,
     };
+  }
+
+  /** @internal */
+  setStreamsGroupMetadata(memberId: string, memberEpoch: number): void {
+    this.assertOpen();
+    if (this.groupProtocol !== 'consumer' || !this.hasGroupId || typeof memberId !== 'string' ||
+      memberId.length === 0 || !Number.isSafeInteger(memberEpoch) || memberEpoch <= 0 ||
+      memberEpoch > 0x7fff_ffff) {
+      throw new KafkaProtocolError('Kafka Streams group membership metadata is invalid');
+    }
+    this.memberId = memberId;
+    this.memberEpoch = memberEpoch;
+    this.streamsGroupMetadataActive = true;
+  }
+
+  /** @internal */
+  clearStreamsGroupMetadata(): void {
+    if (!this.streamsGroupMetadataActive) {
+      return;
+    }
+    this.memberId = '';
+    this.memberEpoch = 0;
+    this.streamsGroupMetadataActive = false;
   }
 
   async seek(partition: KafkaConsumerPartition, offset: bigint, leaderEpoch = -1): Promise<void> {

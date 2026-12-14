@@ -83,6 +83,7 @@ export interface ConsumerGroupMutationRuntime {
   readonly consumerGroups: Map<string, ConsumerGroupState>;
   readonly logManager: KafkaLogManager;
   readonly consumerAssignors: readonly ('uniform' | 'range')[];
+  readonly consumerRackAwareAssignmentEnabled: boolean;
   readonly consumerHeartbeatIntervalMs: number;
   readonly consumerMaxGroupSize: number;
   readonly classicGroupMaxSize: number;
@@ -191,6 +192,9 @@ export class ConsumerGroupCoordinatorMutations {
   private get consumerGroups(): Map<string, ConsumerGroupState> { return this.runtime.consumerGroups; }
   private get logManager(): KafkaLogManager { return this.runtime.logManager; }
   private get consumerAssignors(): readonly ('uniform' | 'range')[] { return this.runtime.consumerAssignors; }
+  private get consumerRackAwareAssignmentEnabled(): boolean {
+    return this.runtime.consumerRackAwareAssignmentEnabled;
+  }
   private get consumerHeartbeatIntervalMs(): number { return this.runtime.consumerHeartbeatIntervalMs; }
   private get consumerMaxGroupSize(): number { return this.runtime.consumerMaxGroupSize; }
   private get classicGroupMaxSize(): number { return this.runtime.classicGroupMaxSize; }
@@ -464,16 +468,20 @@ export class ConsumerGroupCoordinatorMutations {
     if (assignor === null) {
       return this.classicJoinError(inconsistentGroupProtocol, state.memberId);
     }
+    state.next.metadataHash = computeConsumerGroupMetadataHash(
+      state.next, this.logManager, state.regexTopicNames, this.consumerRackAwareAssignmentEnabled,
+    );
+    const metadataHashChanged = state.next.metadataHash !== state.previous.metadataHash;
     const preserveStaticTarget = state.previousStaticMember !== undefined && state.previousTarget !== undefined &&
-      !subscriptionChanged;
+      !subscriptionChanged && !metadataHashChanged;
     const computedAssignments = preserveStaticTarget
       ? new Map(state.next.targetAssignments)
-      : computeConsumerGroupTargetAssignments(state.next, this.logManager, assignor, state.regexTopicNames);
+      : computeConsumerGroupTargetAssignments(
+        state.next, this.logManager, assignor, state.regexTopicNames, this.consumerRackAwareAssignmentEnabled,
+      );
     if (!computedAssignments) {
       return this.classicJoinError(invalidRegularExpression, state.memberId);
     }
-    state.next.metadataHash = computeConsumerGroupMetadataHash(state.next, this.logManager, state.regexTopicNames);
-    const metadataHashChanged = state.next.metadataHash !== state.previous.metadataHash;
     state.groupChanged = subscriptionChanged || metadataHashChanged ||
       !consumerGroupTargetAssignmentsEqual(state.next.targetAssignments, computedAssignments);
     if (state.groupChanged) {
@@ -653,7 +661,12 @@ export class ConsumerGroupCoordinatorMutations {
         classicGroup.protocolType !== 'consumer' || classicGroup.members.size > this.consumerMaxGroupSize) {
         return { error: consumerHeartbeatError(groupIdNotFound) };
       }
-      const conversion = convertClassicGroupToConsumerGroup(classicGroup, this.logManager, this.consumerMaxGroupSize);
+      const conversion = convertClassicGroupToConsumerGroup(
+        classicGroup,
+        this.logManager,
+        this.consumerMaxGroupSize,
+        this.consumerRackAwareAssignmentEnabled,
+      );
       if (!conversion) {
         return { error: consumerHeartbeatError(groupIdNotFound) };
       }
@@ -849,13 +862,17 @@ export class ConsumerGroupCoordinatorMutations {
     isTopicAuthorized: ((topicName: string) => boolean) | undefined,
   ): KafkaConsumerGroupHeartbeatResponse | undefined {
     state.regexTopicNames = this.resolveConsumerGroupRegexTopicNames(state.next, isTopicAuthorized);
-    state.next.metadataHash = computeConsumerGroupMetadataHash(state.next, this.logManager, state.regexTopicNames);
+    state.next.metadataHash = computeConsumerGroupMetadataHash(
+      state.next, this.logManager, state.regexTopicNames, this.consumerRackAwareAssignmentEnabled,
+    );
     const metadataHashChanged = state.next.metadataHash !== (state.previous?.metadataHash ?? 0n);
     const preserveStaticTarget = state.previousStaticMember !== undefined && state.previousStaticTarget !== undefined &&
-      !state.memberSubscriptionChanged;
+      !state.memberSubscriptionChanged && !metadataHashChanged;
     const computedAssignments = preserveStaticTarget
       ? new Map(state.next.targetAssignments)
-      : computeConsumerGroupTargetAssignments(state.next, this.logManager, state.assignor, state.regexTopicNames);
+      : computeConsumerGroupTargetAssignments(
+        state.next, this.logManager, state.assignor, state.regexTopicNames, this.consumerRackAwareAssignmentEnabled,
+      );
     if (!computedAssignments) {
       return consumerHeartbeatError(invalidRegularExpression);
     }
@@ -1117,7 +1134,9 @@ export class ConsumerGroupCoordinatorMutations {
     const assignorChanged = state.previousAssignor !== state.assignor;
     const assignmentsNeedRecompute = state.subscriptionChanged || assignorChanged || metadataHashState.changed;
     const candidateAssignments = assignmentsNeedRecompute
-      ? computeConsumerGroupTargetAssignments(state.next, this.logManager, state.assignor, state.regexTopicNames)
+      ? computeConsumerGroupTargetAssignments(
+        state.next, this.logManager, state.assignor, state.regexTopicNames, this.consumerRackAwareAssignmentEnabled,
+      )
       : new Map(state.next.targetAssignments);
     if (!candidateAssignments) {
       return consumerHeartbeatError(invalidRegularExpression);
@@ -1152,7 +1171,9 @@ export class ConsumerGroupCoordinatorMutations {
       now - cachedHash.refreshedAtMs >= consumerGroupMetadataHashRefreshIntervalMs;
     const refreshedAtMs = shouldRefresh ? now : cachedHash.refreshedAtMs;
     const hash = shouldRefresh
-      ? computeConsumerGroupMetadataHash(state.next, this.logManager, state.regexTopicNames)
+      ? computeConsumerGroupMetadataHash(
+        state.next, this.logManager, state.regexTopicNames, this.consumerRackAwareAssignmentEnabled,
+      )
       : state.previous.metadataHash;
     return {
       hash,

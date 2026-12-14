@@ -220,6 +220,11 @@ export class KafkaShareConsumer {
     });
   }
 
+  clientInstanceId(timeoutMs?: number): Promise<string | null> {
+    this.assertOpen();
+    return this.client.telemetry.clientInstanceId(timeoutMs);
+  }
+
   acquisitionLockTimeoutMs(): number | undefined {
     this.assertOpen();
     return this.currentAcquisitionLockTimeoutMs;

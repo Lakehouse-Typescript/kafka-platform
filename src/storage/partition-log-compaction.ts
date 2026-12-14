@@ -288,7 +288,7 @@ export class PartitionLogCompaction extends PartitionLogAppend {
     const changedSegments = await this.rewriteCleanableSegments(plan.segments, latestByKey, nowMs, deleteHorizonMs);
     if (changedSegments.length > 0) {
       this.rebuildSegmentIndexes();
-      await this.persistIndexesBestEffort(changedSegments);
+      await this.persistIndexesBestEffort(changedSegments, this.runtimeConfig.fileDeleteDelayMs);
     }
     await this.advanceCleanerOffset(plan.segments);
   }
@@ -394,7 +394,9 @@ export class PartitionLogCompaction extends PartitionLogAppend {
         throw new KafkaProtocolError(`Kafka log ${this.options.path} has no segment at offset ${batch.segmentBaseOffset}`);
       }
       const bytes = await this.readAt(segment, batch.position, batch.byteLength);
-      const decoded = decodeRecordSetWithPosition(bytes);
+      const decoded = decodeRecordSetWithPosition(bytes, {
+        maxDecompressedMessageBytes: this.runtimeConfig.maxDecompressedMessageBytes,
+      });
       const decodedBatch = decoded.batches[0];
       if (!decodedBatch) {
         throw new KafkaProtocolError(`Kafka log ${this.options.path} has an invalid indexed batch`);
@@ -475,7 +477,9 @@ export class PartitionLogCompaction extends PartitionLogAppend {
     const abortedByProducer = this.abortedTransactionsByProducer();
     for (const batch of batches) {
       const bytes = await this.readAt(segment, batch.position, batch.byteLength);
-      const decoded = decodeRecordSetWithPosition(bytes);
+      const decoded = decodeRecordSetWithPosition(bytes, {
+        maxDecompressedMessageBytes: this.runtimeConfig.maxDecompressedMessageBytes,
+      });
       const decodedBatch = decoded.batches[0];
       if (!decodedBatch) {
         throw new KafkaProtocolError(`Kafka compacted log segment ${segment.path} has an invalid batch`);

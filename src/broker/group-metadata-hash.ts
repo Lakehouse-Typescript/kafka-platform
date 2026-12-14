@@ -47,7 +47,11 @@ function readUuidLong(bytes: Uint8Array, offset: number): bigint {
   return BigInt.asIntN(64, value);
 }
 
-function computeTopicHash(topicName: string, logManager: KafkaLogManager): bigint {
+function computeTopicHash(
+  topicName: string,
+  logManager: KafkaLogManager,
+  includeReplicaRacks: boolean,
+): bigint {
   const topicId = logManager.getTopicId(topicName);
   const topicIdBytes = topicId === undefined ? undefined : kafkaUuidBytes(topicId);
   if (!topicIdBytes) {
@@ -64,16 +68,18 @@ function computeTopicHash(topicName: string, logManager: KafkaLogManager): bigin
   writeString(hash, topicName);
   writeInt(hash, partitions.length);
 
-  for (let partitionId = 0; partitionId < partitions.length; partitionId += 1) {
-    writeInt(hash, partitionId);
-    const partition = partitionsById.get(partitionId);
-    const racks = (partition?.replicas ?? [])
-      .map((brokerId) => logManager.getBrokerRegistration(brokerId)?.rack)
-      .filter((rack): rack is string => rack !== undefined && rack !== null)
-      .sort();
-    for (const rack of racks) {
-      writeInt(hash, rack.length);
-      writeString(hash, rack);
+  if (includeReplicaRacks) {
+    for (let partitionId = 0; partitionId < partitions.length; partitionId += 1) {
+      writeInt(hash, partitionId);
+      const partition = partitionsById.get(partitionId);
+      const racks = (partition?.replicas ?? [])
+        .map((brokerId) => logManager.getBrokerRegistration(brokerId)?.rack)
+        .filter((rack): rack is string => rack !== undefined && rack !== null)
+        .sort();
+      for (const rack of racks) {
+        writeInt(hash, rack.length);
+        writeString(hash, rack);
+      }
     }
   }
 
@@ -83,6 +89,7 @@ function computeTopicHash(topicName: string, logManager: KafkaLogManager): bigin
 export function computeGroupMetadataHash(
   topicNames: Iterable<string>,
   logManager: KafkaLogManager,
+  includeReplicaRacks = false,
 ): bigint {
   const availableTopicNames = new Set<string>();
   for (const topicName of topicNames) {
@@ -96,7 +103,7 @@ export function computeGroupMetadataHash(
 
   const hash = xxh3.Xxh3.withSeed();
   for (const topicName of [...availableTopicNames].sort(compareKafkaStrings)) {
-    writeLong(hash, computeTopicHash(topicName, logManager));
+    writeLong(hash, computeTopicHash(topicName, logManager, includeReplicaRacks));
   }
   return BigInt.asIntN(64, hash.digest());
 }
@@ -105,6 +112,7 @@ export function computeConsumerGroupMetadataHash(
   group: ConsumerGroupState,
   logManager: KafkaLogManager,
   resolvedRegexTopicNames?: ReadonlySet<string>,
+  rackAwareAssignmentEnabled = false,
 ): bigint {
   const subscribedTopicNames = new Set<string>();
   let availableTopics: readonly { readonly name: string }[] | undefined;
@@ -123,7 +131,7 @@ export function computeConsumerGroupMetadataHash(
     }
   }
 
-  return computeGroupMetadataHash(subscribedTopicNames, logManager);
+  return computeGroupMetadataHash(subscribedTopicNames, logManager, rackAwareAssignmentEnabled);
 }
 
 function addMatchingRegexTopics(

@@ -1,7 +1,155 @@
-import { type KafkaAccessControlEntryRecord, type KafkaApiVersionsFeatureState, type KafkaBootstrapVoter, type KafkaBrokerRegistrationRecord, type KafkaClientQuotaRecord, type KafkaControllerRegistrationRecord, type KafkaDelegationTokenRecord, type KafkaLogDirectoryView, type KafkaMetadataRecord, type KafkaPartitionLog, type KafkaPartitionRecord, KafkaProtocolError, type KafkaRemoveAccessControlEntryRecord, type KafkaRemoveDelegationTokenRecord, type KafkaRemoveUserScramCredentialRecord, type KafkaStorageIdentity, type KafkaTopicPartitionMetadata, type KafkaUserScramCredentialRecord, clientQuotaRecordKey, defaultLogDeleteRetentionMs, defaultLogRetentionBytes, defaultLogRetentionMs, defaultLogSegmentBytes, defaultLogSegmentMs, defaultMaxCompactionLagMs, defaultMinCleanableDirtyRatio, defaultMinCompactionLagMs, internalTopicsWithDefaultCompaction, kafka44ApiVersionsFeatureState, partitionDirectoryId, partitionDirectoryStateKey, scramCredentialKey, unassignedDirectoryId, validateTopicName } from './log-manager-internal.js';
+import { type KafkaAccessControlEntryRecord, type KafkaApiVersionsFeatureState, type KafkaBootstrapVoter, type KafkaBrokerRegistrationRecord, type KafkaClientQuotaRecord, type KafkaControllerRegistrationRecord, type KafkaDelegationTokenRecord, type KafkaLogDirectoryView, type KafkaLogManagerOptions, type KafkaMetadataRecord, type KafkaPartitionLog, type KafkaPartitionRecord, KafkaProtocolError, type KafkaRemoveAccessControlEntryRecord, type KafkaRemoveDelegationTokenRecord, type KafkaRemoveUserScramCredentialRecord, type KafkaStorageIdentity, type KafkaTopicPartitionMetadata, type KafkaUserScramCredentialRecord, clientQuotaRecordKey, defaultLogDeleteRetentionMs, defaultLogFlushIntervalMessages, defaultLogFlushIntervalMs, defaultLogIndexIntervalBytes, defaultLogIndexSizeMaxBytes, defaultLogRetentionBytes, defaultLogRetentionMs, defaultLogSegmentBytes, defaultLogSegmentDeleteDelayMs, defaultLogSegmentJitterMs, defaultLogSegmentMs, defaultMaxCompactionLagMs, defaultMinCleanableDirtyRatio, defaultMinCompactionLagMs, emitKafkaLog, internalTopicsWithDefaultCompaction, kafka44ApiVersionsFeatureState, partitionDirectoryId, partitionDirectoryStateKey, scramCredentialKey, unassignedDirectoryId, validateTopicName } from './log-manager-internal.js';
 import { KafkaLogManagerState } from './log-manager-state.js';
+import { defaultKafkaGzipCompressionLevel, defaultKafkaLz4CompressionLevel, defaultKafkaZstdCompressionLevel } from '../protocol/compression.js';
+import { defaultKafkaMaxDecompressedMessageBytes } from '../protocol/record-limits.js';
+
+const brokerTopicConfigNames = new Map([
+  ['message.max.bytes', 'max.message.bytes'],
+  ['max.decompressed.message.bytes', 'max.decompressed.message.bytes'],
+  ['compression.type', 'compression.type'],
+  ['compression.gzip.level', 'compression.gzip.level'],
+  ['compression.lz4.level', 'compression.lz4.level'],
+  ['compression.zstd.level', 'compression.zstd.level'],
+  ['log.cleaner.delete.retention.ms', 'delete.retention.ms'],
+  ['log.cleaner.max.compaction.lag.ms', 'max.compaction.lag.ms'],
+  ['log.cleaner.min.cleanable.ratio', 'min.cleanable.dirty.ratio'],
+  ['log.cleaner.min.compaction.lag.ms', 'min.compaction.lag.ms'],
+  ['log.cleanup.policy', 'cleanup.policy'],
+  ['log.index.interval.bytes', 'index.interval.bytes'],
+  ['log.index.size.max.bytes', 'segment.index.bytes'],
+  ['log.segment.bytes', 'segment.bytes'],
+  ['log.segment.delete.delay.ms', 'file.delete.delay.ms'],
+  ['log.roll.ms', 'segment.ms'],
+  ['log.roll.jitter.ms', 'segment.jitter.ms'],
+  ['log.flush.interval.messages', 'flush.messages'],
+  ['log.flush.interval.ms', 'flush.ms'],
+  ['log.retention.ms', 'retention.ms'],
+  ['log.retention.bytes', 'retention.bytes'],
+  ['log.local.retention.ms', 'local.retention.ms'],
+  ['log.local.retention.bytes', 'local.retention.bytes'],
+  ['log.remote.copy.lag.ms', 'remote.copy.lag.ms'],
+  ['log.remote.copy.lag.bytes', 'remote.copy.lag.bytes'],
+  ['log.message.timestamp.type', 'message.timestamp.type'],
+  ['log.message.timestamp.before.max.ms', 'message.timestamp.before.max.ms'],
+  ['log.message.timestamp.after.max.ms', 'message.timestamp.after.max.ms'],
+  ['min.insync.replicas', 'min.insync.replicas'],
+  ['unclean.leader.election.enable', 'unclean.leader.election.enable'],
+]);
+const brokerRuntimeTopicConfigNames = new Map(
+  [...brokerTopicConfigNames].filter(([, topicName]) =>
+    topicName !== 'min.insync.replicas' && topicName !== 'delete.retention.ms' &&
+    topicName !== 'compression.type' && topicName !== 'compression.gzip.level' &&
+    topicName !== 'compression.lz4.level' && topicName !== 'compression.zstd.level' &&
+    topicName !== 'message.timestamp.type' && topicName !== 'message.timestamp.before.max.ms' &&
+    topicName !== 'message.timestamp.after.max.ms'),
+);
+const brokerConfigNamesByTopicConfig = new Map(
+  [...brokerTopicConfigNames].map(([brokerName, topicName]) => [topicName, brokerName]),
+);
+
+function logFlushTopicDefaults(options: KafkaLogManagerOptions): readonly [string, string][] {
+  return [
+    ['flush.messages', String(options.logFlushIntervalMessages ?? defaultLogFlushIntervalMessages)],
+    ['flush.ms', String(options.logFlushIntervalMs ?? options.logFlushSchedulerIntervalMs ?? defaultLogFlushIntervalMs)],
+  ];
+}
+
+function hasExplicitBrokerFlushOption(options: KafkaLogManagerOptions, name: string): boolean {
+  return name === 'flush.messages'
+    ? options.logFlushIntervalMessages !== undefined
+    : name === 'flush.ms' && options.logFlushIntervalMs !== undefined;
+}
+
+function hasExplicitBrokerDefaultOption(options: KafkaLogManagerOptions, name: string): boolean {
+  return name === 'unclean.leader.election.enable'
+    ? options.uncleanLeaderElectionEnable !== undefined
+    : hasExplicitBrokerFlushOption(options, name);
+}
+
+function hasExplicitBrokerTopicOption(options: KafkaLogManagerOptions, configName: string): boolean {
+  switch (configName) {
+    case 'segment.bytes': return options.logSegmentBytes !== undefined;
+    case 'index.interval.bytes': return options.logIndexIntervalBytes !== undefined;
+    case 'segment.index.bytes': return options.logIndexSizeMaxBytes !== undefined;
+    case 'compression.type': return options.compressionType !== undefined;
+    case 'compression.gzip.level': return options.compressionGzipLevel !== undefined;
+    case 'compression.lz4.level': return options.compressionLz4Level !== undefined;
+    case 'compression.zstd.level': return options.compressionZstdLevel !== undefined;
+    case 'segment.ms': return options.logSegmentMs !== undefined;
+    case 'file.delete.delay.ms': return options.logSegmentDeleteDelayMs !== undefined;
+    case 'segment.jitter.ms': return options.logSegmentJitterMs !== undefined;
+    case 'retention.ms': return options.logRetentionMs !== undefined;
+    case 'retention.bytes': return options.logRetentionBytes !== undefined;
+    case 'local.retention.ms': return options.logLocalRetentionMs !== undefined;
+    case 'local.retention.bytes': return options.logLocalRetentionBytes !== undefined;
+    case 'remote.copy.lag.ms': return options.logRemoteCopyLagMs !== undefined;
+    case 'remote.copy.lag.bytes': return options.logRemoteCopyLagBytes !== undefined;
+    case 'min.insync.replicas': return options.minInSyncReplicas !== undefined;
+    case 'max.message.bytes': return options.messageMaxBytesConfigured ??
+      options.maxBatchBytesConfigured ?? (options.messageMaxBytes !== undefined);
+    case 'max.decompressed.message.bytes': return options.maxDecompressedMessageBytes !== undefined;
+    case 'message.timestamp.type': return options.logMessageTimestampType !== undefined;
+    case 'message.timestamp.before.max.ms': return options.logMessageTimestampBeforeMaxMs !== undefined;
+    case 'message.timestamp.after.max.ms': return options.logMessageTimestampAfterMaxMs !== undefined;
+    default: return hasExplicitBrokerDefaultOption(options, configName);
+  }
+}
 
 export abstract class KafkaLogManagerApi extends KafkaLogManagerState {
+  protected effectiveBrokerConfigValue(name: string, fallback: string): string {
+    return this.getDynamicConfigs(4, String(this.identity.nodeId)).get(name) ??
+      this.getDynamicConfigs(4, '').get(name) ?? fallback;
+  }
+
+  protected effectiveMessageMaxBytes(): number {
+    const dynamicValue = this.effectiveBrokerConfigValue(
+      'message.max.bytes',
+      String(this.options.messageMaxBytes ?? this.options.maxBatchBytes),
+    );
+    const value = Number(dynamicValue);
+    if (!/^\d+$/u.test(dynamicValue) || !Number.isSafeInteger(value) || value > 0x7fff_ffff) {
+      throw new KafkaProtocolError(`Kafka metadata contains invalid message.max.bytes value '${dynamicValue}'`);
+    }
+    return value;
+  }
+
+  protected topicDefaultConfigValuesSnapshot(): ReadonlyMap<string, string> {
+    const defaults = this.getTopicDefaultConfigValues('');
+    return new Map([...brokerRuntimeTopicConfigNames.values()]
+      .map((name) => [name, defaults.get(name) ?? '']));
+  }
+
+  protected changedTopicDefaultConfigNames(
+    before: ReadonlyMap<string, string>,
+    after: ReadonlyMap<string, string>,
+  ): ReadonlySet<string> {
+    return new Set([...after]
+      .filter(([name, value]) => before.get(name) !== value)
+      .map(([name]) => name));
+  }
+
+  protected queueTopicDefaultRuntimeRefresh(topicConfigNames: ReadonlySet<string>): Promise<void> {
+    const refresh = this.topicCreationTail.then(async () => {
+      if (this.closed) {
+        return;
+      }
+      const topics = this.listTopics()
+        .filter(({ name }) => [...topicConfigNames]
+          .some((configName) => !this.getTopicConfigs(name).has(configName)));
+      await Promise.all(topics.map(({ name }) => this.updateLocalTopicRuntimeConfig(name)));
+    });
+    this.topicCreationTail = refresh.then(() => undefined, () => undefined);
+    void refresh.catch((cause: unknown) => {
+      emitKafkaLog(this.options.onLog, {
+        level: 'error',
+        component: 'storage',
+        message: 'Kafka dynamic broker default update failed for local topic logs',
+        cause,
+      });
+    });
+    return refresh;
+  }
+
   override listTopics(): readonly { readonly name: string; readonly partitions: readonly (KafkaPartitionLog | undefined)[] }[] {
     return [...this.topicPartitionMetadataHistory.topicNames()]
       .filter((name) => this.isTopicMetadataCommitted(name))
@@ -106,58 +254,69 @@ export abstract class KafkaLogManagerApi extends KafkaLogManagerState {
     if (this.committedTopicMetadata(topicName)?.configs.has(configName)) {
       return 1;
     }
-    let brokerOptionIsSet = false;
-    switch (configName) {
-      case 'segment.bytes':
-        brokerOptionIsSet = this.options.logSegmentBytes !== undefined;
-        break;
-      case 'segment.ms':
-        brokerOptionIsSet = this.options.logSegmentMs !== undefined;
-        break;
-      case 'retention.ms':
-        brokerOptionIsSet = this.options.logRetentionMs !== undefined;
-        break;
-      case 'retention.bytes':
-        brokerOptionIsSet = this.options.logRetentionBytes !== undefined;
-        break;
-      case 'local.retention.ms':
-        brokerOptionIsSet = this.options.logLocalRetentionMs !== undefined;
-        break;
-      case 'local.retention.bytes':
-        brokerOptionIsSet = this.options.logLocalRetentionBytes !== undefined;
-        break;
-      case 'remote.copy.lag.ms':
-        brokerOptionIsSet = this.options.logRemoteCopyLagMs !== undefined;
-        break;
-      case 'remote.copy.lag.bytes':
-        brokerOptionIsSet = this.options.logRemoteCopyLagBytes !== undefined;
-        break;
-      case 'min.insync.replicas':
-        brokerOptionIsSet = this.options.minInSyncReplicas !== undefined;
-        break;
+    const brokerConfigName = brokerConfigNamesByTopicConfig.get(configName);
+    if (brokerConfigName !== undefined &&
+      !(configName === 'cleanup.policy' && topicName.startsWith('__'))) {
+      if (this.getDynamicConfigs(4, String(this.identity.nodeId)).has(brokerConfigName)) {
+        return 2;
+      }
+      if (this.getDynamicConfigs(4, '').has(brokerConfigName)) {
+        return 3;
+      }
     }
-    return brokerOptionIsSet ? 4 : 5;
+    return hasExplicitBrokerTopicOption(this.options, configName) ? 4 : 5;
   }
 
-  override getTopicDefaultConfigValues(topicName: string): ReadonlyMap<string, string> {
+  getStaticTopicDefaultConfigValues(topicName: string): ReadonlyMap<string, string> {
     return new Map<string, string>([
       ['cleanup.policy', internalTopicsWithDefaultCompaction.has(topicName) ? 'compact' : 'delete'],
+      ['max.message.bytes', String(this.options.messageMaxBytes ?? this.options.maxBatchBytes)],
+      ['max.decompressed.message.bytes', String(this.options.maxDecompressedMessageBytes ?? defaultKafkaMaxDecompressedMessageBytes)],
+      ['compression.type', this.options.compressionType ?? 'producer'],
+      ['compression.gzip.level', String(this.options.compressionGzipLevel ?? defaultKafkaGzipCompressionLevel)],
+      ['compression.lz4.level', String(this.options.compressionLz4Level ?? defaultKafkaLz4CompressionLevel)],
+      ['compression.zstd.level', String(this.options.compressionZstdLevel ?? defaultKafkaZstdCompressionLevel)],
       ['segment.bytes', String(this.options.logSegmentBytes ?? defaultLogSegmentBytes)],
+      ['index.interval.bytes', String(this.options.logIndexIntervalBytes ?? defaultLogIndexIntervalBytes)],
+      ['segment.index.bytes', String(this.options.logIndexSizeMaxBytes ?? defaultLogIndexSizeMaxBytes)],
       ['segment.ms', String(this.options.logSegmentMs ?? defaultLogSegmentMs)],
+      ['segment.jitter.ms', String(this.options.logSegmentJitterMs ?? defaultLogSegmentJitterMs)],
+      ...logFlushTopicDefaults(this.options),
+      ['file.delete.delay.ms', String(this.options.logSegmentDeleteDelayMs ?? defaultLogSegmentDeleteDelayMs)],
       ['retention.ms', String(this.options.logRetentionMs ?? defaultLogRetentionMs)],
       ['retention.bytes', String(this.options.logRetentionBytes ?? defaultLogRetentionBytes)],
       ['local.retention.ms', String(this.options.logLocalRetentionMs ?? -2n)],
       ['local.retention.bytes', String(this.options.logLocalRetentionBytes ?? -2n)],
       ['remote.copy.lag.ms', String(this.options.logRemoteCopyLagMs ?? 0n)],
       ['remote.copy.lag.bytes', String(this.options.logRemoteCopyLagBytes ?? -1n)],
+      ['remote.log.copy.disable', 'false'],
+      ['remote.log.delete.on.disable', 'false'],
+      ['message.timestamp.type', this.options.logMessageTimestampType ?? 'CreateTime'],
+      ['message.timestamp.before.max.ms', String(this.options.logMessageTimestampBeforeMaxMs ?? 0x7fff_ffff_ffff_ffffn)],
+      ['message.timestamp.after.max.ms', String(this.options.logMessageTimestampAfterMaxMs ?? 3_600_000n)],
       ['remote.storage.enable', 'false'],
       ['errors.deadletterqueue.group.enable', 'false'],
       ['min.insync.replicas', String(this.options.minInSyncReplicas ?? 1)],
+      ['unclean.leader.election.enable', String(this.options.uncleanLeaderElectionEnable ?? false)],
       ['delete.retention.ms', String(defaultLogDeleteRetentionMs)],
       ['min.cleanable.dirty.ratio', String(defaultMinCleanableDirtyRatio)],
       ['min.compaction.lag.ms', String(defaultMinCompactionLagMs)],
       ['max.compaction.lag.ms', String(defaultMaxCompactionLagMs)],
     ]);
+  }
+
+  override getTopicDefaultConfigValues(topicName: string): ReadonlyMap<string, string> {
+    const values = new Map(this.getStaticTopicDefaultConfigValues(topicName));
+    for (const [brokerConfigName, topicConfigName] of brokerTopicConfigNames) {
+      if (brokerConfigName === 'log.cleanup.policy' && topicName.startsWith('__')) {
+        continue;
+      }
+      const fallback = values.get(topicConfigName);
+      if (fallback !== undefined) {
+        values.set(topicConfigName, this.effectiveBrokerConfigValue(brokerConfigName, fallback));
+      }
+    }
+    return values;
   }
 
   override getTopicConfigValues(topicName: string): ReadonlyMap<string, string> {
@@ -460,6 +619,12 @@ export abstract class KafkaLogManagerApi extends KafkaLogManagerState {
       [...updates.keys()].some((name) => name.length === 0)) {
       throw new KafkaProtocolError('Kafka dynamic configuration contains an invalid resource or empty name');
     }
+    const affectedTopicConfigs = new Set([...updates.keys()]
+      .map((name) => brokerRuntimeTopicConfigNames.get(name))
+      .filter((name): name is string => name !== undefined));
+    const refreshesLocalTopicDefaults = resourceType === 4 && affectedTopicConfigs.size > 0 &&
+      (resourceName.length === 0 || resourceName === String(this.identity.nodeId));
+    let localRuntimeRefresh: Promise<void> | undefined;
     const preparation = this.topicCreationTail.then(async () => {
       this.assertOpen();
       if (validateOnly) {
@@ -475,18 +640,35 @@ export abstract class KafkaLogManagerApi extends KafkaLogManagerState {
         name,
         value,
       }));
-      await this.appendMetadataRecords(records);
+      const previousDefaults = refreshesLocalTopicDefaults ? this.topicDefaultConfigValuesSnapshot() : undefined;
+      const endOffset = await this.appendMetadataRecords(records);
       for (const record of records) {
         this.applyMetadataRecord(record);
       }
-      return { status: 'pending', offset: this.metadataLogEndOffset } as const;
+      if (previousDefaults !== undefined && endOffset <= this.committedMetadataViewOffset) {
+        const changedConfigs = this.changedTopicDefaultConfigNames(
+          previousDefaults,
+          this.topicDefaultConfigValuesSnapshot(),
+        );
+        if (changedConfigs.size > 0) {
+          localRuntimeRefresh = this.queueTopicDefaultRuntimeRefresh(changedConfigs);
+        }
+      }
+      return { status: 'pending', offset: endOffset } as const;
     });
     this.topicCreationTail = preparation.then(() => undefined, () => undefined);
     return preparation.then(async (result) => {
       if (result.status !== 'pending') {
         return result.status;
       }
-      return await this.waitForMetadataHighWatermark(result.offset, 30_000) ? 'updated' : 'timeout';
+      if (!await this.waitForMetadataHighWatermark(result.offset, 30_000)) {
+        return 'timeout';
+      }
+      if (refreshesLocalTopicDefaults) {
+        await this.topicCreationTail;
+        await localRuntimeRefresh;
+      }
+      return 'updated';
     });
   }
 

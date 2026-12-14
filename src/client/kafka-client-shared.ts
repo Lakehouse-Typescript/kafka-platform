@@ -161,6 +161,9 @@ export interface KafkaClientOptions {
   readonly metadataRefreshIntervalMs?: number;
   readonly maxFrameBytes?: number;
   readonly compression?: KafkaCompressionCodec;
+  readonly compressionGzipLevel?: number;
+  readonly compressionLz4Level?: number;
+  readonly compressionZstdLevel?: number;
   readonly batchSizeBytes?: number;
   readonly lingerMs?: number;
   readonly idempotent?: boolean;

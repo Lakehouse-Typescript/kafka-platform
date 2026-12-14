@@ -1,4 +1,4 @@
-import { KafkaProtocolError } from './partition-log-internal.js';
+import { type FileHandle, KafkaProtocolError } from './partition-log-internal.js';
 import { PartitionLogStateBase } from './partition-log-state.js';
 import type { KafkaPartitionLog } from './partition-log.js';
 
@@ -13,6 +13,7 @@ export class PartitionLogRuntime extends PartitionLogStateBase {
     await this.appendTail;
     await Promise.allSettled(this.readOperations);
     const failures: unknown[] = [];
+    await this.syncDirtyAppendFiles(true).catch((cause: unknown) => failures.push(cause));
     const segments = [...this.segments];
     const activeSegment = this.activeSegment;
     if (activeSegment) {
@@ -45,7 +46,7 @@ export class PartitionLogRuntime extends PartitionLogStateBase {
     this.indexPersistenceFailed = this.segments.some((segment) => segment.indexFailed);
     await this.closeSegments().catch((cause: unknown) => failures.push(cause));
     await this.highWatermarkTail;
-    if (this.options.singleReplica && this.highWatermarkCheckpointDirty) {
+    if (this.highWatermarkCheckpointDirty) {
       try {
         await this.writeHighWatermark(this.highWatermarkValue);
         this.highWatermarkCheckpointDirty = false;
@@ -64,6 +65,68 @@ export class PartitionLogRuntime extends PartitionLogStateBase {
 
   get logEndOffset(): bigint {
     return this.redirectTarget?.logEndOffset ?? this.nextOffsetValue;
+  }
+
+  /** @internal */
+  async flushIfDue(nowMs = Date.now()): Promise<boolean> {
+    if (!Number.isSafeInteger(nowMs) || nowMs < 0) {
+      throw new RangeError('Kafka log flush check time must be a non-negative safe integer');
+    }
+    const redirect = this.redirectTargetOrWait();
+    if (redirect) {
+      return (await redirect).flushIfDue(nowMs);
+    }
+    const dirtySince = this.dirtyAppendStartedAtMs;
+    if (this.isClosed || dirtySince === undefined || this.dirtyAppendFiles.size === 0 ||
+      BigInt(nowMs - dirtySince) < this.runtimeConfig.flushMs) {
+      return false;
+    }
+    this.sealPendingAppendGroup();
+    const operation = this.appendTail.then(() => this.syncDirtyAppendFiles());
+    this.appendTail = operation.then(() => undefined, () => undefined);
+    await operation;
+    return true;
+  }
+
+  /** @internal */
+  protected async recordAppendFilesForFlush(
+    files: ReadonlyMap<FileHandle, bigint>,
+    appendWindowElapsed: boolean,
+  ): Promise<void> {
+    const messageCount = [...files.values()].reduce((total, count) => total + count, 0n);
+    const pendingMessages = this.dirtyAppendMessages + messageCount;
+    if (pendingMessages >= this.runtimeConfig.flushMessages) {
+      const allFiles = new Set(this.dirtyAppendFiles.keys());
+      for (const file of files.keys()) {
+        allFiles.add(file);
+      }
+      await this.syncAppendFiles([...allFiles], appendWindowElapsed);
+      this.clearDirtyAppendFiles();
+      return;
+    }
+    if (this.dirtyAppendFiles.size === 0) {
+      this.dirtyAppendStartedAtMs = Date.now();
+    }
+    for (const [file, count] of files) {
+      this.dirtyAppendFiles.set(file, (this.dirtyAppendFiles.get(file) ?? 0n) + count);
+    }
+    this.dirtyAppendMessages = pendingMessages;
+  }
+
+  /** @internal */
+  protected async syncDirtyAppendFiles(appendWindowElapsed = false): Promise<void> {
+    if (this.dirtyAppendFiles.size === 0) {
+      return;
+    }
+    await this.syncAppendFiles([...this.dirtyAppendFiles.keys()], appendWindowElapsed);
+    this.clearDirtyAppendFiles();
+  }
+
+  /** @internal */
+  protected clearDirtyAppendFiles(): void {
+    this.dirtyAppendFiles.clear();
+    this.dirtyAppendMessages = 0n;
+    this.dirtyAppendStartedAtMs = undefined;
   }
 
   get logStartOffset(): bigint {

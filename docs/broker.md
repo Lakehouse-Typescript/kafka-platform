@@ -56,13 +56,48 @@ brokers and controllers. For a dynamic quorum, format each initial controller
 with the shared initial-controller set; broker-only nodes use their bootstrap
 server list to discover the active quorum and follow its metadata log.
 
+For automatic membership, set
+`controller.quorum.auto.join.enable=true` on controller nodes in a dynamic
+quorum. A joining controller catches up as an observer, then adds its current
+storage directory to the voter set. This also replaces an older voter entry
+when the node ID matches and the storage directory has changed. For a planned
+removal, stop the controller first, then remove its voter entry from the
+quorum.
+Controllers send their configured listener endpoints to the active leader when
+their local voter metadata needs an update. Dynamic quorum endpoint changes are
+stored in the metadata log, while static quorum endpoint changes are kept in
+the active leader's state.
+
 | Setting | CLI option | Environment variable | Properties file |
 | --- | --- | --- | --- |
 | Node ID | `--node-id` | `KAFKA_NODE_ID` | `node.id` |
 | Data directories | `--log-dir` | `KAFKA_LOG_DIR` | `log.dirs`, `metadata.log.dir` |
 | Broker bind endpoint | `--host`, `--port` | `KAFKA_HOST`, `KAFKA_PORT` | broker entry in `listeners` |
 | Broker advertised endpoint | `--advertised-host`, `--advertised-port` | `KAFKA_ADVERTISED_HOST`, `KAFKA_ADVERTISED_PORT` | broker entry in `advertised.listeners` |
+| Broker rack | `--broker-rack` | `KAFKA_BROKER_RACK` | `broker.rack` |
+| Fetch replica selector | `--replica-selector` | `KAFKA_REPLICA_SELECTOR` | `replica.selector.class` |
+| Consumer group rack-aware assignment | `--group-consumer-rack-aware-assignment-enabled` | `KAFKA_GROUP_CONSUMER_RACK_AWARE_ASSIGNMENT_ENABLED` | `group.consumer.rack.aware.assignment.enable` |
 | Controller bind address | `--controller-bind-host` | `KAFKA_CONTROLLER_BIND_HOST` | controller entry in `listeners` |
+| Controller quorum auto-join | `--controller-quorum-auto-join-enable` | `KAFKA_CONTROLLER_QUORUM_AUTO_JOIN_ENABLE` | `controller.quorum.auto.join.enable` |
+| Controller quorum election timeout | `--controller-quorum-election-timeout-ms` | `KAFKA_CONTROLLER_QUORUM_ELECTION_TIMEOUT_MS` | `controller.quorum.election.timeout.ms` |
+| Controller quorum fetch timeout | `--controller-quorum-fetch-timeout-ms` | `KAFKA_CONTROLLER_QUORUM_FETCH_TIMEOUT_MS` | `controller.quorum.fetch.timeout.ms` |
+| Controller quorum request timeout | `--controller-quorum-request-timeout-ms` | `KAFKA_CONTROLLER_QUORUM_REQUEST_TIMEOUT_MS` | `controller.quorum.request.timeout.ms` |
+
+Controller quorum timers use Kafka 4.4 defaults: election timeout 1000 ms,
+fetch timeout 2000 ms, and request timeout 2000 ms. Each value accepts a
+positive integer in milliseconds through the CLI, environment, or properties
+file.
+
+Set `broker.rack` on each broker to advertise its rack. The default
+`LeaderSelector` serves consumer Fetch requests from the leader.
+`replica.selector.class=org.apache.kafka.common.replica.RackAwareReplicaSelector`
+enables same-rack preferred replicas when clients send a rack ID. The CLI also
+accepts `rack-aware` for that selector. Broker endpoint entries can include an
+optional rack as `nodeId,host,port,rack`.
+Consumer group assignment also uses broker rack metadata. Set
+`group.consumer.rack.aware.assignment.enable=true` on each broker and configure
+`rackId` on members using the consumer group protocol to enable rack-aware
+`uniform` and `range` placement. Its default is `false`.
 
 The broker and controller bind to `127.0.0.1` by default. Broker clients use
 port 9092. To accept connections from other hosts, bind the broker to an
@@ -108,23 +143,142 @@ defaults.
 broker settings from the properties file. Common supported broker keys include
 `num.partitions`, `default.replication.factor`,
 `offsets.topic.replication.factor`, `min.insync.replicas`,
-`replica.lag.time.max.ms`, `auto.create.topics.enable`,
+`unclean.leader.election.enable`, `auto.leader.rebalance.enable`,
+`leader.imbalance.check.interval.seconds`, `replica.lag.time.max.ms`,
+`num.replica.fetchers`, `replica.fetch.max.bytes`,
+`replica.fetch.response.max.bytes`, `replica.fetch.min.bytes`,
+`replica.fetch.wait.max.ms`, `replica.fetch.backoff.ms`,
+`replica.socket.timeout.ms`, `replica.high.watermark.checkpoint.interval.ms`,
+`controlled.shutdown.enable`, `auto.create.topics.enable`,
 `socket.request.max.bytes`, `message.max.bytes`, `max.connections`,
 `max.connections.per.ip`, `connections.max.idle.ms`,
 `connections.max.reauth.ms`, `producer.id.expiration.ms`,
 `transaction.max.timeout.ms`, `transaction.two.phase.commit.enable`, and
-`transaction.partition.verification.enable`. Client telemetry uses
-`telemetry.max.bytes`.
+`transaction.partition.verification.enable`, `log.index.interval.bytes`, and
+`log.index.size.max.bytes`. Client telemetry uses `telemetry.max.bytes`.
 
-Log configuration includes `log.segment.bytes`, `log.roll.ms` or
-`log.roll.hours`, `log.retention.ms`, `log.retention.minutes` or
+`message.max.bytes` defaults to 1,048,588 bytes. `socket.request.max.bytes`
+defaults to 100 MiB and controls the complete request frame independently.
+Set `message.max.bytes` dynamically with the broker config resource. An empty
+resource name sets the cluster default; a broker ID sets that broker's value.
+Topics without a `max.message.bytes` override inherit the effective broker
+value. `log.segment.bytes` and `log.roll.ms` support the same dynamic scope and
+update existing topics that do not set `segment.bytes` or `segment.ms`. Log
+retention, local retention, and remote-copy lag defaults are dynamic as well;
+committed updates refresh topics without matching topic-level overrides.
+`log.roll.jitter.ms` also supplies a dynamic broker default for topics without
+`segment.jitter.ms`. Each active segment keeps its sampled jitter; changed
+defaults apply as new segments are created.
+`log.index.interval.bytes` and `log.index.size.max.bytes` supply dynamic
+defaults for topics without `index.interval.bytes` or `segment.index.bytes`.
+The broker refreshes those topic defaults after committed config changes and
+rolls a segment when either sparse index reaches its configured capacity.
+`log.cleaner.delete.retention.ms`, `log.cleaner.min.cleanable.ratio`,
+`log.cleaner.min.compaction.lag.ms`, and
+`log.cleaner.max.compaction.lag.ms` supply defaults for compacted topics
+without those topic-level settings. Changes to the compaction ratio and lag
+update existing partition logs.
+`log.cleanup.policy` sets the default policy for user topics without a topic
+override. Coordinator-managed topics keep their required cleanup policies.
+`min.insync.replicas` also accepts a dynamic cluster default and per-broker
+override; topics without an explicit value use that effective default for
+`acks=all` writes.
+`unclean.leader.election.enable` defaults to `false` and can be set in the
+properties file, with `--unclean-leader-election-enable`, or through the
+cluster broker config resource. Topics can override the setting. When enabled,
+the controller checks every five minutes for partitions with no available ISR
+and promotes an active assigned replica, marking it as recovering. An explicit
+admin `unclean` election is available immediately and follows Kafka's admin
+election behavior.
+`auto.leader.rebalance.enable` defaults to `true`; the controller checks every
+`leader.imbalance.check.interval.seconds` (default `300`) and returns eligible
+partitions to their preferred replicas. Both settings are read-only broker
+properties and can be configured in the properties file, through
+`KAFKA_AUTO_LEADER_REBALANCE_ENABLE` and
+`KAFKA_LEADER_IMBALANCE_CHECK_INTERVAL_SECONDS`, or with
+`--auto-leader-rebalance-enable` and
+`--leader-imbalance-check-interval-seconds`.
+`controlled.shutdown.enable` defaults to `true`. On close, the broker asks the
+controller to transfer local partition leadership to available in-sync replicas.
+It waits for active brokers to apply the committed leadership metadata, up to
+the existing 30-second lifecycle deadline. Configure it in the properties file,
+with `KAFKA_CONTROLLED_SHUTDOWN_ENABLE`, or with
+`--controlled-shutdown-enable`; `--no-controlled-shutdown-enable` disables
+controlled leadership transfer.
+Follower replication uses Kafka's Fetch limits and timing defaults:
+`replica.fetch.max.bytes` is 1 MiB per partition,
+`replica.fetch.response.max.bytes` is 10 MiB per response,
+`replica.fetch.min.bytes` is 1, `replica.fetch.wait.max.ms` is 500,
+`replica.fetch.backoff.ms` is 1,000, and `replica.socket.timeout.ms` is
+30,000. The leader returns the first batch when it exceeds a Fetch byte limit
+so replication can continue. Keep the socket timeout at least as long as the
+Fetch wait, and keep the Fetch wait below `replica.lag.time.max.ms`.
+`num.replica.fetchers` defaults to `1` and controls the number of independent
+workers for each source broker. Set these startup settings in the properties
+file, with their matching `KAFKA_*` environment variables, or with the
+`--num-replica-fetchers`, `--replica-fetch-max-bytes`,
+`--replica-fetch-response-max-bytes`, `--replica-fetch-min-bytes`,
+`--replica-fetch-wait-max-ms`, `--replica-fetch-backoff-ms`, and
+`--replica-socket-timeout-ms` options. The broker reports their effective
+values through DescribeConfigs.
+The broker saves changed partition high watermarks at startup, every
+`replica.high.watermark.checkpoint.interval.ms` (default `5000` milliseconds),
+and on clean shutdown. Configure the read-only interval in the properties file,
+with `KAFKA_REPLICA_HIGH_WATERMARK_CHECKPOINT_INTERVAL_MS`, or with
+`--replica-high-watermark-checkpoint-interval-ms`. DescribeConfigs reports the
+effective interval.
+`compression.type` also accepts dynamic cluster-default and per-broker updates.
+Topics without an explicit value inherit the effective default, which the
+broker applies when each data batch is written.
+`compression.gzip.level`, `compression.lz4.level`, and
+`compression.zstd.level` set codec levels for topic re-encoding. Their defaults
+are `-1`, `9`, and `3`, with valid ranges of `-1` or `1–9`, `1–17`, and
+`-131072–22`. Configure broker defaults in the properties file or with
+`--compression-gzip-level`, `--compression-lz4-level`, and
+`--compression-zstd-level`; `KAFKA_COMPRESSION_GZIP_LEVEL`,
+`KAFKA_COMPRESSION_LZ4_LEVEL`, and `KAFKA_COMPRESSION_ZSTD_LEVEL` provide
+environment-variable values. Topic settings override broker defaults, and
+cluster-wide dynamic config updates apply to topics without explicit overrides.
+The `KafkaClient` and console producer also accept the three level settings for
+producer-side compression.
+
+Log configuration includes `log.segment.bytes`, `log.index.interval.bytes`,
+`log.index.size.max.bytes`, `log.roll.ms` or `log.roll.hours`,
+`log.roll.jitter.ms`, `log.retention.ms`, `log.retention.minutes` or
 `log.retention.hours`, `log.retention.bytes`, `log.local.retention.ms`,
 `log.local.retention.bytes`, `log.remote.copy.lag.ms`,
 `log.remote.copy.lag.bytes`, and `log.retention.check.interval.ms`. The `ms`
 forms take precedence over the corresponding hours or minutes forms.
+Log durability settings include `log.flush.interval.messages`,
+`log.flush.interval.ms`, and `log.flush.scheduler.interval.ms`. The message
+threshold defaults to `9223372036854775807`; the time threshold defaults to the
+scheduler interval, which also defaults to `9223372036854775807` milliseconds.
+Set broker defaults with `--log-flush-interval-messages`,
+`--log-flush-interval-ms`, or `--log-flush-scheduler-interval-ms`, or configure
+the corresponding broker properties. Per-topic `flush.messages` syncs before
+the append that reaches its threshold is acknowledged. Per-topic `flush.ms` is
+checked on each scheduler interval. With the default thresholds, the operating
+system manages routine writeback and the broker syncs pending data on shutdown.
+`remote.log.copy.disable=true` pauses new uploads, keeps existing remote
+segments available, and applies topic retention while copying is paused.
+`remote.log.delete.on.disable=true` removes tracked remote segments when
+`remote.storage.enable` is set to `false`; both remote log controls default to
+`false`.
+`file.delete.delay.ms` controls how long removed segment files remain on disk
+before cleanup. Its broker default is 60 seconds; configure the default with
+`log.segment.delete.delay.ms`, `--log-segment-delete-delay-ms`, or
+`KAFKA_LOG_SEGMENT_DELETE_DELAY_MS`. A topic value overrides the broker default.
+`max.decompressed.message.bytes` sets the maximum decompressed size for an
+individual record, from 1 through `2147483639` bytes. Its broker default is
+`2147483639`; topic values override that default. Produce validation,
+compaction, and timestamp-based offset lookup use the effective topic value.
+Set the broker default in the properties file with
+`max.decompressed.message.bytes`, or use `--max-decompressed-message-bytes` or
+`KAFKA_MAX_DECOMPRESSED_MESSAGE_BYTES`.
 Group configuration includes `group.initial.rebalance.delay.ms`,
 `group.consumer.heartbeat.interval.ms`, `group.consumer.session.timeout.ms`,
-`group.consumer.assignors`, `group.consumer.migration.policy`,
+`group.consumer.assignors`, `group.consumer.rack.aware.assignment.enable`,
+`group.consumer.migration.policy`,
 `group.consumer.max.size`, `group.max.size`,
 `group.share.heartbeat.interval.ms`, `group.share.session.timeout.ms`,
 `group.share.max.size`, `group.share.delivery.count.limit`,
@@ -146,7 +300,11 @@ Security properties include `sasl.enabled.mechanisms`,
 delegation token lifetime settings, `super.users`, and
 `allow.everyone.if.no.acl.found`. Set
 `authorizer.class.name=org.apache.kafka.metadata.authorizer.StandardAuthorizer`
-to enable the built-in ACL authorizer. The broker also reads
+to enable the built-in ACL authorizer. Set
+`kafka.platform.authorizer.module` to load a TypeScript policy module; the
+matching CLI option and environment variable are `--authorizer-module` and
+`KAFKA_AUTHORIZER_MODULE`. The module exports `createKafkaAuthorizer(context)`
+or a default factory. The broker also reads
 `transaction.partition.verification.enable`,
 `transaction.max.timeout.ms`, and `transaction.two.phase.commit.enable`.
 Set `kafka.platform.sasl.plain.authenticator.module` and
@@ -179,7 +337,8 @@ The broker allocates partition logs across the configured directories.
    `--controller-voter nodeId,directoryId,host,port` for every initial voter.
    Use the same voter list on every node.
 3. Start each broker with the same broker endpoint list. For example, use
-   `--broker 1,kafka-1,9092 --broker 2,kafka-2,9092` on both nodes.
+   `--broker 1,kafka-1,9092,rack-a --broker 2,kafka-2,9092,rack-b` on both
+   nodes.
    `KAFKA_BROKERS` accepts the same entries separated by semicolons.
 4. Set `--default-replication-factor` to the replica count for newly created
    topics. Topic creation can also supply a replication factor or explicit
@@ -196,6 +355,9 @@ The controller commits changes to the in-sync replica set (ISR). The default
 lag threshold is 30 seconds. Set `--replica-lag-time-max-ms` or
 `KAFKA_REPLICA_LAG_TIME_MAX_MS` to change it. A Produce request with
 `acks: -1` waits for the record to reach the partition high watermark.
+Consumers send their rack ID in Fetch v11 and later. With the rack-aware
+selector enabled, the broker reports a same-rack in-sync replica as the
+preferred read replica, and the consumer routes subsequent Fetch requests to it.
 
 ## Start with a static controller quorum
 
@@ -261,7 +423,13 @@ to display the metadata version required by that feature level.
 | Partitions and replicas for new topics | 1 each | `--default-partitions`, `--default-replication-factor` |
 | Consumer offsets topic replicas | Up to 3, capped by configured broker count | `--offsets-topic-replication-factor` (`KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR`) |
 | Minimum ISR for `acks=all` writes | 1 | `--min-in-sync-replicas` (`KAFKA_MIN_IN_SYNC_REPLICAS`) or `min.insync.replicas` |
-| Request, response, and record batch limits | 100 MiB each | `--max-request-bytes`, `--max-response-bytes`, `--max-batch-bytes` |
+| Follower Fetch per-partition and response limits | 1 MiB; 10 MiB | `replica.fetch.max.bytes`, `replica.fetch.response.max.bytes` |
+| Follower Fetch minimum, wait, and error backoff | 1 byte; 500 ms; 1 second | `replica.fetch.min.bytes`, `replica.fetch.wait.max.ms`, `replica.fetch.backoff.ms` |
+| Follower fetch workers and socket timeout | 1 per source broker; 30 seconds | `num.replica.fetchers`, `replica.socket.timeout.ms` |
+| High watermark checkpoint interval | 5 seconds | `replica.high.watermark.checkpoint.interval.ms`, `--replica-high-watermark-checkpoint-interval-ms` |
+| Request frame limit | 100 MiB | `socket.request.max.bytes`, `--max-request-bytes` |
+| Response frame limit | 100 MiB | `--max-response-bytes` |
+| Record batch limit | 1,048,588 bytes | `message.max.bytes`, `--max-batch-bytes` |
 | Client telemetry payload limit | 1 MiB | `telemetry.max.bytes`, `--telemetry-max-bytes` (`KAFKA_TELEMETRY_MAX_BYTES`) |
 | Aggregate in-flight request budget | 512 MiB | `--max-buffered-request-bytes` |
 | In-flight request budget per IP | Derived from the request frame limit and aggregate budget | `--max-buffered-request-bytes-per-ip` (`KAFKA_MAX_BUFFERED_REQUEST_BYTES_PER_IP`) |
@@ -277,10 +445,17 @@ to display the metadata version required by that feature level.
 | Two-phase commit with an external coordinator | Disabled | `transaction.two.phase.commit.enable`, `--transaction-two-phase-commit-enabled` / `--no-transaction-two-phase-commit-enabled` (`KAFKA_TRANSACTION_TWO_PHASE_COMMIT_ENABLED`) |
 | Legacy transactional Produce verification | Enabled | `transaction.partition.verification.enable`, `--transaction-partition-verification-enabled` / `--no-transaction-partition-verification-enabled` (`KAFKA_TRANSACTION_PARTITION_VERIFICATION_ENABLED`) |
 | Segment roll size | 1 GiB | `--log-segment-bytes` |
-| Segment roll age and retention age | 7 days each | `--log-segment-ms`, `--log-retention-ms` |
+| Record batch compression | Producer codec | `compression.type`, `--compression-type` (`KAFKA_COMPRESSION_TYPE`); topic overrides accept `producer`, `uncompressed`, `gzip`, `snappy`, `lz4`, or `zstd` |
+| Record batch compression levels | Gzip -1; LZ4 9; Zstandard 3 | `compression.gzip.level`, `compression.lz4.level`, `compression.zstd.level`; matching broker CLI flags and `KAFKA_COMPRESSION_*_LEVEL` variables |
+| Maximum decompressed record size | 2,147,483,639 bytes | `max.decompressed.message.bytes`, `--max-decompressed-message-bytes` (`KAFKA_MAX_DECOMPRESSED_MESSAGE_BYTES`); topic values override the broker default |
+| Index entry interval and maximum index size | 4 KiB; 10 MiB | `--log-index-interval-bytes`, `--log-index-size-max-bytes` (`KAFKA_LOG_INDEX_INTERVAL_BYTES`, `KAFKA_LOG_INDEX_SIZE_MAX_BYTES`) |
+| Segment roll age and retention age | 7 days each | `--log-segment-ms`, `--log-roll-jitter-ms`, `--log-retention-ms` |
+| Deleted segment file cleanup delay | 60 seconds | `log.segment.delete.delay.ms`, `--log-segment-delete-delay-ms` (`KAFKA_LOG_SEGMENT_DELETE_DELAY_MS`); topic override: `file.delete.delay.ms` |
 | Retention size per partition | Unlimited | `--log-retention-bytes` |
 | Local retention age and size | Inherit topic retention (`-2`) | `--log-local-retention-ms`, `--log-local-retention-bytes` (`KAFKA_LOG_LOCAL_RETENTION_MS`, `KAFKA_LOG_LOCAL_RETENTION_BYTES`) |
 | Remote segment upload lag | 0 ms uploads immediately; -1 byte lag follows local.retention.bytes | `--log-remote-copy-lag-ms`, `--log-remote-copy-lag-bytes` (`KAFKA_LOG_REMOTE_COPY_LAG_MS`, `KAFKA_LOG_REMOTE_COPY_LAG_BYTES`) |
+| Remote segment copy and deletion | Copy enabled; delete-on-disable disabled | `remote.log.copy.disable`, `remote.log.delete.on.disable` |
+| Message timestamps | Producer CreateTime; up to 1 hour in the future | `log.message.timestamp.type`, `log.message.timestamp.before.max.ms`, `log.message.timestamp.after.max.ms` |
 | Cleanup check interval | 5 minutes | `--log-retention-check-interval-ms` |
 | Append sync batching delay | 1 ms | `--log-append-sync-interval-ms` (`KAFKA_LOG_APPEND_SYNC_INTERVAL_MS`; 0 syncs immediately) |
 | Metadata snapshot thresholds | 20 MiB of metadata records or 1 hour | `--metadata-snapshot-max-record-bytes-between-snapshots`, `--metadata-snapshot-max-interval-ms` |
@@ -355,6 +530,9 @@ configured timeout when their request queue is clear. Set the matching
 Use `--group-consumer-heartbeat-interval-ms`,
 `--group-consumer-session-timeout-ms`, `--group-consumer-assignors`, and
 `--group-consumer-max-size` to tune the consumer protocol. Use
+`--group-consumer-rack-aware-assignment-enabled` or
+`KAFKA_GROUP_CONSUMER_RACK_AWARE_ASSIGNMENT_ENABLED` to enable rack-aware
+assignment for the consumer group protocol. Use
 `--group-share-heartbeat-interval-ms`, `--group-share-session-timeout-ms`, and
 `--group-share-max-size` for share groups.
 Set share fetch limits with `--group-share-delivery-count-limit`

@@ -1,5 +1,7 @@
 import { parsePartitionStateSnapshot } from './partition-log-snapshot.js';
-import { type CleanShutdownSegment, type FileHandle, type KafkaPartitionLogOptions, type KafkaPartitionLogRuntimeConfig, KafkaProtocolError, type LeaderEpochEndOffset, type LogSegment, type OngoingTransaction, type PendingAppendGroup, type ProducerState, type StoredBatch, StoredBatchIndex, advanceProducerState, basename, batchIndexEntryBytes, batchIndexHeaderBytes, batchIndexMagic, cleanShutdownEntryBytes, cleanShutdownHeaderBytes, cleanShutdownMaximumBytes, cleanShutdownPath, cleanerOffsetBytes, cleanerOffsetMagic, compareBigIntOffsets, crc32c, decodeBatchIndexEntry, decodeCleanShutdownMarker, decodeRecordSetWithPosition, defaultIndexIntervalBytes, defaultMaxCompactionLagMs, defaultMinCleanableDirtyRatio, defaultMinCompactionLagMs, defaultProducerIdExpirationMs, defaultSegmentBytes, defaultSegmentMs, dirname, encodeBatchIndexEntry, encodeCleanShutdownMarker, encodeOffsetIndex, encodePartitionStateSnapshot, encodeTimeIndex, encodeTransactionIndex, filterRecordBatchByRemovedOffsets, firstBigIntOffsetAtOrAfter, highWatermarkBytes, highWatermarkMagic, indexChecksumBytes, join, legacyHighWatermarkBytes, legacyHighWatermarkMagic, logStartOffsetBytes, logStartOffsetMagic, open, randomBytes, readFile, readdir, rename, replaceArrayContents, stat, syncDirectory, unlink, writeDurableFile } from './partition-log-internal.js';
+import { defaultKafkaMaxDecompressedMessageBytes } from '../protocol/record-limits.js';
+import { type CleanShutdownSegment, type FileHandle, type KafkaPartitionLogOptions, type KafkaPartitionLogResolvedRuntimeConfig, KafkaProtocolError, type LeaderEpochEndOffset, type LogSegment, type OngoingTransaction, type PendingAppendGroup, type ProducerState, type StoredBatch, StoredBatchIndex, advanceProducerState, basename, batchIndexEntryBytes, batchIndexHeaderBytes, batchIndexMagic, cleanShutdownEntryBytes, cleanShutdownHeaderBytes, cleanShutdownMaximumBytes, cleanShutdownPath, cleanerOffsetBytes, cleanerOffsetMagic, compareBigIntOffsets, crc32c, decodeBatchIndexEntry, decodeCleanShutdownMarker, decodeRecordSetWithPosition, defaultIndexIntervalBytes, defaultIndexSizeMaxBytes, defaultMaxCompactionLagMs, defaultMinCleanableDirtyRatio, defaultMinCompactionLagMs, defaultProducerIdExpirationMs, defaultSegmentBytes, defaultSegmentDeleteDelayMs, defaultSegmentJitterMs, defaultSegmentMs, dirname, encodeBatchIndexEntry, encodeCleanShutdownMarker, encodeOffsetIndex, encodePartitionStateSnapshot, encodeTimeIndex, encodeTransactionIndex, filterRecordBatchByRemovedOffsets, firstBigIntOffsetAtOrAfter, highWatermarkBytes, highWatermarkMagic, indexChecksumBytes, join, legacyHighWatermarkBytes, legacyHighWatermarkMagic, logStartOffsetBytes, logStartOffsetMagic, maxRecordBatchBytes, offsetIndexEntryBytes, open, randomBytes, readFile, readdir, rename, replaceArrayContents, sparseIndexMaxEntries, stat, syncDirectory, timeIndexEntryBytes, unlink, writeDurableFile } from './partition-log-internal.js';
+import { type KafkaDelayedFileDeletion, moveToDelayedDeletion, scheduleDelayedDeletion } from './delayed-file-deletion.js';
 import type { KafkaPartitionLog } from './partition-log.js';
 
 export class PartitionLogStateBase {
@@ -44,6 +46,12 @@ export class PartitionLogStateBase {
   /** @internal */
   protected appendTail: Promise<void> = Promise.resolve();
   /** @internal */
+  protected readonly dirtyAppendFiles = new Map<FileHandle, bigint>();
+  /** @internal */
+  protected dirtyAppendMessages = 0n;
+  /** @internal */
+  protected dirtyAppendStartedAtMs: number | undefined;
+  /** @internal */
   protected pendingAppendGroup: PendingAppendGroup | undefined;
   /** @internal */
   protected readonly readOperations = new Set<Promise<unknown>>();
@@ -56,7 +64,7 @@ export class PartitionLogStateBase {
   /** @internal */
   protected closeRequested = false;
   /** @internal */
-  protected runtimeConfig: KafkaPartitionLogRuntimeConfig;
+  protected runtimeConfig: KafkaPartitionLogResolvedRuntimeConfig;
   /** @internal */
   protected redirectTransition: Promise<KafkaPartitionLog> | undefined;
   /** @internal */
@@ -75,8 +83,14 @@ export class PartitionLogStateBase {
     this.options = options;
     this.syncAppendFiles = syncAppendFiles;
     this.runtimeConfig = {
+      maxMessageBytes: options.maxMessageBytes ?? options.maxBatchBytes,
+      maxDecompressedMessageBytes: options.maxDecompressedMessageBytes ?? defaultKafkaMaxDecompressedMessageBytes,
       logSegmentBytes: options.logSegmentBytes ?? defaultSegmentBytes,
+      logIndexIntervalBytes: options.logIndexIntervalBytes ?? defaultIndexIntervalBytes,
+      logIndexSizeMaxBytes: options.logIndexSizeMaxBytes ?? defaultIndexSizeMaxBytes,
       logSegmentMs: options.logSegmentMs ?? defaultSegmentMs,
+      logSegmentJitterMs: options.logSegmentJitterMs ?? defaultSegmentJitterMs,
+      fileDeleteDelayMs: options.fileDeleteDelayMs ?? defaultSegmentDeleteDelayMs,
       retentionMs: options.retentionMs ?? -1n,
       retentionBytes: options.retentionBytes ?? -1n,
       localRetentionMs: options.localRetentionMs ?? options.retentionMs ?? -1n,
@@ -88,7 +102,23 @@ export class PartitionLogStateBase {
       minCleanableDirtyRatio: options.minCleanableDirtyRatio ?? defaultMinCleanableDirtyRatio,
       minCompactionLagMs: options.minCompactionLagMs ?? defaultMinCompactionLagMs,
       maxCompactionLagMs: options.maxCompactionLagMs ?? defaultMaxCompactionLagMs,
+      flushMessages: options.flushMessages ?? 1n,
+      flushMs: options.flushMs ?? 0x7fff_ffff_ffff_ffffn,
     };
+  }
+
+  /** @internal */
+  protected forgetDirtyAppendFile(file: FileHandle): void {
+    const messageCount = this.dirtyAppendFiles.get(file);
+    if (messageCount === undefined) {
+      return;
+    }
+    this.dirtyAppendFiles.delete(file);
+    this.dirtyAppendMessages -= messageCount;
+    if (this.dirtyAppendFiles.size === 0) {
+      this.dirtyAppendMessages = 0n;
+      this.dirtyAppendStartedAtMs = undefined;
+    }
   }
 
   /** @internal */
@@ -97,6 +127,7 @@ export class PartitionLogStateBase {
     this.activeSegment = undefined;
     const failures: unknown[] = [];
     for (const segment of segments) {
+      this.forgetDirtyAppendFile(segment.file);
       try {
         await segment.file.sync();
       } catch (cause) {
@@ -319,12 +350,28 @@ export class PartitionLogStateBase {
   }
 
   /** @internal */
-  protected advanceSingleReplicaHighWatermark(offset: bigint): Promise<void> {
+  protected advanceHighWatermarkInMemory(offset: bigint): Promise<void> {
     const operation = this.highWatermarkTail.then(() => {
       if (offset > this.highWatermarkValue) {
         this.highWatermarkValue = offset;
         this.highWatermarkCheckpointDirty = true;
       }
+    });
+    this.highWatermarkTail = operation.then(() => undefined, () => undefined);
+    return operation;
+  }
+
+  /** @internal */
+  protected checkpointHighWatermark(): Promise<void> {
+    if (this.isClosed || !this.highWatermarkCheckpointDirty) {
+      return Promise.resolve();
+    }
+    const operation = this.highWatermarkTail.then(async () => {
+      if (this.isClosed || !this.highWatermarkCheckpointDirty) {
+        return;
+      }
+      await this.writeHighWatermark(this.highWatermarkValue);
+      this.highWatermarkCheckpointDirty = false;
     });
     this.highWatermarkTail = operation.then(() => undefined, () => undefined);
     return operation;
@@ -578,7 +625,7 @@ export class PartitionLogStateBase {
             expectedPosition,
           );
           if (batch.baseOffset !== expectedOffset ||
-            batch.byteLength > (this.options.maxBatchBytes ?? 0x7fff_ffff) ||
+            batch.byteLength > maxRecordBatchBytes ||
             batch.byteLength > segment.size - expectedPosition ||
             (expectedPosition === 0 && batch.baseOffset !== segment.baseOffset)) {
             throw new KafkaProtocolError('Kafka partition batch index has invalid batch boundaries');
@@ -910,8 +957,12 @@ export class PartitionLogStateBase {
       const original = await this.readAt(segment, batch.position, batch.byteLength);
       const rewritten = Buffer.from(filterRecordBatchByRemovedOffsets(original, removedOffsets, {
         deleteHorizonMs,
+        maxDecompressedMessageBytes: this.runtimeConfig.maxDecompressedMessageBytes,
       }));
-      const decoded = decodeRecordSetWithPosition(rewritten, { includeControlRecords: true });
+      const decoded = decodeRecordSetWithPosition(rewritten, {
+        includeControlRecords: true,
+        maxDecompressedMessageBytes: this.runtimeConfig.maxDecompressedMessageBytes,
+      });
       const rewrittenBatch = decoded.batches[0];
       if (decoded.batches.length !== 1 || !rewrittenBatch) {
         throw new KafkaProtocolError(`Kafka compacted log segment ${segment.path} has an invalid batch`);
@@ -944,12 +995,16 @@ export class PartitionLogStateBase {
     let temporaryFile: FileHandle | undefined;
     let replacementFile: FileHandle | undefined;
     let renamed = false;
+    let previousFileDeletion: KafkaDelayedFileDeletion | undefined;
     try {
       temporaryFile = await open(temporaryPath, 'wx', 0o600);
       await temporaryFile.writeFile(contents);
       await temporaryFile.sync();
       await temporaryFile.close();
       temporaryFile = undefined;
+      if (this.runtimeConfig.fileDeleteDelayMs > 0n) {
+        previousFileDeletion = await moveToDelayedDeletion(segment.path, this.runtimeConfig.fileDeleteDelayMs);
+      }
       await rename(temporaryPath, segment.path);
       renamed = true;
       const directory = await open(dirname(this.options.path), 'r');
@@ -963,12 +1018,29 @@ export class PartitionLogStateBase {
       segment.file = replacementFile;
       replacementFile = undefined;
       segment.size = contents.byteLength;
+      this.forgetDirtyAppendFile(previousFile);
       await previousFile.close();
+      if (previousFileDeletion) {
+        scheduleDelayedDeletion(previousFileDeletion.path, previousFileDeletion.deleteAfterMs);
+      }
     } catch (cause) {
       await temporaryFile?.close().catch(() => undefined);
       await replacementFile?.close().catch(() => undefined);
       await unlink(temporaryPath).catch(() => undefined);
-      if (renamed) {
+      if (previousFileDeletion) {
+        const deletion = previousFileDeletion;
+        if (!renamed) {
+          try {
+            await rename(deletion.path, segment.path);
+            previousFileDeletion = undefined;
+          } catch {
+            scheduleDelayedDeletion(deletion.path, deletion.deleteAfterMs);
+          }
+        } else {
+          scheduleDelayedDeletion(deletion.path, deletion.deleteAfterMs);
+        }
+      }
+      if (renamed || previousFileDeletion) {
         this.isClosed = true;
         await this.closeSegments().catch(() => undefined);
       }
@@ -984,18 +1056,37 @@ export class PartitionLogStateBase {
     }
     await Promise.allSettled(this.readOperations);
 
-    const removed: Array<{ readonly segment: LogSegment; readonly tombstonePath?: string }> = [];
+    const removed: Array<{ readonly segment: LogSegment }> = [];
+    const delayedDeletions: Array<{ readonly path: string; readonly deleteAfterMs: bigint }> = [];
     for (const segment of candidates) {
-      const tombstonePath = `${segment.path}.deleted.${randomBytes(8).toString('hex')}`;
       try {
-        await rename(segment.path, tombstonePath);
+        const deletion = await moveToDelayedDeletion(segment.path, this.runtimeConfig.fileDeleteDelayMs);
+        if (deletion) {
+          delayedDeletions.push(deletion);
+        }
       } catch (cause) {
         if ((cause as NodeJS.ErrnoException).code !== 'ENOENT') {
           break;
         }
       }
+      this.forgetDirtyAppendFile(segment.file);
       await segment.file.close().catch(() => undefined);
-      removed.push({ segment, tombstonePath });
+      for (const path of [
+        this.offsetIndexPath(segment),
+        this.timeIndexPath(segment),
+        this.transactionIndexPath(segment),
+        this.batchIndexPath(segment),
+      ]) {
+        try {
+          const deletion = await moveToDelayedDeletion(path, this.runtimeConfig.fileDeleteDelayMs);
+          if (deletion) {
+            delayedDeletions.push(deletion);
+          }
+        } catch {
+          // Keep pruning the already-removed segment; startup recovery cleans any orphan index files.
+        }
+      }
+      removed.push({ segment });
     }
     if (removed.length === 0) {
       return;
@@ -1018,10 +1109,8 @@ export class PartitionLogStateBase {
     await directory?.sync().catch(() => undefined);
     await directory?.close().catch(() => undefined);
     await this.removeOrphanIndexFiles().catch(() => undefined);
-    for (const { tombstonePath } of removed) {
-      if (tombstonePath) {
-        await unlink(tombstonePath).catch(() => undefined);
-      }
+    for (const deletion of delayedDeletions) {
+      scheduleDelayedDeletion(deletion.path, deletion.deleteAfterMs);
     }
     const cleanupDirectory = await open(directoryPath, 'r').catch(() => undefined);
     await cleanupDirectory?.sync().catch(() => undefined);
@@ -1076,25 +1165,45 @@ export class PartitionLogStateBase {
   }
 
   /** @internal */
-  protected async replaceAtomicFile(path: string, contents: Buffer, description: string): Promise<void> {
+  protected async replaceAtomicFile(
+    path: string,
+    contents: Buffer,
+    description: string,
+    deleteDelayMs = 0n,
+  ): Promise<KafkaDelayedFileDeletion | undefined> {
     const temporaryPath = `${path}.tmp.${randomBytes(8).toString('hex')}`;
     let file: FileHandle | undefined;
+    let previousFileDeletion: KafkaDelayedFileDeletion | undefined;
     try {
       file = await open(temporaryPath, 'wx', 0o600);
       await file.writeFile(contents);
       await file.sync();
       await file.close();
       file = undefined;
+      if (deleteDelayMs > 0n) {
+        previousFileDeletion = await moveToDelayedDeletion(path, deleteDelayMs);
+      }
       await rename(temporaryPath, path);
+      return previousFileDeletion;
     } catch (cause) {
       await file?.close().catch(() => undefined);
       await unlink(temporaryPath).catch(() => undefined);
+      if (previousFileDeletion) {
+        try {
+          await rename(previousFileDeletion.path, path);
+        } catch {
+          scheduleDelayedDeletion(previousFileDeletion.path, previousFileDeletion.deleteAfterMs);
+        }
+      }
       throw new KafkaProtocolError(`${description} ${path} could not be persisted`, { cause });
     }
   }
 
   /** @internal */
-  protected async persistBatchIndex(segment: LogSegment): Promise<void> {
+  protected async persistBatchIndex(
+    segment: LogSegment,
+    deleteDelayMs = 0n,
+  ): Promise<KafkaDelayedFileDeletion | undefined> {
     const range = this.findBatchRangeForSegment(segment.baseOffset);
     const batchCount = range.end - range.start;
     const header = Buffer.alloc(batchIndexHeaderBytes);
@@ -1107,6 +1216,7 @@ export class PartitionLogStateBase {
     const path = this.batchIndexPath(segment);
     const temporaryPath = path + '.tmp.' + randomBytes(8).toString('hex');
     let file: FileHandle | undefined;
+    let previousFileDeletion: KafkaDelayedFileDeletion | undefined;
     let checksum = crc32c(header);
     try {
       file = await open(temporaryPath, 'wx', 0o600);
@@ -1131,30 +1241,71 @@ export class PartitionLogStateBase {
       await file.sync();
       await file.close();
       file = undefined;
+      if (deleteDelayMs > 0n) {
+        previousFileDeletion = await moveToDelayedDeletion(path, deleteDelayMs);
+      }
       await rename(temporaryPath, path);
       segment.batchIndexChecksum = checksum;
+      return previousFileDeletion;
     } catch (cause) {
       await file?.close().catch(() => undefined);
       await unlink(temporaryPath).catch(() => undefined);
+      if (previousFileDeletion) {
+        try {
+          await rename(previousFileDeletion.path, path);
+        } catch {
+          scheduleDelayedDeletion(previousFileDeletion.path, previousFileDeletion.deleteAfterMs);
+        }
+      }
       throw new KafkaProtocolError('Kafka partition batch index could not be persisted', { cause });
     }
   }
 
   /** @internal */
-  protected async persistSegmentIndexes(segment: LogSegment): Promise<void> {
-    await this.replaceAtomicFile(this.offsetIndexPath(segment), encodeOffsetIndex(segment), 'Kafka segment index');
-    await this.replaceAtomicFile(this.timeIndexPath(segment), encodeTimeIndex(segment), 'Kafka segment index');
-    await this.replaceAtomicFile(
-      this.transactionIndexPath(segment),
-      encodeTransactionIndex(segment),
-      'Kafka segment index',
-    );
-    await this.persistBatchIndex(segment);
-    const directory = await open(dirname(this.options.path), 'r');
+  protected async persistSegmentIndexes(segment: LogSegment, deleteDelayMs = 0n): Promise<void> {
+    const delayedDeletions: KafkaDelayedFileDeletion[] = [];
     try {
-      await directory.sync();
+      const offsetIndexDeletion = await this.replaceAtomicFile(
+        this.offsetIndexPath(segment),
+        encodeOffsetIndex(segment),
+        'Kafka segment index',
+        deleteDelayMs,
+      );
+      if (offsetIndexDeletion) {
+        delayedDeletions.push(offsetIndexDeletion);
+      }
+      const timeIndexDeletion = await this.replaceAtomicFile(
+        this.timeIndexPath(segment),
+        encodeTimeIndex(segment),
+        'Kafka segment index',
+        deleteDelayMs,
+      );
+      if (timeIndexDeletion) {
+        delayedDeletions.push(timeIndexDeletion);
+      }
+      const transactionIndexDeletion = await this.replaceAtomicFile(
+        this.transactionIndexPath(segment),
+        encodeTransactionIndex(segment),
+        'Kafka segment index',
+      deleteDelayMs,
+      );
+      if (transactionIndexDeletion) {
+        delayedDeletions.push(transactionIndexDeletion);
+      }
+      const batchIndexDeletion = await this.persistBatchIndex(segment, deleteDelayMs);
+      if (batchIndexDeletion) {
+        delayedDeletions.push(batchIndexDeletion);
+      }
+      const directory = await open(dirname(this.options.path), 'r');
+      try {
+        await directory.sync();
+      } finally {
+        await directory.close();
+      }
     } finally {
-      await directory.close();
+      for (const deletion of delayedDeletions) {
+        scheduleDelayedDeletion(deletion.path, deletion.deleteAfterMs);
+      }
     }
   }
 
@@ -1222,14 +1373,18 @@ export class PartitionLogStateBase {
       segment.maxTimestampOffset = batch.endOffset - 1n;
       segment.maxTimestampPosition = batch.position;
     }
-    if (segment.bytesSinceLastIndexEntry > defaultIndexIntervalBytes) {
+    if (segment.bytesSinceLastIndexEntry > this.runtimeConfig.logIndexIntervalBytes) {
       const offset = batch.endOffset - 1n;
       const lastOffsetEntry = segment.offsetIndexEntries[segment.offsetIndexEntries.length - 1];
-      if (!lastOffsetEntry || offset > lastOffsetEntry.offset) {
+      if (segment.offsetIndexEntries.length <
+        sparseIndexMaxEntries(this.runtimeConfig.logIndexSizeMaxBytes, offsetIndexEntryBytes) &&
+        (!lastOffsetEntry || offset > lastOffsetEntry.offset)) {
         segment.offsetIndexEntries.push({ offset, position: batch.position });
       }
       const lastTimeEntry = segment.timeIndexEntries[segment.timeIndexEntries.length - 1];
-      if (segment.maxTimestampSoFar >= 0n &&
+      if (segment.timeIndexEntries.length <
+        sparseIndexMaxEntries(this.runtimeConfig.logIndexSizeMaxBytes, timeIndexEntryBytes) &&
+        segment.maxTimestampSoFar >= 0n &&
         (!lastTimeEntry || (segment.maxTimestampSoFar > lastTimeEntry.timestamp &&
           segment.maxTimestampOffset > lastTimeEntry.offset))) {
         segment.timeIndexEntries.push({
@@ -1245,7 +1400,8 @@ export class PartitionLogStateBase {
 
   /** @internal */
   protected finalizeTimeIndex(segment: LogSegment): void {
-    if (segment.maxTimestampSoFar < 0n) {
+    if (segment.maxTimestampSoFar < 0n || segment.timeIndexEntries.length >=
+      sparseIndexMaxEntries(this.runtimeConfig.logIndexSizeMaxBytes, timeIndexEntryBytes)) {
       return;
     }
     const lastEntry = segment.timeIndexEntries[segment.timeIndexEntries.length - 1];
@@ -1334,10 +1490,10 @@ export class PartitionLogStateBase {
   }
 
   /** @internal */
-  protected async persistIndexesBestEffort(segments: readonly LogSegment[]): Promise<void> {
+  protected async persistIndexesBestEffort(segments: readonly LogSegment[], deleteDelayMs = 0n): Promise<void> {
     for (const segment of segments) {
       try {
-        await this.persistSegmentIndexes(segment);
+        await this.persistSegmentIndexes(segment, deleteDelayMs);
         segment.indexDirty = false;
         segment.indexFailed = false;
       } catch {

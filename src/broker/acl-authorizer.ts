@@ -7,6 +7,48 @@ export interface KafkaAclAuthorizerOptions {
   readonly allowEveryoneIfNoAclFound?: boolean;
 }
 
+export interface KafkaAuthorizerRequestContext {
+  readonly apiKey: number;
+  readonly apiVersion: number;
+  readonly clientId: string | null;
+  readonly connectionId: string;
+  readonly listener: 'broker' | 'controller';
+  readonly listenerName: string;
+  readonly securityProtocol: string | undefined;
+}
+
+export interface KafkaAuthorizer {
+  authorize(
+    acls: readonly KafkaAclBinding[],
+    principal: string,
+    clientHost: string,
+    resourceType: number,
+    resourceName: string,
+    operation: number,
+    requestContext?: KafkaAuthorizerRequestContext,
+  ): boolean;
+  authorizeByResourceType(
+    acls: readonly KafkaAclBinding[],
+    principal: string,
+    clientHost: string,
+    resourceType: number,
+    operation: number,
+    requestContext?: KafkaAuthorizerRequestContext,
+  ): boolean;
+  close?(): void | Promise<void>;
+}
+
+export interface KafkaAuthorizerFactoryContext {
+  readonly nodeId: number;
+  readonly properties: ReadonlyMap<string, string>;
+  readonly superUsers: readonly string[];
+  readonly allowEveryoneIfNoAclFound: boolean;
+}
+
+export type KafkaAuthorizerFactory = (
+  context: KafkaAuthorizerFactoryContext,
+) => KafkaAuthorizer | Promise<KafkaAuthorizer>;
+
 export const kafkaAclResourceTypes = {
   topic: 2,
   group: 3,
@@ -172,7 +214,7 @@ export function kafkaAclBindingKey(acl: KafkaAclBinding): string {
   ]);
 }
 
-export class KafkaAclAuthorizer {
+export class KafkaAclAuthorizer implements KafkaAuthorizer {
   private readonly superUsers: ReadonlySet<string>;
   private readonly defaultAllow: boolean;
 

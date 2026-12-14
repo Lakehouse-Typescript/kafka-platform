@@ -68,7 +68,11 @@ export abstract class KafkaLogManagerState extends KafkaLogManagerContract {
   /** @internal */
   protected featureLevelsEpochBaseValue = 0n;
   /** @internal */
-  protected readonly pendingTopicDeletes = new Map<string, { readonly name: string; readonly offset: bigint }>();
+  protected readonly pendingTopicDeletes = new Map<string, {
+    readonly name: string;
+    readonly offset: bigint;
+    readonly fileDeleteDelayMs: bigint;
+  }>();
   /** @internal */
   protected readonly localDirectoryAssignments = new Map<string, KafkaLocalDirectoryAssignment>();
   /** @internal */
@@ -119,6 +123,20 @@ export abstract class KafkaLogManagerState extends KafkaLogManagerContract {
   protected retentionTask: Promise<void> | undefined;
   /** @internal */
   protected retentionWarningAt = 0;
+  /** @internal */
+  protected logFlushTimer: NodeJS.Timeout | undefined;
+  /** @internal */
+  protected logFlushTargetAtMs: bigint | undefined;
+  /** @internal */
+  protected logFlushTask: Promise<void> | undefined;
+  /** @internal */
+  protected logFlushWarningAt = 0;
+  /** @internal */
+  protected highWatermarkCheckpointTimer: NodeJS.Timeout | undefined;
+  /** @internal */
+  protected highWatermarkCheckpointTask: Promise<void> | undefined;
+  /** @internal */
+  protected highWatermarkCheckpointWarningAt = 0;
   /** @internal */
   protected metadataSnapshotValue: {
     readonly endOffset: bigint;

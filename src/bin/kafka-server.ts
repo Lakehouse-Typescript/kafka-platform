@@ -6,6 +6,15 @@ import {
   type KafkaBrokerServerOptions,
   type KafkaBrokerTlsOptions,
 } from '../broker/server.js';
+import type { KafkaAuthorizerFactory } from '../broker/acl-authorizer.js';
+import { printKafkaServerHelp } from './kafka-server-help.js';
+import { bigintOption, brokerCompressionOptions, brokerMaxDecompressedMessageBytesOption, brokerOption, compressionConfigDirectProperties, compressionLevelOptionDefinitions, integerOption, kafkaControlledShutdownDirectProperties, kafkaControlledShutdownOptionDefinitions, kafkaControlledShutdownServerOptions, kafkaLeaderElectionOptionDefinitions, kafkaLeaderRebalanceDirectProperties, kafkaLeaderRebalanceServerOptions, kafkaLogFlushDirectProperties, kafkaLogFlushOptionDefinitions, kafkaLogFlushServerOptions, kafkaReplicaFetchDirectProperties, kafkaReplicaFetchOptionDefinitions, kafkaReplicaFetchServerOptions, kafkaReplicaHighWatermarkCheckpointDirectProperties, kafkaReplicaHighWatermarkCheckpointOptionDefinitions, kafkaReplicaHighWatermarkCheckpointServerOptions, logMessageTimestampTypeOption } from './kafka-server-value-parsers.js';
+import {
+  booleanProperty,
+  controllerQuorumDirectProperties,
+  controllerQuorumOptionDefinitions,
+  controllerQuorumTimerServerOptions,
+} from './controller-quorum-options.js';
 import {
   configuredKafkaListenerBindHost,
   resolveKafkaBrokerListenerOptions,
@@ -21,6 +30,7 @@ import {
   parseSaslMechanisms,
   type KafkaOAuthBearerTokenProvider,
 } from './sasl-options.js';
+import { loadModuleExport } from './module-loader.js';
 import { kafkaStorageDirectoriesFromProperties, loadKafkaPropertiesFile } from '../storage/storage-tool.js';
 import { parseKafkaStaticControllerVoters } from '../storage/static-controller-voters.js';
 import { parseKafkaControllerBootstrapServers } from '../storage/controller-bootstrap-servers.js';
@@ -76,6 +86,9 @@ const parsed = parseArgs({
     },
     'oauth-bearer-authenticator-module': {
       type: 'string', default: process.env.KAFKA_OAUTH_BEARER_AUTHENTICATOR_MODULE,
+    },
+    'authorizer-module': {
+      type: 'string', default: process.env.KAFKA_AUTHORIZER_MODULE,
     },
     'sasl-kerberos-service-name': {
       type: 'string', default: process.env.KAFKA_SASL_KERBEROS_SERVICE_NAME,
@@ -133,10 +146,12 @@ const parsed = parseArgs({
       default: process.env.KAFKA_SUPER_USERS,
     },
     'node-id': { type: 'string', default: process.env.KAFKA_NODE_ID },
+    'broker-rack': { type: 'string', default: process.env.KAFKA_BROKER_RACK },
     'controller-quorum-voters': {
       type: 'string',
       default: process.env.KAFKA_CONTROLLER_QUORUM_VOTERS,
     },
+    ...controllerQuorumOptionDefinitions,
     'default-partitions': {
       type: 'string',
       default: process.env.KAFKA_DEFAULT_PARTITIONS ?? '1',
@@ -154,6 +169,10 @@ const parsed = parseArgs({
     'replica-lag-time-max-ms': {
       type: 'string',
       default: process.env.KAFKA_REPLICA_LAG_TIME_MAX_MS ?? '30000',
+    },
+    'replica-selector': {
+      type: 'string',
+      default: process.env.KAFKA_REPLICA_SELECTOR ?? 'leader',
     },
     'min-in-sync-replicas': {
       type: 'string',
@@ -215,6 +234,7 @@ const parsed = parseArgs({
       type: 'string',
       default: process.env.KAFKA_MAX_BATCH_BYTES ?? `${100 * 1024 * 1024}`,
     },
+    'max-decompressed-message-bytes': { type: 'string', default: process.env.KAFKA_MAX_DECOMPRESSED_MESSAGE_BYTES },
     'telemetry-max-bytes': {
       type: 'string',
       default: process.env.KAFKA_TELEMETRY_MAX_BYTES ?? `${1024 * 1024}`,
@@ -251,13 +271,18 @@ const parsed = parseArgs({
       type: 'string',
       default: process.env.KAFKA_MAX_TRANSACTION_TIMEOUT_MS ?? '900000',
     },
-    'log-segment-bytes': {
+    'log-segment-bytes': { type: 'string', default: process.env.KAFKA_LOG_SEGMENT_BYTES ?? `${1024 * 1024 * 1024}` },
+    'compression-type': { type: 'string', ...(process.env.KAFKA_COMPRESSION_TYPE === undefined ? {} : { default: process.env.KAFKA_COMPRESSION_TYPE }) },
+    ...compressionLevelOptionDefinitions,
+    'log-index-interval-bytes': { type: 'string', ...(process.env.KAFKA_LOG_INDEX_INTERVAL_BYTES === undefined ? {} : { default: process.env.KAFKA_LOG_INDEX_INTERVAL_BYTES }) },
+    'log-index-size-max-bytes': { type: 'string', ...(process.env.KAFKA_LOG_INDEX_SIZE_MAX_BYTES === undefined ? {} : { default: process.env.KAFKA_LOG_INDEX_SIZE_MAX_BYTES }) },
+    'log-segment-ms': { type: 'string', default: process.env.KAFKA_LOG_SEGMENT_MS ?? '604800000' },
+    'log-segment-delete-delay-ms': { type: 'string', default: process.env.KAFKA_LOG_SEGMENT_DELETE_DELAY_MS ?? '60000' },
+    'log-roll-jitter-ms': {
       type: 'string',
-      default: process.env.KAFKA_LOG_SEGMENT_BYTES ?? `${1024 * 1024 * 1024}`,
-    },
-    'log-segment-ms': {
-      type: 'string',
-      default: process.env.KAFKA_LOG_SEGMENT_MS ?? '604800000',
+      ...(process.env.KAFKA_LOG_ROLL_JITTER_MS === undefined ? {} : {
+        default: process.env.KAFKA_LOG_ROLL_JITTER_MS,
+      }),
     },
     'log-retention-ms': {
       type: 'string',
@@ -291,14 +316,30 @@ const parsed = parseArgs({
         default: process.env.KAFKA_LOG_REMOTE_COPY_LAG_BYTES,
       }),
     },
+    'log-message-timestamp-type': {
+      type: 'string',
+      ...(process.env.KAFKA_LOG_MESSAGE_TIMESTAMP_TYPE === undefined ? {} : {
+        default: process.env.KAFKA_LOG_MESSAGE_TIMESTAMP_TYPE,
+      }),
+    },
+    'log-message-timestamp-before-max-ms': {
+      type: 'string',
+      ...(process.env.KAFKA_LOG_MESSAGE_TIMESTAMP_BEFORE_MAX_MS === undefined ? {} : {
+        default: process.env.KAFKA_LOG_MESSAGE_TIMESTAMP_BEFORE_MAX_MS,
+      }),
+    },
+    'log-message-timestamp-after-max-ms': {
+      type: 'string',
+      ...(process.env.KAFKA_LOG_MESSAGE_TIMESTAMP_AFTER_MAX_MS === undefined ? {} : {
+        default: process.env.KAFKA_LOG_MESSAGE_TIMESTAMP_AFTER_MAX_MS,
+      }),
+    },
     'log-retention-check-interval-ms': {
       type: 'string',
       default: process.env.KAFKA_LOG_RETENTION_CHECK_INTERVAL_MS ?? '300000',
     },
-    'log-append-sync-interval-ms': {
-      type: 'string',
-      default: process.env.KAFKA_LOG_APPEND_SYNC_INTERVAL_MS ?? '1',
-    },
+    'log-append-sync-interval-ms': { type: 'string', default: process.env.KAFKA_LOG_APPEND_SYNC_INTERVAL_MS ?? '1' },
+    ...kafkaLogFlushOptionDefinitions(), ...kafkaLeaderElectionOptionDefinitions(), ...kafkaControlledShutdownOptionDefinitions(), ...kafkaReplicaFetchOptionDefinitions(), ...kafkaReplicaHighWatermarkCheckpointOptionDefinitions(),
     'metadata-snapshot-max-record-bytes-between-snapshots': {
       type: 'string',
       default: process.env.KAFKA_METADATA_SNAPSHOT_MAX_RECORD_BYTES_BETWEEN_SNAPSHOTS ?? `${20 * 1024 * 1024}`,
@@ -338,6 +379,15 @@ const parsed = parseArgs({
     'group-consumer-assignors': {
       type: 'string',
       default: process.env.KAFKA_GROUP_CONSUMER_ASSIGNORS,
+    },
+    'group-consumer-rack-aware-assignment-enabled': {
+      type: 'boolean',
+      ...(process.env.KAFKA_GROUP_CONSUMER_RACK_AWARE_ASSIGNMENT_ENABLED === undefined ? {} : {
+        default: booleanProperty(
+          process.env.KAFKA_GROUP_CONSUMER_RACK_AWARE_ASSIGNMENT_ENABLED,
+          'KAFKA_GROUP_CONSUMER_RACK_AWARE_ASSIGNMENT_ENABLED',
+        ) ?? false,
+      }),
     },
     'group-consumer-migration-policy': {
       type: 'string',
@@ -416,36 +466,12 @@ const parsed = parseArgs({
   allowNegative: true,
 });
 
-function integerOption(name: string, value: string): number {
-  if (!/^-?\d+$/.test(value)) {
-    throw new Error(`--${name} must be an integer`);
-  }
-  const parsedValue = Number(value);
-  if (!Number.isSafeInteger(parsedValue)) {
-    throw new Error(`--${name} must be an integer`);
-  }
-  return parsedValue;
-}
-
 function advertisedPortOption(value: string): number {
   const port = integerOption('advertised-port', value);
   if (port < 1 || port > 65535) {
     throw new Error('--advertised-port must be between 1 and 65535');
   }
   return port;
-}
-
-function booleanProperty(value: string | undefined, name: string): boolean | undefined {
-  if (value === undefined) {
-    return undefined;
-  }
-  if (value.toLowerCase() === 'true') {
-    return true;
-  }
-  if (value.toLowerCase() === 'false') {
-    return false;
-  }
-  throw new Error(`${name} must be true or false`);
 }
 
 type ServerOptionName = keyof typeof parsed.values;
@@ -465,10 +491,13 @@ function resolvePropertyBackedValues(
   const resolvedValues: Record<string, unknown> = { ...values };
   const directProperties: readonly [ServerOptionName, string, ('string' | 'boolean')?][] = [
     ['node-id', 'node.id'],
+    ...controllerQuorumDirectProperties,
+    ['broker-rack', 'broker.rack'],
     ['default-partitions', 'num.partitions'],
     ['default-replication-factor', 'default.replication.factor'],
     ['offsets-topic-replication-factor', 'offsets.topic.replication.factor'],
     ['replica-lag-time-max-ms', 'replica.lag.time.max.ms'],
+    ['replica-selector', 'replica.selector.class'],
     ['min-in-sync-replicas', 'min.insync.replicas'],
     ['auto-create-topics', 'auto.create.topics.enable', 'boolean'],
     ['max-transaction-timeout-ms', 'transaction.max.timeout.ms'],
@@ -482,14 +511,22 @@ function resolvePropertyBackedValues(
     ['connections-max-idle-ms', 'connections.max.idle.ms'],
     ['connections-max-reauth-ms', 'connections.max.reauth.ms'],
     ['producer-id-expiration-ms', 'producer.id.expiration.ms'],
-    ['log-segment-bytes', 'log.segment.bytes'],
+    ['log-segment-bytes', 'log.segment.bytes'], ['log-segment-delete-delay-ms', 'log.segment.delete.delay.ms'],
+    ...compressionConfigDirectProperties, ['max-decompressed-message-bytes', 'max.decompressed.message.bytes'],
+    ['log-index-interval-bytes', 'log.index.interval.bytes'],
+    ['log-index-size-max-bytes', 'log.index.size.max.bytes'],
+    ['log-roll-jitter-ms', 'log.roll.jitter.ms'],
     ['log-retention-bytes', 'log.retention.bytes'],
     ['log-local-retention-ms', 'log.local.retention.ms'],
     ['log-local-retention-bytes', 'log.local.retention.bytes'],
     ['log-remote-copy-lag-ms', 'log.remote.copy.lag.ms'],
     ['log-remote-copy-lag-bytes', 'log.remote.copy.lag.bytes'],
+    ['log-message-timestamp-type', 'log.message.timestamp.type'],
+    ['log-message-timestamp-before-max-ms', 'log.message.timestamp.before.max.ms'],
+    ['log-message-timestamp-after-max-ms', 'log.message.timestamp.after.max.ms'],
     ['log-retention-check-interval-ms', 'log.retention.check.interval.ms'],
     ['log-append-sync-interval-ms', 'log.append.sync.interval.ms'],
+    ...kafkaLeaderRebalanceDirectProperties, ...kafkaControlledShutdownDirectProperties, ...kafkaReplicaFetchDirectProperties, ...kafkaReplicaHighWatermarkCheckpointDirectProperties, ...kafkaLogFlushDirectProperties,
     ['metadata-snapshot-max-record-bytes-between-snapshots', 'metadata.log.max.record.bytes.between.snapshots'],
     ['metadata-snapshot-max-interval-ms', 'metadata.log.max.snapshot.interval.ms'],
     ['share-coordinator-snapshot-update-records-per-snapshot', 'share.coordinator.snapshot.update.records.per.snapshot'],
@@ -500,6 +537,7 @@ function resolvePropertyBackedValues(
     ['group-initial-rebalance-delay-ms', 'group.initial.rebalance.delay.ms'],
     ['group-consumer-session-timeout-ms', 'group.consumer.session.timeout.ms'],
     ['group-consumer-assignors', 'group.consumer.assignors'],
+    ['group-consumer-rack-aware-assignment-enabled', 'group.consumer.rack.aware.assignment.enable', 'boolean'],
     ['group-consumer-migration-policy', 'group.consumer.migration.policy'],
     ['group-consumer-max-size', 'group.consumer.max.size'],
     ['group-classic-max-size', 'group.max.size'],
@@ -521,6 +559,7 @@ function resolvePropertyBackedValues(
     ['sasl-mechanisms', 'sasl.enabled.mechanisms'],
     ['plain-sasl-authenticator-module', 'kafka.platform.sasl.plain.authenticator.module'],
     ['oauth-bearer-authenticator-module', 'kafka.platform.sasl.oauthbearer.authenticator.module'],
+    ['authorizer-module', 'kafka.platform.authorizer.module'],
     ['sasl-kerberos-service-name', 'sasl.kerberos.service.name'],
     ['sasl-kerberos-service-host', 'sasl.kerberos.service.host'],
     ['sasl-kerberos-keytab-path', 'sasl.kerberos.keytab.path'],
@@ -568,12 +607,17 @@ function resolvePropertyBackedValues(
   const authorizerClass = properties.get('authorizer.class.name');
   const aclEnabledByOption = explicitlyConfiguredOptions.has('acl-authorizer') ||
     process.env.KAFKA_ACL_AUTHORIZER !== undefined;
-  if (!aclEnabledByOption && authorizerClass !== undefined) {
+  if (authorizerClass !== undefined) {
+    if (resolvedValues['authorizer-module'] !== undefined) {
+      throw new Error('Configure either authorizer.class.name or kafka.platform.authorizer.module');
+    }
     const supportedAuthorizers = new Set(['org.apache.kafka.metadata.authorizer.StandardAuthorizer']);
     if (!supportedAuthorizers.has(authorizerClass.trim())) {
       throw new Error(`authorizer.class.name=${authorizerClass} is not supported by kafka-server`);
     }
-    resolvedValues['acl-authorizer'] = true;
+    if (!aclEnabledByOption) {
+      resolvedValues['acl-authorizer'] = true;
+    }
   }
 
   return resolvedValues as typeof parsed.values;
@@ -622,27 +666,18 @@ function canUsePropertyValue(option: ServerOptionName): boolean {
     process.env[environmentVariableForOption(option)] === undefined;
 }
 
-function bigintOption(name: string, value: string, minimum = -1n): bigint {
-  if (!/^-?\d+$/.test(value)) {
-    throw new Error(`--${name} must be an integer`);
+function replicaSelectorOption(value: string | undefined): 'leader' | 'rack-aware' {
+  switch (value?.trim()) {
+    case undefined:
+    case 'leader':
+    case 'org.apache.kafka.common.replica.LeaderSelector':
+      return 'leader';
+    case 'rack-aware':
+    case 'org.apache.kafka.common.replica.RackAwareReplicaSelector':
+      return 'rack-aware';
+    default:
+      throw new Error('--replica-selector must be leader or rack-aware');
   }
-  const parsedValue = BigInt(value);
-  if (parsedValue < minimum || parsedValue > 0x7fff_ffff_ffff_ffffn) {
-    throw new Error(`--${name} is outside the supported INT64 range`);
-  }
-  return parsedValue;
-}
-
-function brokerOption(value: string): { readonly nodeId: number; readonly host: string; readonly port: number } {
-  const parts = value.split(',');
-  if (parts.length !== 3 || !parts[1]) {
-    throw new Error('--broker must use nodeId,host,port');
-  }
-  return {
-    nodeId: integerOption('broker node ID', parts[0] ?? ''),
-    host: parts[1],
-    port: integerOption('broker port', parts[2] ?? ''),
-  };
 }
 
 function environmentBrokers(value: string | undefined): readonly string[] | undefined {
@@ -769,7 +804,7 @@ async function resolveInterBrokerSasl(
 
 async function main(): Promise<void> {
   if (parsed.values.help) {
-    printHelp();
+    printKafkaServerHelp();
     return;
   }
 
@@ -826,8 +861,27 @@ async function main(): Promise<void> {
   const groupConsumerMigrationPolicy = parseGroupConsumerMigrationPolicy(values['group-consumer-migration-policy']);
   const groupStreamsAssignors = parseGroupStreamsAssignors(serverValues['group-streams-assignors']);
   const superUsers = parseSuperUsers(values['super-users']);
-  if (!values['acl-authorizer'] && (superUsers.length > 0 || values['allow-everyone-if-no-acl-found'])) {
+  const hasCustomAuthorizer = values['authorizer-module'] !== undefined;
+  if (hasCustomAuthorizer && values['acl-authorizer']) {
+    throw new Error('Configure either --authorizer-module or --acl-authorizer');
+  }
+  if (!values['acl-authorizer'] && !hasCustomAuthorizer &&
+    (superUsers.length > 0 || values['allow-everyone-if-no-acl-found'])) {
     throw new Error('--super-users and --allow-everyone-if-no-acl-found require --acl-authorizer');
+  }
+  const authorizerFactory = await loadModuleExport(
+    values['authorizer-module'],
+    'createKafkaAuthorizer',
+    '--authorizer-module',
+  ) as KafkaAuthorizerFactory | undefined;
+  const authorizer = authorizerFactory === undefined ? undefined : await authorizerFactory({
+    nodeId: integerOption('node-id', values['node-id'] ?? '1'),
+    properties,
+    superUsers,
+    allowEveryoneIfNoAclFound: values['allow-everyone-if-no-acl-found'],
+  });
+  if (authorizerFactory !== undefined && authorizer === undefined) {
+    throw new Error('--authorizer-module factory must return a Kafka authorizer');
   }
   const options = createBrokerServerOptions(
     serverValues,
@@ -843,15 +897,26 @@ async function main(): Promise<void> {
     superUsers,
     plainSaslAuthenticator,
     oauthBearerAuthenticator,
+    authorizer,
   );
-  const broker = new KafkaBrokerServer({
-    ...options,
-    ...listenerOptions,
-    processRoles,
-    ...(staticControllerVoters === undefined ? {} : { staticControllerVoters }),
-    ...(bootstrapControllerEndpoints === undefined ? {} : { bootstrapControllerEndpoints }),
-  });
-  const address = await broker.start();
+  let broker: KafkaBrokerServer;
+  try {
+    broker = new KafkaBrokerServer({
+      ...options,
+      ...listenerOptions,
+      processRoles,
+      ...(staticControllerVoters === undefined ? {} : { staticControllerVoters }),
+      ...(bootstrapControllerEndpoints === undefined ? {} : { bootstrapControllerEndpoints }),
+    });
+  } catch (cause) {
+    return closeAfterFailure(() => authorizer?.close?.(), cause);
+  }
+  let address: Awaited<ReturnType<KafkaBrokerServer['start']>>;
+  try {
+    address = await broker.start();
+  } catch (cause) {
+    return closeAfterFailure(() => broker.close(), cause);
+  }
   if (processRoles.includes('broker')) {
     process.stdout.write(`Kafka broker listening on ${address.host}:${address.port}\n`);
   }
@@ -897,6 +962,11 @@ function resolveServerConfiguration(
 ) {
   const resolvedValues = resolvePropertyBackedValues(values, properties);
   const processRoles = serverProcessRoles(properties, hasConfig);
+  if (resolvedValues['controller-quorum-auto-join-enable'] === true && !processRoles.includes('controller')) {
+    throw new Error(
+      'controller.quorum.auto.join.enable is only supported when process.roles contains the controller role',
+    );
+  }
   const listenerNames = properties.get('controller.listener.names')?.split(',').map((value) => value.trim()) ?? [];
   const controllerListenerName = listenerNames[0] ?? 'CONTROLLER';
   const quorum = resolveServerControllerQuorum(resolvedValues, properties, controllerListenerName, processRoles);
@@ -1003,8 +1073,15 @@ function createBrokerStorageOptions(values: typeof parsed.values): Partial<Kafka
     ...(values['transaction-partition-verification-enabled'] === undefined ? {} : {
       transactionPartitionVerificationEnabled: values['transaction-partition-verification-enabled'],
     }),
-    logSegmentBytes: integerOption('log-segment-bytes', values['log-segment-bytes']),
+    uncleanLeaderElectionEnable: values['unclean-leader-election-enable'], logSegmentBytes: integerOption('log-segment-bytes', values['log-segment-bytes']), ...brokerMaxDecompressedMessageBytesOption(values['max-decompressed-message-bytes']),
+    ...brokerCompressionOptions(values),
+    ...(values['log-index-interval-bytes'] === undefined ? {} : { logIndexIntervalBytes: integerOption('log-index-interval-bytes', values['log-index-interval-bytes']) }),
+    ...(values['log-index-size-max-bytes'] === undefined ? {} : { logIndexSizeMaxBytes: integerOption('log-index-size-max-bytes', values['log-index-size-max-bytes']) }),
     logSegmentMs: bigintOption('log-segment-ms', values['log-segment-ms']),
+    logSegmentDeleteDelayMs: bigintOption('log-segment-delete-delay-ms', values['log-segment-delete-delay-ms'], 0n),
+    ...(values['log-roll-jitter-ms'] === undefined ? {} : {
+      logSegmentJitterMs: bigintOption('log-roll-jitter-ms', values['log-roll-jitter-ms'], 0n),
+    }),
     logRetentionMs: bigintOption('log-retention-ms', values['log-retention-ms']),
     logRetentionBytes: bigintOption('log-retention-bytes', values['log-retention-bytes']),
     ...(values['log-local-retention-ms'] === undefined ? {} : {
@@ -1019,10 +1096,24 @@ function createBrokerStorageOptions(values: typeof parsed.values): Partial<Kafka
     ...(values['log-remote-copy-lag-bytes'] === undefined ? {} : {
       logRemoteCopyLagBytes: bigintOption('log-remote-copy-lag-bytes', values['log-remote-copy-lag-bytes']),
     }),
+    ...(values['log-message-timestamp-type'] === undefined ? {} : {
+      logMessageTimestampType: logMessageTimestampTypeOption(values['log-message-timestamp-type']),
+    }),
+    ...(values['log-message-timestamp-before-max-ms'] === undefined ? {} : {
+      logMessageTimestampBeforeMaxMs: bigintOption(
+        'log-message-timestamp-before-max-ms', values['log-message-timestamp-before-max-ms'], 0n,
+      ),
+    }),
+    ...(values['log-message-timestamp-after-max-ms'] === undefined ? {} : {
+      logMessageTimestampAfterMaxMs: bigintOption(
+        'log-message-timestamp-after-max-ms', values['log-message-timestamp-after-max-ms'], 0n,
+      ),
+    }),
     logRetentionCheckIntervalMs: integerOption(
       'log-retention-check-interval-ms', values['log-retention-check-interval-ms'],
     ),
     logAppendSyncIntervalMs: integerOption('log-append-sync-interval-ms', values['log-append-sync-interval-ms']),
+    ...kafkaLogFlushServerOptions(values),
     metadataSnapshotMaxRecordBytesBetweenSnapshots: bigintOption(
       'metadata-snapshot-max-record-bytes-between-snapshots',
       values['metadata-snapshot-max-record-bytes-between-snapshots'],
@@ -1068,6 +1159,9 @@ function createBrokerGroupOptions(
       ),
     }),
     ...(groupConsumerAssignors === undefined ? {} : { groupConsumerAssignors }),
+    ...(values['group-consumer-rack-aware-assignment-enabled'] === undefined ? {} : {
+      groupConsumerRackAwareAssignmentEnabled: values['group-consumer-rack-aware-assignment-enabled'],
+    }),
     ...(groupConsumerMigrationPolicy === undefined ? {} : { groupConsumerMigrationPolicy }),
     ...(values['group-consumer-max-size'] === undefined ? {} : {
       groupConsumerMaxSize: integerOption('group-consumer-max-size', values['group-consumer-max-size']),
@@ -1246,6 +1340,7 @@ function createBrokerServerOptions(
   superUsers: ReturnType<typeof parseSuperUsers>,
   plainSaslAuthenticator: KafkaPlainSaslAuthenticator | undefined,
   oauthBearerAuthenticator: KafkaOAuthBearerAuthenticator | undefined,
+  authorizer: KafkaBrokerServerOptions['authorizer'],
 ): KafkaBrokerServerOptions {
   return {
     logDirectory: values['log-dir']?.[0] ?? './data/kafka',
@@ -1256,7 +1351,11 @@ function createBrokerServerOptions(
       advertisedPort: advertisedPortOption(values['advertised-port']),
     }),
     controllerBindHost: values['controller-bind-host'] ?? '127.0.0.1',
+    controllerQuorumAutoJoinEnabled: values['controller-quorum-auto-join-enable'] ?? false,
+    ...controllerQuorumTimerServerOptions(values, integerOption), ...kafkaLeaderRebalanceServerOptions(values, integerOption), ...kafkaControlledShutdownServerOptions(values), ...kafkaReplicaFetchServerOptions(values, integerOption), ...kafkaReplicaHighWatermarkCheckpointServerOptions(values, integerOption),
     nodeId: integerOption('node-id', values['node-id'] ?? '1'),
+    ...(values['broker-rack'] === undefined ? {} : { brokerRack: values['broker-rack'] }),
+    replicaSelector: replicaSelectorOption(values['replica-selector']),
     defaultPartitions: integerOption('default-partitions', values['default-partitions']),
     defaultReplicationFactor: integerOption('default-replication-factor', values['default-replication-factor']),
     ...(values['offsets-topic-replication-factor'] === undefined ? {} : {
@@ -1302,122 +1401,8 @@ function createBrokerServerOptions(
       values, tls, controllerTls, saslMechanisms, interBrokerSasl, controllerSasl, superUsers,
       plainSaslAuthenticator, oauthBearerAuthenticator,
     ),
+    ...(authorizer === undefined ? {} : { authorizer }),
   };
-}
-
-function printHelp(): void {
-  const lines = [
-    'Usage: kafka-server [options]',
-    '       kafka-server-start [properties-file] [options]',
-    '',
-    '  --log-dir <path>                 Persistent data directory (repeat for more)',
-    '  --host <host>                    Listener address (default: 127.0.0.1)',
-    '  --advertised-host <host>         Host returned to Kafka clients',
-    '  --advertised-port <number>       Port returned to Kafka clients',
-    '  --port <number>                  Listener port (default: 9092)',
-    '  --controller-bind-host <host>     Controller listener bind address (default: 127.0.0.1)',
-    '  --tls-cert-file <path>            Broker listener certificate (PEM)',
-    '  --tls-key-file <path>             Broker listener private key (PEM)',
-    '  --tls-ca-file <path>              Broker trusted certificate authority (PEM)',
-    '  --controller-tls-cert-file <path> Controller listener certificate (PEM)',
-    '  --controller-tls-key-file <path>  Controller listener private key (PEM)',
-    '  --controller-tls-ca-file <path>   Controller trusted authority (PEM; required for mutual TLS)',
-    '  --sasl-mechanisms <names>          Enable SCRAM, PLAIN, OAUTHBEARER, or GSSAPI',
-    '  --plain-sasl-authenticator-module <path> Load the PLAIN callback module',
-    '  --oauth-bearer-authenticator-module <path> Load the OAUTHBEARER callback module',
-    '  --sasl-kerberos-service-name <name> Kerberos service name (default: kafka)',
-    '  --sasl-kerberos-service-host <host> Kerberos service principal host',
-    '  --sasl-kerberos-keytab-path <path>  Kerberos acceptor keytab path',
-    '  --delegation-token-secret-key <text> Secret used to sign delegation tokens',
-    '  --delegation-token-max-lifetime-ms <ms> (default: 604800000)',
-    '  --delegation-token-expiry-time-ms <ms> (default: 86400000)',
-    '  --delegation-token-expiry-check-interval-ms <ms> (default: 3600000)',
-    '  --inter-broker-sasl-mechanism <name> Inter-broker SCRAM, PLAIN, OAUTHBEARER, or GSSAPI mechanism',
-    '  --inter-broker-sasl-username <name> Inter-broker PLAIN/SCRAM user',
-    '  --inter-broker-sasl-password <text> Inter-broker SCRAM password',
-    '  --inter-broker-oauth-token-provider-module <path> Load inter-broker OAuth token provider',
-    '  --controller-sasl-mechanism <name> Controller SCRAM, PLAIN, OAUTHBEARER, or GSSAPI mechanism',
-    '  --controller-sasl-username <name> Controller PLAIN/SCRAM user',
-    '  --controller-sasl-password <text> Controller PLAIN/SCRAM password',
-    '  --controller-oauth-token-provider-module <path> Load controller OAuth token provider',
-    '  --inter-broker-principal <principal> Kafka principal used for inter-broker OAuth',
-    '  --acl-authorizer                  Enable ACL authorization (default: disabled)',
-    '  --allow-everyone-if-no-acl-found  Allow access when a resource has no ACLs',
-    '  --super-users <principals>        Semicolon-separated principal names',
-    '  --node-id <number>               Broker node ID (default: 1)',
-    '  --config <path>                   Kafka properties file (server, storage, and controller settings)',
-    '  --controller-quorum-voters <voters> Static voters as id@host:port entries',
-    '  Named listeners use listeners, advertised.listeners, listener.security.protocol.map,',
-    '  inter.broker.listener.name, and listener.name.<name>.sasl.enabled.mechanisms in the file.',
-    '  --default-partitions <number>    Partitions for new topics (default: 1)',
-    '  --default-replication-factor <number> Replicas for new topics (default: 1)',
-    '  --offsets-topic-replication-factor <number> Replicas for new consumer offsets topic (default: up to 3)',
-    '  --replica-lag-time-max-ms <ms>   Follower lag time before ISR removal (default: 30000)',
-    '  --min-in-sync-replicas <number>  Minimum ISR required for all-replica writes (default: 1)',
-    '  --broker <id,host,port>          Static broker endpoint (repeat for each broker)',
-    '  --auto-create-topics             Create topics when first requested',
-    '  --no-auto-create-topics          Require topics to exist before use',
-    '  --max-request-bytes <number>     Maximum request frame size',
-    '  --max-unauthenticated-request-bytes <number> Maximum request size before SASL authentication (default: 1048576)',
-    '  --max-buffered-request-bytes <number> Aggregate in-flight request budget (default: 536870912)',
-    '  --max-buffered-request-bytes-per-ip <number> Per-IP in-flight request budget (default: derived)',
-    '  --max-buffered-response-bytes <number> Aggregate in-flight response budget (default: 536870912)',
-    '  --max-buffered-response-bytes-per-ip <number> Per-IP in-flight response budget (default: derived)',
-    '  --max-response-bytes <number>    Maximum response frame size',
-    '  --max-batch-bytes <number>       Maximum record batch size',
-    '  --telemetry-max-bytes <number>   Maximum client telemetry payload size (default: 1048576)',
-    '  --max-connections <number>       Maximum simultaneous connections (default: 10000)',
-    '  --max-connections-per-ip <number> Maximum simultaneous connections per IP (default: 1000)',
-    '  --connections-max-idle-ms <ms>   Idle connection timeout (default: 600000; 0 disables)',
-    '  --connections-max-reauth-ms <ms> Maximum SASL session lifetime (default: 0; 0 disables)',
-    '  --request-receive-timeout-ms <ms> Incomplete frame deadline (default: 300000; 0 disables)',
-    '  --response-write-timeout-ms <ms> Response write deadline (default: 30000; 0 disables)',
-    '  --producer-id-expiration-ms <ms> Producer ID idle expiration (default: one day)',
-    '  --max-transaction-timeout-ms <ms> Maximum client transaction timeout (default: 900000)',
-    '  --transaction-two-phase-commit-enabled Enable transactions with an external coordinator (default: disabled)',
-    '  --no-transaction-two-phase-commit-enabled Disable two-phase commit transactions',
-    '  --transaction-partition-verification-enabled Verify legacy transactional writes (default: enabled)',
-    '  --no-transaction-partition-verification-enabled Disable legacy transaction verification',
-    '  --log-segment-bytes <number>     Maximum bytes per log segment',
-    '  --log-segment-ms <number>        Maximum segment age before rolling',
-    '  --log-retention-ms <number>      Retention age in milliseconds (-1 disables)',
-    '  --log-retention-bytes <number>   Retention size per partition (-1 disables)',
-    '  --log-local-retention-ms <number> Local retention age in milliseconds (-2 inherits retention.ms)',
-    '  --log-local-retention-bytes <number> Local retention size per partition (-2 inherits retention.bytes)',
-    '  --log-remote-copy-lag-ms <number> Segment upload age lag in milliseconds (default: 0; -1 follows local retention)',
-    '  --log-remote-copy-lag-bytes <number> Newer local bytes before upload (default: -1; follows local retention)',
-    '  --log-retention-check-interval-ms <number> Retention check interval',
-    '  --log-append-sync-interval-ms <ms> Append sync batching delay (default: 1; set 0 to sync immediately)',
-    '  --metadata-snapshot-max-record-bytes-between-snapshots <bytes> (default: 20971520)',
-    '  --metadata-snapshot-max-interval-ms <ms> (default: 3600000)',
-    '  --share-coordinator-snapshot-update-records-per-snapshot <number> (default: 500)',
-    '  --share-coordinator-state-topic-prune-interval-ms <ms> (default: 300000)',
-    '  --share-coordinator-cold-partition-snapshot-interval-ms <ms> (default: 300000)',
-    '  --share-coordinator-write-timeout-ms <ms> (default: 5000)',
-    '  --group-consumer-heartbeat-interval-ms <ms> (default: 5000)',
-    '  --group-initial-rebalance-delay-ms <ms> (default: 3000)',
-    '  --group-consumer-session-timeout-ms <ms> (default: 45000)',
-    '  --group-consumer-assignors <names> (default: uniform,range)',
-    '  --group-consumer-migration-policy <policy> (default: bidirectional)',
-    '  --group-consumer-max-size <number> (default: 2147483647)',
-    '  --group-classic-max-size <number> (default: 2147483647)',
-    '  --group-share-heartbeat-interval-ms <ms> (default: 5000)',
-    '  --group-share-session-timeout-ms <ms> (default: 45000)',
-    '  --group-share-max-size <number> (default: 200)',
-    '  --group-share-delivery-count-limit <number> (default: 5)',
-    '  --group-share-record-lock-duration-ms <ms> (default: 30000)',
-    '  --group-share-partition-max-record-locks <number> (default: 2000)',
-    '  --group-share-max-sessions <number> (default: 2000)',
-    '  --group-streams-heartbeat-interval-ms <ms> (default: 5000)',
-    '  --group-streams-session-timeout-ms <ms> (default: 45000)',
-    '  --group-streams-max-size <number> (default: 2147483647)',
-    '  --group-streams-internal-topic-creation-timeout-ms <ms> (default: 5000)',
-    '  --group-streams-num-standby-replicas <number> (default: 0)',
-    '  --group-streams-max-standby-replicas <number> (default: 2)',
-    '  --group-streams-rack-aware-assignment-tags <names> Comma-separated client tag keys',
-    '  -h, --help                       Show this help',
-  ];
-  process.stdout.write(`${lines.join('\n')}\n`);
 }
 
 function parseGroupConsumerAssignors(
@@ -1452,6 +1437,20 @@ function parseSuperUsers(value: string | undefined): readonly string[] {
     throw new Error('--super-users entries must use a principal type and name separated by a colon');
   }
   return principals;
+}
+
+async function closeAfterFailure(cleanup: () => void | Promise<void>, cause: unknown): Promise<never> {
+  try {
+    await cleanup();
+  } catch (cleanupCause) {
+    const causeMessage = cause instanceof Error ? cause.message : String(cause);
+    const cleanupMessage = cleanupCause instanceof Error ? cleanupCause.message : String(cleanupCause);
+    throw new AggregateError(
+      [cause, cleanupCause],
+      `${causeMessage}; cleanup also failed: ${cleanupMessage}`,
+    );
+  }
+  throw cause;
 }
 
 async function readServerTlsOptions(

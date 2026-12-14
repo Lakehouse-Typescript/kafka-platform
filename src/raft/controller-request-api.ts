@@ -4,9 +4,10 @@ import type { KafkaLogManager } from '../storage/log-manager.js';
 import type { KafkaBootstrapVoter, KafkaControllerEndpoint } from '../storage/bootstrap-snapshot.js';
 import { encodeVoteResponse, type KafkaVoteRequest, type KafkaVoteResponse } from './protocol.js';
 import { encodeBeginQuorumEpochResponse, encodeEndQuorumEpochResponse, type KafkaBeginQuorumEpochRequest, type KafkaEndQuorumEpochRequest } from './epoch-protocol.js';
-import { encodeRaftFetchResponseV12, type KafkaRaftFetchPartitionResponse, type KafkaRaftFetchRequest } from './fetch-protocol.js';
+import { encodeRaftFetchResponseV12, metadataTopicId, type KafkaRaftFetchPartitionResponse, type KafkaRaftFetchRequest } from './fetch-protocol.js';
 import { decodeFetchSnapshotRequest, encodeFetchSnapshotResponse, fetchSnapshotMaxVersion, fetchSnapshotMinVersion, positionOutOfRangeErrorCode, snapshotNotFoundErrorCode } from './fetch-snapshot-protocol.js';
-import { noDirectoryId, electionTimeoutMs, encodeTopLevelVoteError, emptyVoteTopic } from './controller-helpers.js';
+import { encodeFetchResponse, type KafkaFetchRequest, type KafkaFetchResponsePartitionInput } from '../protocol/fetch.js';
+import { noDirectoryId, controllerNodeEndpoint, encodeTopLevelVoteError, emptyVoteTopic } from './controller-helpers.js';
 import { KafkaRaftControllerPartitionApi } from './controller-partition-api.js';
 
 type KafkaRaftFetchResponseBudget = {
@@ -54,7 +55,6 @@ export class KafkaRaftControllerRequestApi extends KafkaRaftControllerPartitionA
       });
       if (errorCode === 0) {
         this.lastLeaderContactAt = Date.now();
-        this.failedHeartbeats = 0;
         this.scheduleElectionTimeout();
         this.scheduleFollowerFetch();
       }
@@ -91,7 +91,7 @@ export class KafkaRaftControllerRequestApi extends KafkaRaftControllerPartitionA
           clearTimeout(this.followerFetchTimer);
           this.followerFetchTimer = undefined;
         }
-        this.lastLeaderContactAt = Date.now() - electionTimeoutMs;
+        this.lastLeaderContactAt = Date.now() - this.electionTimeoutMs;
         this.scheduleElectionTimeout(this.preferredCandidateDelay(partition.preferredCandidates));
       }
       const nodeEndpoints = this.currentLeaderEndpoints();
@@ -287,7 +287,7 @@ export class KafkaRaftControllerRequestApi extends KafkaRaftControllerPartitionA
         };
       }
       if (partition.preVote && nextState.leaderId >= 0 &&
-        Date.now() - this.lastLeaderContactAt < electionTimeoutMs) {
+        Date.now() - this.lastLeaderContactAt < this.electionTimeoutMs) {
         return nextState;
       }
       const votedForAnotherCandidate = !partition.preVote && nextState.votedId >= 0 &&
@@ -355,8 +355,225 @@ export class KafkaRaftControllerRequestApi extends KafkaRaftControllerPartitionA
         }],
       });
     }
-    this.recordReplicaFetch(request.replicaId, partition.fetchOffset, logManager);
+    this.recordReplicaFetch(
+      request.replicaId,
+      partition.fetchOffset,
+      logManager,
+      partition.replicaDirectoryId,
+    );
     return this.waitForMetadataFetch(request, partition, logManager, signal, responseBudget);
+  }
+
+  async handleFetchApiRequest(
+    apiVersion: number,
+    request: KafkaFetchRequest,
+    logManager: KafkaLogManager,
+    signal: AbortSignal,
+    responseBudget?: KafkaRaftFetchResponseBudget,
+  ): Promise<Uint8Array | null> {
+    if (request.clusterId !== null && request.clusterId !== this.identity.clusterId) {
+      return encodeFetchResponse(apiVersion, [], { errorCode: inconsistentClusterId, sessionId: 0 });
+    }
+
+    const topic = request.topics[0];
+    const partition = topic?.partitions[0];
+    const isMetadataTopic = apiVersion >= 13
+      ? topic?.topicId === metadataTopicId
+      : topic?.name === '__cluster_metadata';
+    if (request.topics.length !== 1 || !topic || !isMetadataTopic || topic.partitions.length !== 1 ||
+      partition?.partitionIndex !== 0) {
+      return encodeFetchResponse(apiVersion, [], { errorCode: invalidRequest, sessionId: 0 });
+    }
+    if (!partition || request.maxWaitMs < 0 || partition.fetchOffset < 0n || partition.lastFetchedEpoch < 0 ||
+      partition.lastFetchedEpoch > partition.currentLeaderEpoch) {
+      return this.encodeFetchApiErrorPartitionResponse(apiVersion, 0, invalidRequest, logManager);
+    }
+
+    const partitionError = this.raftFetchPartitionError(partition);
+    if (partitionError !== 0) {
+      return this.encodeFetchApiErrorPartitionResponse(
+        apiVersion,
+        partition.partitionIndex,
+        partitionError,
+        logManager,
+      );
+    }
+    if (!this.isLeader) {
+      return this.encodeFetchApiErrorPartitionResponse(
+        apiVersion,
+        partition.partitionIndex,
+        notLeaderOrFollower,
+        logManager,
+      );
+    }
+    if (partition.fetchOffset < logManager.metadataLogStartOffset) {
+      const snapshot = logManager.latestMetadataSnapshot;
+      if (!snapshot || snapshot.endOffset !== logManager.metadataLogStartOffset) {
+        throw new KafkaProtocolError('Kafka metadata log start offset has no matching snapshot');
+      }
+      return this.encodeFetchApiPartitionResponse(
+        apiVersion,
+        partition.partitionIndex,
+        0,
+        null,
+        logManager,
+        undefined,
+        { endOffset: snapshot.endOffset, epoch: snapshot.epoch },
+      );
+    }
+
+    const divergingEpoch = logManager.validateMetadataFetchOffsetAndEpoch(
+      partition.fetchOffset,
+      partition.lastFetchedEpoch,
+    );
+    if (divergingEpoch) {
+      return this.encodeFetchApiPartitionResponse(
+        apiVersion,
+        partition.partitionIndex,
+        0,
+        null,
+        logManager,
+        divergingEpoch,
+      );
+    }
+
+    this.recordReplicaFetch(
+      request.replicaId,
+      partition.fetchOffset,
+      logManager,
+      partition.replicaDirectoryId,
+    );
+    return this.waitForMetadataFetchApi(apiVersion, request, partition, logManager, signal, responseBudget);
+  }
+
+  private async waitForMetadataFetchApi(
+    apiVersion: number,
+    request: KafkaFetchRequest,
+    partition: KafkaFetchRequest['topics'][number]['partitions'][number],
+    logManager: KafkaLogManager,
+    signal: AbortSignal,
+    responseBudget?: KafkaRaftFetchResponseBudget,
+  ): Promise<Uint8Array | null> {
+    const startedAt = Date.now();
+    const responseLimit = Math.min(responseBudget?.maxResponseBytes ?? 100 * 1024 * 1024, 100 * 1024 * 1024);
+    const responseDataLimit = Math.max(0, responseLimit - 1_024);
+    const responseReservationBytes = responseLimit * 2;
+    while (true) {
+      if (signal.aborted) {
+        return null;
+      }
+      const leaderError = this.currentRaftFetchLeaderError(partition);
+      if (leaderError !== 0) {
+        return this.encodeFetchApiErrorPartitionResponse(
+          apiVersion,
+          partition.partitionIndex,
+          leaderError,
+          logManager,
+        );
+      }
+
+      const generation = logManager.dataGeneration;
+      const hasData = partition.fetchOffset < logManager.metadataLogEndOffset;
+      if (hasData) {
+        await responseBudget?.reserveBytes(responseReservationBytes);
+      }
+      const maxBytes = Math.max(0, Math.min(request.maxBytes, partition.maxBytes, responseDataLimit));
+      const fetched = await logManager.fetchMetadataLog(partition.fetchOffset, maxBytes, responseDataLimit);
+      if (fetched.oversizedBatch) {
+        return this.encodeFetchApiErrorPartitionResponse(
+          apiVersion,
+          partition.partitionIndex,
+          messageTooLarge,
+          logManager,
+        );
+      }
+
+      const records = fetched.records;
+      const remainingWaitMs = request.maxWaitMs - (Date.now() - startedAt);
+      const highWatermarkUpdated = partition.highWatermark !== undefined &&
+        partition.highWatermark < logManager.metadataLogHighWatermark;
+      if ((records?.byteLength ?? 0) >= request.minBytes || request.maxWaitMs === 0 || remainingWaitMs <= 0 ||
+        highWatermarkUpdated) {
+        return this.encodeFetchApiPartitionResponse(
+          apiVersion,
+          partition.partitionIndex,
+          0,
+          records,
+          logManager,
+        );
+      }
+      if (hasData) {
+        responseBudget?.releaseBytes(responseReservationBytes);
+      }
+      await logManager.waitForDataAfter(generation, remainingWaitMs, signal);
+    }
+  }
+
+  private encodeFetchApiPartitionResponse(
+    apiVersion: number,
+    partitionIndex: number,
+    errorCode: number,
+    records: Uint8Array | null,
+    logManager: KafkaLogManager,
+    divergingEpoch?: { readonly epoch: number; readonly endOffset: bigint },
+    snapshotId?: { readonly endOffset: bigint; readonly epoch: number },
+    highWatermark?: bigint,
+  ): Uint8Array {
+    const raftPartition = this.fetchPartitionResponse(partitionIndex, errorCode, records, logManager, divergingEpoch);
+    const partition: KafkaFetchResponsePartitionInput = {
+      partitionIndex: raftPartition.partitionIndex,
+      errorCode: raftPartition.errorCode,
+      highWatermark: highWatermark ?? raftPartition.highWatermark,
+      lastStableOffset: raftPartition.lastStableOffset,
+      logStartOffset: raftPartition.logStartOffset,
+      abortedTransactions: null,
+      preferredReadReplica: -1,
+      records: raftPartition.records,
+      currentLeader: {
+        leaderId: raftPartition.currentLeaderId,
+        leaderEpoch: raftPartition.currentLeaderEpoch,
+      },
+      ...(divergingEpoch === undefined ? {} : { divergingEpoch }),
+      ...(snapshotId === undefined ? {} : { snapshotId }),
+    };
+    const nodeEndpoints = apiVersion >= 17 ? this.fetchLeaderEndpoints() : [];
+    return encodeFetchResponse(apiVersion, [{
+      name: apiVersion < 13 ? '__cluster_metadata' : null,
+      ...(apiVersion < 13 ? {} : { topicId: metadataTopicId }),
+      partitions: [partition],
+    }], {
+      errorCode: 0,
+      sessionId: 0,
+      ...(nodeEndpoints.length === 0 ? {} : { nodeEndpoints }),
+    });
+  }
+
+  private encodeFetchApiErrorPartitionResponse(
+    apiVersion: number,
+    partitionIndex: number,
+    errorCode: number,
+    logManager: KafkaLogManager,
+  ): Uint8Array {
+    return this.encodeFetchApiPartitionResponse(
+      apiVersion,
+      partitionIndex,
+      errorCode,
+      null,
+      logManager,
+      undefined,
+      undefined,
+      -1n,
+    );
+  }
+
+  private fetchLeaderEndpoints(): ReturnType<typeof this.currentLeaderEndpoints> {
+    const leaderId = this.leaderId;
+    if (leaderId < 0) {
+      return [];
+    }
+    const leader = this.currentVoters.find((voter) => voter.nodeId === leaderId);
+    const endpoint = leader?.endpoints.find(({ name }) => name === this.identity.controllerEndpoint.name);
+    return endpoint === undefined ? [] : [controllerNodeEndpoint(leaderId, endpoint)];
   }
 
   private raftFetchRequestError(request: KafkaRaftFetchRequest): number | undefined {
@@ -547,7 +764,12 @@ export class KafkaRaftControllerRequestApi extends KafkaRaftControllerPartitionA
         if (chunk) {
           size = chunk.size;
           records = chunk.records;
-          this.recordReplicaFetch(request.replicaId, partition.snapshotId.endOffset, logManager);
+          this.recordReplicaFetch(
+            request.replicaId,
+            partition.snapshotId.endOffset,
+            logManager,
+            partition.replicaDirectoryId,
+          );
         } else {
           errorCode = snapshotNotFoundErrorCode;
         }

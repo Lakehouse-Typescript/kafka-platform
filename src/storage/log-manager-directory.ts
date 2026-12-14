@@ -1,4 +1,4 @@
-import { type KafkaDirectoryMoveWorker, KafkaPartitionLog, type KafkaPartitionRecord, type KafkaPendingDirectoryMove, KafkaProtocolError, type KafkaStorageDirectoryIdentity, delay, directoryMoveCheckIntervalMs, directoryMoveStateFilename, dirname, emitKafkaLog, hasLogFiles, invalidRequest, isAbsolute, join, kafkaStorageError, loadKafkaDirectoryState, logDirectoryPathSuffix, maxConcurrentPartitionLogRecoveries, mkdir, open, partitionDirectoryStateKey, realpath, removeLogFiles, replicaNotAvailable, saveKafkaDirectoryState, syncDirectory, unknownTopicOrPartition, validateTopicName } from './log-manager-internal.js';
+import { type KafkaDirectoryMoveWorker, KafkaPartitionLog, type KafkaPartitionRecord, type KafkaPendingDirectoryMove, KafkaProtocolError, type KafkaStorageDirectoryIdentity, defaultReplicaHighWatermarkCheckpointIntervalMs, delay, directoryMoveCheckIntervalMs, directoryMoveStateFilename, dirname, emitKafkaLog, hasLogFiles, invalidRequest, isAbsolute, join, kafkaStorageError, loadKafkaDirectoryState, logDirectoryPathSuffix, maxConcurrentPartitionLogRecoveries, mkdir, open, partitionDirectoryStateKey, realpath, removeLogFiles, replicaNotAvailable, saveKafkaDirectoryState, syncDirectory, unknownTopicOrPartition, validateTopicName } from './log-manager-internal.js';
 import { KafkaLogManagerApi } from './log-manager-api.js';
 
 interface ReplicaDirectoryTarget {
@@ -259,6 +259,8 @@ export abstract class KafkaLogManagerDirectory extends KafkaLogManagerApi {
       }),
       ...this.topicLogRuntimeConfig(move.topic, this.topicConfigs.get(move.topic)),
       singleReplica: true,
+      replicaHighWatermarkCheckpointIntervalMs: this.options.replicaHighWatermarkCheckpointIntervalMs ??
+        defaultReplicaHighWatermarkCheckpointIntervalMs,
       initialLogStartOffset: source.localLogStartOffset,
       appendBatchWindowMs: this.options.logAppendSyncIntervalMs ?? 1,
     }, (files, appendWindowElapsed) => this.appendSyncCoordinator.sync(files, appendWindowElapsed));
@@ -612,6 +614,8 @@ export abstract class KafkaLogManagerDirectory extends KafkaLogManagerApi {
             }),
             ...runtimeConfig,
             singleReplica: record.replicas.length === 1,
+            replicaHighWatermarkCheckpointIntervalMs: this.options.replicaHighWatermarkCheckpointIntervalMs ??
+              defaultReplicaHighWatermarkCheckpointIntervalMs,
             appendBatchWindowMs: this.options.logAppendSyncIntervalMs ?? 1,
           }, (files, appendWindowElapsed) => this.appendSyncCoordinator.sync(files, appendWindowElapsed));
         } catch (cause) {

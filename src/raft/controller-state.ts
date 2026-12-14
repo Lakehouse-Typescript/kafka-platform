@@ -1,4 +1,5 @@
 import { KafkaProtocolError } from '../errors.js';
+import { voterNotFound } from '../protocol/error-codes.js';
 import { compareOrderedScalars } from '../utils/comparison.js';
 import type { KafkaTLSOptions } from '../network/kafka-connection.js';
 import type { KafkaSASLOptions } from '../client/sasl.js';
@@ -8,8 +9,25 @@ import type { KafkaLogManager, KafkaPartitionChangeRequest } from '../storage/lo
 import type { KafkaPartitionRecord } from '../protocol/metadata-record.js';
 import type { KafkaRaftFetchPartitionResponse, KafkaRaftFetchResponse } from './fetch-protocol.js';
 import { KafkaRaftPeerClient } from './peer-client.js';
-import { fetchSnapshotMaxVersion } from './fetch-snapshot-protocol.js';
-import { noDirectoryId, electionTimeoutMs, heartbeatIntervalMs, partitionLeadershipCheckIntervalMs, brokerContactTimeoutMs, maxPartitionLeadershipBatchSize, estimatedPartitionChangeRecordBytes, maxMetadataFetchBytes, brokerSessionTimeoutMs, sameReplicaSet, controllerNodeEndpoint, writeQuorumState, type PersistedQuorumState, RetryableMetadataSnapshotFetchError } from './controller-helpers.js';
+import { fetchSnapshotMaxVersion, fetchSnapshotMinVersion } from './fetch-snapshot-protocol.js';
+import { noDirectoryId, electionTimeoutMs as defaultElectionTimeoutMs, fetchTimeoutMs as defaultFetchTimeoutMs, requestTimeoutMs as defaultRequestTimeoutMs, heartbeatIntervalMs, partitionLeadershipCheckIntervalMs, brokerContactTimeoutMs, maxPartitionLeadershipBatchSize, estimatedPartitionChangeRecordBytes, maxMetadataFetchBytes, brokerSessionTimeoutMs, sameReplicaSet, controllerNodeEndpoint, writeQuorumState, type PersistedQuorumState, RetryableMetadataSnapshotFetchError } from './controller-helpers.js';
+
+const uncleanLeaderElectionCheckIntervalMs = 5 * 60 * 1_000;
+const maxPreferredLeaderElectionsPerCheck = 1_000;
+
+function sameControllerEndpoints(
+  left: readonly KafkaControllerEndpoint[],
+  right: readonly KafkaControllerEndpoint[],
+): boolean {
+  if (left.length !== right.length) {
+    return false;
+  }
+  const endpointsByName = new Map(right.map((endpoint) => [endpoint.name, endpoint]));
+  return left.every((endpoint) => {
+    const other = endpointsByName.get(endpoint.name);
+    return other?.host === endpoint.host && other.port === endpoint.port;
+  });
+}
 
 export class KafkaRaftControllerState {
   protected quorumState: PersistedQuorumState;
@@ -38,6 +56,12 @@ export class KafkaRaftControllerState {
 
   protected partitionLeadershipTask: Promise<void> | undefined;
 
+  protected nextUncleanLeaderElectionCheckAt = 0;
+
+  protected nextPreferredLeaderElectionCheckAt = 0;
+
+  protected preferredLeaderElectionCheckPending = false;
+
   protected closeTask: Promise<void> | undefined;
 
   protected electionInProgress = false;
@@ -50,11 +74,13 @@ export class KafkaRaftControllerState {
 
   protected lastLeaderContactAt = 0;
 
-  protected failedHeartbeats = 0;
-
   protected leaderEpochStartOffset = 0n;
 
   protected readonly replicaFetchOffsets = new Map<number, bigint>();
+  protected readonly brokerMetadataOffsets = new Map<number, bigint>();
+  protected readonly brokerControlledShutdownOffsets = new Map<number, bigint>();
+
+  protected readonly replicaFetchDirectoryIds = new Map<number, string>();
 
   protected readonly voterLastContactAt = new Map<number, number>();
 
@@ -66,7 +92,21 @@ export class KafkaRaftControllerState {
 
   protected discoveredVoters: readonly KafkaBootstrapVoter[] = [];
 
+  protected readonly legacyVoterOverrides = new Map<number, KafkaBootstrapVoter>();
+
+  protected controllerVoterUpdateInProgress = false;
+
   protected readonly sasl: KafkaSASLOptions | undefined;
+
+  protected readonly autoJoinEnabled: boolean;
+
+  protected readonly localControllerEndpoints: readonly KafkaControllerEndpoint[];
+
+  protected readonly electionTimeoutMs: number;
+
+  protected readonly fetchTimeoutMs: number;
+
+  protected readonly requestTimeoutMs: number;
 
   protected readonly brokerLastContactAt = new Map<number, number>();
 
@@ -79,10 +119,24 @@ export class KafkaRaftControllerState {
       protected readonly bootstrapEndpoints: readonly KafkaControllerEndpoint[],
       protected readonly tls: KafkaTLSOptions | undefined,
       sasl: KafkaSASLOptions | undefined,
+      autoJoinEnabled = false,
+      localControllerEndpoints: readonly KafkaControllerEndpoint[] = [],
+      electionTimeoutMs = defaultElectionTimeoutMs,
+      fetchTimeoutMs = defaultFetchTimeoutMs,
+      requestTimeoutMs = defaultRequestTimeoutMs,
+      protected readonly autoLeaderRebalanceEnabled = true,
+      protected readonly leaderImbalanceCheckIntervalMs = 300_000,
     ) {
       this.quorumState = initialState;
       this.quorumStatePath = quorumStatePath;
       this.sasl = sasl;
+      this.autoJoinEnabled = autoJoinEnabled;
+      this.localControllerEndpoints = localControllerEndpoints.length > 0
+        ? localControllerEndpoints
+        : [identity.controllerEndpoint];
+      this.electionTimeoutMs = electionTimeoutMs;
+      this.fetchTimeoutMs = fetchTimeoutMs;
+      this.requestTimeoutMs = requestTimeoutMs;
     }
 
   protected createPeerClient(
@@ -158,7 +212,7 @@ export class KafkaRaftControllerState {
         epoch: this.epoch,
       });
       this.resetBrokerHeartbeatSessions(logManager);
-      this.beginLeaderHeartbeats();
+      this.beginLeaderHeartbeats(); this.beginPartitionLeadershipChecks();
     }
 
   close(): Promise<void> {
@@ -210,7 +264,9 @@ export class KafkaRaftControllerState {
     }
 
   get isLeader(): boolean {
-      return this.quorumState.leaderId === this.identity.nodeId;
+      return this.quorumState.leaderId === this.identity.nodeId &&
+        (this.identity.kraftVersion === 0 || this.quorumState.votedDirectoryId === noDirectoryId ||
+          this.quorumState.votedDirectoryId === this.identity.directoryId);
     }
 
   get leaderEndpoint(): KafkaControllerEndpoint | undefined {
@@ -230,9 +286,18 @@ export class KafkaRaftControllerState {
 
   protected resetBrokerHeartbeatSessions(logManager: KafkaLogManager): void {
       this.brokerLastContactAt.clear();
+      this.brokerMetadataOffsets.clear();
+      this.brokerControlledShutdownOffsets.clear();
       const now = Date.now();
       for (const registration of logManager.getBrokerRegistrations()) {
         this.brokerLastContactAt.set(registration.brokerId, now);
+        this.brokerMetadataOffsets.set(registration.brokerId, 0n);
+        if (registration.inControlledShutdown) {
+          this.brokerControlledShutdownOffsets.set(
+            registration.brokerId,
+            logManager.metadataLogHighWatermark,
+          );
+        }
       }
     }
 
@@ -248,6 +313,8 @@ export class KafkaRaftControllerState {
           continue;
         }
         this.brokerLastContactAt.delete(registration.brokerId);
+        this.brokerMetadataOffsets.delete(registration.brokerId);
+        this.brokerControlledShutdownOffsets.delete(registration.brokerId);
         if (!registration.fenced) {
           await logManager.appendBrokerRegistrationChangeRecord({
             type: 'broker-registration-change',
@@ -262,15 +329,36 @@ export class KafkaRaftControllerState {
 
   protected get currentVoters(): KafkaStorageIdentity['controllerVoters'] {
       const metadataVoters = this.logManager?.controllerVoters;
-      if (metadataVoters && metadataVoters.length > 0) {
-        return metadataVoters;
+      let voters = this.identity.controllerVoters;
+      if (this.discoveredVoters.length > 0) {
+        voters = this.discoveredVoters;
       }
-      return this.discoveredVoters.length > 0 ? this.discoveredVoters : this.identity.controllerVoters;
+      if (metadataVoters && metadataVoters.length > 0) {
+        voters = metadataVoters;
+      }
+      const kraftVersion = this.logManager?.getFinalizedFeatureLevels().get('kraft.version') ??
+        this.identity.kraftVersion ?? 0;
+      return kraftVersion === 0 && this.legacyVoterOverrides.size > 0
+        ? voters.map((voter) => this.legacyVoterOverrides.get(voter.nodeId) ?? voter)
+        : voters;
     }
 
   protected get localIsVoter(): boolean {
-      return this.currentVoters.some((voter) => voter.nodeId === this.identity.nodeId &&
-        (this.identity.kraftVersion === 0 || voter.directoryId === this.identity.directoryId));
+      return this.currentVoters.some((voter) => this.isLocalController(voter));
+    }
+
+  protected isLocalController(voter: KafkaStorageIdentity['controllerVoters'][number]): boolean {
+      return voter.nodeId === this.identity.nodeId &&
+        (this.identity.kraftVersion === 0 || voter.directoryId === this.identity.directoryId);
+    }
+
+  protected clearReplicaProgress(replicaId: number): void {
+      this.replicaFetchOffsets.delete(replicaId);
+      this.replicaFetchDirectoryIds.delete(replicaId);
+      this.voterLastContactAt.delete(replicaId);
+      this.replicaLastFetchAt.delete(replicaId);
+      this.replicaLastCaughtUpAt.delete(replicaId);
+      this.replicaLastLeaderEndOffset.delete(replicaId);
     }
 
   get hasCurrentMetadataLeader(): boolean {
@@ -279,8 +367,8 @@ export class KafkaRaftControllerState {
       }
       const age = Date.now() - this.lastLeaderContactAt;
       return this.isLeader
-        ? this.failedHeartbeats < 3 && age <= electionTimeoutMs * 2
-        : this.leaderId >= 0 && age <= electionTimeoutMs;
+        ? age <= this.fetchTimeoutMs
+        : this.leaderId >= 0 && age <= this.electionTimeoutMs;
     }
 
   protected updateQuorumState(
@@ -299,7 +387,9 @@ export class KafkaRaftControllerState {
       return operation;
     }
 
-  protected scheduleElectionTimeout(delayMs = electionTimeoutMs + Math.floor(Math.random() * electionTimeoutMs)): void {
+  protected scheduleElectionTimeout(
+    delayMs = this.electionTimeoutMs + Math.floor(Math.random() * this.electionTimeoutMs),
+  ): void {
       if (this.closing || this.stopped || !this.started || this.isLeader ||
         (this.currentVoters.length === 0 && this.bootstrapEndpoints.length === 0)) {
         return;
@@ -325,18 +415,168 @@ export class KafkaRaftControllerState {
       if (this.closing || this.stopped || this.isLeader) {
         return;
       }
-      if (this.leaderId >= 0 && Date.now() - this.lastLeaderContactAt < electionTimeoutMs) {
+      if (this.leaderId >= 0 && Date.now() - this.lastLeaderContactAt < this.electionTimeoutMs) {
+        await this.tryAutoJoinController();
         this.scheduleElectionTimeout();
         return;
       }
       if (!this.localIsVoter) {
         await this.discoverLeader();
+        await this.tryAutoJoinController();
         this.scheduleElectionTimeout();
         return;
       }
       await this.runElection();
       if (!this.isLeader) {
         this.scheduleElectionTimeout();
+      }
+    }
+
+  protected async tryAutoJoinController(): Promise<void> {
+      const logManager = this.logManager;
+      if (!logManager || this.controllerVoterUpdateInProgress) {
+        return;
+      }
+      this.controllerVoterUpdateInProgress = true;
+      try {
+        const kraftVersion = logManager.getFinalizedFeatureLevels().get('kraft.version') ??
+          this.identity.kraftVersion ?? 0;
+        if (kraftVersion !== 0 && kraftVersion !== 1) {
+          return;
+        }
+        const voters = this.currentVoters;
+        const currentVoter = voters.find((voter) => voter.nodeId === this.identity.nodeId &&
+          (kraftVersion === 0 || voter.directoryId === this.identity.directoryId));
+        const staleVoters = kraftVersion === 1
+          ? voters.filter((voter) => voter.nodeId === this.identity.nodeId &&
+            voter.directoryId !== this.identity.directoryId)
+          : [];
+        const leader = voters.find((voter) => voter.nodeId === this.leaderId);
+        if (!leader) {
+          return;
+        }
+        const leaderIsLocal = this.isLocalController(leader);
+        const endpoint = leaderIsLocal ? undefined : this.endpointFor(leader);
+        if (!leaderIsLocal && !endpoint) {
+          return;
+        }
+        const peer = endpoint ? this.createPeerClient(endpoint, { requestTimeoutMs: this.requestTimeoutMs }) : undefined;
+        if (currentVoter) {
+          await this.updateLocalVoterRegistration(
+            logManager,
+            voters,
+            currentVoter,
+            kraftVersion,
+            leaderIsLocal,
+            peer,
+          );
+          return;
+        }
+        if (!this.autoJoinEnabled || kraftVersion !== 1 || !peer || !endpoint) {
+          return;
+        }
+        const membershipPeer = this.createPeerClient(endpoint, { requestTimeoutMs: 35_000 });
+        await this.addOrReplaceControllerVoter(membershipPeer, staleVoters[0]);
+      } finally {
+        this.controllerVoterUpdateInProgress = false;
+      }
+    }
+
+  protected async updateLocalVoterRegistration(
+    logManager: KafkaLogManager,
+    voters: readonly KafkaBootstrapVoter[],
+    currentVoter: KafkaBootstrapVoter,
+    kraftVersion: number,
+    leaderIsLocal: boolean,
+    peer: KafkaRaftPeerClient | undefined,
+  ): Promise<void> {
+      if (sameControllerEndpoints(currentVoter.endpoints, this.localControllerEndpoints) &&
+        currentVoter.minSupportedKRaftVersion === 0 && currentVoter.maxSupportedKRaftVersion === 1) {
+        return;
+      }
+      const updatedVoter: KafkaBootstrapVoter = {
+        ...currentVoter,
+        endpoints: this.localControllerEndpoints,
+        minSupportedKRaftVersion: 0,
+        maxSupportedKRaftVersion: 1,
+      };
+      if (leaderIsLocal) {
+        await this.storeLocalVoterRegistration(logManager, voters, updatedVoter, kraftVersion);
+        return;
+      }
+      if (!peer) {
+        return;
+      }
+      try {
+        const response = await peer.updateRaftVoter({
+          clusterId: this.identity.clusterId,
+          currentLeaderEpoch: this.epoch,
+          voterId: this.identity.nodeId,
+          voterDirectoryId: this.identity.directoryId,
+          listeners: this.localControllerEndpoints,
+          minSupportedKRaftVersion: 0,
+          maxSupportedKRaftVersion: 1,
+        });
+        if (response.errorCode === 0 && kraftVersion === 1) {
+          await this.fetchMetadataFromLeader();
+        }
+      } catch {
+        return;
+      }
+    }
+
+  protected async storeLocalVoterRegistration(
+    logManager: KafkaLogManager,
+    voters: readonly KafkaBootstrapVoter[],
+    updatedVoter: KafkaBootstrapVoter,
+    kraftVersion: number,
+  ): Promise<void> {
+      if (kraftVersion === 0) {
+        this.legacyVoterOverrides.set(updatedVoter.nodeId, updatedVoter);
+        return;
+      }
+      if (logManager.voterSetRecordOffset < logManager.metadataLogHighWatermark) {
+        await logManager.appendControllerVoterSet(voters.map((voter) =>
+          voter.nodeId === updatedVoter.nodeId && voter.directoryId === updatedVoter.directoryId
+            ? updatedVoter
+            : voter));
+      }
+    }
+
+  protected async addOrReplaceControllerVoter(
+    peer: KafkaRaftPeerClient,
+    staleVoter: KafkaBootstrapVoter | undefined,
+  ): Promise<void> {
+      if (staleVoter) {
+        try {
+          const response = await peer.removeRaftVoter({
+            clusterId: this.identity.clusterId,
+            voterId: staleVoter.nodeId,
+            voterDirectoryId: staleVoter.directoryId,
+          });
+          if (response.errorCode !== 0 && response.errorCode !== voterNotFound) {
+            return;
+          }
+          await this.fetchMetadataFromLeader();
+          return;
+        } catch {
+          return;
+        }
+      }
+      try {
+        const response = await peer.addRaftVoter({
+          clusterId: this.identity.clusterId,
+          timeoutMs: 30_000,
+          voterId: this.identity.nodeId,
+          voterDirectoryId: this.identity.directoryId,
+          listeners: this.localControllerEndpoints,
+          ackWhenCommitted: true,
+        });
+        if (response.errorCode === 0) {
+          await this.fetchMetadataFromLeader();
+        }
+      } catch {
+        return;
       }
     }
 
@@ -361,7 +601,7 @@ export class KafkaRaftControllerState {
         const localDirectoryId = this.identity.kraftVersion === 0 ? noDirectoryId : this.identity.directoryId;
         await this.updateQuorumState((state) => {
           if (state.leaderEpoch !== initialEpoch ||
-            (state.leaderId >= 0 && Date.now() - this.lastLeaderContactAt < electionTimeoutMs)) {
+            (state.leaderId >= 0 && Date.now() - this.lastLeaderContactAt < this.electionTimeoutMs)) {
             return state;
           }
           return {
@@ -397,6 +637,7 @@ export class KafkaRaftControllerState {
         this.leaderEpochStartOffset = this.logManager.metadataLogEndOffset;
         this.resetBrokerHeartbeatSessions(this.logManager);
         this.replicaFetchOffsets.clear();
+        this.replicaFetchDirectoryIds.clear();
         this.voterLastContactAt.clear();
         this.replicaLastFetchAt.clear();
         this.replicaLastCaughtUpAt.clear();
@@ -411,7 +652,6 @@ export class KafkaRaftControllerState {
           epoch: candidateEpoch,
         });
         this.lastLeaderContactAt = Date.now();
-        this.failedHeartbeats = 0;
         this.beginLeaderHeartbeats();
         this.beginPartitionLeadershipChecks();
       } finally {
@@ -423,7 +663,7 @@ export class KafkaRaftControllerState {
       const voters = this.currentVoters;
       const voterTargets = voters.flatMap((voter) => {
         const endpoint = this.endpointFor(voter);
-        return endpoint && voter.nodeId !== this.identity.nodeId ? [{ endpoint, voter }] : [];
+        return endpoint && !this.isLocalController(voter) ? [{ endpoint, voter }] : [];
       });
       const knownEndpointKeys = new Set(voterTargets.map(({ endpoint }) => `${endpoint.host}:${endpoint.port}`));
       const bootstrapTargets = voters.length === 0
@@ -436,7 +676,7 @@ export class KafkaRaftControllerState {
           return undefined;
         }
         try {
-          const response = await this.createPeerClient(endpoint, { requestTimeoutMs: 1_500 })
+          const response = await this.createPeerClient(endpoint, { requestTimeoutMs: this.requestTimeoutMs })
             .describeMetadataQuorum();
           const partition = response.topics.find((topic) => topic.name === '__cluster_metadata')
             ?.partitions.find((item) => item.partitionIndex === 0);
@@ -478,7 +718,7 @@ export class KafkaRaftControllerState {
           if (this.identity.kraftVersion === 0) {
             return undefined;
           }
-          const response = await this.createPeerClient(endpoint, { requestTimeoutMs: 1_500 }).requestVote({
+          const response = await this.createPeerClient(endpoint, { requestTimeoutMs: this.requestTimeoutMs }).requestVote({
             apiVersion: 2,
             clusterId: this.identity.clusterId,
             voterId: voter.nodeId,
@@ -542,7 +782,7 @@ export class KafkaRaftControllerState {
             return { nodeId: voter.nodeId, granted: false };
           }
           try {
-            const response = await this.createPeerClient(endpoint, { requestTimeoutMs: 1_500 }).requestVote({
+            const response = await this.createPeerClient(endpoint, { requestTimeoutMs: this.requestTimeoutMs }).requestVote({
               apiVersion: this.identity.kraftVersion === 0 ? 0 : 2,
               clusterId: this.identity.clusterId,
               voterId: voter.nodeId,
@@ -620,7 +860,7 @@ export class KafkaRaftControllerState {
     const leaderId = this.leaderId;
     const leader = this.currentVoters.find((voter) => voter.nodeId === leaderId);
     const endpoint = leader ? this.endpointFor(leader) : undefined;
-    if (!logManager || !leader || !endpoint || leaderId === this.identity.nodeId) {
+    if (!logManager || !leader || !endpoint || this.isLocalController(leader)) {
       return;
     }
     const response = await this.requestLeaderMetadata(logManager, leaderId, endpoint);
@@ -648,7 +888,7 @@ export class KafkaRaftControllerState {
     endpoint: KafkaControllerEndpoint,
   ): Promise<KafkaRaftFetchResponse | undefined> {
     try {
-      return await this.createPeerClient(endpoint, { requestTimeoutMs: 1_500 }).fetchMetadataLog({
+      return await this.createPeerClient(endpoint, { requestTimeoutMs: this.requestTimeoutMs }).fetchMetadataLog({
         clusterId: this.identity.clusterId,
         replicaId: this.identity.nodeId,
         maxWaitMs: 500,
@@ -666,6 +906,8 @@ export class KafkaRaftControllerState {
             lastFetchedEpoch: logManager.metadataLogLastFetchedEpoch,
             logStartOffset: logManager.metadataLogStartOffset,
             maxBytes: maxMetadataFetchBytes,
+            replicaDirectoryId: this.identity.directoryId,
+            highWatermark: logManager.metadataLogHighWatermark,
           }],
         }],
       });
@@ -722,6 +964,9 @@ export class KafkaRaftControllerState {
     if (!snapshotId) {
       return;
     }
+    const kraftVersion = logManager.getFinalizedFeatureLevels().get('kraft.version') ??
+      this.identity.kraftVersion ?? 0;
+    const fetchSnapshotApiVersion = kraftVersion >= 1 ? fetchSnapshotMaxVersion : fetchSnapshotMinVersion;
     if (snapshotId.endOffset < 0n || snapshotId.epoch < 0) {
       throw new KafkaProtocolError('Kafka metadata leader returned an invalid snapshot ID');
     }
@@ -735,6 +980,7 @@ export class KafkaRaftControllerState {
           maxBytes,
           leaderId,
           endpoint,
+          fetchSnapshotApiVersion,
         ),
         () => this.isCurrentFollowerLeader(leaderId, partition.currentLeaderEpoch),
       );
@@ -754,14 +1000,15 @@ export class KafkaRaftControllerState {
     maxBytes: number,
     leaderId: number,
     endpoint: KafkaControllerEndpoint,
+    apiVersion: number,
   ): Promise<{ readonly size: bigint; readonly position: bigint; readonly records: Uint8Array | null }> {
     if (!this.isCurrentFollowerLeader(leaderId, leaderEpoch)) {
       throw new RetryableMetadataSnapshotFetchError();
     }
     let response;
     try {
-      response = await this.createPeerClient(endpoint, { requestTimeoutMs: 1_500 })
-        .fetchMetadataSnapshot(fetchSnapshotMaxVersion, {
+      response = await this.createPeerClient(endpoint, { requestTimeoutMs: this.requestTimeoutMs })
+        .fetchMetadataSnapshot(apiVersion, {
         clusterId: this.identity.clusterId,
         replicaId: this.identity.nodeId,
         maxBytes,
@@ -831,13 +1078,17 @@ export class KafkaRaftControllerState {
       if (replicaId === this.identity.nodeId) {
         return this.hasCurrentMetadataLeader;
       }
+      const voter = this.currentVoters.find((candidate) => candidate.nodeId === replicaId);
+      if (voter && this.replicaFetchDirectoryIds.get(replicaId) !== voter.directoryId) {
+        return false;
+      }
       const lastContactAt = this.voterLastContactAt.get(replicaId);
       return lastContactAt !== undefined && Date.now() - lastContactAt <= brokerContactTimeoutMs;
     }
 
   protected beginPartitionLeadershipChecks(): void {
       if (this.closing || this.stopped || !this.isLeader || !this.hasCurrentMetadataLeader ||
-        this.currentVoters.length <= 1 || this.partitionLeadershipTask) {
+        this.partitionLeadershipTask) {
         return;
       }
       if (this.partitionLeadershipTimer !== undefined) {
@@ -863,14 +1114,33 @@ export class KafkaRaftControllerState {
     if (!logManager || !this.isLeader || !this.hasCurrentMetadataLeader) {
       return;
     }
+    const uncleanElectionCheckDue = this.shouldCheckUncleanLeaderElection();
+    const preferredLeaderElectionCheckDue = this.preferredLeaderElectionCheckPending ||
+      this.shouldCheckPreferredLeaderElection();
+    this.preferredLeaderElectionCheckPending = false;
+    let preferredLeaderElectionCount = 0;
     const changes: KafkaPartitionChangeRequest[] = [];
     for (const current of logManager.getCommittedPartitionRecords()) {
       if (!this.isLeader || !this.hasCurrentMetadataLeader) {
         return;
       }
-      const change = this.partitionLeadershipChange(current, logManager);
+      let electPreferredLeader = preferredLeaderElectionCheckDue &&
+        this.isPreferredLeaderElectionEligible(current, logManager);
+      if (electPreferredLeader && preferredLeaderElectionCount >= maxPreferredLeaderElectionsPerCheck) {
+        this.preferredLeaderElectionCheckPending = true;
+        electPreferredLeader = false;
+      }
+      const change = this.partitionLeadershipChange(
+        current,
+        logManager,
+        uncleanElectionCheckDue,
+        electPreferredLeader,
+      );
       if (change) {
         changes.push(change);
+        if (electPreferredLeader) {
+          preferredLeaderElectionCount += 1;
+        }
       }
     }
     await this.commitPartitionLeadershipChanges(changes, logManager);
@@ -879,6 +1149,8 @@ export class KafkaRaftControllerState {
   private partitionLeadershipChange(
     current: KafkaPartitionRecord,
     logManager: KafkaLogManager,
+    uncleanElectionCheckDue: boolean,
+    electPreferredLeader: boolean,
   ): KafkaPartitionChangeRequest | undefined {
     const leaderContactFresh = current.leader >= 0 && this.isReplicaContactFresh(current.leader);
     const leaderExcludedByBrokerState = this.isBrokerRegistrationUnavailable(current.leader, logManager);
@@ -886,8 +1158,20 @@ export class KafkaRaftControllerState {
     const stableLeader = leaderAvailable && current.isr.includes(current.leader);
     const unavailableIsrReplicas = new Set(current.isr.filter((replicaId) =>
       this.isBrokerRegistrationUnavailable(replicaId, logManager)));
-    if ((leaderContactFresh && !leaderAvailable && !leaderExcludedByBrokerState) ||
-      (stableLeader && unavailableIsrReplicas.size === 0)) {
+    if (leaderContactFresh && !leaderAvailable && !leaderExcludedByBrokerState) {
+      return undefined;
+    }
+    if (stableLeader && unavailableIsrReplicas.size === 0) {
+      const preferredReplica = current.replicas[0];
+      if (electPreferredLeader && preferredReplica !== undefined) {
+        return {
+          topicId: current.topicId,
+          partitionId: current.partitionId,
+          expectedLeaderEpoch: current.leaderEpoch,
+          expectedPartitionEpoch: current.partitionEpoch,
+          leader: preferredReplica,
+        };
+      }
       return undefined;
     }
     const liveIsrSet = new Set(current.isr.filter((replicaId) =>
@@ -897,12 +1181,14 @@ export class KafkaRaftControllerState {
       liveIsrSet.add(current.leader);
     }
     const liveIsr = current.replicas.filter((replicaId) => liveIsrSet.has(replicaId));
-    const nextLeader = leaderAvailable ? current.leader : liveIsr[0] ?? -1;
+    const uncleanLeader = this.uncleanLeaderCandidate(current, logManager, liveIsr, uncleanElectionCheckDue);
+    const nextLeader = leaderAvailable ? current.leader : liveIsr[0] ?? uncleanLeader ?? -1;
     if (nextLeader < 0) {
       return undefined;
     }
+    const nextIsr = uncleanLeader === undefined ? liveIsr : [uncleanLeader];
     const leaderChanged = nextLeader !== current.leader;
-    const isrChanged = !sameReplicaSet(liveIsr, current.isr);
+    const isrChanged = !sameReplicaSet(nextIsr, current.isr);
     if (!leaderChanged && !isrChanged) {
       return undefined;
     }
@@ -911,9 +1197,66 @@ export class KafkaRaftControllerState {
       partitionId: current.partitionId,
       expectedLeaderEpoch: current.leaderEpoch,
       expectedPartitionEpoch: current.partitionEpoch,
-      ...(isrChanged ? { isr: liveIsr } : {}),
+      ...(isrChanged ? { isr: nextIsr } : {}),
       ...(leaderChanged ? { leader: nextLeader } : {}),
+      ...(uncleanLeader !== undefined && current.leaderRecoveryState !== 1 ? { leaderRecoveryState: 1 } : {}),
     };
+  }
+
+  private shouldCheckPreferredLeaderElection(): boolean {
+    if (!this.autoLeaderRebalanceEnabled) {
+      return false;
+    }
+    const now = Date.now();
+    if (this.nextPreferredLeaderElectionCheckAt === 0) {
+      this.nextPreferredLeaderElectionCheckAt = now + this.leaderImbalanceCheckIntervalMs;
+      return false;
+    }
+    if (now < this.nextPreferredLeaderElectionCheckAt) {
+      return false;
+    }
+    this.nextPreferredLeaderElectionCheckAt = now + this.leaderImbalanceCheckIntervalMs;
+    return true;
+  }
+
+  private isPreferredLeaderElectionEligible(current: KafkaPartitionRecord, logManager: KafkaLogManager): boolean {
+    const preferredReplica = current.replicas[0];
+    return preferredReplica !== undefined && current.leader >= 0 && current.leader !== preferredReplica &&
+      current.addingReplicas.length === 0 && current.removingReplicas.length === 0 &&
+      current.isr.includes(current.leader) && current.isr.includes(preferredReplica) &&
+      current.isr.every((replicaId) => this.isReplicaMetadataActive(replicaId, logManager)) &&
+      this.isReplicaMetadataActive(current.leader, logManager) &&
+      this.isReplicaMetadataActive(preferredReplica, logManager);
+  }
+
+  private shouldCheckUncleanLeaderElection(): boolean {
+    const now = Date.now();
+    if (this.nextUncleanLeaderElectionCheckAt === 0) {
+      this.nextUncleanLeaderElectionCheckAt = now + uncleanLeaderElectionCheckIntervalMs;
+      return false;
+    }
+    if (now < this.nextUncleanLeaderElectionCheckAt) {
+      return false;
+    }
+    this.nextUncleanLeaderElectionCheckAt = now + uncleanLeaderElectionCheckIntervalMs;
+    return true;
+  }
+
+  private uncleanLeaderCandidate(
+    current: KafkaPartitionRecord,
+    logManager: KafkaLogManager,
+    liveIsr: readonly number[],
+    checkDue: boolean,
+  ): number | undefined {
+    if (liveIsr.length > 0 || !checkDue) {
+      return undefined;
+    }
+    const topicName = logManager.getTopicName(current.topicId);
+    if (topicName === undefined || logManager.getTopicConfigValues(topicName)
+      .get('unclean.leader.election.enable')?.trim().toLowerCase() !== 'true') {
+      return undefined;
+    }
+    return current.replicas.find((replicaId) => this.isReplicaMetadataActive(replicaId, logManager));
   }
 
   private async commitPartitionLeadershipChanges(
@@ -945,9 +1288,23 @@ export class KafkaRaftControllerState {
     this.scheduleElectionTimeout(0);
   }
 
-  protected recordReplicaFetch(replicaId: number, fetchOffset: bigint, logManager: KafkaLogManager): void {
+  protected recordReplicaFetch(
+    replicaId: number,
+    fetchOffset: bigint,
+    logManager: KafkaLogManager,
+    replicaDirectoryId?: string,
+  ): void {
       if (replicaId < 0 || replicaId === this.identity.nodeId) {
         return;
+      }
+      const voter = this.currentVoters.find((candidate) => candidate.nodeId === replicaId);
+      if (voter && voter.directoryId !== noDirectoryId && voter.directoryId !== replicaDirectoryId) {
+        return;
+      }
+      if (voter) {
+        this.replicaFetchDirectoryIds.set(replicaId, voter.directoryId);
+      } else {
+        this.replicaFetchDirectoryIds.delete(replicaId);
       }
       const now = Date.now();
       const leaderEndOffset = logManager.metadataLogEndOffset;
@@ -966,11 +1323,15 @@ export class KafkaRaftControllerState {
       this.voterLastContactAt.set(replicaId, now);
       this.replicaLastFetchAt.set(replicaId, Math.max(previousFetchAt ?? -1, now));
       this.replicaLastLeaderEndOffset.set(replicaId, leaderEndOffset);
-      const quorumOffsets = this.currentVoters.map((voter) =>
-        voter.nodeId === this.identity.nodeId
-          ? logManager.metadataLogEndOffset
-          : this.replicaFetchOffsets.get(voter.nodeId) ?? 0n,
-      ).sort((left, right) => compareOrderedScalars(right, left));
+      const quorumOffsets = this.currentVoters.map((voter) => {
+        if (voter.nodeId === this.identity.nodeId) {
+          return logManager.metadataLogEndOffset;
+        }
+        if (this.replicaFetchDirectoryIds.get(voter.nodeId) !== voter.directoryId) {
+          return 0n;
+        }
+        return this.replicaFetchOffsets.get(voter.nodeId) ?? 0n;
+      }).sort((left, right) => compareOrderedScalars(right, left));
       const majorityOffset = quorumOffsets[this.quorumSize() - 1];
       if (majorityOffset !== undefined && majorityOffset > this.leaderEpochStartOffset &&
         majorityOffset > logManager.metadataLogHighWatermark) {
@@ -1018,7 +1379,7 @@ export class KafkaRaftControllerState {
           return { nodeId: voter.nodeId, acknowledged: false };
         }
         try {
-          const response = await this.createPeerClient(endpoint, { requestTimeoutMs: 1_500 })
+          const response = await this.createPeerClient(endpoint, { requestTimeoutMs: this.requestTimeoutMs })
             .beginQuorumEpoch({
               apiVersion: this.identity.kraftVersion === 0 ? 0 : 1,
               clusterId: this.identity.clusterId,
@@ -1056,8 +1417,7 @@ export class KafkaRaftControllerState {
       }
       const acknowledgements = 1 + responses.filter(({ acknowledged }) => acknowledged).length;
       if (acknowledgements < this.quorumSize()) {
-        this.failedHeartbeats += 1;
-        if (this.failedHeartbeats >= 3) {
+        if (Date.now() - this.lastLeaderContactAt >= this.fetchTimeoutMs) {
           const localId = this.identity.nodeId;
           await this.updateQuorumState((state) => state.leaderId === localId
             ? { ...state, leaderId: -1 }
@@ -1067,8 +1427,8 @@ export class KafkaRaftControllerState {
           return;
         }
       } else {
-        this.failedHeartbeats = 0;
         this.lastLeaderContactAt = now;
+        await this.tryAutoJoinController();
       }
       void this.fenceOneExpiredBroker().catch((cause: unknown) => this.failBackgroundTask(cause));
       void this.logManager?.maybeCreateMetadataSnapshot().catch((cause: unknown) => this.failBackgroundTask(cause));
@@ -1094,7 +1454,7 @@ export class KafkaRaftControllerState {
             return;
           }
           try {
-            await this.createPeerClient(endpoint, { requestTimeoutMs: 1_500 }).endQuorumEpoch({
+            await this.createPeerClient(endpoint, { requestTimeoutMs: this.requestTimeoutMs }).endQuorumEpoch({
               apiVersion: this.identity.kraftVersion === 0 ? 0 : 1,
               clusterId: this.identity.clusterId,
               topics: [{
@@ -1127,10 +1487,10 @@ export class KafkaRaftControllerState {
         return 0;
       }
       if (candidatePosition >= candidates.length) {
-        return electionTimeoutMs;
+        return this.electionTimeoutMs;
       }
-      const baseDelay = Math.floor(electionTimeoutMs / 2 ** (candidates.length - 1));
-      return Math.min(electionTimeoutMs, baseDelay * 2 ** (candidatePosition - 1));
+      const baseDelay = Math.floor(this.electionTimeoutMs / 2 ** (candidates.length - 1));
+      return Math.min(this.electionTimeoutMs, baseDelay * 2 ** (candidatePosition - 1));
     }
 
   protected quorumSize(): number {

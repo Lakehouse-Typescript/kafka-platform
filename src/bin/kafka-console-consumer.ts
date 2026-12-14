@@ -295,8 +295,14 @@ function createConsumerOptions(
   const autoCommitIntervalMs = autoCommitEnabled
     ? parseInteger(properties.get('auto.commit.interval.ms'), 'auto.commit.interval.ms', 5_000, 0)
     : undefined;
+  const maxPollRecords = parseInteger(properties.get('max.poll.records'), 'max.poll.records', 500, 1);
   const hasConsumerGroup = partition === undefined;
   const useAutoCommit = hasConsumerGroup && autoCommitEnabled && maxMessages === undefined;
+  const maxPollIntervalMs = parseInteger(properties.get('max.poll.interval.ms'), 'max.poll.interval.ms', 300_000, 1);
+  const rackId = properties.get('client.rack');
+  const rebalanceTimeoutMs = properties.has('rebalance.timeout.ms')
+    ? parseInteger(properties.get('rebalance.timeout.ms'), 'rebalance.timeout.ms', 300_000, 1)
+    : maxPollIntervalMs;
   return {
     ...(hasConsumerGroup ? {
       groupId: explicitGroupId ?? 'console-consumer-' + randomInt(100_000),
@@ -305,13 +311,14 @@ function createConsumerOptions(
     ...(hasConsumerGroup && properties.get('group.instance.id') !== undefined
       ? { groupInstanceId: properties.get('group.instance.id')! }
       : {}),
+    ...(rackId === undefined ? {} : { rackId }),
+    ...(hasConsumerGroup ? { maxPollIntervalMs } : {}),
     ...(groupProtocol === 'classic' ? {
       sessionTimeoutMs: parseInteger(properties.get('session.timeout.ms'), 'session.timeout.ms', 45_000, 1),
       heartbeatIntervalMs: parseInteger(properties.get('heartbeat.interval.ms'), 'heartbeat.interval.ms', 3_000, 1),
     } : {}),
-    rebalanceTimeoutMs: properties.has('max.poll.interval.ms')
-      ? parseInteger(properties.get('max.poll.interval.ms'), 'max.poll.interval.ms', 300_000, 1)
-      : parseInteger(properties.get('rebalance.timeout.ms'), 'rebalance.timeout.ms', 300_000, 1),
+    rebalanceTimeoutMs,
+    maxPollRecords,
     fetchMaxWaitMs,
     fetchMinBytes: parseInteger(properties.get('fetch.min.bytes'), 'fetch.min.bytes', 1),
     fetchMaxBytes: parseInteger(properties.get('fetch.max.bytes'), 'fetch.max.bytes', 50 * 1024 * 1024, 1),

@@ -81,7 +81,7 @@ controller listener reads the KRaft metadata log.
 | CreatePartitions | 37 | v0–v3 | v0–v3 |
 | DeleteTopics | 20 | v1–v6 | v1–v6 |
 | ElectLeaders | 43 | v0–v2 | v0–v2 |
-| AlterPartition | 56 | — | v2 |
+| AlterPartition | 56 | — | v2–v3 |
 | AlterPartitionReassignments | 45 | v0–v1 | v0–v1 |
 | ListPartitionReassignments | 46 | v0 | v0 |
 | DescribeLogDirs | 35 | v1–v5 | — |
@@ -92,12 +92,14 @@ controller listener reads the KRaft metadata log.
 | IncrementalAlterConfigs | 44 | v0–v1 | v0–v1 |
 | ListConfigResources | 74 | v0–v1 | — |
 
+AlterPartition v3 carries broker epochs for ISR members, allowing the controller to validate replica registrations while v2 remains available for older interbroker peers. Replica Fetch v15 and later supplies each follower’s registered broker epoch to the leader.
+
 ### Records and transactions
 
 | API | Key | Broker | Controller |
 | --- | --- | --- | --- |
 | Produce | 0 | v3–v13 | — |
-| Fetch | 1 | v4–v18 | v12 |
+| Fetch | 1 | v4–v18 | v4–v18 |
 | ListOffsets | 2 | v1–v11 | — |
 | OffsetForLeaderEpoch | 23 | v2–v4 | — |
 | DeleteRecords | 21 | v0–v2 | — |
@@ -150,7 +152,7 @@ controller listener reads the KRaft metadata log.
 | API | Key | Broker | Controller |
 | --- | --- | --- | --- |
 | SaslHandshake | 17 | v0–v1 | v0–v1 |
-| SaslAuthenticate | 36 | v0–v2 | v0 |
+| SaslAuthenticate | 36 | v0–v2 | v0–v2 |
 | DescribeUserScramCredentials | 50 | v0 | v0 |
 | AlterUserScramCredentials | 51 | v0 | v0 |
 | DescribeAcls | 29 | v1–v3 | v1–v3 |
@@ -171,9 +173,13 @@ The controller replicates cluster metadata through KRaft. Vote v0–v2
 elects the leader. Static quorums use Vote v0, BeginQuorumEpoch v0, and
 EndQuorumEpoch v0. Dynamic quorums use the KIP-853 voter keys and endpoints in
 Vote v2, BeginQuorumEpoch v1, and EndQuorumEpoch v1.
-Controller Fetch v12 returns the metadata high watermark, leader, and
-epoch, and supports long polling. Voter fetch progress advances the high
-watermark.
+Controller Fetch advertises v4–v18. KRaft metadata fetches negotiate v12–v18,
+using leader epoch validation, topic IDs, and long polling. Fetch v17 carries
+the follower directory ID, and v18 carries its known high watermark. The leader
+matches dynamic voter progress against the registered directory ID before it
+advances the metadata high watermark.
+Static quorum snapshot transfers use FetchSnapshot v0; dynamic quorum transfers
+use v1 to carry the follower directory ID and current leader endpoints.
 
 Brokers register their incarnation, endpoints, supported features, and log
 directories with the controller. BrokerHeartbeat reports metadata log
@@ -211,9 +217,10 @@ resigns. `KafkaClient.addRaftVoter()` and `KafkaClient.removeRaftVoter()` expose
 these operations.
 
 UpdateRaftVoter v0 runs on the controller listener. It validates the current
-leader epoch, confirms the updated voter supports the finalized `kraft.version`
-and advertises the controller listener, then appends the updated voter set. Its
-response includes the current leader and epoch.
+leader epoch, confirms the voter supports the finalized `kraft.version`, and
+updates the voter’s listener endpoints. Dynamic quorum updates are written to
+the metadata log; static quorum updates are held in the active leader’s state.
+The response includes the current leader and epoch.
 
 Dynamic quorums can format a new controller as an observer with the current bootstrap voter entries,
 its own node ID, and its local controller endpoint. The observer fetches the
@@ -349,10 +356,14 @@ The TypeScript client exposes CreateTopics v2 with per-topic result details.
 | Topic setting | Default |
 | --- | --- |
 | `cleanup.policy` | `delete` for user topics, `compact` for offsets and transaction state |
+| `max.message.bytes` | Broker `message.max.bytes` setting |
+| `index.interval.bytes` | 4096 |
+| `segment.index.bytes` | 10 MiB |
 | `segment.bytes` | 1 GiB |
 | `segment.ms` | 7 days |
 | `retention.ms` | 7 days |
 | `retention.bytes` | Unlimited |
+| `min.insync.replicas` | Broker `min.insync.replicas` setting |
 | `delete.retention.ms` | 24 hours |
 | `min.cleanable.dirty.ratio` | 0.5 |
 | `min.compaction.lag.ms` | 0 |
@@ -361,6 +372,10 @@ The TypeScript client exposes CreateTopics v2 with per-topic result details.
 Set `cleanup.policy` to `delete`, `compact`, `delete,compact`, or an empty
 value. The broker persists topic settings as Kafka `ConfigRecord` entries
 and restores them with the metadata log.
+The topic's `max.message.bytes` override controls the largest record batch
+accepted for that topic; without an override, the broker's `message.max.bytes`
+setting applies. Network request size remains controlled separately by
+`maxRequestBytes`.
 
 Compaction runs on the cleanup interval, five minutes by default. It
 checkpoints progress, applies the dirty ratio and lag settings, and retains
@@ -370,7 +385,22 @@ codecs. It rolls segments when required by the maximum compaction lag.
 
 DescribeConfigs v1–v4 reports effective values, config sources, supported topic
 config metadata, and dynamic broker defaults through an empty broker resource
-name. IncrementalAlterConfigs v0–v1 supports SET and DELETE
+name. Broker `message.max.bytes` accepts dynamic cluster defaults and per-broker
+overrides; topics without `max.message.bytes` use the effective broker value.
+`log.segment.bytes` and `log.roll.ms` use the same dynamic scopes and update
+topics without their corresponding segment overrides. Log retention, local
+retention, and remote-copy lag defaults also update topics without corresponding
+topic overrides. Dynamic log cleaner defaults cover tombstone retention,
+compaction ratio, and minimum and maximum compaction lag for topics without
+corresponding topic overrides. `log.cleanup.policy` sets the default policy
+for user topics without an explicit cleanup policy; coordinator-managed topics
+keep their required policies. `min.insync.replicas` accepts dynamic cluster
+defaults and per-broker overrides and applies to topics without an explicit
+topic value.
+`log.index.interval.bytes` and `log.index.size.max.bytes` supply dynamic
+defaults for topics without their matching topic-level settings and update live
+partition logs after the metadata change commits.
+IncrementalAlterConfigs v0–v1 supports SET and DELETE
 for the topic settings accepted by CreateTopics, including validate-only
 requests. Updates are recorded as Kafka `ConfigRecord` entries and applied to
 live partition logs.
@@ -488,10 +518,17 @@ await admin.createAcls({
 });
 ```
 
-ACL enforcement is enabled with `aclAuthorizer` in `KafkaBrokerServerOptions`
-or `--acl-authorizer`. Checks use committed ACL records for topic, group,
-cluster, and transactional ID resources. SCRAM sessions use
-`User:<username>` principals. Connections without SASL use `User:ANONYMOUS`.
+ACL enforcement uses `aclAuthorizer` in `KafkaBrokerServerOptions` or
+`--acl-authorizer` for the built-in policy. An embedded broker can supply a
+custom `authorizer`; the CLI loads a TypeScript policy module with
+`--authorizer-module`. Both paths receive committed ACL records for topic,
+group, cluster, and transactional ID resources. A custom policy implements
+`KafkaAuthorizer.authorize()` and `authorizeByResourceType()` with synchronous
+boolean results. Each call includes `KafkaAuthorizerRequestContext` with the API
+key and version, client ID, connection ID, listener identity, and security
+protocol. A policy may
+implement `close()` for shutdown cleanup. SCRAM sessions use `User:<username>`
+principals. Connections without SASL use `User:ANONYMOUS`.
 Configure `superUsers` for administrative principals. The default policy
 requires a matching ACL. `allowEveryoneIfNoAclFound` grants access to a
 resource when it has no ACL entries.
@@ -622,6 +659,22 @@ and checkpoint it at clean close or recovery. The controller refreshes ISR
 membership from broker contact and replication
 progress using Kafka’s `replica.lag.time.max.ms` default of 30,000 ms, and elects
 leaders from the committed ISR.
+
+Topic timestamp settings select producer `CreateTime` or broker-assigned
+`LogAppendTime`. `CreateTime` records follow the topic's before and after time
+bounds. `LogAppendTime` records receive one broker timestamp per Produce
+partition append. The broker retains producer sequences and recalculates the
+batch checksum; `compression.type` determines the stored data-batch codec.
+Topic `compression.type` selects the final codec for data batches. The default
+`producer` setting retains the producer codec; `uncompressed`, `gzip`, `snappy`,
+`lz4`, and `zstd` select a broker codec. Re-encoding updates the batch length
+and CRC while preserving offsets, timestamps, producer metadata, and control
+batches.
+Topic compression levels select gzip (`compression.gzip.level`, default `-1`),
+LZ4 (`compression.lz4.level`, default `9`), or Zstandard
+(`compression.zstd.level`, default `3`) effort when the broker re-encodes a
+batch. Producer clients can set the same levels through `compressionGzipLevel`,
+`compressionLz4Level`, and `compressionZstdLevel`.
 InitProducerId v0–v6 allocates persistent producer IDs. Versions 2 and later
 use flexible encoding, versions 3 and later carry an optional producer identity,
 and version 6 carries `enable2Pc` and `keepPreparedTxn`. The broker's
@@ -649,7 +702,10 @@ later of these transaction APIs use flexible encoding. TxnOffsetCommit v2 carrie
 committed leader epochs, while v3 adds group member, generation, and instance
 identity fields with Kafka-compatible membership validation. Version 6 carries
 topic IDs in place of names, resolved through broker metadata and client metadata
-lookup. Produce requests use versions through v13, including topic IDs in v13.
+lookup. The broker stores the real topic ID in the `OffsetCommitValue` v4
+tagged field. Clients use v5 topic names for metadata entries without IDs and
+refresh metadata before retrying an `UNKNOWN_TOPIC_ID` response. Produce
+requests use versions through v13, including topic IDs in v13.
 Producer clients use AddPartitionsToTxn v0–v3 to enlist partitions before
 Produce. Broker-to-coordinator AddPartitionsToTxn v4–v5 batches transactions
 and supports read-only partition verification; v5 includes the
@@ -700,13 +756,16 @@ the returned details.
 Partition logs track each open transaction’s first offset and completed abort
 ranges. Fetch v4 returns the high watermark, the last stable offset, and
 aborted transaction metadata. Fetch v5 also returns the log start offset, and
-followers report their log start offset on each Fetch request. Versions 7–11
-carry fetch session, preferred replica, and rack fields. Versions 12–18 use
-flexible encoding, leader epoch validation, topic IDs, and replica-state fields.
+followers report their log start offset on each Fetch request. Versions 7–10
+carry fetch sessions. Fetch v11 adds the rack ID request field and preferred
+read replica response field. Versions 12–18 use flexible encoding, leader epoch
+validation, topic IDs, and replica-state fields.
 Version 16 reports current leader endpoints, and version 18 carries replica
 high-watermark information. The native client negotiates the highest common
-Fetch version and supplies topic IDs and leader epochs when available. Fetch
-waits up to the requested maximum wait for the minimum response size.
+Fetch version, sends the configured rack ID, and supplies topic IDs and leader
+epochs when available. It caches a preferred read replica until metadata
+refresh and returns to the leader when that route is unavailable. Fetch waits
+up to the requested maximum wait for the minimum response size.
 
 `read_committed` fetches stop at the last stable offset. Consumers use the
 abort metadata and control batches to skip aborted records. The TypeScript
@@ -754,6 +813,9 @@ current topic-ID assignment. The response supplies the updated member epoch,
 heartbeat interval, and server assignment. Version 1 adds RE2-compatible topic
 subscription patterns matched against complete topic names. The TypeScript client exposes the API as
 `consumerGroupHeartbeat(request)`.
+With `group.consumer.rack.aware.assignment.enable` enabled, the broker uses
+member rack IDs and replica broker racks for rack-aware `uniform` and `range`
+assignment. The setting defaults to `false`.
 
 ConsumerGroupDescribe v0–v1 reports modern group state, group and assignment
 epochs, assignor, member metadata and subscriptions, current assignments, and
@@ -866,6 +928,11 @@ shared OffsetCommit and OffsetFetch versions.
 Classic group members negotiate a shared protocol through JoinGroup. The elected
 group leader returns its client-side assignment through SyncGroup. Heartbeats
 refresh each member’s session, and a membership change starts a new generation.
+ConsumerProtocol subscription v3 carries a member rack ID after the generation
+ID. Range assignment uses replica rack metadata to prefer local members while
+preserving balanced per-topic quotas and co-partitioned topic alignment. Sticky
+and Cooperative Sticky assignment keep work balanced while improving rack
+locality where placements can be exchanged cleanly.
 
 ListGroups returns classic groups with active members or committed offsets.
 DescribeGroups reports group state, protocol, member metadata, and member

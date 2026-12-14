@@ -79,6 +79,12 @@ export abstract class KafkaClientBase {
 
   protected compression!: KafkaCompressionCodec;
 
+  protected compressionGzipLevel!: number;
+
+  protected compressionLz4Level!: number;
+
+  protected compressionZstdLevel!: number;
+
   protected batchSizeBytes!: number;
 
   protected lingerMs!: number;

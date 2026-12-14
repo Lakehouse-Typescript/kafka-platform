@@ -373,7 +373,12 @@ export abstract class KafkaClientProducer extends KafkaClientConnection {
             partitions: partitions.map(({ partition, messages }) => ({
               partitionIndex: partition,
               records: messages,
-              batchOptions: { compression: this.compression },
+              batchOptions: {
+                compression: this.compression,
+                compressionGzipLevel: this.compressionGzipLevel,
+                compressionLz4Level: this.compressionLz4Level,
+                compressionZstdLevel: this.compressionZstdLevel,
+              },
             })),
           }],
         }, this.maxFrameBytes),
@@ -909,6 +914,9 @@ export abstract class KafkaClientProducer extends KafkaClientConnection {
       producerEpoch: this.producerEpoch,
       baseSequence,
       compression: this.compression,
+      compressionGzipLevel: this.compressionGzipLevel,
+      compressionLz4Level: this.compressionLz4Level,
+      compressionZstdLevel: this.compressionZstdLevel,
       ...(transactionalId === null ? {} : { isTransactional: true }),
     });
     const pending: PendingIdempotentBatch = {

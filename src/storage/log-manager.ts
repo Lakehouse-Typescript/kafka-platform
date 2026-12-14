@@ -1,10 +1,18 @@
 export type { KafkaLogManagerOptions, KafkaMetadataSnapshotChunk, KafkaMetadataSnapshotChunkReader, KafkaLogDirectoryView, KafkaTopicCreationResult, KafkaTopicPartitionExpansionResult, KafkaTopicDeletionResult, KafkaTopicPartitionMetadata, KafkaPartitionChangeResult, KafkaPartitionChangeRequest } from './log-manager-internal.js';
-import { type KafkaLogManagerOptions, KafkaProtocolError, type KafkaStorageDirectoryIdentity, type KafkaStorageIdentity, defaultLogRetentionBytes, defaultLogRetentionMs, defaultRetentionCheckIntervalMs, loadKafkaStorageDirectoryIdentity, loadKafkaStorageIdentity, mkdir, realpath } from './log-manager-internal.js';
+import { type KafkaLogManagerOptions, KafkaProtocolError, type KafkaStorageDirectoryIdentity, type KafkaStorageIdentity, defaultLogRetentionBytes, defaultLogRetentionMs, defaultRetentionCheckIntervalMs, loadKafkaStorageDirectoryIdentity, loadKafkaStorageIdentity, mkdir, realpath, readdir, join } from './log-manager-internal.js';
 import { KafkaLogManagerApplication } from './log-manager-application.js';
 import type { KafkaRemoteLogMetadataManager } from './remote-log-metadata.js';
 import { type KafkaRemoteLogSegmentTransferManager } from './remote-log-transfer.js';
 import type { KafkaRemoteLogStorageProvider } from './remote-log-storage.js';
 import { kafkaNoDirectoryId } from './bootstrap-snapshot.js';
+import {
+  isKafkaCompressionType,
+  isKafkaGzipCompressionLevel,
+  isKafkaLz4CompressionLevel,
+  isKafkaZstdCompressionLevel,
+} from '../protocol/compression.js';
+import { maxKafkaDecompressedMessageBytes } from '../protocol/record-limits.js';
+import { delayedDeletionDeadline, scheduleDelayedDeletion } from './delayed-file-deletion.js';
 
 function validateLogDirectoryOption(options: KafkaLogManagerOptions): void {
   const directories = options.logDirectories;
@@ -90,6 +98,8 @@ function isInvalidOptionalInt64(value: bigint | undefined, minimum: bigint): boo
 function hasInvalidLogRetentionBounds(options: KafkaLogManagerOptions): boolean {
   const limits: readonly (readonly [bigint | undefined, bigint])[] = [
     [options.logSegmentMs, 1n],
+    [options.logSegmentJitterMs, 0n],
+    [options.logSegmentDeleteDelayMs, 0n],
     [options.logRetentionMs, -1n],
     [options.logRetentionBytes, -1n],
     [options.logLocalRetentionMs, -2n],
@@ -98,6 +108,21 @@ function hasInvalidLogRetentionBounds(options: KafkaLogManagerOptions): boolean 
     [options.logRemoteCopyLagBytes, -1n],
   ];
   return limits.some(([value, minimum]) => isInvalidOptionalInt64(value, minimum));
+}
+
+function hasInvalidLogSyncSettings(options: KafkaLogManagerOptions): boolean {
+  return (options.logAppendSyncIntervalMs !== undefined &&
+      (!Number.isSafeInteger(options.logAppendSyncIntervalMs) || options.logAppendSyncIntervalMs < 0 ||
+        options.logAppendSyncIntervalMs > 1000)) ||
+    isInvalidOptionalInt64(options.logFlushSchedulerIntervalMs, 0n) ||
+    isInvalidOptionalInt64(options.logFlushIntervalMessages, 1n) ||
+    isInvalidOptionalInt64(options.logFlushIntervalMs, 0n);
+}
+
+function hasInvalidMaxDecompressedMessageBytes(options: KafkaLogManagerOptions): boolean {
+  const value = options.maxDecompressedMessageBytes;
+  return value !== undefined && (!Number.isSafeInteger(value) || value < 1 ||
+    value > maxKafkaDecompressedMessageBytes);
 }
 
 function hasInvalidLogManagerLimits(
@@ -109,9 +134,18 @@ function hasInvalidLogManagerLimits(
         options.minInSyncReplicas > 0x7fff_ffff)) ||
     !Number.isSafeInteger(retentionCheckIntervalMs) || retentionCheckIntervalMs < 1 ||
     retentionCheckIntervalMs > 0x7fff_ffff ||
-    (options.logAppendSyncIntervalMs !== undefined &&
-      (!Number.isSafeInteger(options.logAppendSyncIntervalMs) || options.logAppendSyncIntervalMs < 0 ||
-        options.logAppendSyncIntervalMs > 1000));
+    hasInvalidMaxDecompressedMessageBytes(options) ||
+    (options.replicaHighWatermarkCheckpointIntervalMs !== undefined &&
+      !Number.isSafeInteger(options.replicaHighWatermarkCheckpointIntervalMs)) ||
+    hasInvalidLogSyncSettings(options) ||
+    (options.logMessageTimestampType !== undefined && options.logMessageTimestampType !== 'CreateTime' &&
+      options.logMessageTimestampType !== 'LogAppendTime') ||
+    (options.compressionType !== undefined && !isKafkaCompressionType(options.compressionType)) ||
+    (options.compressionGzipLevel !== undefined && !isKafkaGzipCompressionLevel(options.compressionGzipLevel)) ||
+    (options.compressionLz4Level !== undefined && !isKafkaLz4CompressionLevel(options.compressionLz4Level)) ||
+    (options.compressionZstdLevel !== undefined && !isKafkaZstdCompressionLevel(options.compressionZstdLevel)) ||
+    isInvalidOptionalInt64(options.logMessageTimestampBeforeMaxMs, 0n) ||
+    isInvalidOptionalInt64(options.logMessageTimestampAfterMaxMs, 0n);
 }
 
 function hasInvalidRemoteLogStorageProvider(options: KafkaLogManagerOptions): boolean {
@@ -184,9 +218,26 @@ export class KafkaLogManager extends KafkaLogManagerApplication implements Kafka
   }
   private async initializeOnOpen(): Promise<void> {
     await this.loadDirectoryState();
+    await Promise.all(this.storageDirectories.map(async (directory) => {
+      const topicsDirectory = join(directory.path, 'topics');
+      const entries = await readdir(topicsDirectory).catch((cause: unknown) => {
+        if ((cause as NodeJS.ErrnoException).code === 'ENOENT') {
+          return [];
+        }
+        throw cause;
+      });
+      for (const entry of entries) {
+        const deleteAfterMs = delayedDeletionDeadline(entry);
+        if (deleteAfterMs !== undefined) {
+          scheduleDelayedDeletion(join(topicsDirectory, entry), deleteAfterMs);
+        }
+      }
+    }));
     await this.recover();
     await this.resumePendingDirectoryMoves();
     await this.cleanupRetentionOnce();
     this.startRetentionCleanup();
+    this.startLogFlushScheduler();
+    this.startHighWatermarkCheckpointScheduler();
   }
 }

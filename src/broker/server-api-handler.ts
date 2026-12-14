@@ -18,7 +18,8 @@ import { decodeUpdateFeaturesRequest, encodeUpdateFeaturesResponse, updateFeatur
 
 
 
-import { type KafkaAclAuthorizer, kafkaAclOperations, kafkaAclResourceTypes } from './acl-authorizer.js';
+import { type KafkaAuthorizer, kafkaAclOperations, kafkaAclResourceTypes } from './acl-authorizer.js';
+import { withKafkaAuthorizerRequestContext } from './authorizer-request-context.js';
 import { alterConfigsApiResponse, describeConfigsApiResponse, incrementalAlterConfigsApiResponse } from './config-api-handler.js';
 import { dispatchClusterManagementApiRequest as dispatchKafkaClusterManagementApiRequest } from './cluster-management-api-handler.js';
 import { dispatchRecordAndOffsetApiRequest as dispatchKafkaRecordAndOffsetApiRequest } from './record-offset-api-handler.js';
@@ -111,8 +112,9 @@ interface KafkaControllerForwardContext {
 
 interface KafkaBrokerServerApiHost extends KafkaBrokerServerRuntime {
   readonly brokerLoggerManager: KafkaBrokerLoggerManager;
-  readonly aclAuthorizer: KafkaAclAuthorizer | undefined;
+  readonly aclAuthorizer: KafkaAuthorizer | undefined;
   readonly autoCreateTopics: boolean;
+  securityProtocolForListener(listener: 'broker' | 'controller', listenerName: string): string | undefined;
   brokerAddresses(listenerName?: string): readonly (KafkaBrokerServerAddress & { readonly nodeId: number })[];
   brokerMetadata(listenerName?: string): readonly (KafkaBrokerServerAddress & { readonly nodeId: number })[];
   readonly brokerTls: KafkaTLSOptions | undefined;
@@ -144,6 +146,8 @@ interface KafkaBrokerServerApiHost extends KafkaBrokerServerRuntime {
   readonly logSegmentBytes: number;
   readonly logSegmentMs: bigint;
   readonly maxBatchBytes: number;
+  readonly messageMaxBytes: number;
+  readonly maxDecompressedMessageBytes: number;
   readonly maxRequestBytes: number;
   readonly maxResponseBytes: number;
   readonly minInSyncReplicas: number;
@@ -494,6 +498,34 @@ async dispatchShareGroupApiRequest(
   }
 
 async dispatch(
+    request: ReturnType<typeof decodeBrokerRequest>,
+    signal: AbortSignal,
+    listener: 'broker' | 'controller',
+    listenerName: string,
+    clientHost: string,
+    connectionId: string,
+    saslSession: KafkaSaslSession,
+    quotaContext: KafkaRequestQuotaContext,
+  ): Promise<Uint8Array | null> {
+    if (this.host.aclAuthorizer === undefined) {
+      return this.dispatchRequest(
+        request, signal, listener, listenerName, clientHost, connectionId, saslSession, quotaContext,
+      );
+    }
+    return withKafkaAuthorizerRequestContext({
+      apiKey: request.apiKey,
+      apiVersion: request.apiVersion,
+      clientId: request.clientId,
+      connectionId,
+      listener,
+      listenerName,
+      securityProtocol: this.host.securityProtocolForListener(listener, listenerName),
+    }, () => this.dispatchRequest(
+      request, signal, listener, listenerName, clientHost, connectionId, saslSession, quotaContext,
+    ));
+  }
+
+  private dispatchRequest(
     request: ReturnType<typeof decodeBrokerRequest>,
     signal: AbortSignal,
     listener: 'broker' | 'controller',
@@ -1138,6 +1170,8 @@ describeConfigsResponse(
         replicaLagTimeMaxMs: this.host.replicaLagTimeMaxMs,
         maxRequestBytes: this.host.maxRequestBytes,
         maxBatchBytes: this.host.maxBatchBytes,
+        messageMaxBytes: this.host.messageMaxBytes,
+        maxDecompressedMessageBytes: this.host.maxDecompressedMessageBytes,
         producerIdExpirationMs: this.host.producerIdExpirationMs,
         maxTransactionTimeoutMs: this.host.maxTransactionTimeoutMs,
         transaction2PcEnabled: this.host.options.transaction2PcEnabled ?? false,
@@ -1153,6 +1187,10 @@ describeConfigsResponse(
         logRemoteCopyLagBytes: this.host.logRemoteCopyLagBytes,
         logRetentionCheckIntervalMs: this.host.logRetentionCheckIntervalMs,
         logAppendSyncIntervalMs: this.host.logAppendSyncIntervalMs,
+        logFlushSchedulerIntervalMs: this.host.options.logFlushSchedulerIntervalMs ?? 0x7fff_ffff_ffff_ffffn,
+        logFlushIntervalMessages: this.host.options.logFlushIntervalMessages ?? 0x7fff_ffff_ffff_ffffn,
+        logFlushIntervalMs: this.host.options.logFlushIntervalMs ??
+          this.host.options.logFlushSchedulerIntervalMs ?? 0x7fff_ffff_ffff_ffffn,
         groupStreamsAssignorNames: streamsGroupAssignorNames(this.host.options),
         groupShareDeliveryCountLimit: this.host.options.groupShareDeliveryCountLimit ?? 5,
         groupShareRecordLockDurationMs: this.host.options.groupShareRecordLockDurationMs ?? 30_000,

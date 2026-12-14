@@ -1,5 +1,6 @@
 import { KafkaBrokerError, KafkaProtocolError, KafkaTransportError } from '../errors.js';
 import type { KafkaBroker, KafkaMetadata } from '../protocol/metadata.js';
+import { offsetOutOfRange } from '../protocol/error-codes.js';
 import { brokerError, decodeFetchResponse, encodeFetchRequest, fetchApiKey } from '../protocol/consumer.js';
 import { decodeRecordSetWithPosition } from '../protocol/record-batch.js';
 import { appendFetchedBatchRecords, compareKafkaConsumerRecords, groupAssignedFetchPartitions, partitionKey, retriableFetchErrorCodes, throwIfAborted, waitForAbort } from './kafka-consumer-shared.js';
@@ -7,7 +8,30 @@ import type { AssignedFetchPartition, KafkaConsumerBrokerFetchResult, KafkaConsu
 import { KafkaConsumerOffsets } from './kafka-consumer-offsets.js';
 import { performance } from 'node:perf_hooks';
 
+interface KafkaConsumerFetchBatch extends KafkaConsumerBrokerFetchResult {
+  readonly assignmentRevision: number;
+  readonly seekRevisionsAtFetch: ReadonlyMap<string, number>;
+}
+
+interface BufferedKafkaConsumerPartitionFetch {
+  records: KafkaConsumerRecord[];
+  readonly nextOffset: bigint | undefined;
+  readonly nextLeaderEpoch: number | undefined;
+  readonly assignmentRevision: number;
+  readonly seekRevision: number;
+}
+
+interface PreferredReadReplica {
+  readonly nodeId: number;
+  readonly expiresAt: number;
+}
+
 export abstract class KafkaConsumerFetch extends KafkaConsumerOffsets {
+  private readonly pendingPartitionFetches = new Map<string, BufferedKafkaConsumerPartitionFetch>();
+  private readonly preferredReadReplicas = new Map<string, PreferredReadReplica>();
+
+  private nextPollPartitionKey: string | undefined;
+
   private lastPollStartedAt: number | undefined;
   private pollIdleObservations = 0;
   private pollIdleRatioAverage = 0;
@@ -28,7 +52,9 @@ export abstract class KafkaConsumerFetch extends KafkaConsumerOffsets {
     if (this.rebalanceCallbackDepth > 0) {
       throw new KafkaTransportError('Cannot poll while a rebalance callback is running');
     }
+    this.beginPollActivity();
     const operation = this.pollQueue.then(async () => {
+      await this.waitForPollTimeout();
       const startedAt = performance.now();
       const previousPollStartedAt = this.lastPollStartedAt;
       this.lastPollStartedAt = startedAt;
@@ -55,6 +81,7 @@ export abstract class KafkaConsumerFetch extends KafkaConsumerOffsets {
         await this.maybeAutoCommit(signal);
         return await this.fetchAssignedPartitions(signal);
       } finally {
+        this.endPollActivity();
         const finishedAt = performance.now();
         const pollTimeMs = Math.max(0, finishedAt - startedAt);
         const timeSinceLastPollMs = previousPollStartedAt === undefined
@@ -92,8 +119,10 @@ export abstract class KafkaConsumerFetch extends KafkaConsumerOffsets {
   }
 
   protected async fetchAssignedPartitions(signal?: AbortSignal): Promise<readonly KafkaConsumerRecord[]> {
+    this.discardStalePartitionFetches();
+    let batch: KafkaConsumerFetchBatch;
     try {
-      return await this.fetchAssignedPartitionsWithCurrentMetadata(signal);
+      batch = await this.fetchAssignedPartitionsWithCurrentMetadata(signal);
     } catch (cause) {
       throwIfAborted(signal);
       if (!(cause instanceof KafkaTransportError) &&
@@ -104,8 +133,10 @@ export abstract class KafkaConsumerFetch extends KafkaConsumerOffsets {
         this.client.fetchMetadata([...new Set(this.currentAssignment.map(({ topic }) => topic))]),
         signal,
       );
-      return this.fetchAssignedPartitionsWithCurrentMetadata(signal);
+      batch = await this.fetchAssignedPartitionsWithCurrentMetadata(signal);
     }
+    this.bufferFetchedPartitions(batch);
+    return this.collectPolledRecords();
   }
 
   protected groupAssignedFetchPartitionsByBroker(
@@ -129,11 +160,12 @@ export abstract class KafkaConsumerFetch extends KafkaConsumerOffsets {
           partition: partition.partition,
         });
       }
-      const broker = brokers.get(partitionMetadata.leaderId);
-      if (!broker) {
+      const leaderBroker = brokers.get(partitionMetadata.leaderId);
+      if (!leaderBroker) {
         throw new KafkaProtocolError(`Kafka metadata has no address for leader ${partitionMetadata.leaderId}`);
       }
       const key = partitionKey(partition.topic, partition.partition);
+      const broker = this.preferredReadReplicaBroker(key, partitionMetadata.leaderId, brokers) ?? leaderBroker;
       const fetchOffset = this.positions.get(key);
       if (fetchOffset === undefined) {
         throw new KafkaProtocolError(`Kafka consumer has no position for ${partition.topic} partition ${partition.partition}`);
@@ -144,6 +176,7 @@ export abstract class KafkaConsumerFetch extends KafkaConsumerOffsets {
         topic: partition.topic,
         partition: partition.partition,
         fetchOffset,
+        currentLeaderId: partitionMetadata.leaderId,
         currentLeaderEpoch: partitionMetadata.leaderEpoch ?? -1,
         lastFetchedEpoch: this.positionLeaderEpochs.get(key) ?? -1,
       });
@@ -152,21 +185,71 @@ export abstract class KafkaConsumerFetch extends KafkaConsumerOffsets {
     return { partitionsByBroker, seekRevisionsAtFetch };
   }
 
+  private preferredReadReplicaBroker(
+    key: string,
+    leaderId: number,
+    brokers: ReadonlyMap<number, KafkaBroker>,
+  ): KafkaBroker | undefined {
+    const preferred = this.preferredReadReplicas.get(key);
+    if (!preferred) {
+      return undefined;
+    }
+    if (preferred.expiresAt <= performance.now() || preferred.nodeId === leaderId) {
+      this.preferredReadReplicas.delete(key);
+      return undefined;
+    }
+    const broker = brokers.get(preferred.nodeId);
+    if (!broker) {
+      this.preferredReadReplicas.delete(key);
+      return undefined;
+    }
+    return broker;
+  }
+
+  private clearPreferredReadReplicaForResponse(
+    requested: AssignedFetchPartition,
+    fetchBrokerId: number,
+  ): boolean {
+    if (fetchBrokerId === requested.currentLeaderId) {
+      return false;
+    }
+    const key = partitionKey(requested.topic, requested.partition);
+    if (this.preferredReadReplicas.get(key)?.nodeId === fetchBrokerId) {
+      this.preferredReadReplicas.delete(key);
+    }
+    return true;
+  }
+
+  private clearPreferredReadReplicasForBroker(
+    brokerId: number,
+    partitions: readonly AssignedFetchPartition[],
+  ): void {
+    for (const partition of partitions) {
+      if (partition.currentLeaderId === brokerId) {
+        continue;
+      }
+      const key = partitionKey(partition.topic, partition.partition);
+      if (this.preferredReadReplicas.get(key)?.nodeId === brokerId) {
+        this.preferredReadReplicas.delete(key);
+      }
+    }
+  }
+
   protected async applyBrokerFetchResults(
     results: readonly KafkaConsumerBrokerFetchResult[],
     seekRevisionsAtFetch: ReadonlyMap<string, number>,
     assignmentRevision: number,
     signal?: AbortSignal,
-  ): Promise<readonly KafkaConsumerRecord[]> {
+  ): Promise<KafkaConsumerBrokerFetchResult> {
     if (assignmentRevision !== this.assignmentRevision) {
-      return [];
+      return { records: [], nextOffsets: new Map(), nextLeaderEpochs: new Map(), resetPartitions: [] };
     }
     const resetPartitions = results.flatMap(({ resetPartitions: reset }) => reset);
     const resetOffsets = resetPartitions.length > 0
       ? await this.fetchResetPositions(resetPartitions, signal)
       : new Map<string, bigint>();
     if (assignmentRevision !== this.assignmentRevision) {
-      return [];
+      return { records: [], nextOffsets: new Map(), nextLeaderEpochs: new Map(), resetPartitions: [] };
     }
     const assignedKeys = new Set(this.currentAssignment.map(({ topic, partition }) =>
       partitionKey(topic, partition)));
@@ -177,27 +260,30 @@ export abstract class KafkaConsumerFetch extends KafkaConsumerOffsets {
         this.positionLeaderEpochs.set(key, -1);
       }
     }
+    const nextOffsets = new Map<string, bigint>();
+    const nextLeaderEpochs = new Map<string, number>();
     for (const result of results) {
       for (const [key, offset] of result.nextOffsets) {
         if (assignedKeys.has(key) &&
           (this.seekRevisions.get(key) ?? 0) === seekRevisionsAtFetch.get(key)) {
-          this.positions.set(key, offset);
+          nextOffsets.set(key, offset);
         }
       }
       for (const [key, leaderEpoch] of result.nextLeaderEpochs) {
         if (assignedKeys.has(key) &&
           (this.seekRevisions.get(key) ?? 0) === seekRevisionsAtFetch.get(key)) {
-          this.positionLeaderEpochs.set(key, leaderEpoch);
+          nextLeaderEpochs.set(key, leaderEpoch);
         }
       }
     }
-    return results.flatMap(({ records }) => records)
+    const records = results.flatMap(({ records }) => records)
       .filter(({ topic, partition }) => {
         const key = partitionKey(topic, partition);
         return assignedKeys.has(key) &&
           (this.seekRevisions.get(key) ?? 0) === seekRevisionsAtFetch.get(key);
       })
       .sort(compareKafkaConsumerRecords);
+    return { records, nextOffsets, nextLeaderEpochs, resetPartitions: [] };
   }
 
   protected async fetchPartitionsFromBroker(
@@ -206,39 +292,51 @@ export abstract class KafkaConsumerFetch extends KafkaConsumerOffsets {
     metadata: KafkaMetadata,
     metadataTopics: ReadonlyMap<string, NamedKafkaMetadataTopic>,
     seekRevisionsAtFetch: ReadonlyMap<string, number>,
+    assignmentRevision: number,
     signal?: AbortSignal,
   ): Promise<KafkaConsumerBrokerFetchResult> {
     const topics = groupAssignedFetchPartitions(partitions);
-    const { response, apiVersion } = await this.requestBrokerWithVersion(
-      broker,
-      fetchApiKey,
-      { minimum: 4, maximum: 18 },
-      (version) => encodeFetchRequest(version, {
-        maxWaitMs: this.fetchMaxWaitMs,
-        minBytes: this.fetchMinBytes,
-        maxBytes: this.fetchMaxBytes,
-        isolationLevel: this.isolationLevel === 'read_committed' ? 1 : 0,
-        clusterId: metadata.clusterId ?? null,
-        topics: topics.map((topic) => {
-          const topicMetadata = metadataTopics.get(topic.topic);
-          return {
-            name: topic.topic,
-            ...(topicMetadata?.topicId === undefined ? {} : { topicId: topicMetadata.topicId }),
-            partitions: topic.partitions.map((partition) => ({
-              partitionIndex: partition.partition,
-              currentLeaderEpoch: partition.currentLeaderEpoch,
-              fetchOffset: partition.fetchOffset,
-              lastFetchedEpoch: partition.lastFetchedEpoch,
-              maxBytes: this.partitionFetchMaxBytes,
-            })),
-          };
+    let responseBody: Uint8Array;
+    let apiVersion: number;
+    try {
+      const fetched = await this.requestBrokerWithVersion(
+        broker,
+        fetchApiKey,
+        { minimum: 4, maximum: 18 },
+        (version) => encodeFetchRequest(version, {
+          maxWaitMs: this.fetchMaxWaitMs,
+          minBytes: this.fetchMinBytes,
+          maxBytes: this.fetchMaxBytes,
+          isolationLevel: this.isolationLevel === 'read_committed' ? 1 : 0,
+          clusterId: metadata.clusterId ?? null,
+          rackId: this.rackId ?? '',
+          topics: topics.map((topic) => {
+            const topicMetadata = metadataTopics.get(topic.topic);
+            return {
+              name: topic.topic,
+              ...(topicMetadata?.topicId === undefined ? {} : { topicId: topicMetadata.topicId }),
+              partitions: topic.partitions.map((partition) => ({
+                partitionIndex: partition.partition,
+                currentLeaderEpoch: partition.currentLeaderEpoch,
+                fetchOffset: partition.fetchOffset,
+                lastFetchedEpoch: partition.lastFetchedEpoch,
+                maxBytes: this.partitionFetchMaxBytes,
+              })),
+            };
+          }),
         }),
-      }),
-      undefined,
-      signal,
-    );
-    const decoded = decodeFetchResponse(apiVersion, response.body);
+        undefined,
+        signal,
+      );
+      responseBody = fetched.response.body;
+      apiVersion = fetched.apiVersion;
+    } catch (cause) {
+      this.clearPreferredReadReplicasForBroker(broker.nodeId, partitions);
+      throw cause;
+    }
+    const decoded = decodeFetchResponse(apiVersion, responseBody);
     if (decoded.errorCode !== 0) {
+      this.clearPreferredReadReplicasForBroker(broker.nodeId, partitions);
       throw brokerError(decoded.errorCode, 'Fetch');
     }
     const result: KafkaConsumerBrokerFetchResult = {
@@ -247,6 +345,7 @@ export abstract class KafkaConsumerFetch extends KafkaConsumerOffsets {
       nextLeaderEpochs: new Map(),
       resetPartitions: [],
     };
+    const retryOnLeaders = new Map<number, AssignedFetchPartition[]>();
     for (const requested of partitions) {
       const topicId = metadataTopics.get(requested.topic)?.topicId;
       const topicResponse = decoded.topics.find(({ name, topicId: responseTopicId }) =>
@@ -256,7 +355,47 @@ export abstract class KafkaConsumerFetch extends KafkaConsumerOffsets {
       if (!partitionResponse) {
         throw new KafkaProtocolError(`Fetch response omitted ${requested.topic} partition ${requested.partition}`);
       }
-      this.processFetchPartitionResponse(requested, partitionResponse, seekRevisionsAtFetch, result);
+      const retryOnLeader = this.processFetchPartitionResponse(
+        requested,
+        partitionResponse,
+        broker.nodeId,
+        assignmentRevision,
+        seekRevisionsAtFetch,
+        result,
+      );
+      if (retryOnLeader) {
+        const leaderPartitions = retryOnLeaders.get(requested.currentLeaderId) ?? [];
+        leaderPartitions.push(requested);
+        retryOnLeaders.set(requested.currentLeaderId, leaderPartitions);
+      }
+    }
+    if (retryOnLeaders.size > 0) {
+      const brokers = new Map(metadata.brokers.map((candidate) => [candidate.nodeId, candidate]));
+      const leaderResults = await Promise.all([...retryOnLeaders].map(([leaderId, leaderPartitions]) => {
+        const leader = brokers.get(leaderId);
+        if (!leader) {
+          throw new KafkaProtocolError(`Kafka metadata has no address for leader ${leaderId}`);
+        }
+        return this.fetchPartitionsFromBroker(
+          leader,
+          leaderPartitions,
+          metadata,
+          metadataTopics,
+          seekRevisionsAtFetch,
+          assignmentRevision,
+          signal,
+        );
+      }));
+      for (const leaderResult of leaderResults) {
+        result.records.push(...leaderResult.records);
+        for (const [key, offset] of leaderResult.nextOffsets) {
+          result.nextOffsets.set(key, offset);
+        }
+        for (const [key, epoch] of leaderResult.nextLeaderEpochs) {
+          result.nextLeaderEpochs.set(key, epoch);
+        }
+        result.resetPartitions.push(...leaderResult.resetPartitions);
+      }
     }
     return result;
   }
@@ -264,22 +403,38 @@ export abstract class KafkaConsumerFetch extends KafkaConsumerOffsets {
   protected processFetchPartitionResponse(
     requested: AssignedFetchPartition,
     partitionResponse: KafkaDecodedFetchPartitionResponse,
+    fetchBrokerId: number,
+    assignmentRevision: number,
     seekRevisionsAtFetch: ReadonlyMap<string, number>,
     result: KafkaConsumerBrokerFetchResult,
-  ): void {
+  ): boolean {
     const requestedKey = partitionKey(requested.topic, requested.partition);
-    if ((this.seekRevisions.get(requestedKey) ?? 0) !== seekRevisionsAtFetch.get(requestedKey)) {
-      return;
+    if (assignmentRevision !== this.assignmentRevision ||
+      (this.seekRevisions.get(requestedKey) ?? 0) !== seekRevisionsAtFetch.get(requestedKey)) {
+      return false;
     }
-    if (partitionResponse.errorCode === 1) {
+    if (partitionResponse.errorCode === offsetOutOfRange) {
+      if (this.clearPreferredReadReplicaForResponse(requested, fetchBrokerId)) {
+        return true;
+      }
       result.resetPartitions.push({ topic: requested.topic, partition: requested.partition });
-      return;
+      return false;
     }
     if (partitionResponse.errorCode !== 0) {
+      this.clearPreferredReadReplicaForResponse(requested, fetchBrokerId);
       throw brokerError(
         partitionResponse.errorCode,
         `Fetch for ${requested.topic} partition ${requested.partition}`,
       );
+    }
+    if (partitionResponse.preferredReadReplica >= 0) {
+      const refreshIntervalMs = this.client.getMetadataRefreshIntervalMs();
+      this.preferredReadReplicas.set(requestedKey, {
+        nodeId: partitionResponse.preferredReadReplica,
+        expiresAt: refreshIntervalMs === 0
+          ? Number.POSITIVE_INFINITY
+          : performance.now() + refreshIntervalMs,
+      });
     }
     const endOffset = this.isolationLevel === 'read_committed'
       ? partitionResponse.lastStableOffset
@@ -290,13 +445,14 @@ export abstract class KafkaConsumerFetch extends KafkaConsumerOffsets {
     if (partitionResponse.divergingEpoch) {
       result.nextOffsets.set(requestedKey, partitionResponse.divergingEpoch.endOffset);
       result.nextLeaderEpochs.set(requestedKey, partitionResponse.divergingEpoch.epoch);
-      return;
+      return false;
     }
     const records = partitionResponse.records;
     if (!records) {
-      return;
+      return false;
     }
     this.collectPartitionFetchRecords(requested, records, partitionResponse, result);
+    return false;
   }
 
   protected collectPartitionFetchRecords(
@@ -362,13 +518,22 @@ export abstract class KafkaConsumerFetch extends KafkaConsumerOffsets {
     }
   }
 
-  protected async fetchAssignedPartitionsWithCurrentMetadata(signal?: AbortSignal): Promise<readonly KafkaConsumerRecord[]> {
-    const activeAssignment = this.currentAssignment.filter(({ topic, partition }) =>
-      !this.pausedPartitions.has(partitionKey(topic, partition)));
-    if (activeAssignment.length === 0) {
-      return [];
-    }
+  protected async fetchAssignedPartitionsWithCurrentMetadata(signal?: AbortSignal): Promise<KafkaConsumerFetchBatch> {
     const assignmentRevision = this.assignmentRevision;
+    const activeAssignment = this.currentAssignment.filter(({ topic, partition }) => {
+      const key = partitionKey(topic, partition);
+      return !this.pausedPartitions.has(key) && !this.pendingPartitionFetches.has(key);
+    });
+    if (activeAssignment.length === 0) {
+      return {
+        records: [],
+        nextOffsets: new Map(),
+        nextLeaderEpochs: new Map(),
+        resetPartitions: [],
+        assignmentRevision,
+        seekRevisionsAtFetch: new Map(),
+      };
+    }
     const metadata = this.client.metadataSnapshot;
     if (!metadata) {
       throw new KafkaTransportError('Kafka metadata is unavailable to the consumer');
@@ -389,8 +554,139 @@ export abstract class KafkaConsumerFetch extends KafkaConsumerOffsets {
         metadata,
         metadataTopics,
         seekRevisionsAtFetch,
+        assignmentRevision,
         signal,
       )));
-    return this.applyBrokerFetchResults(results, seekRevisionsAtFetch, assignmentRevision, signal);
+    const applied = await this.applyBrokerFetchResults(results, seekRevisionsAtFetch, assignmentRevision, signal);
+    return { ...applied, assignmentRevision, seekRevisionsAtFetch };
+  }
+
+  private discardStalePartitionFetches(): void {
+    const assignedKeys = new Set(this.currentAssignment.map(({ topic, partition }) =>
+      partitionKey(topic, partition)));
+    for (const [key, buffered] of this.pendingPartitionFetches) {
+      if (buffered.assignmentRevision !== this.assignmentRevision || !assignedKeys.has(key) ||
+        buffered.seekRevision !== (this.seekRevisions.get(key) ?? 0)) {
+        this.pendingPartitionFetches.delete(key);
+      }
+    }
+    for (const key of this.preferredReadReplicas.keys()) {
+      if (!assignedKeys.has(key)) {
+        this.preferredReadReplicas.delete(key);
+      }
+    }
+  }
+
+  private bufferFetchedPartitions(batch: KafkaConsumerFetchBatch): void {
+    if (batch.assignmentRevision !== this.assignmentRevision) {
+      return;
+    }
+    const recordsByPartition = new Map<string, KafkaConsumerRecord[]>();
+    for (const record of batch.records) {
+      const key = partitionKey(record.topic, record.partition);
+      const records = recordsByPartition.get(key) ?? [];
+      records.push(record);
+      recordsByPartition.set(key, records);
+    }
+    const keys = new Set([
+      ...recordsByPartition.keys(),
+      ...batch.nextOffsets.keys(),
+      ...batch.nextLeaderEpochs.keys(),
+    ]);
+    const assignedKeys = new Set(this.currentAssignment.map(({ topic, partition }) =>
+      partitionKey(topic, partition)));
+    for (const key of keys) {
+      const seekRevision = batch.seekRevisionsAtFetch.get(key);
+      if (!assignedKeys.has(key) || seekRevision === undefined ||
+        seekRevision !== (this.seekRevisions.get(key) ?? 0) || this.pendingPartitionFetches.has(key)) {
+        continue;
+      }
+      const records = recordsByPartition.get(key) ?? [];
+      const nextOffset = batch.nextOffsets.get(key);
+      const nextLeaderEpoch = batch.nextLeaderEpochs.get(key);
+      if (records.length === 0 && nextOffset === undefined && nextLeaderEpoch === undefined) {
+        continue;
+      }
+      this.pendingPartitionFetches.set(key, {
+        records,
+        nextOffset,
+        nextLeaderEpoch,
+        assignmentRevision: batch.assignmentRevision,
+        seekRevision,
+      });
+    }
+  }
+
+  private collectPolledRecords(): readonly KafkaConsumerRecord[] {
+    const availablePartitions = [...this.pendingPartitionFetches.entries()]
+      .filter(([key, buffered]) => !this.pausedPartitions.has(key) && buffered.records.length > 0)
+      .sort(([left], [right]) => left.localeCompare(right));
+    const availableKeys = availablePartitions.map(([key]) => key);
+    const availableRecords = new Map(availablePartitions);
+    const initialIndex = this.nextPollPartitionKey === undefined
+      ? 0
+      : Math.max(0, availableKeys.indexOf(this.nextPollPartitionKey));
+    let cursor = initialIndex;
+    const polledRecords: KafkaConsumerRecord[] = [];
+    const returnedCountByPartition = new Map<string, number>();
+    const lastReturnedByPartition = new Map<string, KafkaConsumerRecord>();
+    while (polledRecords.length < this.maxPollRecords && availableKeys.length > 0) {
+      let selected = false;
+      for (let offset = 0; offset < availableKeys.length; offset += 1) {
+        const index = (cursor + offset) % availableKeys.length;
+        const key = availableKeys[index];
+        if (key === undefined) {
+          continue;
+        }
+        const buffered = availableRecords.get(key);
+        if (!buffered) {
+          continue;
+        }
+        const returnedCount = returnedCountByPartition.get(key) ?? 0;
+        const record = buffered.records[returnedCount];
+        if (!record) {
+          continue;
+        }
+        polledRecords.push(record);
+        returnedCountByPartition.set(key, returnedCount + 1);
+        lastReturnedByPartition.set(key, record);
+        cursor = (index + 1) % availableKeys.length;
+        selected = true;
+        break;
+      }
+      if (!selected) {
+        break;
+      }
+    }
+    if (availableKeys.length > 0) {
+      this.nextPollPartitionKey = availableKeys[cursor];
+    }
+    const records = polledRecords.sort(compareKafkaConsumerRecords);
+    for (const [key, buffered] of this.pendingPartitionFetches) {
+      const returnedCount = returnedCountByPartition.get(key) ?? 0;
+      if (returnedCount > 0) {
+        buffered.records.splice(0, returnedCount);
+      }
+      const lastReturned = lastReturnedByPartition.get(key);
+      if (buffered.records.length > 0) {
+        if (lastReturned) {
+          this.positions.set(key, lastReturned.offset + 1n);
+          this.positionLeaderEpochs.set(key, lastReturned.leaderEpoch);
+        }
+        continue;
+      }
+      if (buffered.nextOffset !== undefined) {
+        this.positions.set(key, buffered.nextOffset);
+      } else if (lastReturned) {
+        this.positions.set(key, lastReturned.offset + 1n);
+      }
+      if (buffered.nextLeaderEpoch !== undefined) {
+        this.positionLeaderEpochs.set(key, buffered.nextLeaderEpoch);
+      } else if (lastReturned) {
+        this.positionLeaderEpochs.set(key, lastReturned.leaderEpoch);
+      }
+      this.pendingPartitionFetches.delete(key);
+    }
+    return records;
   }
 }

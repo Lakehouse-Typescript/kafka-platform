@@ -1,9 +1,85 @@
-import { type KafkaBootstrapVoter, type KafkaBrokerRegistrationRecord, type KafkaCommittedTopicMetadata, type KafkaControllerRegistrationRecord, KafkaMetadataCommitTimeoutError, type KafkaMetadataRecord, type KafkaPartitionChangeRecord, type KafkaPartitionLog, type KafkaPartitionLogRuntimeConfig, type KafkaPartitionRecord, KafkaProtocolError, type PersistedMetadata, type PersistedMetadataV1, access, clientQuotaRecordKey, compactCommittedHistory, defaultLogDeleteRetentionMs, defaultLogRetentionBytes, defaultLogRetentionMs, defaultLogSegmentBytes, defaultLogSegmentMs, defaultMaxCompactionLagMs, defaultMinCleanableDirtyRatio, defaultMinCompactionLagMs, defaultRetentionCheckIntervalMs, emitKafkaLog, encodeKafkaMetadataRecord, encodeRecordBatch, generateKafkaUuid, internalTopicsWithDefaultCompaction, internalTopicsWithoutDeleteRetention, join, kafka44SnapshotFeatureLevels, legacyMetadataFile, maxProducerId, open, parsePersistedMetadata, readFile, rename, scramCredentialKey, topicCleanupPolicies, topicConfigDouble, topicConfigInt32, topicConfigInt64, unassignedDirectoryId, validateKafkaBootstrapVoters, validateTopicName } from './log-manager-internal.js';
+import { type KafkaBootstrapVoter, type KafkaBrokerRegistrationRecord, type KafkaCommittedTopicMetadata, type KafkaControllerRegistrationRecord, KafkaMetadataCommitTimeoutError, type KafkaMetadataRecord, type KafkaPartitionChangeRecord, type KafkaPartitionLog, type KafkaPartitionLogRuntimeConfig, type KafkaPartitionRecord, KafkaProtocolError, type PersistedMetadata, type PersistedMetadataV1, access, clientQuotaRecordKey, compactCommittedHistory, defaultLogDeleteRetentionMs, defaultLogFlushIntervalMessages, defaultLogFlushIntervalMs, defaultLogFlushSchedulerIntervalMs, defaultLogIndexIntervalBytes, defaultLogIndexSizeMaxBytes, defaultLogRetentionBytes, defaultLogRetentionMs, defaultLogSegmentBytes, defaultLogSegmentDeleteDelayMs, defaultLogSegmentJitterMs, defaultLogSegmentMs, defaultMaxCompactionLagMs, defaultMinCleanableDirtyRatio, defaultMinCompactionLagMs, defaultReplicaHighWatermarkCheckpointIntervalMs, defaultRetentionCheckIntervalMs, emitKafkaLog, encodeKafkaMetadataRecord, encodeRecordBatch, generateKafkaUuid, internalTopicsWithDefaultCompaction, internalTopicsWithoutDeleteRetention, join, kafka44SnapshotFeatureLevels, legacyMetadataFile, maxProducerId, open, parsePersistedMetadata, readFile, rename, scramCredentialKey, topicCleanupPolicies, topicConfigDouble, topicConfigInt32, topicConfigInt64, topicConfigNonNegativeInt32, unassignedDirectoryId, validateKafkaBootstrapVoters, validateTopicName } from './log-manager-internal.js';
 import { KafkaLogManagerRemote } from './log-manager-remote.js';
+import { defaultKafkaMaxDecompressedMessageBytes, maxKafkaDecompressedMessageBytes } from '../protocol/record-limits.js';
 import {
   createUpdatedPartitionRecord,
   isValidNewPartition,
 } from './log-manager-application-utils.js';
+
+function topicIndexRuntimeConfig(
+  configs: ReadonlyMap<string, string> | undefined,
+  topicDefaults: ReadonlyMap<string, string>,
+): Pick<KafkaPartitionLogRuntimeConfig, 'logIndexIntervalBytes' | 'logIndexSizeMaxBytes'> {
+  return {
+    logIndexIntervalBytes: topicConfigNonNegativeInt32(
+      configs,
+      'index.interval.bytes',
+      Number(topicDefaults.get('index.interval.bytes') ?? defaultLogIndexIntervalBytes),
+    ) ?? defaultLogIndexIntervalBytes,
+    logIndexSizeMaxBytes: topicConfigInt32(
+      configs,
+      'segment.index.bytes',
+      Number(topicDefaults.get('segment.index.bytes') ?? defaultLogIndexSizeMaxBytes),
+      4,
+    ) ?? defaultLogIndexSizeMaxBytes,
+  };
+}
+
+function topicFileDeleteDelayMs(
+  configs: ReadonlyMap<string, string> | undefined,
+  topicDefaults: ReadonlyMap<string, string>,
+): bigint {
+  return topicConfigInt64(
+    configs,
+    'file.delete.delay.ms',
+    BigInt(topicDefaults.get('file.delete.delay.ms') ?? defaultLogSegmentDeleteDelayMs),
+  );
+}
+
+function topicRemoteStorageRuntimeConfig(
+  configs: ReadonlyMap<string, string> | undefined,
+  topicDefaults: ReadonlyMap<string, string>,
+  retentionMs: bigint,
+  retentionBytes: bigint,
+): Pick<KafkaPartitionLogRuntimeConfig,
+  'localRetentionMs' | 'localRetentionBytes' | 'remoteCopyLagMs' | 'remoteCopyLagBytes' | 'remoteStorageEnabled'> {
+  const configuredLocalRetentionMs = topicConfigInt64(
+    configs,
+    'local.retention.ms',
+    BigInt(topicDefaults.get('local.retention.ms') ?? '-2'),
+  );
+  const configuredLocalRetentionBytes = topicConfigInt64(
+    configs,
+    'local.retention.bytes',
+    BigInt(topicDefaults.get('local.retention.bytes') ?? '-2'),
+  );
+  const remoteCopyLagMs = topicConfigInt64(
+    configs,
+    'remote.copy.lag.ms',
+    BigInt(topicDefaults.get('remote.copy.lag.ms') ?? '0'),
+  );
+  const remoteCopyLagBytes = topicConfigInt64(
+    configs,
+    'remote.copy.lag.bytes',
+    BigInt(topicDefaults.get('remote.copy.lag.bytes') ?? '-1'),
+  );
+  const remoteStorageEnabled = configs?.get('remote.storage.enable')?.trim().toLowerCase() === 'true';
+  const remoteLogCopyDisabled = remoteStorageEnabled &&
+    configs?.get('remote.log.copy.disable')?.trim().toLowerCase() === 'true';
+  const localRetentionMs = remoteLogCopyDisabled || configuredLocalRetentionMs === -2n
+    ? retentionMs
+    : configuredLocalRetentionMs;
+  const localRetentionBytes = remoteLogCopyDisabled || configuredLocalRetentionBytes === -2n
+    ? retentionBytes
+    : configuredLocalRetentionBytes;
+  return {
+    localRetentionMs,
+    localRetentionBytes,
+    remoteCopyLagMs: remoteLogCopyDisabled ? 0n : remoteCopyLagMs,
+    remoteCopyLagBytes: remoteLogCopyDisabled ? -1n : remoteCopyLagBytes,
+    remoteStorageEnabled,
+  };
+}
 
 export abstract class KafkaLogManagerApplication extends KafkaLogManagerRemote {
   /** @internal */
@@ -698,53 +774,66 @@ protected override metadataLogPath(): string {
     topicName: string,
     configs: ReadonlyMap<string, string> | undefined,
   ): KafkaPartitionLogRuntimeConfig {
+    const topicDefaults = this.getTopicDefaultConfigValues(topicName);
     const cleanupPolicy = configs?.get('cleanup.policy') ??
+      topicDefaults.get('cleanup.policy') ??
       (internalTopicsWithDefaultCompaction.has(topicName) ? 'compact' : 'delete');
     const retentionMs = topicConfigInt64(
       configs,
       'retention.ms',
-      this.options.logRetentionMs ?? defaultLogRetentionMs,
+      BigInt(topicDefaults.get('retention.ms') ?? defaultLogRetentionMs),
     );
     const retentionBytes = topicConfigInt64(
       configs,
       'retention.bytes',
-      this.options.logRetentionBytes ?? defaultLogRetentionBytes,
+      BigInt(topicDefaults.get('retention.bytes') ?? defaultLogRetentionBytes),
     );
-    const localRetentionMs = topicConfigInt64(
+    const messageMaxBytes = this.effectiveMessageMaxBytes();
+    const maxDecompressedMessageBytes = topicConfigInt32(
       configs,
-      'local.retention.ms',
-      this.options.logLocalRetentionMs ?? -2n,
-    );
-    const localRetentionBytes = topicConfigInt64(
-      configs,
-      'local.retention.bytes',
-      this.options.logLocalRetentionBytes ?? -2n,
-    );
-    const remoteCopyLagMs = topicConfigInt64(
-      configs,
-      'remote.copy.lag.ms',
-      this.options.logRemoteCopyLagMs ?? 0n,
-    );
-    const remoteCopyLagBytes = topicConfigInt64(
-      configs,
-      'remote.copy.lag.bytes',
-      this.options.logRemoteCopyLagBytes ?? -1n,
-    );
+      'max.decompressed.message.bytes',
+      Number(topicDefaults.get('max.decompressed.message.bytes') ?? defaultKafkaMaxDecompressedMessageBytes),
+      1,
+      maxKafkaDecompressedMessageBytes,
+    ) ?? defaultKafkaMaxDecompressedMessageBytes;
     return {
-      logSegmentBytes: topicConfigInt32(configs, 'segment.bytes', this.options.logSegmentBytes ?? defaultLogSegmentBytes) ??
+      maxMessageBytes: topicConfigNonNegativeInt32(configs, 'max.message.bytes', messageMaxBytes) ?? messageMaxBytes,
+      maxDecompressedMessageBytes,
+      flushMessages: topicConfigInt64(
+        configs,
+        'flush.messages',
+        BigInt(topicDefaults.get('flush.messages') ?? defaultLogFlushIntervalMessages),
+      ),
+      flushMs: topicConfigInt64(
+        configs,
+        'flush.ms',
+        BigInt(topicDefaults.get('flush.ms') ?? this.options.logFlushSchedulerIntervalMs ?? defaultLogFlushIntervalMs),
+      ),
+      logSegmentBytes: topicConfigInt32(configs, 'segment.bytes', Number(topicDefaults.get('segment.bytes') ?? defaultLogSegmentBytes)) ??
         defaultLogSegmentBytes,
-      logSegmentMs: topicConfigInt64(configs, 'segment.ms', this.options.logSegmentMs ?? defaultLogSegmentMs),
+      ...topicIndexRuntimeConfig(configs, topicDefaults),
+      logSegmentMs: topicConfigInt64(configs, 'segment.ms', BigInt(topicDefaults.get('segment.ms') ?? defaultLogSegmentMs)),
+      logSegmentJitterMs: topicConfigInt64(configs, 'segment.jitter.ms', BigInt(topicDefaults.get('segment.jitter.ms') ?? defaultLogSegmentJitterMs)),
+      fileDeleteDelayMs: topicFileDeleteDelayMs(configs, topicDefaults),
       retentionMs,
       retentionBytes,
-      localRetentionMs: localRetentionMs === -2n ? retentionMs : localRetentionMs,
-      localRetentionBytes: localRetentionBytes === -2n ? retentionBytes : localRetentionBytes,
-      remoteCopyLagMs,
-      remoteCopyLagBytes,
-      remoteStorageEnabled: configs?.get('remote.storage.enable')?.trim().toLowerCase() === 'true',
+      ...topicRemoteStorageRuntimeConfig(configs, topicDefaults, retentionMs, retentionBytes),
       compactionEnabled: topicCleanupPolicies(cleanupPolicy).has('compact'),
-      minCleanableDirtyRatio: topicConfigDouble(configs, 'min.cleanable.dirty.ratio', defaultMinCleanableDirtyRatio),
-      minCompactionLagMs: topicConfigInt64(configs, 'min.compaction.lag.ms', defaultMinCompactionLagMs),
-      maxCompactionLagMs: topicConfigInt64(configs, 'max.compaction.lag.ms', defaultMaxCompactionLagMs),
+      minCleanableDirtyRatio: topicConfigDouble(
+        configs,
+        'min.cleanable.dirty.ratio',
+        Number(topicDefaults.get('min.cleanable.dirty.ratio') ?? defaultMinCleanableDirtyRatio),
+      ),
+      minCompactionLagMs: topicConfigInt64(
+        configs,
+        'min.compaction.lag.ms',
+        BigInt(topicDefaults.get('min.compaction.lag.ms') ?? defaultMinCompactionLagMs),
+      ),
+      maxCompactionLagMs: topicConfigInt64(
+        configs,
+        'max.compaction.lag.ms',
+        BigInt(topicDefaults.get('max.compaction.lag.ms') ?? defaultMaxCompactionLagMs),
+      ),
     };
   }
 
@@ -875,6 +964,154 @@ protected override metadataLogPath(): string {
   }
 
     /** @internal */
+  protected startLogFlushScheduler(): void {
+    const intervalMs = this.options.logFlushSchedulerIntervalMs ?? defaultLogFlushSchedulerIntervalMs;
+    if (intervalMs === defaultLogFlushSchedulerIntervalMs) {
+      return;
+    }
+    this.scheduleLogFlushCheckAt(BigInt(Date.now()) + (intervalMs > 0n ? intervalMs : 1n));
+  }
+
+    /** @internal */
+  protected scheduleLogFlushCheckAt(targetAtMs: bigint): void {
+    if (this.closed) {
+      return;
+    }
+    this.logFlushTargetAtMs = targetAtMs;
+    const remainingMs = targetAtMs - BigInt(Date.now());
+    const delayMs = remainingMs > 0x7fff_ffffn
+      ? 0x7fff_ffff
+      : Number(remainingMs > 0n ? remainingMs : 1n);
+    this.logFlushTimer = setTimeout(() => {
+      this.logFlushTimer = undefined;
+      if (this.closed) {
+        return;
+      }
+      if (BigInt(Date.now()) < targetAtMs) {
+        this.scheduleLogFlushCheckAt(targetAtMs);
+        return;
+      }
+      this.scheduleLogFlushCleanup();
+      const intervalMs = this.options.logFlushSchedulerIntervalMs ?? defaultLogFlushSchedulerIntervalMs;
+      this.scheduleLogFlushCheckAt(BigInt(Date.now()) + (intervalMs > 0n ? intervalMs : 1n));
+    }, delayMs);
+    this.logFlushTimer.unref();
+  }
+
+    /** @internal */
+  protected scheduleLogFlushCleanup(): void {
+    if (this.closed || this.logFlushTask) {
+      return;
+    }
+    const logs = new Set([...this.topics.values()].flat()
+      .filter((log): log is KafkaPartitionLog => log !== undefined));
+    for (const log of this.futureLogs.values()) {
+      logs.add(log);
+    }
+    if (this.metadataLog) {
+      logs.add(this.metadataLog);
+    }
+    this.logFlushTask = Promise.allSettled([...logs].map((log) => log.flushIfDue()))
+      .then((results) => {
+        const failures = results.flatMap((result) => result.status === 'rejected' ? [result.reason] : []);
+        if (failures.length > 0) {
+          throw new AggregateError(failures, 'Kafka scheduled log flush failed');
+        }
+      })
+      .catch((cause: unknown) => {
+        const now = Date.now();
+        if (now - this.logFlushWarningAt >= 10_000) {
+          emitKafkaLog(this.options.onLog, {
+            level: 'warn',
+            component: 'storage',
+            message: 'Kafka scheduled log flush failed; it will retry on the next interval',
+            cause,
+          });
+          this.logFlushWarningAt = now;
+        }
+      })
+      .finally(() => {
+        this.logFlushTask = undefined;
+      });
+  }
+
+    /** @internal */
+  protected startHighWatermarkCheckpointScheduler(): void {
+    this.scheduleHighWatermarkCheckpointAt(BigInt(Date.now()));
+  }
+
+    /** @internal */
+  protected scheduleHighWatermarkCheckpointAt(targetAtMs: bigint): void {
+    if (this.closed) {
+      return;
+    }
+    const remainingMs = targetAtMs - BigInt(Date.now());
+    const delayMs = remainingMs > 0x7fff_ffffn
+      ? 0x7fff_ffff
+      : Number(remainingMs > 0n ? remainingMs : 0n);
+    this.highWatermarkCheckpointTimer = setTimeout(() => {
+      this.highWatermarkCheckpointTimer = undefined;
+      if (this.closed) {
+        return;
+      }
+      if (BigInt(Date.now()) < targetAtMs) {
+        this.scheduleHighWatermarkCheckpointAt(targetAtMs);
+        return;
+      }
+      this.scheduleHighWatermarkCheckpoint();
+      const intervalMs = this.options.replicaHighWatermarkCheckpointIntervalMs ??
+        defaultReplicaHighWatermarkCheckpointIntervalMs;
+      if (intervalMs > 0) {
+        this.scheduleHighWatermarkCheckpointAt(targetAtMs + BigInt(intervalMs));
+      }
+    }, delayMs);
+    this.highWatermarkCheckpointTimer.unref();
+  }
+
+    /** @internal */
+  protected scheduleHighWatermarkCheckpoint(): void {
+    if (this.closed || this.highWatermarkCheckpointTask) {
+      return;
+    }
+    const logs = new Set([...this.topics.values()].flat()
+      .filter((log): log is KafkaPartitionLog => log !== undefined));
+    for (const log of this.futureLogs.values()) {
+      logs.add(log);
+    }
+    if (this.metadataLog) {
+      logs.add(this.metadataLog);
+    }
+    const checkpoints = [...logs];
+    this.highWatermarkCheckpointTask = (async () => {
+      const failures: unknown[] = [];
+      for (let index = 0; index < checkpoints.length; index += 32) {
+        const results = await Promise.allSettled(
+          checkpoints.slice(index, index + 32).map((log) => log.checkpointHighWatermark()),
+        );
+        failures.push(...results.flatMap((result) => result.status === 'rejected' ? [result.reason] : []));
+      }
+      if (failures.length > 0) {
+        throw new AggregateError(failures, 'Kafka high watermark checkpoints could not be saved');
+      }
+    })()
+      .catch((cause: unknown) => {
+        const now = Date.now();
+        if (now - this.highWatermarkCheckpointWarningAt >= 10_000) {
+          emitKafkaLog(this.options.onLog, {
+            level: 'warn',
+            component: 'storage',
+            message: 'Kafka high watermark checkpoint failed; it will retry on the next interval',
+            cause,
+          });
+          this.highWatermarkCheckpointWarningAt = now;
+        }
+      })
+      .finally(() => {
+        this.highWatermarkCheckpointTask = undefined;
+      });
+  }
+
+  /** @internal */
   protected override startRetentionCleanup(): void {
     const intervalMs = this.options.logRetentionCheckIntervalMs ?? defaultRetentionCheckIntervalMs;
     this.retentionTimer = setInterval(() => this.scheduleRetentionCleanup(), intervalMs);
@@ -920,8 +1157,9 @@ protected override metadataLogPath(): string {
       const configValues = this.getTopicConfigValues(name);
       const cleanupPolicies = topicCleanupPolicies(configValues.get('cleanup.policy') ?? 'delete');
       const remoteStorageEnabled = configValues.get('remote.storage.enable')?.trim().toLowerCase() === 'true';
+      const remoteLogCopyDisabled = configValues.get('remote.log.copy.disable')?.trim().toLowerCase() === 'true';
       const deleteRetentionMs = topicConfigInt64(
-        this.topicConfigs.get(name),
+        configValues,
         'delete.retention.ms',
         defaultLogDeleteRetentionMs,
       );
@@ -937,9 +1175,15 @@ protected override metadataLogPath(): string {
         }
         const isLeader = partitionRecords?.get(partition)?.leader === this.options.nodeId;
         if (isLeader && remoteStorageEnabled) {
-          await this.offloadRemoteLogSegments(name, partition, log);
+          if (!remoteLogCopyDisabled) {
+            await this.offloadRemoteLogSegments(name, partition, log);
+          }
           await this.cleanupExpiredRemoteLogSegments(name, partition, log);
-          await this.cleanupRemoteLocalSegments(name, partition, log);
+          if (!remoteLogCopyDisabled) {
+            await this.cleanupRemoteLocalSegments(name, partition, log);
+          } else if (!internalTopicsWithoutDeleteRetention.has(name) && cleanupPolicies.has('delete')) {
+            await log.cleanupExpiredSegments();
+          }
         }
         if (isLeader && !remoteStorageEnabled && !internalTopicsWithoutDeleteRetention.has(name) &&
           cleanupPolicies.has('delete')) {

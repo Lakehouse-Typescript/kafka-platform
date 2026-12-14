@@ -8,6 +8,7 @@ interface ConsumerGroupAssignorMember {
   readonly metadata: {
     readonly memberId: string;
     readonly instanceId: string | null;
+    readonly rackId: string | null;
     readonly subscribedTopicNames: readonly string[];
     readonly subscribedTopicRegex: string | null;
   };
@@ -35,6 +36,7 @@ interface ConsumerGroupAssignorTopic {
   readonly name: string;
   readonly partitionCount: number;
   readonly subscribers: number[];
+  readonly partitionRacks: ReadonlyMap<number, ReadonlySet<string>>;
 }
 
 type ConsumerGroupMutableAssignment = Map<string, Map<string, Set<number>>>;
@@ -49,10 +51,16 @@ export function computeConsumerGroupTargetAssignments(
   logManager: KafkaLogManager,
   assignor: 'uniform' | 'range',
   resolvedRegexTopicNames?: ReadonlySet<string>,
+  rackAwareAssignmentEnabled = false,
 ): Map<string, readonly KafkaConsumerGroupTopicPartitions[]> | null {
   const members = [...group.members.values()].sort((left, right) =>
     compareKafkaStrings(left.metadata.memberId, right.metadata.memberId));
-  const topicIndex = buildConsumerGroupTopicIndex(members, logManager, resolvedRegexTopicNames);
+  const topicIndex = buildConsumerGroupTopicIndex(
+    members,
+    logManager,
+    resolvedRegexTopicNames,
+    rackAwareAssignmentEnabled,
+  );
   if (topicIndex === null) {
     return null;
   }
@@ -63,7 +71,7 @@ export function computeConsumerGroupTargetAssignments(
     return formatConsumerGroupAssignments(assignments);
   }
   if (assignor === 'range') {
-    assignRangeConsumerGroupTargets(members, topics, assignments);
+    assignRangeConsumerGroupTargets(members, topics, assignments, rackAwareAssignmentEnabled);
     return formatConsumerGroupAssignments(assignments);
   }
   const partitionOwners = createConsumerGroupPartitionOwners(topics);
@@ -74,6 +82,9 @@ export function computeConsumerGroupTargetAssignments(
     assignHomogeneousConsumerGroupTargets(members, topics, assignments, partitionOwners);
   } else {
     assignHeterogeneousConsumerGroupTargets(members, topics, assignments, partitionOwners);
+  }
+  if (rackAwareAssignmentEnabled) {
+    improveUniformConsumerGroupRackAssignments(members, topics, assignments, partitionOwners);
   }
   return formatConsumerGroupAssignments(assignments);
 }
@@ -87,6 +98,7 @@ function buildConsumerGroupTopicIndex(
   members: readonly ConsumerGroupAssignorMember[],
   logManager: KafkaLogManager,
   resolvedRegexTopicNames: ReadonlySet<string> | undefined,
+  rackAwareAssignmentEnabled: boolean,
 ): ConsumerGroupTopicIndex | null {
   const memberTopicIds = new Map<string, Set<string>>();
   const topicsById = new Map<string, ConsumerGroupAssignorTopic>();
@@ -102,7 +114,14 @@ function buildConsumerGroupTopicIndex(
     if (topicNames === null) {
       return null;
     }
-    const subscribedIds = indexMemberTopicSubscriptions(memberIndex, member, topicNames, topicsById, logManager);
+    const subscribedIds = indexMemberTopicSubscriptions(
+      memberIndex,
+      member,
+      topicNames,
+      topicsById,
+      logManager,
+      rackAwareAssignmentEnabled,
+    );
     memberTopicIds.set(member.metadata.memberId, subscribedIds);
   }
   return { memberTopicIds, topicsById };
@@ -134,6 +153,7 @@ function indexMemberTopicSubscriptions(
   topicNames: ReadonlySet<string>,
   topicsById: Map<string, ConsumerGroupAssignorTopic>,
   logManager: KafkaLogManager,
+  rackAwareAssignmentEnabled: boolean,
 ): Set<string> {
   const subscribedIds = new Set<string>();
   for (const name of topicNames) {
@@ -144,11 +164,21 @@ function indexMemberTopicSubscriptions(
     subscribedIds.add(topicId);
     let topic = topicsById.get(topicId);
     if (!topic) {
+      const topicPartitions = logManager.getTopicPartitionMetadata(name);
       topic = {
         topicId,
         name,
-        partitionCount: logManager.getTopicPartitionMetadata(name).length,
+        partitionCount: topicPartitions.length,
         subscribers: [],
+        partitionRacks: rackAwareAssignmentEnabled
+          ? new Map(topicPartitions.map((partition) => [
+            partition.partition,
+            new Set(partition.replicas.flatMap((brokerId) => {
+              const rack = logManager.getBrokerRegistration(brokerId)?.rack;
+              return rack === undefined || rack === null || rack.length === 0 ? [] : [rack];
+            })),
+          ]))
+          : new Map(),
       };
       topicsById.set(topicId, topic);
     }
@@ -161,14 +191,183 @@ function assignRangeConsumerGroupTargets(
   members: readonly ConsumerGroupAssignorMember[],
   topics: readonly ConsumerGroupAssignorTopic[],
   assignments: ConsumerGroupMutableAssignment,
+  rackAwareAssignmentEnabled: boolean,
 ): void {
+  const rackAssignedTopics = rackAwareAssignmentEnabled
+    ? assignRackAwareRangeTopicGroups(members, topics, assignments)
+    : new Set<string>();
   for (const topic of topics) {
+    if (rackAssignedTopics.has(topic.topicId)) {
+      continue;
+    }
     const eligible = topic.subscribers
       .map((memberIndex) => members[memberIndex])
       .filter((member): member is ConsumerGroupAssignorMember => member !== undefined)
       .sort(compareConsumerGroupRangeMembers);
     assignRangeTopicPartitions(topic, eligible, assignments);
   }
+}
+
+function assignRackAwareRangeTopicGroups(
+  members: readonly ConsumerGroupAssignorMember[],
+  topics: readonly ConsumerGroupAssignorTopic[],
+  assignments: ConsumerGroupMutableAssignment,
+): Set<string> {
+  const groups = new Map<string, ConsumerGroupAssignorTopic[]>();
+  for (const topic of topics) {
+    const subscribers = topic.subscribers
+      .map((memberIndex) => members[memberIndex])
+      .filter((member): member is ConsumerGroupAssignorMember => member !== undefined)
+      .sort(compareConsumerGroupRangeMembers);
+    if (subscribers.length === 0) {
+      continue;
+    }
+    const groupKey = JSON.stringify([
+      subscribers.map(({ metadata }) => metadata.memberId),
+      topic.partitionCount,
+    ]);
+    const group = groups.get(groupKey) ?? [];
+    group.push(topic);
+    groups.set(groupKey, group);
+  }
+  const assignedTopics = new Set<string>();
+  for (const group of groups.values()) {
+    const consumers = group[0]?.subscribers
+      .flatMap((memberIndex) => {
+        const member = members[memberIndex];
+        return member === undefined ? [] : [{ memberIndex, member }];
+      })
+      .sort((left, right) => compareConsumerGroupRangeMembers(left.member, right.member))
+      .map(({ memberIndex }) => memberIndex) ?? [];
+    if (!hasRackAssignmentBenefit(members, consumers, group)) {
+      continue;
+    }
+    const owners = assignRackAwareRangeTopicGroup(members, consumers, group);
+    for (const topic of group) {
+      assignedTopics.add(topic.topicId);
+      for (const [partition, memberIndex] of owners) {
+        const member = members[memberIndex];
+        if (member) {
+          addConsumerGroupAssignmentPartition(assignments, member.metadata.memberId, topic.topicId, partition);
+        }
+      }
+    }
+  }
+  return assignedTopics;
+}
+
+function hasRackAssignmentBenefit(
+  members: readonly ConsumerGroupAssignorMember[],
+  consumers: readonly number[],
+  topics: readonly ConsumerGroupAssignorTopic[],
+): boolean {
+  const consumerRacks = new Set(consumers.flatMap((memberIndex) => {
+    const rack = members[memberIndex]?.metadata.rackId;
+    return rack ? [rack] : [];
+  }));
+  if (consumerRacks.size === 0) {
+    return false;
+  }
+  let hasMatchingReplica = false;
+  let hasUnavailableLocalRack = false;
+  for (const topic of topics) {
+    for (let partition = 0; partition < topic.partitionCount; partition += 1) {
+      const racks = topic.partitionRacks.get(partition);
+      if (!racks || racks.size === 0) {
+        continue;
+      }
+      hasMatchingReplica ||= consumers.some((memberIndex) => {
+        const rack = members[memberIndex]?.metadata.rackId;
+        return rack !== null && rack !== undefined && racks.has(rack);
+      });
+      hasUnavailableLocalRack ||= consumers.some((memberIndex) => {
+        const rack = members[memberIndex]?.metadata.rackId;
+        return rack === null || rack === undefined || !racks.has(rack);
+      });
+    }
+  }
+  return hasMatchingReplica && hasUnavailableLocalRack;
+}
+
+function assignRackAwareRangeTopicGroup(
+  members: readonly ConsumerGroupAssignorMember[],
+  consumers: readonly number[],
+  topics: readonly ConsumerGroupAssignorTopic[],
+): Map<number, number> {
+  const partitionCount = topics[0]?.partitionCount ?? 0;
+  if (consumers.length === 0 || partitionCount === 0) {
+    return new Map();
+  }
+  const baseQuota = Math.floor(partitionCount / consumers.length);
+  const remainder = partitionCount % consumers.length;
+  const remainingQuota = new Map(consumers.map((memberIndex, index) => [
+    memberIndex,
+    baseQuota + Number(index < remainder),
+  ]));
+  const defaultOwners = new Map<number, number>();
+  for (let index = 0; index < consumers.length; index += 1) {
+    const memberIndex = consumers[index];
+    if (memberIndex === undefined) {
+      continue;
+    }
+    const quota = baseQuota + Number(index < remainder);
+    const start = index * baseQuota + Math.min(index, remainder);
+    for (let partition = start; partition < start + quota; partition += 1) {
+      defaultOwners.set(partition, memberIndex);
+    }
+  }
+  const slots = Array.from({ length: partitionCount }, (_, partition) => {
+    const scores = new Map(consumers.map((memberIndex) => [memberIndex, 0]));
+    for (const topic of topics) {
+      const racks = topic.partitionRacks.get(partition);
+      if (!racks || racks.size === 0) {
+        continue;
+      }
+      for (const memberIndex of consumers) {
+        const rack = members[memberIndex]?.metadata.rackId;
+        if (rack && racks.has(rack)) {
+          scores.set(memberIndex, (scores.get(memberIndex) ?? 0) + 1);
+        }
+      }
+    }
+    const matchingMembers = consumers.filter((memberIndex) => (scores.get(memberIndex) ?? 0) > 0);
+    return { partition, scores, matchingMembers };
+  }).filter((slot) => slot.matchingMembers.length > 0)
+    .sort((left, right) => left.matchingMembers.length - right.matchingMembers.length ||
+      right.matchingMembers.reduce((sum, memberIndex) => sum + (right.scores.get(memberIndex) ?? 0), 0) -
+      left.matchingMembers.reduce((sum, memberIndex) => sum + (left.scores.get(memberIndex) ?? 0), 0) ||
+      left.partition - right.partition);
+  const owners = new Map<number, number>();
+  for (const slot of slots) {
+    const available = slot.matchingMembers.filter((memberIndex) => (remainingQuota.get(memberIndex) ?? 0) > 0);
+    available.sort((left, right) =>
+      (slot.scores.get(right) ?? 0) - (slot.scores.get(left) ?? 0) ||
+      Number(right === defaultOwners.get(slot.partition)) - Number(left === defaultOwners.get(slot.partition)) ||
+      (remainingQuota.get(right) ?? 0) - (remainingQuota.get(left) ?? 0) ||
+      compareConsumerGroupRangeMembers(members[left]!, members[right]!));
+    const owner = available[0];
+    if (owner !== undefined) {
+      owners.set(slot.partition, owner);
+      remainingQuota.set(owner, (remainingQuota.get(owner) ?? 0) - 1);
+    }
+  }
+  for (let partition = 0; partition < partitionCount; partition += 1) {
+    if (owners.has(partition)) {
+      continue;
+    }
+    const defaultOwner = defaultOwners.get(partition);
+    const owner = defaultOwner !== undefined && (remainingQuota.get(defaultOwner) ?? 0) > 0
+      ? defaultOwner
+      : [...consumers].sort((left, right) =>
+        (remainingQuota.get(right) ?? 0) - (remainingQuota.get(left) ?? 0) ||
+        compareConsumerGroupRangeMembers(members[left]!, members[right]!))
+        .find((memberIndex) => (remainingQuota.get(memberIndex) ?? 0) > 0);
+    if (owner !== undefined) {
+      owners.set(partition, owner);
+      remainingQuota.set(owner, (remainingQuota.get(owner) ?? 0) - 1);
+    }
+  }
+  return owners;
 }
 
 function assignRangeTopicPartitions(
@@ -596,6 +795,225 @@ function assignHeterogeneousConsumerGroupTargets(
       }
     }
   }
+}
+
+function improveUniformConsumerGroupRackAssignments(
+  members: readonly ConsumerGroupAssignorMember[],
+  topics: readonly ConsumerGroupAssignorTopic[],
+  assignments: ConsumerGroupMutableAssignment,
+  partitionOwners: ReadonlyMap<string, Int32Array>,
+): void {
+  const memberAssignmentSizes = members.map((member) =>
+    [...(assignments.get(member.metadata.memberId)?.values() ?? [])]
+      .reduce((total, partitions) => total + partitions.size, 0));
+  const partitionIndexesByTopic = new Map<string, UniformRackPartitionIndex>();
+  for (const topic of topics) {
+    const owners = partitionOwners.get(topic.topicId);
+    if (owners) {
+      partitionIndexesByTopic.set(topic.topicId, indexTopicPartitionsByOwnerRack(topic, owners));
+    }
+  }
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const topic of topics) {
+      const owners = partitionOwners.get(topic.topicId);
+      if (!owners || !partitionIndexesByTopic.has(topic.topicId) ||
+        !hasRackAssignmentBenefit(members, topic.subscribers, [topic])) {
+        continue;
+      }
+      for (let partition = 0; partition < topic.partitionCount; partition += 1) {
+        if (improveUniformConsumerGroupPartitionRackLocality(
+          topic,
+          partition,
+          members,
+          assignments,
+          partitionOwners,
+          memberAssignmentSizes,
+          topics,
+          partitionIndexesByTopic,
+        )) {
+          changed = true;
+        }
+      }
+    }
+  }
+}
+
+function improveUniformConsumerGroupPartitionRackLocality(
+  topic: ConsumerGroupAssignorTopic,
+  partition: number,
+  members: readonly ConsumerGroupAssignorMember[],
+  assignments: ConsumerGroupMutableAssignment,
+  partitionOwners: ReadonlyMap<string, Int32Array>,
+  memberAssignmentSizes: number[],
+  topics: readonly ConsumerGroupAssignorTopic[],
+  partitionIndexesByTopic: ReadonlyMap<string, UniformRackPartitionIndex>,
+): boolean {
+  const owners = partitionOwners.get(topic.topicId);
+  const currentOwner = owners?.[partition];
+  const racks = topic.partitionRacks.get(partition);
+  const currentMember = currentOwner === undefined ? undefined : members[currentOwner];
+  const currentRack = currentMember?.metadata.rackId;
+  if (!owners || currentOwner === undefined || currentOwner < 0 || !racks || racks.size === 0 ||
+    (currentRack !== null && currentRack !== undefined && racks.has(currentRack))) {
+    return false;
+  }
+  const localCandidates = topic.subscribers.filter((memberIndex) => {
+    const rack = members[memberIndex]?.metadata.rackId;
+    return memberIndex !== currentOwner && rack !== null && rack !== undefined && racks.has(rack);
+  }).sort((left, right) =>
+    (memberAssignmentSizes[left] ?? 0) - (memberAssignmentSizes[right] ?? 0) ||
+    compareKafkaStrings(members[left]?.metadata.memberId ?? '', members[right]?.metadata.memberId ?? ''));
+  const topicPartitionIndex = partitionIndexesByTopic.get(topic.topicId);
+  if (!topicPartitionIndex) {
+    return false;
+  }
+  for (const candidate of localCandidates) {
+    if (loadImbalanceAfterTransfer(memberAssignmentSizes, currentOwner, candidate) <=
+      loadImbalance(memberAssignmentSizes)) {
+      reassignUniformRackPartition(
+        topic, partition, currentOwner, candidate, members, assignments, partitionOwners,
+        memberAssignmentSizes, topicPartitionIndex,
+      );
+      return true;
+    }
+    const swap = findUniformRackSwapPartition(
+      topic, partition, candidate, currentOwner, topics, members, partitionOwners, partitionIndexesByTopic,
+    );
+    const swapTopicPartitionIndex = swap === undefined
+      ? undefined
+      : partitionIndexesByTopic.get(swap.topic.topicId);
+    if (swap && swapTopicPartitionIndex) {
+      reassignUniformRackPartition(
+        topic, partition, currentOwner, candidate, members, assignments, partitionOwners,
+        memberAssignmentSizes, topicPartitionIndex,
+      );
+      reassignUniformRackPartition(
+        swap.topic, swap.partition, candidate, currentOwner, members, assignments, partitionOwners,
+        memberAssignmentSizes, swapTopicPartitionIndex,
+      );
+      return true;
+    }
+  }
+  return false;
+}
+
+function findUniformRackSwapPartition(
+  topic: ConsumerGroupAssignorTopic,
+  partition: number,
+  candidate: number,
+  currentOwner: number,
+  topics: readonly ConsumerGroupAssignorTopic[],
+  members: readonly ConsumerGroupAssignorMember[],
+  partitionOwners: ReadonlyMap<string, Int32Array>,
+  partitionIndexesByTopic: ReadonlyMap<string, UniformRackPartitionIndex>,
+): { readonly topic: ConsumerGroupAssignorTopic; readonly partition: number } | undefined {
+  const currentRack = members[currentOwner]?.metadata.rackId;
+  const candidateRack = members[candidate]?.metadata.rackId;
+  const currentTopicId = topic.topicId;
+  for (const topic of topics) {
+    if (!topic.subscribers.includes(currentOwner)) {
+      continue;
+    }
+    const candidatePartitions = partitionOwners.get(topic.topicId);
+    const rackIndexedPartitions = currentRack === null || currentRack === undefined
+      ? undefined
+      : partitionIndexesByTopic.get(topic.topicId)?.get(candidate)?.get(currentRack);
+    const partitions = rackIndexedPartitions ?? Array.from(
+      { length: candidatePartitions?.length ?? 0 },
+      (_, partition) => partition,
+    ).filter((partition) => candidatePartitions?.[partition] === candidate);
+    for (const otherPartition of partitions) {
+      if (topic.topicId === currentTopicId && otherPartition === partition) {
+        continue;
+      }
+      const otherRacks = topic.partitionRacks.get(otherPartition) ?? new Set<string>();
+      if ((currentRack === null || currentRack === undefined || otherRacks.has(currentRack)) &&
+        !rackSetContains(otherRacks, candidateRack)) {
+        return { topic, partition: otherPartition };
+      }
+    }
+  }
+  return undefined;
+}
+
+type UniformRackPartitionIndex = Map<number, Map<string, Set<number>>>;
+
+function indexTopicPartitionsByOwnerRack(
+  topic: ConsumerGroupAssignorTopic,
+  owners: Int32Array,
+): UniformRackPartitionIndex {
+  const index: UniformRackPartitionIndex = new Map();
+  for (let partition = 0; partition < topic.partitionCount; partition += 1) {
+    const owner = owners[partition];
+    if (owner === undefined || owner < 0) {
+      continue;
+    }
+    for (const rack of topic.partitionRacks.get(partition) ?? []) {
+      const racks = index.get(owner) ?? new Map<string, Set<number>>();
+      const partitions = racks.get(rack) ?? new Set<number>();
+      partitions.add(partition);
+      racks.set(rack, partitions);
+      index.set(owner, racks);
+    }
+  }
+  return index;
+}
+
+function reassignUniformRackPartition(
+  topic: ConsumerGroupAssignorTopic,
+  partition: number,
+  fromMember: number,
+  toMember: number,
+  members: readonly ConsumerGroupAssignorMember[],
+  assignments: ConsumerGroupMutableAssignment,
+  partitionOwners: ReadonlyMap<string, Int32Array>,
+  memberAssignmentSizes: number[],
+  partitionsByMemberAndRack: UniformRackPartitionIndex,
+): void {
+  const racks = topic.partitionRacks.get(partition) ?? new Set<string>();
+  for (const rack of racks) {
+    partitionsByMemberAndRack.get(fromMember)?.get(rack)?.delete(partition);
+  }
+  assignUniformConsumerGroupPartition(
+    members, assignments, partitionOwners, memberAssignmentSizes, topic.topicId, partition, toMember,
+  );
+  for (const rack of racks) {
+    const memberRacks = partitionsByMemberAndRack.get(toMember) ?? new Map<string, Set<number>>();
+    const partitions = memberRacks.get(rack) ?? new Set<number>();
+    partitions.add(partition);
+    memberRacks.set(rack, partitions);
+    partitionsByMemberAndRack.set(toMember, memberRacks);
+  }
+}
+
+function loadImbalance(sizes: readonly number[]): number {
+  if (sizes.length === 0) {
+    return 0;
+  }
+  let minimum = Number.POSITIVE_INFINITY;
+  let maximum = Number.NEGATIVE_INFINITY;
+  for (const size of sizes) {
+    minimum = Math.min(minimum, size);
+    maximum = Math.max(maximum, size);
+  }
+  return maximum - minimum;
+}
+
+function loadImbalanceAfterTransfer(sizes: readonly number[], from: number, to: number): number {
+  let minimum = Number.POSITIVE_INFINITY;
+  let maximum = Number.NEGATIVE_INFINITY;
+  for (let index = 0; index < sizes.length; index += 1) {
+    const size = (sizes[index] ?? 0) + (index === from ? -1 : 0) + (index === to ? 1 : 0);
+    minimum = Math.min(minimum, size);
+    maximum = Math.max(maximum, size);
+  }
+  return maximum - minimum;
+}
+
+function rackSetContains(racks: ReadonlySet<string>, rack: string | null | undefined): boolean {
+  return rack !== null && rack !== undefined && racks.has(rack);
 }
 
 function compareUniformConsumerGroupTopics(

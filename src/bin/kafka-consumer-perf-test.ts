@@ -252,6 +252,9 @@ function createConsumerOptions(
   const groupInstanceId = properties.get('group.instance.id');
   const rackId = properties.get('client.rack');
   const autoCommitEnabled = parsePerfBoolean(properties.get('enable.auto.commit'), 'enable.auto.commit', true);
+  const maxPollIntervalMs = parsePerfInteger(
+    properties.get('max.poll.interval.ms'), 'max.poll.interval.ms', 300_000, 1,
+  );
   if (groupProtocol === 'consumer' &&
     (properties.has('session.timeout.ms') || properties.has('heartbeat.interval.ms'))) {
     throw new KafkaProtocolError(
@@ -267,9 +270,9 @@ function createConsumerOptions(
       sessionTimeoutMs: parsePerfInteger(properties.get('session.timeout.ms'), 'session.timeout.ms', 45_000, 1),
       heartbeatIntervalMs: parsePerfInteger(properties.get('heartbeat.interval.ms'), 'heartbeat.interval.ms', 3_000, 1),
     }),
-    rebalanceTimeoutMs: parsePerfInteger(
-      properties.get('max.poll.interval.ms'), 'max.poll.interval.ms', 300_000, 1,
-    ),
+    maxPollIntervalMs,
+    rebalanceTimeoutMs: maxPollIntervalMs,
+    maxPollRecords: parsePerfInteger(properties.get('max.poll.records'), 'max.poll.records', 500, 1),
     fetchMaxWaitMs: parsePerfInteger(properties.get('fetch.max.wait.ms'), 'fetch.max.wait.ms', 500),
     fetchMinBytes: parsePerfInteger(properties.get('fetch.min.bytes'), 'fetch.min.bytes', 1),
     fetchMaxBytes: parsePerfInteger(properties.get('fetch.max.bytes'), 'fetch.max.bytes', 50 * 1024 * 1024, 1),

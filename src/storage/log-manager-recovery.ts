@@ -1,4 +1,4 @@
-import { type FileHandle, type KafkaMetadataRecord, KafkaPartitionLog, KafkaProtocolError, compareOrderedScalars, compareScramCredentialKeys, decodeKafkaMetadataRecord, decodeKafkaMetadataSnapshotFile, decodeKafkaVotersRecord, decodeRecordSetWithPosition, defaultLogSegmentMs, defaultMetadataSnapshotMaxIntervalMs, defaultMetadataSnapshotMaxRecordBytesBetweenSnapshots, dirname, encodeKafkaMetadataSnapshotBatches, join, kafkaVotersControlRecordType, legacyMetadataFile, open, randomBytes, readKafkaControlRecordType, readdir, rename, unlink } from './log-manager-internal.js';
+import { type FileHandle, type KafkaMetadataRecord, KafkaPartitionLog, KafkaProtocolError, compareOrderedScalars, compareScramCredentialKeys, decodeKafkaMetadataRecord, decodeKafkaMetadataSnapshotFile, decodeKafkaVotersRecord, decodeRecordSetWithPosition, defaultLogSegmentDeleteDelayMs, defaultLogSegmentJitterMs, defaultLogSegmentMs, defaultMetadataSnapshotMaxIntervalMs, defaultMetadataSnapshotMaxRecordBytesBetweenSnapshots, defaultReplicaHighWatermarkCheckpointIntervalMs, dirname, encodeKafkaMetadataSnapshotBatches, join, kafkaVotersControlRecordType, legacyMetadataFile, open, randomBytes, readKafkaControlRecordType, readdir, rename, unlink } from './log-manager-internal.js';
 import type { KafkaDecodedRecord } from '../protocol/record-batch.js';
 import { KafkaLogManagerTopic } from './log-manager-topic.js';
 
@@ -14,7 +14,16 @@ export abstract class KafkaLogManagerRecovery extends KafkaLogManagerTopic {
         producerIdExpirationMs: this.options.producerIdExpirationMs,
       }),
       ...(this.options.logSegmentBytes === undefined ? {} : { logSegmentBytes: this.options.logSegmentBytes }),
+      ...(this.options.logIndexIntervalBytes === undefined ? {} : {
+        logIndexIntervalBytes: this.options.logIndexIntervalBytes,
+      }),
+      ...(this.options.logIndexSizeMaxBytes === undefined ? {} : {
+        logIndexSizeMaxBytes: this.options.logIndexSizeMaxBytes,
+      }),
       logSegmentMs: this.options.logSegmentMs ?? defaultLogSegmentMs,
+      logSegmentJitterMs: this.options.logSegmentJitterMs ?? defaultLogSegmentJitterMs,
+      replicaHighWatermarkCheckpointIntervalMs: this.options.replicaHighWatermarkCheckpointIntervalMs ??
+        defaultReplicaHighWatermarkCheckpointIntervalMs,
       appendBatchWindowMs: this.options.logAppendSyncIntervalMs ?? 1,
     }, (files, appendWindowElapsed) => this.appendSyncCoordinator.sync(files, appendWindowElapsed));
     this.metadataLog = metadataLog;
@@ -413,12 +422,19 @@ export abstract class KafkaLogManagerRecovery extends KafkaLogManagerTopic {
     }
     const metadataRecord = decodeKafkaMetadataRecord(record.value);
     const name = this.metadataRecordTopicName(metadataRecord);
+    const fileDeleteDelayMs = metadataRecord.type === 'remove-topic' && name !== undefined
+      ? this.topicLogRuntimeConfig(name, this.topicConfigs.get(name)).fileDeleteDelayMs
+      : undefined;
     this.applyMetadataRecord(metadataRecord, record.offset + 1n);
     if (metadataRecord.type === 'remove-topic') {
       if (name === undefined) {
         throw new KafkaProtocolError(`Kafka metadata log removes an unknown topic ID ${metadataRecord.topicId}`);
       }
-      this.pendingTopicDeletes.set(metadataRecord.topicId, { name, offset: record.offset + 1n });
+      this.pendingTopicDeletes.set(metadataRecord.topicId, {
+        name,
+        offset: record.offset + 1n,
+        fileDeleteDelayMs: fileDeleteDelayMs ?? defaultLogSegmentDeleteDelayMs,
+      });
     }
     if (name !== undefined && metadataRecord.type !== 'remove-topic') {
       touchedTopics.add(name);

@@ -1,7 +1,7 @@
 import { resolve } from 'node:path';
 import { KafkaProtocolError } from '../errors.js';
 import { defaultPerIpRequestBufferBytes, defaultPerIpResponseBufferBytes } from './resource-limits.js';
-import { clientTlsOptions, validateServerTlsOptions, defaultPort, defaultDelegationTokenMaxLifetimeMs, defaultDelegationTokenExpiryTimeMs, defaultDelegationTokenExpiryCheckIntervalMs, defaultMaxRequestBytes, defaultMaxUnauthenticatedRequestBytes, defaultMaxBufferedRequestBytes, defaultMaxBufferedResponseBytes, defaultMaxResponseBytes, defaultEncodedResponseBytes, defaultMaxConnections, defaultMaxConnectionsPerIp, defaultConnectionsMaxIdleMs, defaultRequestReceiveTimeoutMs, defaultResponseWriteTimeoutMs, defaultReplicaLagTimeMaxMs, isLoopbackBindHost, saslMechanismName } from './server-api-constants.js';
+import { clientTlsOptions, validateServerTlsOptions, defaultPort, defaultDelegationTokenMaxLifetimeMs, defaultDelegationTokenExpiryTimeMs, defaultDelegationTokenExpiryCheckIntervalMs, defaultKafkaMessageMaxBytes, defaultMaxRequestBytes, defaultMaxUnauthenticatedRequestBytes, defaultMaxBufferedRequestBytes, defaultMaxBufferedResponseBytes, defaultMaxResponseBytes, defaultEncodedResponseBytes, defaultMaxConnections, defaultMaxConnectionsPerIp, defaultConnectionsMaxIdleMs, defaultRequestReceiveTimeoutMs, defaultResponseWriteTimeoutMs, defaultReplicaLagTimeMaxMs, defaultNumReplicaFetchers, defaultReplicaFetchMaxBytes, defaultReplicaFetchResponseMaxBytes, defaultReplicaFetchMinBytes, defaultReplicaFetchWaitMaxMs, defaultReplicaFetchBackoffMs, defaultReplicaSocketTimeoutMs, isLoopbackBindHost, saslMechanismName } from './server-api-constants.js';
 import { defaultShareStateColdPartitionSnapshotIntervalMs, defaultShareStateSnapshotUpdateRecordsPerSnapshot, defaultShareStateTopicPruneIntervalMs, defaultShareStateWriteTimeoutMs } from './share-state-manager.js';
 import type {
   KafkaBrokerListenerOptions,
@@ -11,8 +11,11 @@ import type {
   KafkaBrokerServerOptions,
 } from './server.js';
 import type { KafkaSaslMechanismName } from './scram-authenticator.js';
+import type { KafkaReplicaManagerOptions } from './replica-manager.js';
 import type { KafkaTLSOptions } from '../network/kafka-connection.js';
 import { isWildcardNetworkHost } from '../utils/network-address.js';
+import { defaultKafkaMaxDecompressedMessageBytes, maxKafkaDecompressedMessageBytes } from '../protocol/record-limits.js';
+import { defaultReplicaHighWatermarkCheckpointIntervalMs } from '../storage/log-manager-internal.js';
 
 export interface KafkaBrokerServerSettings {
   readonly processRoles: readonly ('broker' | 'controller')[];
@@ -20,6 +23,16 @@ export interface KafkaBrokerServerSettings {
   readonly port: number;
   readonly controllerBindHost: string;
   readonly advertisedHost: string;
+  readonly brokerRack: string | null;
+  readonly replicaSelector: 'leader' | 'rack-aware';
+  readonly numReplicaFetchers: number;
+  readonly replicaFetchMaxBytes: number;
+  readonly replicaFetchResponseMaxBytes: number;
+  readonly replicaFetchMinBytes: number;
+  readonly replicaFetchWaitMaxMs: number;
+  readonly replicaFetchBackoffMs: number;
+  readonly replicaSocketTimeoutMs: number;
+  readonly replicaHighWatermarkCheckpointIntervalMs: number;
   readonly brokerListeners: readonly KafkaBrokerListenerSettings[];
   readonly controllerListeners: readonly KafkaBrokerListenerSettings[];
   readonly interBrokerListenerName: string;
@@ -31,6 +44,9 @@ export interface KafkaBrokerServerSettings {
   readonly offsetsTopicReplicationFactor: number;
   readonly minInSyncReplicas: number;
   readonly replicaLagTimeMaxMs: number;
+  readonly autoLeaderRebalanceEnable: boolean;
+  readonly leaderImbalanceCheckIntervalSeconds: number;
+  readonly controlledShutdownEnable: boolean;
   readonly brokers: readonly (KafkaBrokerServerAddress & { readonly nodeId: number })[];
   readonly maxRequestBytes: number;
   readonly maxUnauthenticatedRequestBytes: number;
@@ -40,6 +56,8 @@ export interface KafkaBrokerServerSettings {
   readonly maxBufferedResponseBytesPerIp: number;
   readonly maxResponseBytes: number;
   readonly maxBatchBytes: number;
+  readonly messageMaxBytes: number;
+  readonly maxDecompressedMessageBytes: number;
   readonly maxConnections: number;
   readonly maxConnectionsPerIp: number;
   readonly connectionsMaxIdleMs: number;
@@ -51,15 +69,24 @@ export interface KafkaBrokerServerSettings {
   readonly transaction2PcEnabled: boolean;
   readonly transactionPartitionVerificationEnabled: boolean;
   readonly logSegmentBytes: number;
+  readonly logIndexIntervalBytes: number;
+  readonly logIndexSizeMaxBytes: number;
   readonly logSegmentMs: bigint;
+  readonly logSegmentJitterMs: bigint;
   readonly logRetentionMs: bigint;
   readonly logRetentionBytes: bigint;
   readonly logLocalRetentionMs: bigint;
   readonly logLocalRetentionBytes: bigint;
   readonly logRemoteCopyLagMs: bigint;
   readonly logRemoteCopyLagBytes: bigint;
+  readonly logMessageTimestampType: 'CreateTime' | 'LogAppendTime';
+  readonly logMessageTimestampBeforeMaxMs: bigint;
+  readonly logMessageTimestampAfterMaxMs: bigint;
   readonly logRetentionCheckIntervalMs: number;
   readonly logAppendSyncIntervalMs: number;
+  readonly logFlushSchedulerIntervalMs: bigint;
+  readonly logFlushIntervalMessages: bigint;
+  readonly logFlushIntervalMs: bigint;
   readonly shareCoordinatorSnapshotUpdateRecordsPerSnapshot: number;
   readonly shareCoordinatorStateTopicPruneIntervalMs: number;
   readonly shareCoordinatorColdPartitionSnapshotIntervalMs: number;
@@ -79,6 +106,12 @@ export interface KafkaBrokerServerSettings {
 
 type SettingsFor<Keys extends keyof KafkaBrokerServerSettings> = Pick<KafkaBrokerServerSettings, Keys>;
 
+export interface KafkaBrokerLogFlushOptions {
+  readonly logFlushSchedulerIntervalMs?: bigint;
+  readonly logFlushIntervalMessages?: bigint;
+  readonly logFlushIntervalMs?: bigint;
+}
+
 function createProcessRoleSettings(options: KafkaBrokerServerOptions): SettingsFor<'processRoles'> {
   const processRoles = [...(options.processRoles ?? ['broker', 'controller'])];
   if (processRoles.length === 0 || processRoles.some((role) => role !== 'broker' && role !== 'controller') ||
@@ -90,6 +123,7 @@ function createProcessRoleSettings(options: KafkaBrokerServerOptions): SettingsF
 
 function createNetworkSettings(options: KafkaBrokerServerOptions): SettingsFor<
   'host' | 'port' | 'controllerBindHost' | 'nodeId' | 'logDirectories' | 'advertisedHost' | 'brokers' |
+  'brokerRack' |
   'brokerListeners' | 'controllerListeners' | 'interBrokerListenerName'
 > {
   const controllerBindHost = options.controllerBindHost ?? '127.0.0.1';
@@ -135,6 +169,7 @@ function createNetworkSettings(options: KafkaBrokerServerOptions): SettingsFor<
     nodeId,
     logDirectories,
     advertisedHost: interBrokerListener.advertisedHost,
+    brokerRack: options.brokerRack ?? null,
     brokers: resolveBrokerMembership(options, nodeId, interBrokerListener, brokerListeners),
     brokerListeners,
     controllerListeners,
@@ -337,8 +372,12 @@ function resolveBrokerMembership(
     host: interBrokerListener.advertisedHost,
     port: localAdvertisedPort,
     listeners: localEndpoints,
+    ...(options.brokerRack === undefined ? {} : { rack: options.brokerRack }),
   };
-  return (options.brokers ?? [defaultBroker]).map((broker) => {
+  return (options.brokers ?? [defaultBroker]).map((configuredBroker) => {
+    const broker = configuredBroker.nodeId === nodeId && options.brokerRack !== undefined
+      ? { ...configuredBroker, rack: options.brokerRack }
+      : configuredBroker;
     const isLocalBroker = broker.nodeId === nodeId;
     const interBrokerEndpoint = broker.listeners?.find((endpoint) =>
       normalizeKafkaListenerName(endpoint.name) === interBrokerListener.name);
@@ -401,10 +440,89 @@ function createTopicSettings(options: KafkaBrokerServerOptions, brokerCount: num
   };
 }
 
+function createFetchSettings(options: KafkaBrokerServerOptions): SettingsFor<
+  'replicaSelector' | 'numReplicaFetchers' | 'replicaFetchMaxBytes' | 'replicaFetchResponseMaxBytes' |
+  'replicaFetchMinBytes' | 'replicaFetchWaitMaxMs' | 'replicaFetchBackoffMs' | 'replicaSocketTimeoutMs'
+> {
+  return {
+    replicaSelector: options.replicaSelector ?? 'leader',
+    numReplicaFetchers: options.numReplicaFetchers ?? defaultNumReplicaFetchers,
+    replicaFetchMaxBytes: options.replicaFetchMaxBytes ?? defaultReplicaFetchMaxBytes,
+    replicaFetchResponseMaxBytes: options.replicaFetchResponseMaxBytes ?? defaultReplicaFetchResponseMaxBytes,
+    replicaFetchMinBytes: options.replicaFetchMinBytes ?? defaultReplicaFetchMinBytes,
+    replicaFetchWaitMaxMs: options.replicaFetchWaitMaxMs ?? defaultReplicaFetchWaitMaxMs,
+    replicaFetchBackoffMs: options.replicaFetchBackoffMs ?? defaultReplicaFetchBackoffMs,
+    replicaSocketTimeoutMs: options.replicaSocketTimeoutMs ?? defaultReplicaSocketTimeoutMs,
+  };
+}
+
+function createLeaderRebalanceSettings(options: KafkaBrokerServerOptions): SettingsFor<
+  'autoLeaderRebalanceEnable' | 'leaderImbalanceCheckIntervalSeconds'
+> {
+  return {
+    autoLeaderRebalanceEnable: options.autoLeaderRebalanceEnable ?? true,
+    leaderImbalanceCheckIntervalSeconds: options.leaderImbalanceCheckIntervalSeconds ?? 300,
+  };
+}
+
+function createBrokerShutdownSettings(options: KafkaBrokerServerOptions): SettingsFor<'controlledShutdownEnable'> {
+  return { controlledShutdownEnable: options.controlledShutdownEnable ?? true };
+}
+
+function createLogFlushSettings(options: KafkaBrokerServerOptions): SettingsFor<
+  'logFlushSchedulerIntervalMs' | 'logFlushIntervalMessages' | 'logFlushIntervalMs'
+> {
+  const schedulerIntervalMs = options.logFlushSchedulerIntervalMs ?? 0x7fff_ffff_ffff_ffffn;
+  return {
+    logFlushSchedulerIntervalMs: schedulerIntervalMs,
+    logFlushIntervalMessages: options.logFlushIntervalMessages ?? 0x7fff_ffff_ffff_ffffn,
+    logFlushIntervalMs: options.logFlushIntervalMs ?? schedulerIntervalMs,
+  };
+}
+
+export function kafkaLogFlushManagerOptions(
+  options: KafkaBrokerServerOptions,
+  settings: KafkaBrokerServerSettings,
+): Pick<KafkaBrokerLogFlushOptions, 'logFlushSchedulerIntervalMs'> &
+  Partial<Pick<KafkaBrokerLogFlushOptions, 'logFlushIntervalMessages' | 'logFlushIntervalMs'>> {
+  return {
+    logFlushSchedulerIntervalMs: settings.logFlushSchedulerIntervalMs,
+    ...(options.logFlushIntervalMessages === undefined ? {} : {
+      logFlushIntervalMessages: settings.logFlushIntervalMessages,
+    }),
+    ...(options.logFlushIntervalMs === undefined ? {} : {
+      logFlushIntervalMs: settings.logFlushIntervalMs,
+    }),
+  };
+}
+
+export function kafkaLeaderRebalanceControllerOptions(settings: KafkaBrokerServerSettings) {
+  return {
+    autoLeaderRebalanceEnabled: settings.autoLeaderRebalanceEnable,
+    leaderImbalanceCheckIntervalMs: settings.leaderImbalanceCheckIntervalSeconds * 1_000,
+  };
+}
+
+export function kafkaReplicaFetchManagerOptions(settings: KafkaBrokerServerSettings): Pick<
+  KafkaReplicaManagerOptions,
+  'numReplicaFetchers' | 'replicaFetchMaxBytes' | 'replicaFetchResponseMaxBytes' |
+  'replicaFetchMinBytes' | 'replicaFetchWaitMaxMs' | 'replicaFetchBackoffMs' | 'replicaSocketTimeoutMs'
+> {
+  return {
+    numReplicaFetchers: settings.numReplicaFetchers,
+    replicaFetchMaxBytes: settings.replicaFetchMaxBytes,
+    replicaFetchResponseMaxBytes: settings.replicaFetchResponseMaxBytes,
+    replicaFetchMinBytes: settings.replicaFetchMinBytes,
+    replicaFetchWaitMaxMs: settings.replicaFetchWaitMaxMs,
+    replicaFetchBackoffMs: settings.replicaFetchBackoffMs,
+    replicaSocketTimeoutMs: settings.replicaSocketTimeoutMs,
+  };
+}
+
 function createRequestSettings(options: KafkaBrokerServerOptions): SettingsFor<
   'maxRequestBytes' | 'maxUnauthenticatedRequestBytes' | 'maxBufferedRequestBytes' |
   'maxBufferedRequestBytesPerIp' | 'maxBufferedResponseBytes' | 'maxResponseBytes' |
-  'maxBufferedResponseBytesPerIp' | 'maxBatchBytes'
+  'maxBufferedResponseBytesPerIp' | 'maxBatchBytes' | 'messageMaxBytes'
 > {
   const maxRequestBytes = options.maxRequestBytes ?? defaultMaxRequestBytes;
   const maxUnauthenticatedRequestBytes = options.maxUnauthenticatedRequestBytes ??
@@ -416,7 +534,8 @@ function createRequestSettings(options: KafkaBrokerServerOptions): SettingsFor<
   const maxResponseBytes = options.maxResponseBytes ?? defaultMaxResponseBytes;
   const maxBufferedResponseBytesPerIp = options.maxBufferedResponseBytesPerIp ??
     defaultPerIpResponseBufferBytes(maxBufferedResponseBytes, Math.min(maxResponseBytes, defaultEncodedResponseBytes) * 2);
-  const maxBatchBytes = options.maxBatchBytes ?? defaultMaxRequestBytes;
+  const maxBatchBytes = defaultMaxRequestBytes;
+  const messageMaxBytes = options.maxBatchBytes ?? defaultKafkaMessageMaxBytes;
   return {
     maxRequestBytes,
     maxUnauthenticatedRequestBytes,
@@ -426,6 +545,7 @@ function createRequestSettings(options: KafkaBrokerServerOptions): SettingsFor<
     maxResponseBytes,
     maxBufferedResponseBytesPerIp,
     maxBatchBytes,
+    messageMaxBytes,
   };
 }
 
@@ -446,8 +566,14 @@ function createConnectionSettings(options: KafkaBrokerServerOptions): SettingsFo
 function createStorageSettings(options: KafkaBrokerServerOptions): SettingsFor<
   'producerIdExpirationMs' | 'maxTransactionTimeoutMs' | 'transaction2PcEnabled' |
   'transactionPartitionVerificationEnabled' | 'logSegmentBytes' |
-  'logSegmentMs' | 'logRetentionMs' | 'logRetentionBytes' | 'logLocalRetentionMs' | 'logLocalRetentionBytes' |
-  'logRemoteCopyLagMs' | 'logRemoteCopyLagBytes' | 'logRetentionCheckIntervalMs' | 'logAppendSyncIntervalMs'
+  'maxDecompressedMessageBytes' |
+  'logIndexIntervalBytes' | 'logIndexSizeMaxBytes' | 'logSegmentMs' | 'logSegmentJitterMs' |
+  'logRetentionMs' | 'logRetentionBytes' | 'logLocalRetentionMs' | 'logLocalRetentionBytes' |
+  'logRemoteCopyLagMs' | 'logRemoteCopyLagBytes' | 'logMessageTimestampType' |
+  'logMessageTimestampBeforeMaxMs' | 'logMessageTimestampAfterMaxMs' |
+  'logRetentionCheckIntervalMs' | 'logAppendSyncIntervalMs' |
+  'replicaHighWatermarkCheckpointIntervalMs' |
+  'logFlushSchedulerIntervalMs' | 'logFlushIntervalMessages' | 'logFlushIntervalMs'
 > {
   return {
     producerIdExpirationMs: options.producerIdExpirationMs ?? 86_400_000,
@@ -455,15 +581,25 @@ function createStorageSettings(options: KafkaBrokerServerOptions): SettingsFor<
     transaction2PcEnabled: options.transaction2PcEnabled ?? false,
     transactionPartitionVerificationEnabled: options.transactionPartitionVerificationEnabled ?? true,
     logSegmentBytes: options.logSegmentBytes ?? 1024 * 1024 * 1024,
+    maxDecompressedMessageBytes: options.maxDecompressedMessageBytes ?? defaultKafkaMaxDecompressedMessageBytes,
+    logIndexIntervalBytes: options.logIndexIntervalBytes ?? 4096,
+    logIndexSizeMaxBytes: options.logIndexSizeMaxBytes ?? 10 * 1024 * 1024,
     logSegmentMs: options.logSegmentMs ?? 604_800_000n,
+    logSegmentJitterMs: options.logSegmentJitterMs ?? 0n,
     logRetentionMs: options.logRetentionMs ?? 604_800_000n,
     logRetentionBytes: options.logRetentionBytes ?? -1n,
     logLocalRetentionMs: options.logLocalRetentionMs ?? -2n,
     logLocalRetentionBytes: options.logLocalRetentionBytes ?? -2n,
     logRemoteCopyLagMs: options.logRemoteCopyLagMs ?? 0n,
     logRemoteCopyLagBytes: options.logRemoteCopyLagBytes ?? -1n,
+    logMessageTimestampType: options.logMessageTimestampType ?? 'CreateTime',
+    logMessageTimestampBeforeMaxMs: options.logMessageTimestampBeforeMaxMs ?? 0x7fff_ffff_ffff_ffffn,
+    logMessageTimestampAfterMaxMs: options.logMessageTimestampAfterMaxMs ?? 3_600_000n,
     logRetentionCheckIntervalMs: options.logRetentionCheckIntervalMs ?? 300_000,
+    replicaHighWatermarkCheckpointIntervalMs: options.replicaHighWatermarkCheckpointIntervalMs ??
+      defaultReplicaHighWatermarkCheckpointIntervalMs,
     logAppendSyncIntervalMs: options.logAppendSyncIntervalMs ?? 1,
+    ...createLogFlushSettings(options),
   };
 }
 
@@ -516,6 +652,7 @@ function createSecuritySettings(
 
 export function createKafkaBrokerServerSettings(options: KafkaBrokerServerOptions): KafkaBrokerServerSettings {
   const networkSettings = createNetworkSettings(options);
+  const fetchSettings = createFetchSettings(options);
   const topicSettings = createTopicSettings(options, networkSettings.brokers.length);
   const requestSettings = createRequestSettings(options);
   const connectionSettings = createConnectionSettings(options);
@@ -531,6 +668,9 @@ export function createKafkaBrokerServerSettings(options: KafkaBrokerServerOption
   return {
     ...createProcessRoleSettings(options),
     ...networkSettings,
+    ...fetchSettings,
+    ...createLeaderRebalanceSettings(options),
+    ...createBrokerShutdownSettings(options),
     ...topicSettings,
     ...requestSettings,
     ...connectionSettings,
@@ -555,6 +695,12 @@ if (!Number.isSafeInteger(settings.port) || settings.port < 0 || settings.port >
     }
 if (!Number.isSafeInteger(settings.nodeId) || settings.nodeId < 0 || settings.nodeId > 0x7fff_ffff) {
       throw new KafkaProtocolError('Kafka broker node ID must be a non-negative INT32');
+    }
+if (settings.brokerRack !== null && (typeof settings.brokerRack !== 'string' || settings.brokerRack.length === 0)) {
+      throw new KafkaProtocolError('Kafka broker rack must be a non-empty string');
+    }
+if (settings.replicaSelector !== 'leader' && settings.replicaSelector !== 'rack-aware') {
+      throw new KafkaProtocolError('Kafka replica selector must be leader or rack-aware');
     }
 if (!Number.isSafeInteger(settings.defaultPartitions) || settings.defaultPartitions < 1 ||
       settings.defaultPartitions > 0x7fff_ffff) {
@@ -868,6 +1014,14 @@ if (!Number.isSafeInteger(settings.maxBatchBytes) || settings.maxBatchBytes < 61
       settings.maxBatchBytes > 0x7fff_ffff) {
       throw new KafkaProtocolError('Kafka record batch size limit must be between 61 and INT32_MAX');
     }
+if (!Number.isSafeInteger(settings.messageMaxBytes) || settings.messageMaxBytes < 0 ||
+      settings.messageMaxBytes > 0x7fff_ffff) {
+      throw new KafkaProtocolError('Kafka message.max.bytes must be a non-negative INT32');
+    }
+if (!Number.isSafeInteger(settings.maxDecompressedMessageBytes) || settings.maxDecompressedMessageBytes < 1 ||
+      settings.maxDecompressedMessageBytes > maxKafkaDecompressedMessageBytes) {
+      throw new KafkaProtocolError('Kafka max.decompressed.message.bytes must be between 1 and 2147483639');
+    }
 }
 
 export function validateKafkaConnectionSettings(options: KafkaBrokerServerOptions, settings: KafkaBrokerServerSettings): void {
@@ -896,15 +1050,27 @@ if (!Number.isSafeInteger(settings.producerIdExpirationMs) || settings.producerI
 }
 
 export function validateKafkaLogSegmentBytes(settings: KafkaBrokerServerSettings): void {
-if (!Number.isSafeInteger(settings.logSegmentBytes) || settings.logSegmentBytes < 1 ||
+if (!Number.isSafeInteger(settings.logSegmentBytes) || settings.logSegmentBytes < 1024 * 1024 ||
       settings.logSegmentBytes > 0x7fff_ffff) {
-      throw new KafkaProtocolError('Kafka log segment size must be a positive INT32');
+      throw new KafkaProtocolError('Kafka log segment size must be at least 1 MiB and fit an INT32');
     }
+}
+
+function validateKafkaLogIndexSettings(settings: KafkaBrokerServerSettings): void {
+  if (!Number.isSafeInteger(settings.logIndexIntervalBytes) || settings.logIndexIntervalBytes < 0 ||
+      settings.logIndexIntervalBytes > 0x7fff_ffff) {
+    throw new KafkaProtocolError('Kafka log index interval must be a non-negative INT32');
+  }
+  if (!Number.isSafeInteger(settings.logIndexSizeMaxBytes) || settings.logIndexSizeMaxBytes < 4 ||
+      settings.logIndexSizeMaxBytes > 0x7fff_ffff) {
+    throw new KafkaProtocolError('Kafka log index size must be at least 4 bytes and fit an INT32');
+  }
 }
 
 function hasInvalidKafkaLogRetentionBounds(settings: KafkaBrokerServerSettings): boolean {
   const limits: readonly (readonly [bigint, bigint])[] = [
     [settings.logSegmentMs, 1n],
+    [settings.logSegmentJitterMs, 0n],
     [settings.logRetentionMs, -1n],
     [settings.logRetentionBytes, -1n],
     [settings.logLocalRetentionMs, -2n],
@@ -915,16 +1081,30 @@ function hasInvalidKafkaLogRetentionBounds(settings: KafkaBrokerServerSettings):
   return limits.some(([value, minimum]) => value < minimum || value > 0x7fff_ffff_ffff_ffffn);
 }
 
+function hasInvalidKafkaLogTimestampSettings(settings: KafkaBrokerServerSettings): boolean {
+  return (settings.logMessageTimestampType !== 'CreateTime' &&
+      settings.logMessageTimestampType !== 'LogAppendTime') ||
+    settings.logMessageTimestampBeforeMaxMs < 0n ||
+    settings.logMessageTimestampBeforeMaxMs > 0x7fff_ffff_ffff_ffffn ||
+    settings.logMessageTimestampAfterMaxMs < 0n ||
+    settings.logMessageTimestampAfterMaxMs > 0x7fff_ffff_ffff_ffffn;
+}
+
 function hasInvalidKafkaLogTimingSettings(settings: KafkaBrokerServerSettings): boolean {
   return !Number.isSafeInteger(settings.logRetentionCheckIntervalMs) ||
     settings.logRetentionCheckIntervalMs < 1 || settings.logRetentionCheckIntervalMs > 0x7fff_ffff ||
+    !Number.isSafeInteger(settings.replicaHighWatermarkCheckpointIntervalMs) ||
     !Number.isSafeInteger(settings.logAppendSyncIntervalMs) ||
-    settings.logAppendSyncIntervalMs < 0 || settings.logAppendSyncIntervalMs > 1000;
+    settings.logAppendSyncIntervalMs < 0 || settings.logAppendSyncIntervalMs > 1000 ||
+    settings.logFlushSchedulerIntervalMs < 0n || settings.logFlushSchedulerIntervalMs > 0x7fff_ffff_ffff_ffffn ||
+    settings.logFlushIntervalMessages < 1n || settings.logFlushIntervalMessages > 0x7fff_ffff_ffff_ffffn ||
+    settings.logFlushIntervalMs < 0n || settings.logFlushIntervalMs > 0x7fff_ffff_ffff_ffffn;
 }
 
 export function validateKafkaLogRetention(settings: KafkaBrokerServerSettings): void {
-  if (hasInvalidKafkaLogRetentionBounds(settings) || hasInvalidKafkaLogTimingSettings(settings)) {
-    throw new KafkaProtocolError('Kafka log segment and retention settings are invalid');
+  if (hasInvalidKafkaLogRetentionBounds(settings) || hasInvalidKafkaLogTimingSettings(settings) ||
+    hasInvalidKafkaLogTimestampSettings(settings)) {
+    throw new KafkaProtocolError('Kafka log segment, retention, and timestamp settings are invalid');
   }
   const effectiveLocalRetentionMs = settings.logLocalRetentionMs === -2n
     ? settings.logRetentionMs
@@ -969,6 +1149,26 @@ if (!Number.isSafeInteger(settings.groupShareDeliveryCountLimit) ||
 export function validateKafkaStorageAndConnectionSettings(options: KafkaBrokerServerOptions, settings: KafkaBrokerServerSettings): void {
   validateKafkaConnectionSettings(options, settings);
   validateKafkaLogSegmentBytes(settings);
+  validateKafkaLogIndexSettings(settings);
   validateKafkaLogRetention(settings);
   validateKafkaShareCoordinator(settings);
+  if (typeof settings.autoLeaderRebalanceEnable !== 'boolean' ||
+      !Number.isSafeInteger(settings.leaderImbalanceCheckIntervalSeconds) ||
+      settings.leaderImbalanceCheckIntervalSeconds < 1 ||
+      settings.leaderImbalanceCheckIntervalSeconds > Math.floor(Number.MAX_SAFE_INTEGER / 1_000)) {
+    throw new KafkaProtocolError('Kafka preferred leader rebalance settings are invalid');
+  }
+  if (typeof settings.controlledShutdownEnable !== 'boolean') {
+    throw new KafkaProtocolError('Kafka controlled shutdown setting must be a boolean');
+  }
+  const replicaFetchSettings = [settings.replicaFetchMaxBytes, settings.replicaFetchResponseMaxBytes,
+    settings.replicaFetchMinBytes, settings.replicaFetchWaitMaxMs, settings.replicaFetchBackoffMs];
+  if (replicaFetchSettings.some((value) => !Number.isSafeInteger(value) || value < 0 || value > 0x7fff_ffff) ||
+      !Number.isSafeInteger(settings.numReplicaFetchers) || settings.numReplicaFetchers < 1 ||
+      settings.numReplicaFetchers > 0x7fff_ffff ||
+      !Number.isSafeInteger(settings.replicaSocketTimeoutMs) || settings.replicaSocketTimeoutMs < 1 ||
+      settings.replicaSocketTimeoutMs > 0x7fff_ffff ||
+      settings.replicaSocketTimeoutMs < settings.replicaFetchWaitMaxMs) {
+    throw new KafkaProtocolError('Kafka replica fetch settings contain invalid limits or timeouts');
+  }
 }

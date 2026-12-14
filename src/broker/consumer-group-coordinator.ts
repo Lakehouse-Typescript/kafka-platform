@@ -101,6 +101,7 @@ export interface KafkaConsumerGroupCoordinatorContext {
   readonly streamsGroups: ReadonlyMap<string, StreamsGroupState>;
   readonly logManager: KafkaLogManager;
   readonly consumerAssignors: readonly ('uniform' | 'range')[];
+  readonly consumerRackAwareAssignmentEnabled: boolean;
   readonly consumerHeartbeatIntervalMs: number;
   readonly consumerSessionTimeoutMs: number;
   readonly consumerMaxGroupSize: number;
@@ -174,6 +175,7 @@ export class KafkaConsumerGroupCoordinator {
       consumerGroups: context.consumerGroups,
       logManager: context.logManager,
       consumerAssignors: context.consumerAssignors,
+      consumerRackAwareAssignmentEnabled: context.consumerRackAwareAssignmentEnabled,
       consumerHeartbeatIntervalMs: context.consumerHeartbeatIntervalMs,
       consumerMaxGroupSize: context.consumerMaxGroupSize,
       classicGroupMaxSize: context.classicGroupMaxSize,
@@ -661,12 +663,19 @@ private consumerGroupMemberRemovalWrites(
     next,
     this.logManager,
     this.regexTopicNamesForGroup(next),
+    this.context.consumerRackAwareAssignmentEnabled,
   );
   next.groupEpoch = Math.max(0, next.groupEpoch) + 1;
   const assignor = selectConsumerGroupAssignor(next, null, this.consumerAssignors);
   const assignments = assignor === null
     ? null
-    : computeConsumerGroupTargetAssignments(next, this.logManager, assignor, this.regexTopicNamesForGroup(next));
+    : computeConsumerGroupTargetAssignments(
+      next,
+      this.logManager,
+      assignor,
+      this.regexTopicNamesForGroup(next),
+      this.context.consumerRackAwareAssignmentEnabled,
+    );
   if (assignments) {
     replaceConsumerGroupTargetAssignments(next, assignments);
     next.assignmentEpoch = next.groupEpoch;
@@ -1173,6 +1182,7 @@ activateRecoveredConsumerGroupMembers(): void {
           this.logManager,
           assignor,
           this.regexTopicNamesForGroup(previous),
+          this.context.consumerRackAwareAssignmentEnabled,
         );
         if (!assignments) {
           throw new Error('Consumer group assignment could not be computed');

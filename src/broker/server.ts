@@ -1,4 +1,5 @@
 import { clusterAuthorizationFailed, coordinatorNotAvailable, groupAuthorizationFailed, inconsistentGroupProtocol, invalidRequest, leaderNotAvailable, requestTimedOut, topicAuthorizationFailed, transactionalIdAuthorizationFailed, unknownTopicId, unknownTopicOrPartition } from '../protocol/error-codes.js';
+import type { KafkaCompressionType } from '../protocol/compression.js';
 import { createServer, type Server, type Socket } from 'node:net';
 
 import { createServer as createTlsServer, TLSSocket, type PeerCertificate, type TlsOptions } from 'node:tls';
@@ -25,7 +26,11 @@ import { clusterResourceName } from './security-constants.js';
 
 
 
-import { KafkaAclAuthorizer, type KafkaAclAuthorizerOptions } from './acl-authorizer.js';
+import {
+  KafkaAclAuthorizer,
+  type KafkaAclAuthorizerOptions,
+  type KafkaAuthorizer,
+} from './acl-authorizer.js';
 
 
 
@@ -113,7 +118,7 @@ import type { KafkaSASLOptions } from '../client/sasl.js';
 import { brokerStartupDebug, internalTopicNames, ZERO_TOPIC_ID, isValidTopicName, isValidKafkaTopicName, compareTopicNames } from './server-api-constants.js';
 import { createKafkaBrokerApiDispatcher, type KafkaBrokerApiDispatcher } from './server-api-handler.js';
 import { createKafkaBrokerServerRuntime, type KafkaBrokerServerRuntime, type BrokerServerRuntimeHost } from './server-runtime.js';
-import { createKafkaBrokerServerSettings, validateKafkaBrokerAddress, validateKafkaTransactionSettings, validateKafkaSaslAuthenticators, validateKafkaListenerSecurity, validateKafkaInterBrokerSettings, validateKafkaRequestBudgets, validateKafkaResponseBudgets, validateKafkaStorageAndConnectionSettings, type KafkaBrokerServerSettings } from './server-settings.js';
+import { createKafkaBrokerServerSettings, kafkaLeaderRebalanceControllerOptions, kafkaLogFlushManagerOptions, kafkaReplicaFetchManagerOptions, validateKafkaBrokerAddress, validateKafkaTransactionSettings, validateKafkaSaslAuthenticators, validateKafkaListenerSecurity, validateKafkaInterBrokerSettings, validateKafkaRequestBudgets, validateKafkaResponseBudgets, validateKafkaStorageAndConnectionSettings, type KafkaBrokerLogFlushOptions, type KafkaBrokerServerSettings } from './server-settings.js';
 
 
 
@@ -198,7 +203,7 @@ import { createKafkaBrokerServerSettings, validateKafkaBrokerAddress, validateKa
 
 
 
-export interface KafkaBrokerServerOptions {
+export interface KafkaBrokerServerOptions extends KafkaBrokerLogFlushOptions {
   readonly processRoles?: readonly ('broker' | 'controller')[];
   readonly listeners?: readonly KafkaBrokerListenerOptions[];
   readonly controllerListeners?: readonly KafkaBrokerListenerOptions[];
@@ -209,15 +214,21 @@ export interface KafkaBrokerServerOptions {
   readonly advertisedHost?: string;
   readonly advertisedPort?: number;
   readonly nodeId?: number;
+  readonly brokerRack?: string | null;
+  readonly replicaSelector?: 'leader' | 'rack-aware';
+  readonly numReplicaFetchers?: number; readonly replicaFetchMaxBytes?: number; readonly replicaFetchResponseMaxBytes?: number; readonly replicaFetchMinBytes?: number; readonly replicaFetchWaitMaxMs?: number; readonly replicaFetchBackoffMs?: number; readonly replicaSocketTimeoutMs?: number; readonly replicaHighWatermarkCheckpointIntervalMs?: number;
   readonly logDirectory: string;
   readonly logDirectories?: readonly string[];
   readonly staticControllerVoters?: readonly KafkaStaticControllerVoter[];
   readonly bootstrapControllerEndpoints?: readonly KafkaControllerEndpoint[];
-  readonly autoCreateTopics?: boolean;
-  readonly defaultPartitions?: number;
-  readonly defaultReplicationFactor?: number;
-  readonly offsetsTopicReplicationFactor?: number;
-  readonly minInSyncReplicas?: number;
+  readonly controllerQuorumAutoJoinEnabled?: boolean;
+  readonly controllerQuorumElectionTimeoutMs?: number;
+  readonly controllerQuorumFetchTimeoutMs?: number;
+  readonly controllerQuorumRequestTimeoutMs?: number;
+  readonly autoCreateTopics?: boolean; readonly autoLeaderRebalanceEnable?: boolean;
+  readonly leaderImbalanceCheckIntervalSeconds?: number; readonly controlledShutdownEnable?: boolean;
+  readonly defaultPartitions?: number; readonly defaultReplicationFactor?: number; readonly offsetsTopicReplicationFactor?: number;
+  readonly minInSyncReplicas?: number; readonly uncleanLeaderElectionEnable?: boolean | undefined;
   readonly replicaLagTimeMaxMs?: number;
   readonly brokers?: readonly (KafkaBrokerServerAddress & { readonly nodeId: number })[];
   readonly maxRequestBytes?: number;
@@ -228,6 +239,7 @@ export interface KafkaBrokerServerOptions {
   readonly maxBufferedResponseBytesPerIp?: number;
   readonly maxResponseBytes?: number;
   readonly maxBatchBytes?: number;
+  readonly maxDecompressedMessageBytes?: number;
   readonly maxConnections?: number;
   readonly maxConnectionsPerIp?: number;
   readonly connectionsMaxIdleMs?: number;
@@ -239,13 +251,23 @@ export interface KafkaBrokerServerOptions {
   readonly transaction2PcEnabled?: boolean;
   readonly transactionPartitionVerificationEnabled?: boolean;
   readonly logSegmentBytes?: number;
+  readonly logIndexIntervalBytes?: number;
+  readonly logIndexSizeMaxBytes?: number;
   readonly logSegmentMs?: bigint;
+  readonly logSegmentJitterMs?: bigint; readonly logSegmentDeleteDelayMs?: bigint;
   readonly logRetentionMs?: bigint;
   readonly logRetentionBytes?: bigint;
   readonly logLocalRetentionMs?: bigint;
   readonly logLocalRetentionBytes?: bigint;
   readonly logRemoteCopyLagMs?: bigint;
   readonly logRemoteCopyLagBytes?: bigint;
+  readonly compressionType?: KafkaCompressionType;
+  readonly compressionGzipLevel?: number;
+  readonly compressionLz4Level?: number;
+  readonly compressionZstdLevel?: number;
+  readonly logMessageTimestampType?: 'CreateTime' | 'LogAppendTime';
+  readonly logMessageTimestampBeforeMaxMs?: bigint;
+  readonly logMessageTimestampAfterMaxMs?: bigint;
   readonly logRetentionCheckIntervalMs?: number;
   readonly logAppendSyncIntervalMs?: number;
   readonly remoteLogStorageProvider?: KafkaRemoteLogStorageProvider;
@@ -259,6 +281,7 @@ export interface KafkaBrokerServerOptions {
   readonly groupConsumerHeartbeatIntervalMs?: number;
   readonly groupConsumerSessionTimeoutMs?: number;
   readonly groupConsumerAssignors?: readonly ('uniform' | 'range')[];
+  readonly groupConsumerRackAwareAssignmentEnabled?: boolean;
   readonly groupConsumerMigrationPolicy?: KafkaConsumerGroupMigrationPolicy;
   readonly groupConsumerMaxSize?: number;
   readonly groupClassicMaxSize?: number;
@@ -296,6 +319,7 @@ export interface KafkaBrokerServerOptions {
   readonly interBrokerSasl?: KafkaSASLOptions;
   readonly interBrokerPrincipal?: string;
   readonly aclAuthorizer?: KafkaAclAuthorizerOptions;
+  readonly authorizer?: KafkaAuthorizer;
   readonly delegationTokenSecretKey?: string;
   readonly delegationTokenMaxLifetimeMs?: number;
   readonly delegationTokenExpiryTimeMs?: number;
@@ -419,15 +443,16 @@ export class KafkaBrokerServer {
     clusterResourceName,
     clientQuotaManager: this.clientQuotaManager,
     brokerMetadata: () => this.runtime.brokerMetadata(),
+    replicaSelector: () => this.settings.replicaSelector,
     hasCurrentMetadataLeader: () => this.runtime.requireController().hasCurrentMetadataLeader,
     isAuthorized: (principal, clientHost, resourceType, resourceName, operation) =>
       this.runtime.isAuthorized(principal, clientHost, resourceType, resourceName, operation),
     requireLogManager: () => this.runtime.requireLogManager(),
     fetchResponseDataBytesLimit: () => this.runtime.fetchResponseDataBytesLimit(),
     fetchResponseReservationBytes: () => this.runtime.fetchResponseReservationBytes(),
-    recordFollowerFetch: (topic, partition, replicaId, fetchOffset, logStartOffset, metadata, partitionLog, logManager) =>
+    recordFollowerFetch: (topic, partition, replicaId, replicaEpoch, fetchOffset, logStartOffset, metadata, partitionLog, logManager) =>
       this.runtime.recordFollowerFetch(
-        topic, partition, replicaId, fetchOffset, logStartOffset, metadata, partitionLog, logManager,
+        topic, partition, replicaId, replicaEpoch, fetchOffset, logStartOffset, metadata, partitionLog, logManager,
       ),
   };
   private readonly transactionApiContext: KafkaTransactionApiContext = {
@@ -553,6 +578,7 @@ export class KafkaBrokerServer {
   private get maxBufferedResponseBytesPerIp(): number { return this.settings.maxBufferedResponseBytesPerIp; }
   private get maxResponseBytes(): number { return this.settings.maxResponseBytes; }
   private get maxBatchBytes(): number { return this.settings.maxBatchBytes; }
+  private get messageMaxBytes(): number { return this.settings.messageMaxBytes; }
   private get maxConnections(): number { return this.settings.maxConnections; }
   private get maxConnectionsPerIp(): number { return this.settings.maxConnectionsPerIp; }
   private get connectionsMaxIdleMs(): number { return this.settings.connectionsMaxIdleMs; }
@@ -583,7 +609,7 @@ export class KafkaBrokerServer {
   private get controllerTls(): KafkaTLSOptions | undefined { return this.settings.controllerTls; }
   private get controllerSasl(): KafkaSASLOptions | undefined { return this.options.controllerSasl; }
   private get saslMechanisms(): readonly KafkaSaslMechanismName[] { return this.settings.saslMechanisms; }
-  private readonly aclAuthorizer: KafkaAclAuthorizer | undefined;
+  private readonly aclAuthorizer: KafkaAuthorizer | undefined;
   private get delegationTokenSecretKey(): string | undefined { return this.settings.delegationTokenSecretKey; }
   private get delegationTokenMaxLifetimeMs(): number { return this.settings.delegationTokenMaxLifetimeMs; }
   private get delegationTokenExpiryTimeMs(): number { return this.settings.delegationTokenExpiryTimeMs; }
@@ -731,9 +757,7 @@ export class KafkaBrokerServer {
 
 
 
-    this.aclAuthorizer = options.aclAuthorizer === undefined
-      ? undefined
-      : new KafkaAclAuthorizer(options.aclAuthorizer);
+    this.aclAuthorizer = resolveKafkaBrokerAuthorizer(options);
     this.describeApiHandler = new KafkaDescribeApiHandler({
       clusterResourceName,
       internalTopicNames,
@@ -756,6 +780,11 @@ export class KafkaBrokerServer {
     validateKafkaRequestBudgets(options, this.settings);
     validateKafkaResponseBudgets(options, this.settings);
     validateKafkaStorageAndConnectionSettings(options, this.settings);
+    if (options.controllerQuorumAutoJoinEnabled === true && !this.hasControllerRole) {
+      throw new KafkaProtocolError(
+        'controller.quorum.auto.join.enable is only supported when process.roles contains the controller role',
+      );
+    }
     this.topicAdminResponseHandler = new KafkaTopicAdminResponseHandler({
       clusterResourceName,
       defaultPartitions: () => this.defaultPartitions,
@@ -869,8 +898,16 @@ export class KafkaBrokerServer {
         this.runtime.logStartOffsetLowWatermark(topic, partition, metadata, partitionLog, logManager),
       refreshInSyncReplicas: (topic, partition, metadata, partitionLog, logManager) =>
         this.runtime.refreshInSyncReplicas(topic, partition, metadata, partitionLog, logManager),
-      submitInSyncReplicaChange: (topic, topicId, partition, metadata, newIsr, logManager) =>
-        this.runtime.submitInSyncReplicaChange(topic, topicId, partition, metadata, newIsr, logManager),
+      submitInSyncReplicaChange: (topic, topicId, partition, metadata, newIsr, newIsrWithEpochs, logManager) =>
+        this.runtime.submitInSyncReplicaChange(
+          topic,
+          topicId,
+          partition,
+          metadata,
+          newIsr,
+          newIsrWithEpochs,
+          logManager,
+        ),
     });
 
     this.apiDispatcher = createKafkaBrokerApiDispatcher(this, this.runtime);
@@ -901,6 +938,11 @@ export class KafkaBrokerServer {
         securityProtocol: listener.securityProtocol,
       }];
     });
+  }
+
+  securityProtocolForListener(listener: 'broker' | 'controller', listenerName: string): string | undefined {
+    const listenerSettings = listener === 'broker' ? this.brokerListeners : this.controllerListenerSettings;
+    return listenerSettings.find(({ name }) => name.toUpperCase() === listenerName.toUpperCase())?.securityProtocolName;
   }
 
   get controllerListenerAddresses(): readonly KafkaControllerListenerEndpoint[] {
@@ -1030,7 +1072,7 @@ export class KafkaBrokerServer {
       this.linuxIoMetricsReporter = undefined;
       await this.runtime.stopReplicaIsrRefresh();
       await this.runtime.stopDelegationTokenExpirySweep();
-      await this.runtime.stopBrokerLifecycle().catch(() => undefined);
+      await this.runtime.stopBrokerLifecycle(false).catch(() => undefined);
       const brokerListenerServers = [...this.brokerServers.values()];
       const controllerListenerServers = [...this.controllerServers.values()];
       this.server = undefined;
@@ -1198,9 +1240,22 @@ export class KafkaBrokerServer {
         staticControllerVoters: this.options.staticControllerVoters,
       }),
       maxBatchBytes: this.maxBatchBytes,
+      maxBatchBytesConfigured: this.options.maxBatchBytes !== undefined,
+      messageMaxBytes: this.messageMaxBytes,
+      ...(this.options.maxDecompressedMessageBytes === undefined ? {} : { maxDecompressedMessageBytes: this.settings.maxDecompressedMessageBytes }),
+      messageMaxBytesConfigured: this.options.maxBatchBytes !== undefined,
       producerIdExpirationMs: this.producerIdExpirationMs,
       logSegmentBytes: this.logSegmentBytes,
-      logSegmentMs: this.logSegmentMs,
+      logSegmentMs: this.logSegmentMs, logSegmentDeleteDelayMs: this.options.logSegmentDeleteDelayMs ?? 60_000n,
+      ...(this.options.logIndexIntervalBytes === undefined ? {} : {
+        logIndexIntervalBytes: this.options.logIndexIntervalBytes,
+      }),
+      ...(this.options.logIndexSizeMaxBytes === undefined ? {} : {
+        logIndexSizeMaxBytes: this.options.logIndexSizeMaxBytes,
+      }),
+      ...(this.options.logSegmentJitterMs === undefined ? {} : {
+        logSegmentJitterMs: this.options.logSegmentJitterMs,
+      }),
       logRetentionMs: this.logRetentionMs,
       logRetentionBytes: this.logRetentionBytes,
       ...(this.options.logLocalRetentionMs === undefined ? {} : {
@@ -1215,9 +1270,30 @@ export class KafkaBrokerServer {
       ...(this.options.logRemoteCopyLagBytes === undefined ? {} : {
         logRemoteCopyLagBytes: this.options.logRemoteCopyLagBytes,
       }),
-      minInSyncReplicas: this.minInSyncReplicas,
+      ...(this.options.compressionType === undefined ? {} : {
+        compressionType: this.options.compressionType,
+      }),
+      ...(this.options.compressionGzipLevel === undefined ? {} : {
+        compressionGzipLevel: this.options.compressionGzipLevel,
+      }),
+      ...(this.options.compressionLz4Level === undefined ? {} : {
+        compressionLz4Level: this.options.compressionLz4Level,
+      }),
+      ...(this.options.compressionZstdLevel === undefined ? {} : {
+        compressionZstdLevel: this.options.compressionZstdLevel,
+      }),
+      ...(this.options.logMessageTimestampType === undefined ? {} : {
+        logMessageTimestampType: this.options.logMessageTimestampType,
+      }),
+      ...(this.options.logMessageTimestampBeforeMaxMs === undefined ? {} : {
+        logMessageTimestampBeforeMaxMs: this.options.logMessageTimestampBeforeMaxMs,
+      }),
+      ...(this.options.logMessageTimestampAfterMaxMs === undefined ? {} : {
+        logMessageTimestampAfterMaxMs: this.options.logMessageTimestampAfterMaxMs,
+      }),
+      minInSyncReplicas: this.minInSyncReplicas, uncleanLeaderElectionEnable: this.options.uncleanLeaderElectionEnable,
       logRetentionCheckIntervalMs: this.logRetentionCheckIntervalMs,
-      logAppendSyncIntervalMs: this.logAppendSyncIntervalMs,
+      replicaHighWatermarkCheckpointIntervalMs: this.settings.replicaHighWatermarkCheckpointIntervalMs, logAppendSyncIntervalMs: this.logAppendSyncIntervalMs, ...kafkaLogFlushManagerOptions(this.options, this.settings),
       ...(this.options.remoteLogStorageProvider === undefined ? {} : {
         remoteLogStorageProvider: this.options.remoteLogStorageProvider,
       }),
@@ -1249,6 +1325,18 @@ export class KafkaBrokerServer {
       identity: logManager.storageIdentity,
       ...(this.options.bootstrapControllerEndpoints === undefined ? {} : {
         bootstrapEndpoints: this.options.bootstrapControllerEndpoints,
+      }),
+      localControllerEndpoints: this.controllerListenerAddresses.map(({ name, host, port }) => ({ name, host, port })),
+      autoJoinEnabled: this.options.controllerQuorumAutoJoinEnabled ?? false,
+      ...kafkaLeaderRebalanceControllerOptions(this.settings),
+      ...(this.options.controllerQuorumElectionTimeoutMs === undefined ? {} : {
+        electionTimeoutMs: this.options.controllerQuorumElectionTimeoutMs,
+      }),
+      ...(this.options.controllerQuorumFetchTimeoutMs === undefined ? {} : {
+        fetchTimeoutMs: this.options.controllerQuorumFetchTimeoutMs,
+      }),
+      ...(this.options.controllerQuorumRequestTimeoutMs === undefined ? {} : {
+        requestTimeoutMs: this.options.controllerQuorumRequestTimeoutMs,
       }),
       ...(this.controllerTls === undefined ? {} : { tls: this.controllerTls }),
       ...(this.controllerSasl === undefined ? {} : { sasl: this.controllerSasl }),
@@ -1333,6 +1421,7 @@ export class KafkaBrokerServer {
       ...(this.options.groupConsumerAssignors === undefined ? {} : {
         consumerAssignors: this.options.groupConsumerAssignors,
       }),
+      consumerRackAwareAssignmentEnabled: this.options.groupConsumerRackAwareAssignmentEnabled ?? false,
       ...(this.options.groupConsumerMigrationPolicy === undefined ? {} : {
         consumerGroupMigrationPolicy: this.options.groupConsumerMigrationPolicy,
       }),
@@ -1397,10 +1486,9 @@ export class KafkaBrokerServer {
     resources: BrokerStartupResources,
   ): KafkaReplicaManager {
     const replicaManager = new KafkaReplicaManager({
-      nodeId: this.nodeId,
-      brokers: this.runtime.brokerAddresses(),
+      nodeId: this.nodeId, brokers: this.runtime.brokerAddresses(),
       logManager,
-      maxBatchBytes: this.maxBatchBytes,
+      ...kafkaReplicaFetchManagerOptions(this.settings),
       ...(this.options.onLog === undefined ? {} : { onLog: this.options.onLog }),
       ...(this.brokerTls === undefined ? {} : { tls: this.brokerTls }),
       ...(this.options.interBrokerSasl === undefined ? {} : { sasl: this.options.interBrokerSasl }),
@@ -1447,9 +1535,9 @@ export class KafkaBrokerServer {
     }
     this.linuxIoMetricsReporter?.stop();
     this.linuxIoMetricsReporter = undefined;
+    await this.runtime.stopBrokerLifecycle(this.settings.controlledShutdownEnable, () => this.replicaManager?.beginControlledShutdown());
     await this.runtime.stopReplicaIsrRefresh();
     await this.runtime.stopDelegationTokenExpirySweep();
-    await this.runtime.stopBrokerLifecycle();
     const server = this.server;
     const brokerListenerServers = [...this.brokerServers.values()];
     const controllerListenerServers = [...this.controllerServers.values()];
@@ -1488,6 +1576,7 @@ export class KafkaBrokerServer {
         this.transactionManager = undefined;
         this.logManager = undefined;
         await closeResourcesInOrder([
+          () => this.aclAuthorizer?.close?.(),
           () => gssapiServerProvider?.close(),
           () => groupCoordinator?.close(),
           () => shareFetchManager?.close(),
@@ -1834,6 +1923,29 @@ async function closeListeningServer(server: Server | undefined): Promise<void> {
   await new Promise<void>((resolve, reject) => {
     server.close((error) => error ? reject(error) : resolve());
   });
+}
+
+function resolveKafkaBrokerAuthorizer(
+  options: Pick<KafkaBrokerServerOptions, 'authorizer' | 'aclAuthorizer'>,
+): KafkaAuthorizer | undefined {
+  const configuredAuthorizer: unknown = options.authorizer;
+  if (configuredAuthorizer !== undefined &&
+    (typeof configuredAuthorizer !== 'object' || configuredAuthorizer === null)) {
+    throw new KafkaProtocolError('A Kafka authorizer must be an object');
+  }
+  if (configuredAuthorizer !== undefined && options.aclAuthorizer !== undefined) {
+    throw new KafkaProtocolError('Configure either a custom Kafka authorizer or the built-in ACL authorizer');
+  }
+  const authorizer: KafkaAuthorizer | undefined = (configuredAuthorizer as KafkaAuthorizer | undefined) ??
+    (options.aclAuthorizer === undefined ? undefined : new KafkaAclAuthorizer(options.aclAuthorizer));
+  if (authorizer !== undefined && (typeof authorizer !== 'object' || authorizer === null ||
+    typeof authorizer.authorize !== 'function' || typeof authorizer.authorizeByResourceType !== 'function' ||
+    (authorizer.close !== undefined && typeof authorizer.close !== 'function'))) {
+    throw new KafkaProtocolError(
+      'A Kafka authorizer must provide authorize() and authorizeByResourceType() functions and an optional close() function',
+    );
+  }
+  return authorizer;
 }
 
 async function closeResourcesInOrder(

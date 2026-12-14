@@ -105,7 +105,13 @@ export class KafkaRaftControllerQuorumApi extends KafkaRaftControllerBrokerApi {
 
   protected async updateRaftVoter(request: KafkaUpdateRaftVoterRequest): Promise<KafkaUpdateRaftVoterResponse> {
       const currentLeader = this.currentRaftLeader;
-      if (this.identity.kraftVersion === 0) {
+      const logManager = this.logManager;
+      if (!logManager) {
+        return { errorCode: brokerNotAvailable, currentLeader };
+      }
+      const kraftVersion = logManager.getFinalizedFeatureLevels().get('kraft.version') ??
+        this.identity.kraftVersion ?? 0;
+      if (kraftVersion !== 0 && kraftVersion !== 1) {
         return { errorCode: unsupportedVersion, currentLeader };
       }
       if (request.currentLeaderEpoch < this.epoch) {
@@ -131,18 +137,10 @@ export class KafkaRaftControllerQuorumApi extends KafkaRaftControllerBrokerApi {
       }) || !listenerNames.has(this.identity.controllerEndpoint.name)) {
         return { errorCode: invalidRequest, currentLeader };
       }
-      const logManager = this.logManager;
-      if (!logManager) {
-        return { errorCode: brokerNotAvailable, currentLeader };
-      }
       if (logManager.metadataLogHighWatermark <= this.leaderEpochStartOffset) {
         return { errorCode: requestTimedOut, currentLeader };
       }
-      const kraftVersion = logManager.getFinalizedFeatureLevels().get('kraft.version') ?? 0;
-      if (kraftVersion !== 1) {
-        return { errorCode: unsupportedVersion, currentLeader };
-      }
-      if (logManager.voterSetRecordOffset >= logManager.metadataLogHighWatermark) {
+      if (kraftVersion === 1 && logManager.voterSetRecordOffset >= logManager.metadataLogHighWatermark) {
         return { errorCode: requestTimedOut, currentLeader };
       }
       if (request.minSupportedKRaftVersion > kraftVersion || request.maxSupportedKRaftVersion < kraftVersion) {
@@ -150,7 +148,7 @@ export class KafkaRaftControllerQuorumApi extends KafkaRaftControllerBrokerApi {
       }
       const voters = this.currentVoters;
       const target = voters.find((voter) => voter.nodeId === request.voterId &&
-        voter.directoryId === request.voterDirectoryId);
+        (kraftVersion === 0 || voter.directoryId === request.voterDirectoryId));
       if (!target) {
         return { errorCode: voterNotFound, currentLeader };
       }
@@ -162,7 +160,14 @@ export class KafkaRaftControllerQuorumApi extends KafkaRaftControllerBrokerApi {
           maxSupportedKRaftVersion: request.maxSupportedKRaftVersion,
         }
         : voter);
-      await logManager.appendControllerVoterSet(nextVoters);
+      if (kraftVersion === 0) {
+        const updatedVoter = nextVoters.find((voter) => voter.nodeId === request.voterId);
+        if (updatedVoter) {
+          this.legacyVoterOverrides.set(updatedVoter.nodeId, updatedVoter);
+        }
+      } else {
+        await logManager.appendControllerVoterSet(nextVoters);
+      }
       return { errorCode: 0, currentLeader: this.currentRaftLeader };
     }
 
@@ -269,6 +274,7 @@ export class KafkaRaftControllerQuorumApi extends KafkaRaftControllerBrokerApi {
       if (!await logManager.waitForMetadataHighWatermark(endOffset, 30_000)) {
         return { errorCode: requestTimedOut, errorMessage: 'Timed out waiting for the new voter set to commit' };
       }
+      this.clearReplicaProgress(target.nodeId);
       if (target.nodeId === this.identity.nodeId && target.directoryId === this.identity.directoryId) {
         await this.resignRemovedLeader();
       }

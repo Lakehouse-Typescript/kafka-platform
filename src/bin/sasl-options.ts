@@ -1,5 +1,4 @@
-import { resolve } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { loadModuleExport } from './module-loader.js';
 import type {
   KafkaOAuthBearerAuthenticator,
   KafkaPlainSaslAuthenticator,
@@ -29,26 +28,7 @@ export async function loadSaslModuleExport(
   exportName: string,
   optionName: string,
 ): Promise<unknown> {
-  if (modulePath === undefined) {
-    return undefined;
-  }
-  if (modulePath.trim().length === 0) {
-    throw new Error(`${optionName} requires a module path`);
-  }
-  const absolutePath = resolve(modulePath);
-  let imported: Record<string, unknown>;
-  try {
-    imported = await import(pathToFileURL(absolutePath).href) as Record<string, unknown>;
-  } catch (cause) {
-    throw new Error(
-      `Could not load ${optionName} module ${absolutePath}: ${cause instanceof Error ? cause.message : String(cause)}`,
-    );
-  }
-  const authenticator = imported[exportName] ?? imported.default;
-  if (typeof authenticator !== 'function') {
-    throw new Error(`${optionName} module must export ${exportName} or a default function`);
-  }
-  return authenticator;
+  return loadModuleExport(modulePath, exportName, optionName);
 }
 
 export function parseInterBrokerSasl(

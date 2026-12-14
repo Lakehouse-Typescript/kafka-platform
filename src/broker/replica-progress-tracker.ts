@@ -1,5 +1,6 @@
 import type { KafkaLogManager, KafkaTopicPartitionMetadata } from '../storage/log-manager.js';
 import type { KafkaPartitionLog } from '../storage/partition-log.js';
+import type { KafkaAlterPartitionBrokerState } from '../raft/alter-partition-protocol.js';
 
 type InSyncReplicaChange = (
   topic: string,
@@ -7,6 +8,7 @@ type InSyncReplicaChange = (
   partition: number,
   metadata: KafkaTopicPartitionMetadata,
   newIsr: readonly number[],
+  newIsrWithEpochs: readonly KafkaAlterPartitionBrokerState[],
   logManager: KafkaLogManager,
 ) => Promise<void>;
 
@@ -69,6 +71,7 @@ export class KafkaReplicaProgressTracker {
   readonly replicaLogStartOffsets = new Map<string, Map<number, bigint>>();
   readonly replicaFetchContactTimes = new Map<string, Map<number, number>>();
   readonly replicaFetchLeaderEndOffsets = new Map<string, Map<number, bigint>>();
+  readonly replicaFetchBrokerEpochs = new Map<string, Map<number, bigint>>();
   readonly replicaLastCaughtUpTimes = new Map<string, Map<number, number>>();
   readonly partitionLeaderEpochs = new Map<string, number>();
   readonly partitionFirstSeenAt = new Map<string, number>();
@@ -190,6 +193,7 @@ export class KafkaReplicaProgressTracker {
     topic: string,
     partition: number,
     replicaId: number,
+    replicaEpoch: bigint,
     fetchOffset: bigint,
     logStartOffset: bigint,
     metadata: KafkaTopicPartitionMetadata,
@@ -203,6 +207,11 @@ export class KafkaReplicaProgressTracker {
     const fetchedAt = Date.now();
     const leaderEndOffset = partitionLog.logEndOffset;
     this.resetForLeaderEpoch(key, metadata.leaderEpoch, metadata.isr, fetchedAt);
+    mapForPartition(this.replicaFetchBrokerEpochs, key).set(replicaId, replicaEpoch);
+    if (!this.isReplicaFetchEpochCurrent(replicaId, replicaEpoch, logManager)) {
+      this.discardStaleReplicaFetch(topic, partition, replicaId, key, metadata, partitionLog, logManager);
+      return;
+    }
     const previousFetchAt = this.replicaFetchContactTimes.get(key)?.get(replicaId) ?? 0;
     const previousLeaderEndOffset = this.replicaFetchLeaderEndOffsets.get(key)?.get(replicaId);
     const caughtUpTimes = this.replicaLastCaughtUpTimes.get(key) ?? new Map<number, number>();
@@ -229,16 +238,28 @@ export class KafkaReplicaProgressTracker {
     }
     const replicaContactTimes = mapForPartition(this.replicaFetchContactTimes, key);
     replicaContactTimes.set(replicaId, fetchedAt);
+    await this.advanceFollowerHighWatermark(topic, key, metadata, partitionLog, logManager, replicaOffsets);
+    void this.refreshInSyncReplicas(topic, partition, metadata, partitionLog, logManager).catch(() => undefined);
+  }
+
+  private async advanceFollowerHighWatermark(
+    topic: string,
+    key: string,
+    metadata: KafkaTopicPartitionMetadata,
+    partitionLog: KafkaPartitionLog,
+    logManager: KafkaLogManager,
+    replicaOffsets: Map<number, bigint>,
+  ): Promise<void> {
     const offsets = metadata.isr.map((brokerId) => brokerId === this.options.nodeId
       ? partitionLog.logEndOffset
-      : replicaOffsets?.get(brokerId) ?? 0n);
+      : replicaOffsets.get(brokerId) ?? 0n);
     const now = Date.now();
     for (const candidateReplicaId of metadata.replicas) {
       if (metadata.isr.includes(candidateReplicaId) ||
         !this.canReplicaRejoinIsr(candidateReplicaId, key, metadata, partitionLog, logManager, now)) {
         continue;
       }
-      const candidateFetchOffset = replicaOffsets?.get(candidateReplicaId);
+      const candidateFetchOffset = replicaOffsets.get(candidateReplicaId);
       if (candidateFetchOffset !== undefined) {
         offsets.push(candidateFetchOffset);
       }
@@ -251,6 +272,30 @@ export class KafkaReplicaProgressTracker {
       await partitionLog.advanceHighWatermark(highWatermark);
       logManager.notifyRecordsAppended();
     }
+  }
+
+  private isReplicaFetchEpochCurrent(
+    replicaId: number,
+    replicaEpoch: bigint,
+    logManager: KafkaLogManager,
+  ): boolean {
+    return replicaEpoch === -1n || logManager.getBrokerRegistration(replicaId)?.brokerEpoch === replicaEpoch;
+  }
+
+  private discardStaleReplicaFetch(
+    topic: string,
+    partition: number,
+    replicaId: number,
+    key: string,
+    metadata: KafkaTopicPartitionMetadata,
+    partitionLog: KafkaPartitionLog,
+    logManager: KafkaLogManager,
+  ): void {
+    this.replicaFetchOffsets.get(key)?.delete(replicaId);
+    this.replicaLogStartOffsets.get(key)?.delete(replicaId);
+    this.replicaFetchContactTimes.get(key)?.delete(replicaId);
+    this.replicaFetchLeaderEndOffsets.get(key)?.delete(replicaId);
+    this.replicaLastCaughtUpTimes.get(key)?.delete(replicaId);
     void this.refreshInSyncReplicas(topic, partition, metadata, partitionLog, logManager).catch(() => undefined);
   }
 
@@ -335,6 +380,9 @@ export class KafkaReplicaProgressTracker {
       const fetchOffset = offsets?.get(replicaId);
       const currentlyCaughtUp = fetchOffset !== undefined && fetchOffset >= partitionLog.logEndOffset;
       const lastCaughtUpAt = caughtUpTimes?.get(replicaId) ?? firstSeenAt;
+      if (!this.replicaFetchEpochMatches(replicaId, key, logManager)) {
+        continue;
+      }
       if (currentlyCaughtUp || now - lastCaughtUpAt <= this.options.replicaLagTimeMaxMs) {
         desired.add(replicaId);
       }
@@ -358,7 +406,25 @@ export class KafkaReplicaProgressTracker {
     if (!topicId) {
       return;
     }
-    const task = this.options.submitInSyncReplicaChange(topic, topicId, partition, metadata, newIsr, logManager)
+    const newIsrWithEpochs = newIsr.map((replicaId) => {
+      const registration = logManager.getBrokerRegistration(replicaId);
+      const fetchedEpoch = this.replicaFetchBrokerEpochs.get(key)?.get(replicaId);
+      return {
+        brokerId: replicaId,
+        brokerEpoch: replicaId === this.options.nodeId
+          ? registration?.brokerEpoch ?? -1n
+          : fetchedEpoch ?? registration?.brokerEpoch ?? -1n,
+      };
+    });
+    const task = this.options.submitInSyncReplicaChange(
+      topic,
+      topicId,
+      partition,
+      metadata,
+      newIsr,
+      newIsrWithEpochs,
+      logManager,
+    )
       .catch(() => undefined);
     this.partitionIsrUpdateTasks.set(key, task);
     try {
@@ -436,6 +502,7 @@ export class KafkaReplicaProgressTracker {
     this.partitionLeaderEpochs.set(key, leaderEpoch);
     this.partitionFirstSeenAt.set(key, now);
     this.replicaFetchOffsets.delete(key);
+    this.replicaFetchBrokerEpochs.delete(key);
     this.replicaFetchContactTimes.delete(key);
     this.replicaFetchLeaderEndOffsets.delete(key);
     const caughtUpTimes = new Map<number, number>();
@@ -462,6 +529,9 @@ export class KafkaReplicaProgressTracker {
     if (!registration || registration.fenced || registration.inControlledShutdown) {
       return false;
     }
+    if (!this.replicaFetchEpochMatches(replicaId, key, logManager)) {
+      return false;
+    }
     const fetchOffset = this.replicaFetchOffsets.get(key)?.get(replicaId);
     const lastContactAt = this.replicaFetchContactTimes.get(key)?.get(replicaId);
     const lastCaughtUpAt = this.replicaLastCaughtUpTimes.get(key)?.get(replicaId);
@@ -474,5 +544,15 @@ export class KafkaReplicaProgressTracker {
       ? partitionLog.endOffsetForLeaderEpoch(metadata.leaderEpoch - 1, metadata.leaderEpoch)?.endOffset
       : undefined;
     return fetchOffset >= (currentLeaderEpochStartOffset ?? partitionLog.logStartOffset);
+  }
+
+  private replicaFetchEpochMatches(
+    replicaId: number,
+    key: string,
+    logManager: KafkaLogManager,
+  ): boolean {
+    const fetchedEpoch = this.replicaFetchBrokerEpochs.get(key)?.get(replicaId);
+    return fetchedEpoch === undefined || fetchedEpoch === -1n ||
+      logManager.getBrokerRegistration(replicaId)?.brokerEpoch === fetchedEpoch;
   }
 }

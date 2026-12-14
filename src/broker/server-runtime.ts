@@ -10,6 +10,7 @@ import { debuglog } from 'node:util';
 import { KafkaBrokerError, KafkaProtocolError } from '../errors.js';
 
 import { clusterResourceName } from './security-constants.js';
+import type { KafkaAlterPartitionBrokerState } from '../raft/alter-partition-protocol.js';
 
 
 
@@ -19,7 +20,8 @@ import { clusterResourceName } from './security-constants.js';
 
 
 
-import type { KafkaAclAuthorizer } from './acl-authorizer.js';
+import type { KafkaAuthorizer } from './acl-authorizer.js';
+import { currentKafkaAuthorizerRequestContext } from './authorizer-request-context.js';
 
 
 import { offsetForLeaderEpochApiResponse } from './record-offset-api-handler.js';
@@ -119,7 +121,7 @@ export interface KafkaBrokerServerRuntime {
   startDelegationTokenExpirySweep(logManager: KafkaLogManager, controller: KafkaRaftController): void;
   sweepExpiredDelegationTokens(logManager: KafkaLogManager, controller: KafkaRaftController): Promise<void>;
   stopDelegationTokenExpirySweep(): Promise<void>;
-  recordFollowerFetch(topic: string, partition: number, replicaId: number, fetchOffset: bigint, logStartOffset: bigint, metadata: KafkaTopicPartitionMetadata, partitionLog: KafkaPartitionLog, logManager: KafkaLogManager): Promise<void>;
+  recordFollowerFetch(topic: string, partition: number, replicaId: number, replicaEpoch: bigint, fetchOffset: bigint, logStartOffset: bigint, metadata: KafkaTopicPartitionMetadata, partitionLog: KafkaPartitionLog, logManager: KafkaLogManager): Promise<void>;
   refreshInSyncReplicas(topic: string, partition: number, metadata: KafkaTopicPartitionMetadata, partitionLog: KafkaPartitionLog, logManager: KafkaLogManager): Promise<void>;
   brokerLifecycleEndpoints(controller: KafkaRaftController, logManager: KafkaLogManager): readonly { readonly name: string; readonly host: string; readonly port: number }[];
   registerBrokerWithController(logManager: KafkaLogManager, controller: KafkaRaftController): Promise<{ readonly brokerEpoch: bigint }>;
@@ -127,11 +129,11 @@ export interface KafkaBrokerServerRuntime {
   waitForBrokerUnfenced(logManager: KafkaLogManager, controller: KafkaRaftController): Promise<void>;
   startBrokerHeartbeats(logManager: KafkaLogManager, controller: KafkaRaftController): void;
   runBrokerHeartbeats(logManager: KafkaLogManager, controller: KafkaRaftController): Promise<void>;
-  stopBrokerLifecycle(): Promise<void>;
+  stopBrokerLifecycle(controlledShutdownEnable: boolean, beginControlledShutdown?: () => void): Promise<void>;
   stopBrokerHeartbeats(): Promise<void>;
   setBrokerFenced(fenced: boolean): void;
   allocateProducerIdRange(): Promise<{ readonly producerIdStart: bigint; readonly producerIdLen: number }>;
-  submitInSyncReplicaChange(topic: string, topicId: string, partition: number, metadata: KafkaTopicPartitionMetadata, newIsr: readonly number[], logManager: KafkaLogManager): Promise<void>;
+  submitInSyncReplicaChange(topic: string, topicId: string, partition: number, metadata: KafkaTopicPartitionMetadata, newIsr: readonly number[], newIsrWithEpochs: readonly KafkaAlterPartitionBrokerState[], logManager: KafkaLogManager): Promise<void>;
   fetchResponse(body: Uint8Array, signal: AbortSignal, apiVersion: number, principal: string, clientHost: string, clientId: string | null, quotaContext: KafkaRequestQuotaContext, listenerName?: string): Promise<Uint8Array | null>;
   fetchResponseDataBytesLimit(): number;
   fetchResponseReservationBytes(): number;
@@ -163,7 +165,7 @@ export interface KafkaBrokerServerRuntime {
 }
 
 export interface BrokerServerRuntimeHost {
-  readonly aclAuthorizer: KafkaAclAuthorizer | undefined;
+  readonly aclAuthorizer: KafkaAuthorizer | undefined;
   brokerEpochValue: bigint | undefined;
   readonly brokerLifecycle: KafkaBrokerLifecycleManager;
   readonly brokerTls: KafkaTLSOptions | undefined;
@@ -328,6 +330,7 @@ async recordFollowerFetch(
     topic: string,
     partition: number,
     replicaId: number,
+    replicaEpoch: bigint,
     fetchOffset: bigint,
     logStartOffset: bigint,
     metadata: KafkaTopicPartitionMetadata,
@@ -335,7 +338,7 @@ async recordFollowerFetch(
     logManager: KafkaLogManager,
   ): Promise<void> {
     await this.host.replicaProgressTracker.recordFollowerFetch(
-      topic, partition, replicaId, fetchOffset, logStartOffset, metadata, partitionLog, logManager,
+      topic, partition, replicaId, replicaEpoch, fetchOffset, logStartOffset, metadata, partitionLog, logManager,
     );
   }
 
@@ -384,8 +387,10 @@ runBrokerHeartbeats(logManager: KafkaLogManager, controller: KafkaRaftController
     return this.host.brokerLifecycle.runBrokerHeartbeats(logManager, controller);
   }
 
-stopBrokerLifecycle(): Promise<void> {
-    return this.host.brokerLifecycle.stopBrokerLifecycle(this.host.logManager, this.host.controller);
+stopBrokerLifecycle(controlledShutdownEnable: boolean, beginControlledShutdown?: () => void): Promise<void> {
+    return this.host.brokerLifecycle.stopBrokerLifecycle(
+      this.host.logManager, this.host.controller, controlledShutdownEnable, beginControlledShutdown,
+    );
   }
 
 stopBrokerHeartbeats(): Promise<void> {
@@ -442,6 +447,7 @@ async submitInSyncReplicaChange(
     partition: number,
     metadata: KafkaTopicPartitionMetadata,
     newIsr: readonly number[],
+    newIsrWithEpochs: readonly KafkaAlterPartitionBrokerState[],
     logManager: KafkaLogManager,
   ): Promise<void> {
     const controller = this.requireController();
@@ -469,6 +475,7 @@ async submitInSyncReplicaChange(
           partitionIndex: partition,
           leaderEpoch: metadata.leaderEpoch,
           newIsr,
+          newIsrWithEpochs,
           leaderRecoveryState: currentRecord.leaderRecoveryState,
           partitionEpoch: currentRecord.partitionEpoch,
         }],
@@ -649,6 +656,7 @@ brokerAddresses(
         }];
       }
       const registration = this.host.logManager?.getBrokerRegistration(broker.nodeId);
+      const rack = broker.rack ?? registration?.rack;
       const registeredEndpoint = registration?.endpoints.find(({ name }) =>
         name.toUpperCase() === normalizedListenerName);
       const configuredEndpoint = broker.listeners?.find(({ name }) =>
@@ -659,7 +667,7 @@ brokerAddresses(
           nodeId: broker.nodeId,
           host: endpoint.host,
           port: endpoint.port,
-          ...(broker.rack === undefined ? {} : { rack: broker.rack }),
+          ...(rack === undefined ? {} : { rack }),
         }];
       }
       if (normalizedListenerName === this.host.interBrokerListenerName) {
@@ -667,7 +675,7 @@ brokerAddresses(
           nodeId: broker.nodeId,
           host: broker.host,
           port: broker.port,
-          ...(broker.rack === undefined ? {} : { rack: broker.rack }),
+          ...(rack === undefined ? {} : { rack }),
         }];
       }
       return [];
@@ -882,14 +890,22 @@ isAuthorized(
     if (!this.host.aclAuthorizer) {
       return true;
     }
-    return this.host.aclAuthorizer.authorize(
+    const authorized: unknown = this.host.aclAuthorizer.authorize(
       this.requireLogManager().getAcls(),
       principal,
       clientHost,
       resourceType,
       resourceName,
       operation,
+      currentKafkaAuthorizerRequestContext(),
     );
+    if (typeof authorized !== 'boolean') {
+      if (authorized instanceof Promise) {
+        void authorized.catch(() => undefined);
+      }
+      throw new KafkaProtocolError('Kafka authorizer authorize() must return a boolean synchronously');
+    }
+    return authorized;
   }
 
 isAuthorizedByResourceType(
@@ -901,13 +917,21 @@ isAuthorizedByResourceType(
     if (!this.host.aclAuthorizer) {
       return true;
     }
-    return this.host.aclAuthorizer.authorizeByResourceType(
+    const authorized: unknown = this.host.aclAuthorizer.authorizeByResourceType(
       this.requireLogManager().getAcls(),
       principal,
       clientHost,
       resourceType,
       operation,
+      currentKafkaAuthorizerRequestContext(),
     );
+    if (typeof authorized !== 'boolean') {
+      if (authorized instanceof Promise) {
+        void authorized.catch(() => undefined);
+      }
+      throw new KafkaProtocolError('Kafka authorizer authorizeByResourceType() must return a boolean synchronously');
+    }
+    return authorized;
   }
 
 async writeTransactionMarkers(

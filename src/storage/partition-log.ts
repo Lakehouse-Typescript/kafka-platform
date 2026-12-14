@@ -1,6 +1,7 @@
 export type { KafkaPartitionLogOptions, KafkaPartitionLogRuntimeConfig, KafkaFetchedBatches, KafkaActiveProducerState } from './partition-log-internal.js';
-import { type FileHandle, type KafkaActiveProducerState, type KafkaPartitionLogOptions, type KafkaPartitionLogRuntimeConfig, KafkaProtocolError, basename, compareOrderedScalars, completeLogTruncation, completeMetadataSnapshotInstall, createLogSegment, defaultProducerIdExpirationMs, dirname, encodeMetadataSnapshotInstallMarker, hasChangedRuntimeConfig, hasInvalidRuntimeConfig, join, metadataSnapshotInstallMarkerPath, metadataSnapshotInstallStagingPath, mkdir, open, readdir, syncDirectory, unlink, validatePartitionLogOptions, writeDurableFile } from './partition-log-internal.js';
+import { type FileHandle, type KafkaActiveProducerState, type KafkaPartitionLogOptions, type KafkaPartitionLogResolvedRuntimeConfig, type KafkaPartitionLogRuntimeConfig, KafkaProtocolError, basename, compareOrderedScalars, completeLogTruncation, completeMetadataSnapshotInstall, createLogSegment, defaultProducerIdExpirationMs, dirname, encodeMetadataSnapshotInstallMarker, hasChangedRuntimeConfig, hasInvalidRuntimeConfig, join, metadataSnapshotInstallMarkerPath, metadataSnapshotInstallStagingPath, mkdir, open, randomSegmentRollJitter, readdir, syncDirectory, unlink, validatePartitionLogOptions, writeDurableFile } from './partition-log-internal.js';
 import { PartitionLogCompaction } from './partition-log-compaction.js';
+import { delayedDeletionDeadline, scheduleDelayedDeletion } from './delayed-file-deletion.js';
 
 export class KafkaPartitionLog extends PartitionLogCompaction {
   private constructor(options: KafkaPartitionLogOptions, syncAppendFiles: (files: readonly FileHandle[], appendWindowElapsed?: boolean) => Promise<void>) {
@@ -73,21 +74,8 @@ export class KafkaPartitionLog extends PartitionLogCompaction {
     const segmentPrefix = `${legacyName}.segment.`;
     let entries = await readdir(directory);
     const deletedEntries = entries.filter((entry) => this.isDeletedSegmentFile(entry, legacyName));
-    if (deletedEntries.length > 0) {
-      for (const entry of deletedEntries) {
-        await unlink(join(directory, entry)).catch((cause: unknown) => {
-          if ((cause as NodeJS.ErrnoException).code !== 'ENOENT') {
-            throw cause;
-          }
-        });
-      }
-      const directoryFile = await open(directory, 'r');
-      try {
-        await directoryFile.sync();
-      } finally {
-        await directoryFile.close();
-      }
-      entries = await readdir(directory);
+    for (const entry of deletedEntries) {
+      scheduleDelayedDeletion(join(directory, entry), delayedDeletionDeadline(entry) ?? 0n);
     }
     const cleaningEntries = entries.filter((entry) => this.isCleaningSegmentFile(entry, legacyName));
     if (cleaningEntries.length > 0) {
@@ -133,7 +121,7 @@ export class KafkaPartitionLog extends PartitionLogCompaction {
       }
     }
     try {
-      for (const descriptor of descriptors) {
+    for (const [index, descriptor] of descriptors.entries()) {
         const file = await open(descriptor.path, 'a+');
         const stat = await file.stat({ bigint: true });
         if (stat.size > BigInt(Number.MAX_SAFE_INTEGER)) {
@@ -141,12 +129,16 @@ export class KafkaPartitionLog extends PartitionLogCompaction {
           throw new KafkaProtocolError(`Kafka log segment ${descriptor.path} exceeds the supported file size`);
         }
         const createdAtMs = Number(stat.birthtimeMs > 0n ? stat.birthtimeMs : stat.mtimeMs);
+        const rollJitterMs = index === descriptors.length - 1
+          ? randomSegmentRollJitter(this.runtimeConfig.logSegmentJitterMs)
+          : 0n;
         this.segments.push(createLogSegment(
           descriptor.baseOffset,
           descriptor.path,
           file,
           Number(stat.size),
           Number.isSafeInteger(createdAtMs) ? createdAtMs : Date.now(),
+          rollJitterMs,
         ));
       }
     } catch (cause) {
@@ -159,15 +151,18 @@ export class KafkaPartitionLog extends PartitionLogCompaction {
 
   /** @internal */
   protected isDeletedSegmentFile(entry: string, legacyName: string): boolean {
-    const deletedLegacyPrefix = `${legacyName}.deleted.`;
-    if (entry.startsWith(deletedLegacyPrefix)) {
-      return /^[0-9a-f]{16}$/u.test(entry.slice(deletedLegacyPrefix.length));
+    const legacyPrefix = `${legacyName}.`;
+    if (entry.startsWith(legacyPrefix) && delayedDeletionDeadline(entry) !== undefined) {
+      const suffix = entry.slice(legacyPrefix.length);
+      return /^(?:deleted|(?:offset-index|time-index|transaction-index|batch-index)\.deleted)\.(?:\d+\.)?[0-9a-f]{16}$/u.test(suffix);
     }
     const segmentPrefix = `${legacyName}.segment.`;
     if (!entry.startsWith(segmentPrefix)) {
       return false;
     }
-    return /^\d{20}\.deleted\.[0-9a-f]{16}$/u.test(entry.slice(segmentPrefix.length));
+    return /^\d{20}(?:\.(?:offset-index|time-index|transaction-index|batch-index))?\.deleted\.(?:\d+\.)?[0-9a-f]{16}$/u.test(
+      entry.slice(segmentPrefix.length),
+    );
   }
 
   /** @internal */
@@ -234,8 +229,12 @@ export class KafkaPartitionLog extends PartitionLogCompaction {
     if (this.isClosed) {
       throw new KafkaProtocolError('Kafka partition log is closed');
     }
-    const nextConfig: KafkaPartitionLogRuntimeConfig = {
+    const nextConfig: KafkaPartitionLogResolvedRuntimeConfig = {
       ...config,
+      maxMessageBytes: config.maxMessageBytes ?? this.runtimeConfig.maxMessageBytes,
+      maxDecompressedMessageBytes: config.maxDecompressedMessageBytes ?? this.runtimeConfig.maxDecompressedMessageBytes,
+      logIndexIntervalBytes: config.logIndexIntervalBytes ?? this.runtimeConfig.logIndexIntervalBytes,
+      logIndexSizeMaxBytes: config.logIndexSizeMaxBytes ?? this.runtimeConfig.logIndexSizeMaxBytes,
       localRetentionMs: config.localRetentionMs ?? config.retentionMs,
       localRetentionBytes: config.localRetentionBytes ?? config.retentionBytes,
       remoteCopyLagMs: config.remoteCopyLagMs ?? this.runtimeConfig.remoteCopyLagMs,
@@ -249,6 +248,9 @@ export class KafkaPartitionLog extends PartitionLogCompaction {
     await this.appendTail;
     const changed = hasChangedRuntimeConfig(nextConfig, this.runtimeConfig);
     this.runtimeConfig = { ...nextConfig };
+    if (this.dirtyAppendFiles.size > 0 && this.dirtyAppendMessages >= this.runtimeConfig.flushMessages) {
+      await this.syncDirtyAppendFiles(true);
+    }
     if (changed) {
       await this.cleanupExpiredSegments();
     }
@@ -344,10 +346,20 @@ export class KafkaPartitionLog extends PartitionLogCompaction {
     if (offset < this.logStartOffsetValue || offset > this.nextOffsetValue) {
       return Promise.reject(new KafkaProtocolError('Kafka partition log high watermark must be within the log bounds'));
     }
-    if (this.options.singleReplica) {
-      return this.advanceSingleReplicaHighWatermark(offset);
+    if (this.options.singleReplica || this.options.replicaHighWatermarkCheckpointIntervalMs !== undefined) {
+      return this.advanceHighWatermarkInMemory(offset);
     }
     return this.persistHighWatermark(offset);
+  }
+
+  /** @internal */
+  override async checkpointHighWatermark(): Promise<void> {
+    const redirect = this.redirectTargetOrWait();
+    if (redirect) {
+      await (await redirect).checkpointHighWatermark();
+      return;
+    }
+    await super.checkpointHighWatermark();
   }
 
 

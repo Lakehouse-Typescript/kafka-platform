@@ -40,6 +40,7 @@ export function convertClassicGroupToConsumerGroup(
   classicGroup: ConsumerGroup,
   logManager: KafkaLogManager,
   maxGroupSize: number,
+  rackAwareAssignmentEnabled = false,
 ): { readonly state: ConsumerGroupState; readonly writes: readonly ConsumerGroupRecordWrite[] } | undefined {
   if (classicGroup.protocolType !== 'consumer' || classicGroup.members.size === 0 ||
     classicGroup.members.size > maxGroupSize) {
@@ -130,7 +131,7 @@ export function convertClassicGroupToConsumerGroup(
   } catch {
     return undefined;
   }
-  state.metadataHash = computeConsumerGroupMetadataHash(state, logManager);
+  state.metadataHash = computeConsumerGroupMetadataHash(state, logManager, undefined, rackAwareAssignmentEnabled);
 
   const writes: ConsumerGroupRecordWrite[] = [...state.members.values()].map((member) => ({
     key: {

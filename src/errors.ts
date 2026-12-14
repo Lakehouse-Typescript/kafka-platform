@@ -12,6 +12,13 @@ export class KafkaCorruptMessageError extends KafkaProtocolError {
   }
 }
 
+export class KafkaInvalidRecordError extends KafkaProtocolError {
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options);
+    this.name = 'KafkaInvalidRecordError';
+  }
+}
+
 export class KafkaMetadataCommitTimeoutError extends KafkaProtocolError {
   constructor(topic: string) {
     super(`Timed out waiting for Kafka topic ${topic} metadata to commit`);

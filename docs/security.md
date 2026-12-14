@@ -400,17 +400,35 @@ Configure ACL checks with `--acl-authorizer` and administrative principals
 with `--super-users`. The matching environment variables are
 `KAFKA_ACL_AUTHORIZER=true` and `KAFKA_SUPER_USERS`. The principal that
 registers the broker and sends controller heartbeats needs the cluster
-`CLUSTER_ACTION` permission.
+`CLUSTER_ACTION` permission when using the built-in ACL policy.
+
+For a custom TypeScript policy, provide `--authorizer-module <path>` or set
+`KAFKA_AUTHORIZER_MODULE`. Kafka properties can use
+`kafka.platform.authorizer.module`. The module exports a named
+`createKafkaAuthorizer(context)` factory or a default factory. Its context
+includes the node ID, read-only server properties, `superUsers`, and
+`allowEveryoneIfNoAclFound`. Each decision also receives request metadata with
+the API key and version, client ID, connection ID, listener identity, and
+security protocol. Policy decisions are synchronous; an optional
+`close()` method runs during broker shutdown. Choose the built-in ACL policy
+with `--acl-authorizer` or a custom policy with `--authorizer-module`. Module
+paths are resolved from the current working directory.
 
 SCRAM authenticates clients as `User:<username>`. PLAIN uses the principal
 returned by its authenticator. A connection without SASL uses
-`User:ANONYMOUS`. Super users can administer the cluster and bypass ACL checks.
-Set multiple super users with a value such as `'User:admin;User:broker'`.
+`User:ANONYMOUS`. The built-in ACL policy lets super users administer the
+cluster and bypass ACL checks. Set multiple super users with a value such as
+`'User:admin;User:broker'`.
 
-An ACL must grant access under the default policy. To allow access to a
-resource with no ACL entries, enable `--allow-everyone-if-no-acl-found` or
+Under the built-in default policy, an ACL grants access to a resource. To allow
+access to a resource with no ACL entries, enable
+`--allow-everyone-if-no-acl-found` or
 `KAFKA_ALLOW_EVERYONE_IF_NO_ACL_FOUND=true`. ACLs are stored in the KRaft
 metadata log. [Grant write access to a topic](protocol.md#acl-administration)
+
+| CLI option | Environment variable | Kafka property |
+| --- | --- | --- |
+| `--authorizer-module` | `KAFKA_AUTHORIZER_MODULE` | `kafka.platform.authorizer.module` |
 
 ## Issue delegation tokens
 

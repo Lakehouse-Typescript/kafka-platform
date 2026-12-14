@@ -318,6 +318,7 @@ export {
   encodeConsumerAssignmentV0,
   encodeConsumerSubscriptionV0,
   encodeConsumerSubscriptionV1,
+  encodeConsumerSubscriptionV3,
   encodeHeartbeatRequest,
   encodeHeartbeatResponse,
   encodeFetchRequest,
@@ -717,6 +718,18 @@ export {
   type KafkaStreamsGroupRecordTaskIds,
   type KafkaStreamsGroupRecordValue,
 } from './streams-group-record.js';
+export {
+  defaultKafkaGzipCompressionLevel,
+  defaultKafkaLz4CompressionLevel,
+  defaultKafkaZstdCompressionLevel,
+  isKafkaGzipCompressionLevel,
+  isKafkaLz4CompressionLevel,
+  isKafkaCompressionType,
+  isKafkaZstdCompressionLevel,
+  kafkaCompressionTypes,
+  type KafkaCompressionLevels,
+  type KafkaCompressionType,
+} from './compression.js';
 export {
   decodeRecordSet,
   decodeRecordSetWithPosition,

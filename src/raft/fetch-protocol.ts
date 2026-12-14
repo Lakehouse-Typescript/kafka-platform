@@ -2,6 +2,7 @@ import { KafkaDecoder, KafkaEncoder } from '../protocol/codec.js';
 
 export const raftFetchApiKey = 1;
 export const raftFetchApiVersion = 12;
+export const metadataTopicId = 'AAAAAAAAAAAAAAAAAAAAAQ';
 
 export interface KafkaRaftFetchPartitionRequest {
   readonly partitionIndex: number;
@@ -10,6 +11,8 @@ export interface KafkaRaftFetchPartitionRequest {
   readonly lastFetchedEpoch: number;
   readonly logStartOffset: bigint;
   readonly maxBytes: number;
+  readonly replicaDirectoryId?: string;
+  readonly highWatermark?: bigint;
 }
 
 export interface KafkaRaftFetchTopicRequest {

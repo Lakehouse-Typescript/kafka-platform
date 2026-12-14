@@ -23,6 +23,7 @@ import {
   unknownTopicId,
   unknownTopicOrPartition,
   duplicateSequenceNumber,
+  invalidTimestamp,
 } from '../protocol/error-codes.js';
 import {
   decodeProduceRequest,
@@ -35,7 +36,8 @@ import type { KafkaRequestQuotaContext } from './connection-manager.js';
 import type { KafkaLogManager, KafkaTopicPartitionMetadata } from '../storage/log-manager.js';
 import type { KafkaPartitionLog } from '../storage/partition-log.js';
 import type { KafkaTransactionManager } from '../storage/transaction-manager.js';
-import { decodeRecordSetWithPosition } from '../protocol/record-batch.js';
+import { decodeRecordSetWithPosition, rewriteRecordSetCompression, rewriteRecordSetToLogAppendTime } from '../protocol/record-batch.js';
+import { defaultKafkaMaxDecompressedMessageBytes, maxKafkaDecompressedMessageBytes } from '../protocol/record-limits.js';
 
 const producerIdDebug = debuglog('kafka:producer-id');
 const maxConcurrentProducePartitions = 16;
@@ -290,6 +292,76 @@ async function appendProduceRecordSet(
   );
 }
 
+function timestampLimit(configs: ReadonlyMap<string, string>, name: string, fallback: bigint): bigint {
+  const value = configs.get(name);
+  if (value === undefined) {
+    return fallback;
+  }
+  if (!/^\d+$/u.test(value)) {
+    throw new KafkaProtocolError(`Kafka topic config ${name} has an invalid value`);
+  }
+  const parsed = BigInt(value);
+  if (parsed > 0x7fff_ffff_ffff_ffffn) {
+    throw new KafkaProtocolError(`Kafka topic config ${name} is outside the supported INT64 range`);
+  }
+  return parsed;
+}
+
+function prepareProduceTimestamp(
+  recordSet: Uint8Array,
+  topicName: string,
+  configs: ReadonlyMap<string, string>,
+  now: bigint,
+  maxDecompressedMessageBytes: number,
+): { readonly recordSet: Uint8Array; readonly logAppendTimeMs: bigint } {
+  const decoded = decodeRecordSetWithPosition(recordSet, {
+    includeControlRecords: true,
+    maxDecompressedMessageBytes,
+  });
+  const timestampType = configs.get('message.timestamp.type') ?? 'CreateTime';
+  if (timestampType === 'LogAppendTime') {
+    if (decoded.batches.some((batch) => !batch.isControlBatch && batch.usesLogAppendTime)) {
+      throw new KafkaProduceError(invalidTimestamp,
+        `Kafka producer batches for topic ${topicName} cannot set the LogAppendTime attribute`);
+    }
+    if (!decoded.batches.some((batch) => !batch.isControlBatch)) {
+      return { recordSet, logAppendTimeMs: -1n };
+    }
+    return {
+      recordSet: rewriteRecordSetToLogAppendTime(recordSet, now),
+      logAppendTimeMs: now,
+    };
+  }
+  if (timestampType !== 'CreateTime') {
+    throw new KafkaProtocolError(`Kafka topic ${topicName} has an invalid message.timestamp.type value`);
+  }
+  if (decoded.batches.some((batch) => !batch.isControlBatch && batch.usesLogAppendTime)) {
+    throw new KafkaProduceError(invalidTimestamp,
+      `Kafka producer batches for topic ${topicName} cannot set the LogAppendTime attribute`);
+  }
+  const beforeMaxMs = timestampLimit(configs, 'message.timestamp.before.max.ms', 0x7fff_ffff_ffff_ffffn);
+  const afterMaxMs = timestampLimit(configs, 'message.timestamp.after.max.ms', 3_600_000n);
+  const minimumTimestamp = now - beforeMaxMs;
+  const maximumTimestamp = now + afterMaxMs;
+  if (decoded.records.some((record) => !record.isControlBatch && record.timestamp !== -1n &&
+    (record.timestamp < minimumTimestamp || record.timestamp > maximumTimestamp))) {
+    throw new KafkaProduceError(invalidTimestamp,
+      `Kafka record timestamp for topic ${topicName} is outside the configured broker time bounds`);
+  }
+  return { recordSet, logAppendTimeMs: -1n };
+}
+
+function topicMaxDecompressedMessageBytes(configs: ReadonlyMap<string, string>): number {
+  const value = configs.get('max.decompressed.message.bytes') ??
+    String(defaultKafkaMaxDecompressedMessageBytes);
+  const parsed = Number(value);
+  if (!/^\d+$/u.test(value) || !Number.isSafeInteger(parsed) || parsed < 1 ||
+    parsed > maxKafkaDecompressedMessageBytes) {
+    throw new KafkaProtocolError('Kafka topic has an invalid max.decompressed.message.bytes value');
+  }
+  return parsed;
+}
+
 function singleReplicaProduceCanAdvanceHighWatermark(
   context: KafkaProduceApiHandlerContext,
   metadata: KafkaTopicPartitionMetadata,
@@ -297,6 +369,14 @@ function singleReplicaProduceCanAdvanceHighWatermark(
 ): boolean {
   return metadata.isr.length === 1 && metadata.isr[0] === context.nodeId() &&
     metadata.isr.length >= minimumIsr;
+}
+
+function topicCompressionLevels(configValues: ReadonlyMap<string, string>) {
+  return {
+    compressionGzipLevel: Number(configValues.get('compression.gzip.level') ?? -1),
+    compressionLz4Level: Number(configValues.get('compression.lz4.level') ?? 9),
+    compressionZstdLevel: Number(configValues.get('compression.zstd.level') ?? 3),
+  };
 }
 
 async function producePartitionResponse(
@@ -353,7 +433,8 @@ async function producePartitionResponse(
         partitionLog,
       );
     }
-    const configuredMinimumIsr = Number(logManager.getTopicConfigValues(topicName)
+    const topicConfigValues = logManager.getTopicConfigValues(topicName);
+    const configuredMinimumIsr = Number(topicConfigValues
       .get('min.insync.replicas') ?? context.minInSyncReplicas());
     const minimumIsr = Math.min(configuredMinimumIsr, partitionMetadata.replicas.length);
     if (request.acks === -1 && !hasEnoughProduceIsr(partitionMetadata, minimumIsr)) {
@@ -366,7 +447,18 @@ async function producePartitionResponse(
         partitionLog,
       );
     }
-    const recordSet = requested.recordSet;
+    const timestampedRecordSet = prepareProduceTimestamp(
+      requested.recordSet,
+      topicName,
+      topicConfigValues,
+      BigInt(Date.now()),
+      topicMaxDecompressedMessageBytes(topicConfigValues),
+    );
+    const recordSet = rewriteRecordSetCompression(
+      timestampedRecordSet.recordSet,
+      topicConfigValues.get('compression.type'),
+      topicCompressionLevels(topicConfigValues),
+    );
     if (recordSet === null || recordSet === undefined) {
       return producePartitionFailure(apiVersion, leaderIds, requested.partitionIndex, invalidRecord, partitionMetadata, partitionLog);
     }
@@ -430,7 +522,7 @@ async function producePartitionResponse(
       partitionIndex: requested.partitionIndex,
       errorCode,
       baseOffset: errorCode === 0 ? baseOffset : -1n,
-      logAppendTimeMs: -1n,
+      logAppendTimeMs: errorCode === 0 ? timestampedRecordSet.logAppendTimeMs : -1n,
       logStartOffset: partitionLog.logStartOffset,
     };
   } catch (cause) {

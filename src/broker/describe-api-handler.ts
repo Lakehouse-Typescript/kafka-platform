@@ -10,7 +10,7 @@ import {
   unsupportedEndpointType,
 } from '../protocol/error-codes.js';
 import {
-  type KafkaAclAuthorizer,
+  type KafkaAuthorizer,
   kafkaAclOperations,
   kafkaAclResourceTypes,
 } from './acl-authorizer.js';
@@ -60,7 +60,7 @@ interface KafkaDescribeApiContext {
     readonly port: number;
     readonly rack?: string | null;
   }[];
-  readonly getAclAuthorizer: () => KafkaAclAuthorizer | undefined;
+  readonly getAclAuthorizer: () => KafkaAuthorizer | undefined;
   readonly isAuthorized: (
     principal: string,
     clientHost: string,

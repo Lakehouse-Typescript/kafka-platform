@@ -8,7 +8,7 @@ export type { KafkaShareGroupStateDeletion, KafkaShareGroupStateDeletionResult, 
 import { KafkaClassicGroupCoordinator } from './classic-group-coordinator.js';
 import { KafkaConsumerGroupCoordinator } from './consumer-group-coordinator.js';
 import { KafkaOffsetCoordinator, offsetsTopic } from './offset-coordinator.js';
-import type { KafkaOffsetCommitTopicRequest, KafkaOffsetFetchTopicRequest, OffsetCommitResponseTopic, OffsetValue, PendingOffsetKey } from './offset-coordinator.js';
+import type { KafkaOffsetCommitTopicRequest, KafkaOffsetFetchTopicRequest, KafkaTxnOffsetCommitRequestForCoordinator, OffsetCommitResponseTopic, OffsetValue, PendingOffsetKey } from './offset-coordinator.js';
 export type { KafkaOffsetCommitPartitionRequest, KafkaOffsetCommitTopicRequest, KafkaOffsetFetchTopicRequest } from './offset-coordinator.js';
 import type { ConsumerGroup, GroupMember, JoinGroupResponse, JoinWaiter, SyncGroupResponse, SyncWaiter } from './classic-group-coordinator.js';
 import { KafkaProtocolError } from '../errors.js';
@@ -66,7 +66,6 @@ import type {
   KafkaShareGroupHeartbeatRequest,
   KafkaShareGroupHeartbeatResponse,
 } from '../protocol/share.js';
-import type { KafkaTxnOffsetCommitRequestV0 } from '../protocol/transaction.js';
 import type { KafkaLogManager } from '../storage/log-manager.js';
 import type { KafkaPartitionLog } from '../storage/partition-log.js';
 import type { KafkaTransactionManager } from '../storage/transaction-manager.js';
@@ -150,6 +149,7 @@ interface KafkaGroupCoordinatorSettingsToValidate {
   readonly consumerHeartbeatIntervalMs: number;
   readonly consumerSessionTimeoutMs: number;
   readonly consumerAssignors: readonly ('uniform' | 'range')[];
+  readonly consumerRackAwareAssignmentEnabled: boolean;
   readonly consumerMaxGroupSize: number;
   readonly classicGroupMaxSize: number;
   readonly consumerGroupMigrationPolicy: KafkaConsumerGroupMigrationPolicy;
@@ -165,6 +165,7 @@ function hasInvalidConsumerGroupSettings(settings: KafkaGroupCoordinatorSettings
     !Number.isInteger(settings.initialRebalanceDelayMs) || settings.initialRebalanceDelayMs < 0 ||
     settings.initialRebalanceDelayMs > 0x7fff_ffff ||
     !Number.isInteger(settings.consumerMaxGroupSize) || settings.consumerMaxGroupSize < 1 ||
+    typeof settings.consumerRackAwareAssignmentEnabled !== 'boolean' ||
     !Number.isInteger(settings.classicGroupMaxSize) || settings.classicGroupMaxSize < 1 ||
     !kafkaConsumerGroupMigrationPolicies.includes(settings.consumerGroupMigrationPolicy) ||
     settings.consumerAssignors.length === 0 || settings.consumerAssignors.some((assignor) =>
@@ -240,6 +241,7 @@ export class KafkaGroupCoordinator {
   private readonly consumerHeartbeatIntervalMs: number;
   private readonly consumerSessionTimeoutMs: number;
   private readonly consumerAssignors: readonly ('uniform' | 'range')[];
+  private readonly consumerRackAwareAssignmentEnabled: boolean;
   private readonly consumerMaxGroupSize: number;
   private readonly classicGroupMaxSize: number;
   private readonly consumerGroupMigrationPolicy: KafkaConsumerGroupMigrationPolicy;
@@ -271,6 +273,7 @@ export class KafkaGroupCoordinator {
     this.consumerHeartbeatIntervalMs = options.consumerHeartbeatIntervalMs ?? 5_000;
     this.consumerSessionTimeoutMs = options.consumerSessionTimeoutMs ?? 45_000;
     this.consumerAssignors = options.consumerAssignors ?? ['uniform', 'range'];
+    this.consumerRackAwareAssignmentEnabled = options.consumerRackAwareAssignmentEnabled ?? false;
     this.consumerMaxGroupSize = options.consumerMaxGroupSize ?? 0x7fff_ffff;
     this.classicGroupMaxSize = options.classicGroupMaxSize ?? 0x7fff_ffff;
     this.consumerGroupMigrationPolicy = options.consumerGroupMigrationPolicy ?? 'bidirectional';
@@ -290,6 +293,7 @@ export class KafkaGroupCoordinator {
       consumerHeartbeatIntervalMs: this.consumerHeartbeatIntervalMs,
       consumerSessionTimeoutMs: this.consumerSessionTimeoutMs,
       consumerAssignors: this.consumerAssignors,
+      consumerRackAwareAssignmentEnabled: this.consumerRackAwareAssignmentEnabled,
       consumerMaxGroupSize: this.consumerMaxGroupSize,
       classicGroupMaxSize: this.classicGroupMaxSize,
       consumerGroupMigrationPolicy: this.consumerGroupMigrationPolicy,
@@ -427,6 +431,7 @@ export class KafkaGroupCoordinator {
       consumerAssignors: this.consumerAssignors,
       consumerHeartbeatIntervalMs: this.consumerHeartbeatIntervalMs,
       consumerSessionTimeoutMs: this.consumerSessionTimeoutMs,
+      consumerRackAwareAssignmentEnabled: this.consumerRackAwareAssignmentEnabled,
       consumerMaxGroupSize: this.consumerMaxGroupSize,
       classicGroupMaxSize: this.classicGroupMaxSize,
       consumerGroupMigrationPolicy: this.consumerGroupMigrationPolicy,
@@ -1353,12 +1358,12 @@ static async open(
   }): Promise<readonly OffsetCommitResponseTopic[]> { return this.offsetCoordinator.commitOffsetsWithPartitionLock(request); }
 
   async commitTransactionalOffsets(
-    request: KafkaTxnOffsetCommitRequestV0 & { readonly apiVersion: number },
+    request: KafkaTxnOffsetCommitRequestForCoordinator,
     transactionManager: KafkaTransactionManager,
   ): Promise<readonly OffsetCommitResponseTopic[]> { return this.offsetCoordinator.commitTransactionalOffsets(request, transactionManager); }
 
   private async commitTransactionalOffsetsWithPartitionLock(
-    request: KafkaTxnOffsetCommitRequestV0 & { readonly apiVersion: number },
+    request: KafkaTxnOffsetCommitRequestForCoordinator,
     transactionManager: KafkaTransactionManager,
   ): Promise<readonly OffsetCommitResponseTopic[]> { return this.offsetCoordinator.commitTransactionalOffsetsWithPartitionLock(request, transactionManager); }
 

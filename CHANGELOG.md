@@ -4,6 +4,84 @@ Release notes follow package versions and highlight user-facing capabilities.
 
 ## Unreleased
 
+- Supports Kafka topic `CreateTime` and `LogAppendTime` policies, timestamp
+  bounds, and broker-assigned timestamps in Produce responses.
+- Applies broker and topic segment-roll jitter, including dynamic broker defaults.
+- Supports Kafka index entry intervals and per-segment index size limits, with
+  dynamic broker defaults and segment rolling at index capacity.
+- Supports Kafka broker and topic compression defaults for producer, uncompressed,
+  gzip, Snappy, LZ4, and Zstandard record batches.
+- Supports Kafka gzip, LZ4, and Zstandard compression levels for topic overrides,
+  broker defaults, producer clients, and producer command-line tools.
+- Supports Kafka's `max.decompressed.message.bytes` broker and topic limits for
+  Produce validation, log compaction, and timestamp lookups.
+- Decodes compressed Kafka batches up to the supported INT32 decompressed size
+  during Produce, Fetch, and log recovery.
+- Supports Kafka remote log copy pausing, retaining remote reads and applying
+  topic retention while uploads are paused.
+- Supports opt-in deletion of tracked remote segments when topic remote storage
+  is disabled with `remote.log.delete.on.disable=true`.
+- Supports Kafka's `file.delete.delay.ms` topic setting and the dynamic broker
+  default `log.segment.delete.delay.ms`, including delayed cleanup after restart.
+- Supports Kafka `flush.messages` and `flush.ms` topic policies, dynamic broker
+  flush defaults, scheduled time-based flushes, and shutdown sync.
+- Supports Kafka's `unclean.leader.election.enable` broker default and topic
+  override, with periodic recovery from an unavailable ISR.
+- Supports automatic preferred leader balancing with Kafka's enabled default,
+  a configurable check interval, and a broker option to disable it.
+- Supports Kafka controlled broker shutdown with controller-approved partition
+  leadership transfer, active broker metadata catch-up, and the
+  `controlled.shutdown.enable` setting.
+- Uses Kafka follower Fetch defaults for per-partition and whole-response byte
+  limits, exposes replication wait, retry, socket timeout, and fetch worker
+  settings through broker configuration, and distributes partitions across
+  configured fetch workers.
+- Checkpoints changed partition high watermarks on Kafka's five-second default
+  cadence, with a configurable interval and clean-shutdown checkpointing.
+- Supports Kafka Streams thread recovery policies for replacing a failed
+  thread, shutting down one client, or coordinating application shutdown.
+- Adds Kafka Streams threads at runtime and removes them gracefully, including
+  Streams group reassignment and per-thread producer lifecycle management.
+- Exposes Kafka Streams admin, consumer, and producer client telemetry IDs
+  through `clientInstanceIds(timeoutMs)`.
+- Exposes broker-assigned telemetry IDs on `KafkaConsumer` and
+  `KafkaShareConsumer` through `clientInstanceId(timeoutMs)`.
+- Gives Kafka Streams thread consumers and producers, state restoration, and
+  global-store restoration separate telemetry clients.
+- Supports Kafka 4.4 Streams close membership options, including adaptive
+  `DEFAULT`, explicit `LEAVE_GROUP`, and `REMAIN_IN_GROUP` behavior.
+- Supports Kafka consumer close timeouts with a 30 second default, graceful
+  offset commit and membership cleanup, and forced connection release on expiry.
+- Exposes the shared Kafka Streams metrics registry through `KafkaStreams.metrics()`.
+- Exposes Kafka Streams client state, live and failed thread counts, and metric
+  recording level through client-level numeric gauges.
+- Exposes Kafka Streams thread-state ordinals and thread start timestamps through
+  per-thread metrics, along with poll, process, commit, and punctuation rates,
+  totals, and latency, plus task creation and closure rates and totals.
+- Exposes Kafka Streams task process rates, totals, and nanosecond latency in
+  `stream-task-metrics`, plus active task process ratios, punctuation rates,
+  totals, and nanosecond latency, task record lateness in milliseconds, active
+  buffer counts, changelog restore rates and totals, and standby update rates
+  and totals, INFO `restore-remaining-records-total`, tagged by task and stream
+  thread.
+- Exposes source processor-node process rates and totals in
+  `stream-processor-node-metrics`, tagged with the generated node, task, and
+  thread IDs.
+- Supports bounded Kafka Streams shutdown with `close(timeoutMs)` and reports
+  whether shutdown completed within the requested wait.
+- Exposes local Kafka Streams processing state and active, standby, and warm-up
+  task IDs through `metadataForLocalThreads()`.
+- Supports Kafka Streams `num.stream.threads` with independent consumer loops,
+  partition-ordered processing, stable per-thread transaction identities, and
+  local stream-thread metadata.
+- Uses Kafka's task-aware `StreamsPartitionAssignor` for classic-protocol
+  topologies, keeping each task's source partitions together across workers.
+- Supports classic Kafka Streams standby replicas, changelog restoration, and
+  active and standby host metadata through `num.standby.replicas`.
+- Supports Kafka-compatible `client.tag.*` subscription metadata and tag-aware
+  placement of classic standby replicas through `rack.aware.assignment.tags`.
+- Exposes defensive copies of classic assignment user data through
+  `KafkaConsumer.assignmentUserData`.
 - Loads named broker listeners from Kafka properties, including advertised
   endpoints, listener-specific security protocols and SASL mechanisms, and the
   configured inter-broker listener. Metadata, coordinator, Fetch, and Produce
@@ -32,6 +110,24 @@ Release notes follow package versions and highlight user-facing capabilities.
 - Keeps Schema Registry request names within their intended REST path segment.
 - Lets Schema Registry load Kafka bootstrap, TLS, and SASL settings from a Kafka
   client properties file, with explicit environment variables taking precedence.
+- Adds HTTPS and optional mutual TLS listeners, built-in Basic authentication,
+  and pluggable request authentication to Schema Registry.
+- Applies topic `max.message.bytes` overrides to produce and transactional
+  record batches, with the broker `message.max.bytes` value as the default.
+- Uses Kafka's 1,048,588 byte `message.max.bytes` default while keeping the
+  internal batch capacity and network request limit separate.
+- Supports dynamic cluster-default and per-broker `message.max.bytes` changes,
+  with committed updates applied to local topic logs.
+- Supports dynamic `log.segment.bytes` and `log.roll.ms` defaults, applied to
+  topics without corresponding segment overrides.
+- Supports dynamic log retention, local retention, and remote-copy lag defaults
+  with validation against existing remote-storage topics.
+- Supports dynamic cluster-default and per-broker `min.insync.replicas` values
+  for topics without explicit overrides.
+- Supports dynamic log cleaner defaults for tombstone retention and compaction
+  ratio and lag on topics without explicit overrides.
+- Supports dynamic `log.cleanup.policy` defaults for topics without a topic
+  override while preserving coordinator-managed topic policies.
 - Adds Kafka-compatible Kafka Streams topic-pattern sources with RegExp
   selectors, live discovery under classic groups, broker-side matching under
   consumer groups, single-source pattern assignment, and partition-safe
@@ -84,6 +180,18 @@ Release notes follow package versions and highlight user-facing capabilities.
   updates, stream lookup joins, and timestamped local read-only store queries.
 - Exposes materialized table and aggregate stores through timestamped local
   read-only queries on each runtime instance.
+- Keeps interactive-query results aligned with ready active and standby task
+  assignments as each state store restores.
+- Reports current, end, and lag offsets for each restored local Kafka Streams
+  state-store partition.
+- Adds local Kafka Streams pause and resume controls while keeping consumer
+  polling and group membership active.
+- Exposes Kafka Streams rebalance, running, and shutdown state transitions to a
+  pre-start state listener.
+- Adds Kafka Streams active/global state-restore progress callbacks and
+  standby/warm-up update callbacks with promotion and migration reasons.
+- Adds Kafka Streams `cleanUp()` for removing one application's local state and
+  restoring its stores from Kafka on the next run.
 - Adds `groupByKey().aggregate()`, `reduce()`, and `count()` with table updates,
   timestamped compacted changelogs, partition restore, and transactional state writes.
 - Adds `KafkaKTable.groupBy()` with value remapping, repartitioned updates, and
@@ -271,6 +379,13 @@ Release notes follow package versions and highlight user-facing capabilities.
 - Adds opt-in asynchronous bootstrap DNS resolution to the native client.
 - Removes brokers from the ISR on controlled shutdown or after a fenced broker
   session expires, while preserving the lag grace period for active followers.
+
+## 0.4.0
+
+- Includes Schema Registry in the `kafka-platform` package, with typed client
+  exports and an installable `schema-registry` command.
+- Verifies Schema Registry compatibility checks and schema registration from
+  the packed npm package.
 
 ## 0.3.0
 

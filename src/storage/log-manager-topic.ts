@@ -38,11 +38,12 @@ export abstract class KafkaLogManagerTopic extends KafkaLogManagerMetadataLog {
       }
 
       const record: KafkaRemoveTopicRecord = { type: 'remove-topic', topicId };
+      const fileDeleteDelayMs = this.topicLogRuntimeConfig(topicName, this.topicConfigs.get(topicName)).fileDeleteDelayMs;
       await this.appendMetadataRecords([record]);
       this.applyMetadataRecord(record);
       const metadataEndOffset = this.metadataLogEndOffset;
       this.topicMetadataEndOffsets.set(topicName, metadataEndOffset);
-      this.pendingTopicDeletes.set(topicId, { name: topicName, offset: metadataEndOffset });
+      this.pendingTopicDeletes.set(topicId, { name: topicName, offset: metadataEndOffset, fileDeleteDelayMs });
       await this.openLocalTopicPartitions();
       this.notifyRecordsAppended();
       this.scheduleCommittedTopicDeleteCleanup();
@@ -150,6 +151,15 @@ export abstract class KafkaLogManagerTopic extends KafkaLogManagerMetadataLog {
       clearInterval(this.retentionTimer);
       this.retentionTimer = undefined;
     }
+    if (this.logFlushTimer) {
+      clearTimeout(this.logFlushTimer);
+      this.logFlushTimer = undefined;
+    }
+    if (this.highWatermarkCheckpointTimer) {
+      clearTimeout(this.highWatermarkCheckpointTimer);
+      this.highWatermarkCheckpointTimer = undefined;
+    }
+    this.logFlushTargetAtMs = undefined;
     await Promise.all(this.directoryMoveRequestTails.values());
     const moveWorkers = [...this.directoryMoveWorkers.values()];
     for (const worker of moveWorkers) {
@@ -163,6 +173,8 @@ export abstract class KafkaLogManagerTopic extends KafkaLogManagerMetadataLog {
     await this.remoteLogMetadataTail;
     await this.topicDeletionCleanupTail;
     await this.retentionTask;
+    await this.logFlushTask;
+    await this.highWatermarkCheckpointTask;
     await this.metadataSnapshotTask?.catch(() => undefined);
     await Promise.all(moveWorkers.map((worker) => worker.task));
     await this.directoryStateTail;

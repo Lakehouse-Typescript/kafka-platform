@@ -361,9 +361,11 @@ export abstract class KafkaConsumerOffsets extends KafkaConsumerGroup {
     const topicIds = await this.resolveTopicIds(topicNames, signal);
     const canUseTopicIds = topicNames.every((topic) => topicIds.has(topic));
     const topicNamesById = new Map([...topicIds].map(([name, topicId]) => [topicId, name]));
-    const usesMemberEpoch = this.groupProtocol === 'consumer' && !this.manualAssignmentActive;
+    const usesMemberEpoch = this.groupProtocol === 'consumer' &&
+      (!this.manualAssignmentActive || this.streamsGroupMetadataActive);
+    const usesUnmanagedManualAssignment = this.manualAssignmentActive && !this.streamsGroupMetadataActive;
     let minimumVersion = 7;
-    if (this.groupInstanceId === null || this.manualAssignmentActive) {
+    if (this.groupInstanceId === null || usesUnmanagedManualAssignment) {
       minimumVersion = 2;
     }
     if (usesMemberEpoch) {
@@ -378,8 +380,8 @@ export abstract class KafkaConsumerOffsets extends KafkaConsumerGroup {
       (version) => encodeOffsetCommitRequest(version, {
         groupId: this.groupId,
         generationId: usesMemberEpoch ? this.memberEpoch : this.generationId,
-        memberId: this.manualAssignmentActive ? '' : this.memberId,
-        groupInstanceId: this.manualAssignmentActive ? null : this.groupInstanceId,
+        memberId: usesUnmanagedManualAssignment ? '' : this.memberId,
+        groupInstanceId: usesUnmanagedManualAssignment ? null : this.groupInstanceId,
         topics: [...offsetsByTopic.entries()].map(([name, partitions]) => ({
           name,
           ...(version >= 10 ? { topicId: topicIds.get(name)! } : {}),
@@ -441,7 +443,8 @@ export abstract class KafkaConsumerOffsets extends KafkaConsumerGroup {
     }
     const canUseTopicIds = assignedByTopic.every(({ topic }) => topicIds.has(topic));
     const topicNamesById = new Map([...topicIds].map(([name, topicId]) => [topicId, name]));
-    const usesMemberOffsetFetch = this.groupProtocol === 'consumer' && !this.manualAssignmentActive;
+    const usesMemberOffsetFetch = this.groupProtocol === 'consumer' &&
+      (!this.manualAssignmentActive || this.streamsGroupMetadataActive);
     const { response, apiVersion } = await this.requestBrokerWithVersion(
       coordinator,
       offsetFetchApiKey,
@@ -700,6 +703,8 @@ export abstract class KafkaConsumerOffsets extends KafkaConsumerGroup {
 
   protected async ensureGroupAssignment(signal?: AbortSignal): Promise<void> {
     this.assertOpen();
+    await this.waitForPollTimeout();
+    throwIfAborted(signal);
     if (this.manualAssignmentActive || this.rebalanceCallbackDepth > 0 ||
       (this.subscribedTopics.length === 0 && this.subscribedTopicRegex === null && this.localTopicPattern === undefined)) {
       return;
@@ -1023,8 +1028,8 @@ export abstract class KafkaConsumerOffsets extends KafkaConsumerGroup {
     const topicIds = await this.resolveTopicIds(topicNames, signal);
     const canUseTopicIds = assignedByTopic.every(({ topic }) => topicIds.has(topic));
     const topicNamesById = new Map([...topicIds].map(([name, topicId]) => [topicId, name]));
-    const usesMemberOffsetFetch = this.groupProtocol === 'consumer' && !this.manualAssignmentActive &&
-      this.consumerGroupJoined && this.memberEpoch > 0;
+    const usesMemberOffsetFetch = this.groupProtocol === 'consumer' && this.memberEpoch > 0 &&
+      (this.streamsGroupMetadataActive || (!this.manualAssignmentActive && this.consumerGroupJoined));
     const topicPartitions = assignedByTopic.map((topic) => ({
       ...topic,
       ...(canUseTopicIds ? { topicId: topicIds.get(topic.topic)! } : {}),

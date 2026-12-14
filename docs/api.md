@@ -36,6 +36,12 @@ aggregations, materialized tables,
 stream-table and global-table joins, primary-key table joins, event-time stream
 joins, and local read-only queries for materialized stores. See the [TypeScript Streams
 guide](streams.md) for typed serdes and processing guarantees.
+`KafkaStreams.clientInstanceIds(timeoutMs)` returns the admin, consumer, and
+producer client telemetry IDs reported by the running Streams instance.
+`KafkaStreams.setUncaughtExceptionHandler()` exposes thread replacement,
+client shutdown, and application shutdown policies for stream-thread failures.
+`KafkaStreams.addStreamThread()` and `removeStreamThread()` resize the active
+thread pool and return the affected Kafka thread name when the change is accepted.
 
 ## Client
 
@@ -286,18 +292,25 @@ Create a consumer with `kafka.consumer(options)`. The consumer API includes
 `subscription()` for current topic names; classic pattern subscriptions show
 the matches currently resolved from metadata. Read `assignment` and `paused`
 to inspect partition state. These accessors return snapshots that remain stable
-after later subscription and assignment changes.
+after later subscription and assignment changes. Read `assignmentUserData` to
+access classic assignor metadata as a defensive copy; it returns `null` for an
+assignment with no user data.
 
 `KafkaConsumerOptions` optionally selects a group ID and protocol, offset reset
 policy, fetch behavior, isolation level, static membership, rebalance callbacks,
-and automatic offset commit settings. Grouped consumers commit offsets every
-5 seconds by default; set `enableAutoCommit: false` to use manual commits, or
-set `autoCommitIntervalMs` to choose another interval. Classic groups advertise ordered
+and automatic offset commit settings. `maxPollRecords` defaults to 500 and
+limits records returned by each poll across all assigned partitions; fetched
+records left over remain available to later polls. `maxPollIntervalMs` defaults
+to five minutes and bounds the time between polls. Grouped consumers commit
+offsets every 5 seconds by default; set `enableAutoCommit: false` to use manual
+commits, or set `autoCommitIntervalMs` to choose another interval. Classic groups advertise ordered
 `partitionAssignmentStrategies`; the Kafka 4.4 default is `['range',
 'cooperative-sticky']`. Classic group timing defaults to a 45 second session,
 3 second heartbeat, and 5 minute rebalance timeout. Use the singular
-`partitionAssignmentStrategy` option
-for one assignor. `KafkaAutoOffsetReset` supports `earliest`, `latest`, `none`,
+`partitionAssignmentStrategy` option for one assignor. Set `rackId` to guide
+classic assignment toward matching broker racks and to enable preferred replica
+Fetch routing when brokers use a rack-aware selector. `KafkaAutoOffsetReset`
+supports `earliest`, `latest`, `none`,
 and Kafka's `by_duration:<ISO-8601>` policy. `KafkaConsumerPollOptions` carries an optional
 `AbortSignal` for polling, record iteration, offset queries, and boundary seeks.
 `KafkaConsumerMetadataOptions` provides a request timeout and `AbortSignal` for
@@ -312,11 +325,19 @@ offset, and `KafkaConsumerOffsetTimestamp` includes both the requested and
 matched timestamp with a nullable offset when no record matches.
 `KafkaConsumerGroupMetadata` carries the current generation or member epoch for
 transactional offset commits.
+`close()` accepts `KafkaConsumerCloseOptions`; `timeoutMs` defaults to 30 seconds,
+and `groupMembershipOperation` can be `DEFAULT`, `LEAVE_GROUP`, or
+`REMAIN_IN_GROUP`.
+`clientInstanceId(timeoutMs)` returns the broker-assigned telemetry ID; its
+timeout defaults to `requestTimeoutMs`, and the result is `null` when telemetry
+is unavailable. `KafkaShareConsumer` exposes the same method.
 
 ```ts
 class KafkaConsumer {
   readonly assignment: readonly KafkaConsumerPartition[];
+  readonly assignmentUserData: Uint8Array | null;
   readonly paused: readonly KafkaConsumerPartition[];
+  clientInstanceId(timeoutMs?: number): Promise<string | null>;
   subscription(): readonly string[];
   listTopics(options?: KafkaConsumerMetadataOptions): Promise<readonly KafkaTopicMetadata[]>;
   partitionsFor(topic: string, options?: KafkaConsumerMetadataOptions): Promise<readonly KafkaPartitionMetadata[]>;
@@ -340,7 +361,7 @@ class KafkaConsumer {
   enforceRebalance(reason?: string | null): void;
   pause(partitions: readonly KafkaConsumerPartition[]): void;
   resume(partitions: readonly KafkaConsumerPartition[]): void;
-  close(): Promise<void>;
+  close(options?: KafkaConsumerCloseOptions): Promise<void>;
 }
 ```
 
@@ -375,6 +396,7 @@ The defaults are 500 ms for fetch wait, 50 MiB for `maxBytes`, 500 for
 
 ```ts
 class KafkaShareConsumer {
+  clientInstanceId(timeoutMs?: number): Promise<string | null>;
   subscribe(topics: readonly string[]): Promise<void>;
   subscription(): readonly string[];
   unsubscribe(): Promise<void>;
@@ -399,6 +421,11 @@ Create an embedded broker with `KafkaBrokerServerOptions`, then call
 its shutdown lifecycle. The required `logDirectory` identifies the formatted
 storage directory. Options cover listeners, cluster membership, storage,
 replication, quotas, telemetry, TLS, SASL, ACLs, and resource limits.
+Set `authorizer` to a `KafkaAuthorizer` implementation to provide a custom
+policy; the built-in ACL policy uses `aclAuthorizer` options. A custom policy
+receives committed ACL bindings and `KafkaAuthorizerRequestContext`, then
+returns a synchronous boolean from each authorization method. Its optional
+`close()` method runs during shutdown.
 Set `processRoles` to `['broker']`, `['controller']`, or both; the default is
 both. `start()` returns the broker listener address when a broker role is
 enabled and the controller listener address for a controller-only server.

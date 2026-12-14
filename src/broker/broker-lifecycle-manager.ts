@@ -367,13 +367,60 @@ export class KafkaBrokerLifecycleManager {
     }
   }
 
-  async stopBrokerLifecycle(logManager: KafkaLogManager | undefined, controller: KafkaRaftController | undefined): Promise<void> {
+  async stopBrokerLifecycle(
+    logManager: KafkaLogManager | undefined,
+    controller: KafkaRaftController | undefined,
+    controlledShutdownEnable: boolean,
+    beginControlledShutdown?: () => void,
+  ): Promise<void> {
+    if (controlledShutdownEnable) {
+      beginControlledShutdown?.();
+    }
     await this.stopBrokerHeartbeats();
     if (controller && logManager && this.currentBrokerEpoch !== undefined) {
+      if (controlledShutdownEnable) {
+        await this.waitForControlledShutdown(logManager, controller);
+      }
       await this.context.sendHeartbeat(logManager, controller, true, true).catch(() => undefined);
     }
     this.currentBrokerEpoch = undefined;
     this.setBrokerFenced(true);
+  }
+
+  private async waitForControlledShutdown(
+    logManager: KafkaLogManager,
+    controller: KafkaRaftController,
+  ): Promise<void> {
+    const nodeId = this.context.nodeId();
+    const deadline = Date.now() + brokerLifecycleTimeoutMs;
+    let waitingForController = false;
+    while (Date.now() < deadline) {
+      try {
+        const response = await this.context.sendHeartbeat(logManager, controller, false, true);
+        if (response) {
+          this.lastSuccessfulHeartbeatAt = Date.now();
+          if (response.shouldShutDown) {
+            brokerStartupDebug('controller approved controlled shutdown for broker %d', nodeId);
+            return;
+          }
+          if (!waitingForController) {
+            brokerStartupDebug('broker %d is waiting for partition leadership to move', nodeId);
+            waitingForController = true;
+          }
+        }
+      } catch (cause) {
+        if (cause instanceof KafkaBrokerError && cause.errorCode === staleBrokerEpoch) {
+          this.setBrokerFenced(true);
+          return;
+        }
+        brokerStartupDebug('controlled shutdown heartbeat for broker %d failed: %O', nodeId, cause);
+      }
+      const delayMs = Math.min(brokerHeartbeatIntervalMs, deadline - Date.now());
+      if (delayMs > 0) {
+        await new Promise<void>((resolveDelay) => setTimeout(resolveDelay, delayMs));
+      }
+    }
+    brokerStartupDebug('controlled shutdown deadline reached for broker %d; continuing shutdown', nodeId);
   }
 
   async stopBrokerHeartbeats(): Promise<void> {

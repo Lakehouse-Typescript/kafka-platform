@@ -21,30 +21,53 @@ import type { KafkaBrokerLoggerManager } from './runtime-logger-manager.js';
 export { validateRemoteStorageTopicConfig, validateTopicConfigs } from './config-topic-validation.js';
 interface KafkaDescribeConfigsBrokerOptions {
   readonly nodeId?: number;
-  readonly autoCreateTopics?: boolean;
+  readonly autoCreateTopics?: boolean; readonly autoLeaderRebalanceEnable?: boolean;
+  readonly leaderImbalanceCheckIntervalSeconds?: number;
+  readonly controlledShutdownEnable?: boolean;
+  readonly numReplicaFetchers?: number; readonly replicaFetchMaxBytes?: number;
+  readonly replicaFetchResponseMaxBytes?: number; readonly replicaFetchMinBytes?: number;
+  readonly replicaFetchWaitMaxMs?: number; readonly replicaFetchBackoffMs?: number;
+  readonly replicaSocketTimeoutMs?: number;
+  readonly replicaHighWatermarkCheckpointIntervalMs?: number;
   readonly defaultPartitions?: number;
   readonly defaultReplicationFactor?: number;
   readonly offsetsTopicReplicationFactor?: number;
-  readonly minInSyncReplicas?: number;
+  readonly minInSyncReplicas?: number; readonly uncleanLeaderElectionEnable?: boolean | undefined;
   readonly replicaLagTimeMaxMs?: number;
   readonly maxRequestBytes?: number;
   readonly maxBatchBytes?: number;
+  readonly maxDecompressedMessageBytes?: number;
   readonly producerIdExpirationMs?: number;
   readonly maxTransactionTimeoutMs?: number;
   readonly transaction2PcEnabled?: boolean;
   readonly transactionPartitionVerificationEnabled?: boolean;
   readonly clientTelemetryMaxBytes?: number;
   readonly logSegmentBytes?: number;
+  readonly logIndexIntervalBytes?: number;
+  readonly logIndexSizeMaxBytes?: number;
   readonly logSegmentMs?: bigint;
+  readonly logSegmentJitterMs?: bigint;
+  readonly logSegmentDeleteDelayMs?: bigint;
   readonly logRetentionMs?: bigint;
   readonly logRetentionBytes?: bigint;
   readonly logLocalRetentionMs?: bigint;
   readonly logLocalRetentionBytes?: bigint;
   readonly logRemoteCopyLagMs?: bigint;
   readonly logRemoteCopyLagBytes?: bigint;
+  readonly compressionType?: string;
+  readonly compressionGzipLevel?: number;
+  readonly compressionLz4Level?: number;
+  readonly compressionZstdLevel?: number;
+  readonly logMessageTimestampType?: 'CreateTime' | 'LogAppendTime';
+  readonly logMessageTimestampBeforeMaxMs?: bigint;
+  readonly logMessageTimestampAfterMaxMs?: bigint;
   readonly logRetentionCheckIntervalMs?: number;
   readonly logAppendSyncIntervalMs?: number;
+  readonly logFlushSchedulerIntervalMs?: bigint;
+  readonly logFlushIntervalMessages?: bigint;
+  readonly logFlushIntervalMs?: bigint;
   readonly groupStreamsAssignors?: readonly { readonly name: string }[];
+  readonly groupConsumerRackAwareAssignmentEnabled?: boolean;
   readonly groupShareDeliveryCountLimit?: number;
   readonly groupShareRecordLockDurationMs?: number;
   readonly groupSharePartitionMaxRecordLocks?: number;
@@ -87,6 +110,8 @@ export interface KafkaDescribeConfigsApiContext {
     readonly replicaLagTimeMaxMs: number;
     readonly maxRequestBytes: number;
     readonly maxBatchBytes: number;
+    readonly messageMaxBytes: number;
+    readonly maxDecompressedMessageBytes: number;
     readonly producerIdExpirationMs: number;
     readonly maxTransactionTimeoutMs: number;
     readonly transaction2PcEnabled: boolean;
@@ -102,6 +127,9 @@ export interface KafkaDescribeConfigsApiContext {
     readonly logRemoteCopyLagBytes: bigint;
     readonly logRetentionCheckIntervalMs: number;
     readonly logAppendSyncIntervalMs: number;
+    readonly logFlushSchedulerIntervalMs: bigint;
+    readonly logFlushIntervalMessages: bigint;
+    readonly logFlushIntervalMs: bigint;
     readonly groupStreamsAssignorNames: readonly string[];
     readonly groupShareDeliveryCountLimit: number;
     readonly groupShareRecordLockDurationMs: number;
@@ -241,17 +269,33 @@ function describeTopicConfigResource(
   const configValues = logManager.getTopicConfigValues(resource.resourceName);
   const requestedNames = resource.configurationKeys ?? [...configValues.keys()];
   const configTypes: Readonly<Record<string, number>> = {
-    'cleanup.policy': 7, 'segment.bytes': 3, 'segment.ms': 5, 'retention.ms': 5, 'retention.bytes': 5,
+    'cleanup.policy': 7, 'max.message.bytes': 3, 'max.decompressed.message.bytes': 3, 'compression.type': 7,
+    'compression.gzip.level': 3, 'compression.lz4.level': 3, 'compression.zstd.level': 3,
+    'index.interval.bytes': 3, 'segment.index.bytes': 3,
+    'segment.bytes': 3, 'segment.ms': 5, 'segment.jitter.ms': 5, 'file.delete.delay.ms': 5,
+    'retention.ms': 5, 'retention.bytes': 5,
     'delete.retention.ms': 5, 'local.retention.ms': 5, 'local.retention.bytes': 5,
     'remote.copy.lag.ms': 5, 'remote.copy.lag.bytes': 5,
-    'min.insync.replicas': 3, 'min.cleanable.dirty.ratio': 6,
+    'min.insync.replicas': 3, 'unclean.leader.election.enable': 1, 'min.cleanable.dirty.ratio': 6,
     'min.compaction.lag.ms': 5, 'max.compaction.lag.ms': 5, 'remote.storage.enable': 1,
+    'remote.log.copy.disable': 1, 'remote.log.delete.on.disable': 1,
+    'message.timestamp.type': 7, 'message.timestamp.after.max.ms': 5, 'message.timestamp.before.max.ms': 5,
     'errors.deadletterqueue.group.enable': 1,
   };
   const configDocumentation: Readonly<Record<string, string>> = {
     'cleanup.policy': 'The topic cleanup policy: delete, compact, both policies, or empty.',
+    'max.message.bytes': 'The largest record batch size accepted for this topic, after compression.',
+    'max.decompressed.message.bytes': 'The maximum decompressed size in bytes of a single record accepted for this topic.',
+    'compression.type': 'The final record batch compression type for this topic; producer retains the codec selected by the producer.',
+    'compression.gzip.level': 'The gzip compression level used when the topic is configured to use gzip.',
+    'compression.lz4.level': 'The LZ4 compression level used when the topic is configured to use LZ4.',
+    'compression.zstd.level': 'The Zstandard compression level used when the topic is configured to use Zstandard.',
+    'index.interval.bytes': 'The approximate number of log bytes between offset and time index entries.',
+    'segment.index.bytes': 'The maximum size in bytes of each segment index.',
     'segment.bytes': 'The maximum size of a log segment file in bytes.',
     'segment.ms': 'The maximum time in milliseconds before a log segment is rolled.',
+    'segment.jitter.ms': 'The maximum random time subtracted from the scheduled log segment roll time.',
+    'file.delete.delay.ms': 'The time in milliseconds to wait before removing deleted log files.',
     'retention.ms': 'The maximum time in milliseconds to retain log segments.',
     'retention.bytes': 'The maximum retained log size in bytes per partition.',
     'local.retention.ms': 'The maximum time in milliseconds to retain log segments locally. The default follows retention.ms.',
@@ -260,10 +304,16 @@ function describeTopicConfigResource(
     'remote.copy.lag.bytes': 'Upload a sealed segment after this many bytes of newer local log data exist. Zero uploads immediately; -1 follows local.retention.bytes.',
     'delete.retention.ms': 'The time to retain tombstone records before compaction removes them.',
     'min.insync.replicas': 'The minimum number of in-sync replicas required for a successful all-replica write.',
+    'unclean.leader.election.enable': 'Whether automatic leader election may promote an out-of-sync replica when no in-sync replica is available.',
+    'message.timestamp.type': 'Whether record timestamps use producer create time or broker log append time.',
+    'message.timestamp.after.max.ms': 'The maximum time a CreateTime timestamp may be ahead of broker time.',
+    'message.timestamp.before.max.ms': 'The maximum time a CreateTime timestamp may be behind broker time.',
     'min.cleanable.dirty.ratio': 'The minimum dirty log ratio for compaction eligibility.',
     'min.compaction.lag.ms': 'The minimum message age before compaction eligibility.',
     'max.compaction.lag.ms': 'The maximum message age before compaction eligibility.',
     'remote.storage.enable': 'Enable remote segment storage for this topic.',
+    'remote.log.copy.disable': 'Pause remote segment uploads while keeping existing remote segments available. Topic retention continues to apply while copying is paused.',
+    'remote.log.delete.on.disable': 'Delete tracked remote segments when remote storage is disabled for this topic.',
     'errors.deadletterqueue.group.enable': 'Allow share groups to use this topic as a dead-letter queue.',
   };
   const configs = requestedNames.flatMap((name) => {
@@ -474,7 +524,40 @@ async function alterClientMetricsConfigResource(
 
 function dynamicConfigNames(resourceType: 4 | 32): ReadonlySet<string> {
   return resourceType === kafkaConfigResourceTypes.broker
-    ? new Set(['errors.deadletterqueue.auto.create.topics.enable', 'errors.deadletterqueue.topic.name.prefix'])
+    ? new Set([
+      'compression.type',
+      'compression.gzip.level',
+      'compression.lz4.level',
+      'compression.zstd.level',
+      'errors.deadletterqueue.auto.create.topics.enable',
+      'errors.deadletterqueue.topic.name.prefix',
+      'log.cleaner.delete.retention.ms',
+      'log.cleaner.max.compaction.lag.ms',
+      'log.cleaner.min.cleanable.ratio',
+      'log.cleaner.min.compaction.lag.ms',
+      'log.cleanup.policy',
+      'log.flush.interval.messages',
+      'log.flush.interval.ms',
+      'log.segment.delete.delay.ms',
+      'log.index.interval.bytes',
+      'log.index.size.max.bytes',
+      'log.message.timestamp.after.max.ms',
+      'log.message.timestamp.before.max.ms',
+      'log.message.timestamp.type',
+      'log.roll.jitter.ms',
+      'log.local.retention.bytes',
+      'log.local.retention.ms',
+      'log.roll.ms',
+      'log.remote.copy.lag.bytes',
+      'log.remote.copy.lag.ms',
+      'log.retention.bytes',
+      'log.retention.ms',
+      'log.segment.bytes',
+      'message.max.bytes',
+      'max.decompressed.message.bytes',
+      'min.insync.replicas',
+      'unclean.leader.election.enable',
+    ])
     : new Set([
       'errors.deadletterqueue.topic.name',
       'errors.deadletterqueue.copy.record.enable',
@@ -483,6 +566,48 @@ function dynamicConfigNames(resourceType: 4 | 32): ReadonlySet<string> {
       'streams.rack.aware.assignment.tags',
     ]);
 }
+
+const dynamicBrokerTopicConfigNames: ReadonlyMap<string, string> = new Map([
+  ['compression.type', 'compression.type'],
+  ['compression.gzip.level', 'compression.gzip.level'],
+  ['compression.lz4.level', 'compression.lz4.level'],
+  ['compression.zstd.level', 'compression.zstd.level'],
+  ['log.cleaner.delete.retention.ms', 'delete.retention.ms'],
+  ['log.cleaner.max.compaction.lag.ms', 'max.compaction.lag.ms'],
+  ['log.cleaner.min.cleanable.ratio', 'min.cleanable.dirty.ratio'],
+  ['log.cleaner.min.compaction.lag.ms', 'min.compaction.lag.ms'],
+  ['log.cleanup.policy', 'cleanup.policy'],
+  ['log.flush.interval.messages', 'flush.messages'],
+  ['log.flush.interval.ms', 'flush.ms'],
+  ['log.segment.delete.delay.ms', 'file.delete.delay.ms'],
+  ['log.index.interval.bytes', 'index.interval.bytes'],
+  ['log.index.size.max.bytes', 'segment.index.bytes'],
+  ['log.message.timestamp.after.max.ms', 'message.timestamp.after.max.ms'],
+  ['log.message.timestamp.before.max.ms', 'message.timestamp.before.max.ms'],
+  ['log.message.timestamp.type', 'message.timestamp.type'],
+  ['log.roll.jitter.ms', 'segment.jitter.ms'],
+  ['log.local.retention.bytes', 'local.retention.bytes'],
+  ['log.local.retention.ms', 'local.retention.ms'],
+  ['log.remote.copy.lag.bytes', 'remote.copy.lag.bytes'],
+  ['log.remote.copy.lag.ms', 'remote.copy.lag.ms'],
+  ['log.retention.bytes', 'retention.bytes'],
+  ['log.retention.ms', 'retention.ms'],
+  ['log.segment.bytes', 'segment.bytes'],
+  ['log.roll.ms', 'segment.ms'],
+  ['message.max.bytes', 'max.message.bytes'],
+  ['max.decompressed.message.bytes', 'max.decompressed.message.bytes'],
+  ['min.insync.replicas', 'min.insync.replicas'],
+  ['unclean.leader.election.enable', 'unclean.leader.election.enable'],
+]);
+const dynamicBrokerTopicRelationshipConfigNames = new Set([
+  'log.cleanup.policy',
+  'log.local.retention.bytes',
+  'log.local.retention.ms',
+  'log.remote.copy.lag.bytes',
+  'log.remote.copy.lag.ms',
+  'log.retention.bytes',
+  'log.retention.ms',
+]);
 
 function validateDynamicConfigResource(
   context: KafkaAlterConfigsApiContext,
@@ -556,6 +681,13 @@ function validateDynamicConfigValue(
       return `Config 'streams.num.standby.replicas' must be between 0 and ${context.streamsGroupMaxStandbyReplicas}.`;
     }
   }
+  const topicConfigName = dynamicBrokerTopicConfigNames.get(name);
+  if (topicConfigName !== undefined) {
+    const error = validateTopicConfigs([{ name: topicConfigName, value }]).error;
+    if (error) {
+      return error.replace(`Topic config '${topicConfigName}'`, `Config '${name}'`);
+    }
+  }
   if (name === 'streams.rack.aware.assignment.tags') {
     const tags = value.length === 0 ? [] : value.split(',').map((tag) => tag.trim());
     if (tags.some((tag) => tag.length === 0) || new Set(tags).size !== tags.length) {
@@ -587,10 +719,72 @@ function validateDynamicConfigValues(
   values: ReadonlyMap<string, string>,
 ): KafkaAlterConfigResourceResult | null {
   const resourceType = resource.resourceType as 4 | 32;
+  if (resourceType === kafkaConfigResourceTypes.broker && resource.resourceName.length > 0) {
+    const clusterWideConfigName = [...values.keys()].find((name) =>
+      name === 'compression.gzip.level' || name === 'compression.lz4.level' || name === 'compression.zstd.level' ||
+      name === 'max.decompressed.message.bytes' || name === 'unclean.leader.election.enable');
+    if (clusterWideConfigName !== undefined) {
+      return alterConfigResourceResult(resource, context.errors.invalidConfig,
+        `Config '${clusterWideConfigName}' is updated at the cluster default level.`);
+    }
+  }
   for (const [name, value] of values) {
     const error = validateDynamicConfigValue(context, resourceType, name, value);
     if (error) {
       return alterConfigResourceResult(resource, context.errors.invalidConfig, error);
+    }
+  }
+  if (resourceType === kafkaConfigResourceTypes.broker) {
+    const error = validateDynamicBrokerTopicConfigRelationships(context, resource, values);
+    if (error) {
+      return alterConfigResourceResult(resource, context.errors.invalidConfig, error);
+    }
+  }
+  return null;
+}
+
+function validateDynamicBrokerTopicConfigRelationships(
+  context: KafkaAlterConfigsApiContext,
+  resource: KafkaConfigResourceIdentity,
+  replacement: ReadonlyMap<string, string>,
+): string | null {
+  const logManager = context.requireLogManager();
+  const brokerId = String(context.brokerNodeId);
+  if (resource.resourceName.length > 0 && resource.resourceName !== brokerId) {
+    return null;
+  }
+  const current = logManager.getDynamicConfigs(kafkaConfigResourceTypes.broker, resource.resourceName);
+  const changedRelatedTopicConfig = [...new Set([...current.keys(), ...replacement.keys()])]
+    .some((name) => dynamicBrokerTopicRelationshipConfigNames.has(name) &&
+      current.get(name) !== replacement.get(name));
+  if (!changedRelatedTopicConfig) {
+    return null;
+  }
+  const brokerOverrides = logManager.getDynamicConfigs(kafkaConfigResourceTypes.broker, brokerId);
+  const clusterDefaults = logManager.getDynamicConfigs(kafkaConfigResourceTypes.broker, '');
+  for (const { name: topicName } of logManager.listTopics()) {
+    const configs = new Map(logManager.getStaticTopicDefaultConfigValues(topicName));
+    for (const [brokerConfigName, topicConfigName] of dynamicBrokerTopicConfigNames) {
+      if (brokerConfigName === 'log.cleanup.policy' && topicName.startsWith('__')) {
+        continue;
+      }
+      const brokerValue = resource.resourceName === brokerId
+        ? replacement.get(brokerConfigName)
+        : brokerOverrides.get(brokerConfigName);
+      const clusterValue = resource.resourceName.length === 0
+        ? replacement.get(brokerConfigName)
+        : clusterDefaults.get(brokerConfigName);
+      const value = brokerValue ?? clusterValue;
+      if (value !== undefined) {
+        configs.set(topicConfigName, value);
+      }
+    }
+    for (const [name, value] of logManager.getTopicConfigs(topicName)) {
+      configs.set(name, value);
+    }
+    const error = validateRemoteStorageTopicConfig(configs, true);
+    if (error) {
+      return `Dynamic broker configuration is invalid for topic '${topicName}': ${error}`;
     }
   }
   return null;

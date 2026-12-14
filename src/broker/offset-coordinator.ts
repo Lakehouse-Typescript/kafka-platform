@@ -15,6 +15,7 @@ import {
   staleMemberEpoch,
   unstableOffsetCommit,
   unknownMemberId,
+  unknownTopicId,
   unknownTopicOrPartition,
   unsupportedVersion,
 } from '../protocol/error-codes.js';
@@ -55,6 +56,13 @@ export interface PendingOffsetKey {
   readonly topic: string;
   readonly partitionIndex: number;
 }
+
+export type KafkaTxnOffsetCommitRequestForCoordinator = Omit<KafkaTxnOffsetCommitRequestV0, 'topics'> & {
+  readonly apiVersion: number;
+  readonly topics: readonly (KafkaTxnOffsetCommitRequestV0['topics'][number] & {
+    readonly topicId?: string;
+  })[];
+};
 
 export interface KafkaOffsetCommitPartitionRequest {
   readonly partitionIndex: number;
@@ -531,7 +539,7 @@ async commitOffsetsWithPartitionLock(request: {
   }
 
 async commitTransactionalOffsets(
-    request: KafkaTxnOffsetCommitRequestV0 & { readonly apiVersion: number },
+    request: KafkaTxnOffsetCommitRequestForCoordinator,
     transactionManager: KafkaTransactionManager,
   ): Promise<readonly OffsetCommitResponseTopic[]> {
     const partition = this.offsetsPartitions.length === 0 ? -1 : this.partitionFor(request.groupId);
@@ -542,7 +550,7 @@ async commitTransactionalOffsets(
   }
 
 async commitTransactionalOffsetsWithPartitionLock(
-    request: KafkaTxnOffsetCommitRequestV0 & { readonly apiVersion: number },
+    request: KafkaTxnOffsetCommitRequestForCoordinator,
     transactionManager: KafkaTransactionManager,
   ): Promise<readonly OffsetCommitResponseTopic[]> {
     const responseTopics = request.topics.map((topic) => ({
@@ -558,7 +566,7 @@ async commitTransactionalOffsetsWithPartitionLock(
   }
 
   private validateTransactionalOffsetCommitRequest(
-    request: KafkaTxnOffsetCommitRequestV0 & { readonly apiVersion: number },
+    request: KafkaTxnOffsetCommitRequestForCoordinator,
   ): number {
     if (!request.groupId) {
       return invalidGroupId;
@@ -577,7 +585,7 @@ async commitTransactionalOffsetsWithPartitionLock(
   }
 
   private collectTransactionalOffsetCommitRecords(
-    request: KafkaTxnOffsetCommitRequestV0 & { readonly apiVersion: number },
+    request: KafkaTxnOffsetCommitRequestForCoordinator,
     responseTopics: Array<{ name: string; partitions: Array<{ partitionIndex: number; errorCode: number }> }>,
   ): Array<{
       readonly topicName: string;
@@ -585,6 +593,7 @@ async commitTransactionalOffsetsWithPartitionLock(
       readonly offset: bigint;
       readonly leaderEpoch: number;
       readonly metadata: string;
+      readonly topicId?: string;
       readonly offsetLogPartition: number;
     }> {
     const records: Array<{
@@ -593,6 +602,7 @@ async commitTransactionalOffsetsWithPartitionLock(
       readonly offset: bigint;
       readonly leaderEpoch: number;
       readonly metadata: string;
+      readonly topicId?: string;
       readonly offsetLogPartition: number;
     }> = [];
     for (let topicIndex = 0; topicIndex < request.topics.length; topicIndex += 1) {
@@ -629,9 +639,9 @@ async commitTransactionalOffsetsWithPartitionLock(
   }
 
   private buildTransactionalOffsetCommitRecord(
-    request: KafkaTxnOffsetCommitRequestV0 & { readonly apiVersion: number },
-    topic: KafkaTxnOffsetCommitRequestV0['topics'][number],
-    requested: KafkaTxnOffsetCommitRequestV0['topics'][number]['partitions'][number],
+    request: KafkaTxnOffsetCommitRequestForCoordinator,
+    topic: KafkaTxnOffsetCommitRequestForCoordinator['topics'][number],
+    requested: KafkaTxnOffsetCommitRequestForCoordinator['topics'][number]['partitions'][number],
     metadata: readonly unknown[],
     responseTopic: { partitions: Array<{ partitionIndex: number; errorCode: number }> },
     responsePartitionIndex: number,
@@ -642,6 +652,7 @@ async commitTransactionalOffsetsWithPartitionLock(
       readonly offset: bigint;
       readonly leaderEpoch: number;
       readonly metadata: string;
+      readonly topicId?: string;
       readonly offsetLogPartition: number;
     }
     | undefined {
@@ -652,6 +663,9 @@ async commitTransactionalOffsetsWithPartitionLock(
       }
       return undefined;
     };
+    if (request.apiVersion >= 6 && topic.topicId === undefined) {
+      return setError(unknownTopicId);
+    }
     if (!metadata[requested.partitionIndex]) {
       return setError(unknownTopicOrPartition);
     }
@@ -678,12 +692,13 @@ async commitTransactionalOffsetsWithPartitionLock(
       offset: requested.committedOffset,
       leaderEpoch: requested.committedLeaderEpoch ?? -1,
       metadata: committedMetadata,
+      ...(topic.topicId === undefined ? {} : { topicId: topic.topicId }),
       offsetLogPartition: this.partitionFor(request.groupId),
     };
   }
 
   private async writeTransactionalOffsetCommitRecords(
-    request: KafkaTxnOffsetCommitRequestV0 & { readonly apiVersion: number },
+    request: KafkaTxnOffsetCommitRequestForCoordinator,
     responseTopics: Array<{ name: string; partitions: Array<{ partitionIndex: number; errorCode: number }> }>,
     validRecords: readonly {
       readonly topicName: string;
@@ -691,6 +706,7 @@ async commitTransactionalOffsetsWithPartitionLock(
       readonly offset: bigint;
       readonly leaderEpoch: number;
       readonly metadata: string;
+      readonly topicId?: string;
       readonly offsetLogPartition: number;
     }[],
     transactionManager: KafkaTransactionManager,
@@ -706,7 +722,15 @@ async commitTransactionalOffsetsWithPartitionLock(
     const timestamp = Date.now();
     const records = validRecords.map((record) => ({
       key: encodeOffsetCommitKey(request.groupId, record.topicName, record.partitionIndex),
-      value: encodeOffsetCommitValueV3(record.offset, record.leaderEpoch, record.metadata, BigInt(timestamp)),
+      value: request.apiVersion >= 6
+        ? encodeOffsetCommitValueV4(
+          record.offset,
+          record.leaderEpoch,
+          record.metadata,
+          BigInt(timestamp),
+          record.topicId ?? zeroKafkaTopicId,
+        )
+        : encodeOffsetCommitValueV3(record.offset, record.leaderEpoch, record.metadata, BigInt(timestamp)),
       timestamp,
     }));
     try {
@@ -1250,8 +1274,8 @@ validateModernOffsetCommitPartition(
     if (request.generationId >= (member.currentAssignment?.memberEpoch ?? 0)) {
       return undefined;
     }
-    const subtopology = group.topology?.subtopologies.find(({ sourceTopics }) =>
-      sourceTopics.includes(topicName));
+    const subtopology = group.topology?.subtopologies.find(({ sourceTopics, repartitionSourceTopics }) =>
+      sourceTopics.includes(topicName) || repartitionSourceTopics.some(({ name }) => name === topicName));
     if (!subtopology) {
       return this.offsetCommitMemberEpochError(request);
     }

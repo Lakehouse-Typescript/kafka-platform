@@ -95,6 +95,13 @@ function to unregister each metric. During shutdown, await
 `kafka.disconnectAsync()` to send the final telemetry push before connections
 close.
 
+`KafkaConsumer.clientInstanceId(timeoutMs)` returns the consumer's broker
+assigned telemetry ID. The timeout defaults to the Kafka client's configured
+`requestTimeoutMs`; it must be a non-negative INT32 when supplied. The result is
+`null` when telemetry is disabled or the broker does not provide a client ID.
+`KafkaShareConsumer.clientInstanceId(timeoutMs)` uses the same timeout and
+result behavior for share consumers.
+
 ## Produce records
 
 Use the `kafka` client from the previous example and disconnect after your
@@ -142,7 +149,9 @@ sequence when retrying a batch.
 
 Set `compression` on `KafkaClient` to `gzip`, `snappy`, `lz4`, or `zstd` to
 compress produced record batches. The default `none` sends uncompressed
-batches.
+batches. Set `compressionGzipLevel`, `compressionLz4Level`, or
+`compressionZstdLevel` to tune the matching codec. Their defaults are `-1`,
+`9`, and `3`; supported ranges are `-1` or `1–9`, `1–17`, and `-131072–22`.
 
 `batchSizeBytes` defaults to `16 KiB`; a partition batch flushes as soon as its
 estimated size reaches that threshold. Set `lingerMs` to hold smaller batches
@@ -167,6 +176,7 @@ const consumer = kafka.consumer({
 
 try {
   await consumer.subscribe(['orders']);
+  console.log(await consumer.clientInstanceId(5_000));
   const decoder = new TextDecoder();
 
   for (const record of await consumer.poll()) {
@@ -199,9 +209,29 @@ the consumer commits its current positions at the start of a later `poll()`.
 Set the interval to `0` to commit on every poll. Finish processing the previous
 poll's records before polling again; with `records()`, consume the returned
 records before requesting the next item. `close()` makes a final commit attempt
-before leaving the group. Manual `commit()` remains available.
+and applies the selected group membership operation within a 30 second timeout
+by default. Set `timeoutMs` to choose another non-negative INT32 timeout;
+rebalance callback time does not count toward it. `DEFAULT` leaves dynamic
+members and retains static members; `REMAIN_IN_GROUP` keeps any member
+registered until its session timeout, and `LEAVE_GROUP` explicitly removes any
+member. If the timeout expires, the consumer closes its broker connections and
+releases its local state. Manual `commit()` remains available.
+
+```ts
+await consumer.close({
+  timeoutMs: 10_000,
+  groupMembershipOperation: 'REMAIN_IN_GROUP',
+});
+```
+
+`KafkaConsumerCloseOptions` accepts `timeoutMs` and `groupMembershipOperation`
+values `DEFAULT`, `LEAVE_GROUP`, and `REMAIN_IN_GROUP`.
 When Fetch encounters a transient network, leader, epoch, or topic ID error,
 `poll()` refreshes metadata and retries that Fetch once.
+When `rackId` is configured and Fetch v11 or later is negotiated, the consumer
+sends it to the broker and follows each response's preferred read replica.
+Preferred routes expire when periodic metadata refresh runs; broker errors clear
+them sooner and the consumer fetches from the partition leader.
 
 Use `seek({ topic, partition }, offset, leaderEpoch?)` to set the next position
 for an assigned partition. Outside a rebalance callback, the seek runs between
@@ -302,6 +332,14 @@ partitions are assigned after the follow-up rebalance. Java consumers can
 select `StickyAssignor` or `CooperativeStickyAssignor` in their consumer
 configuration.
 
+`classicGroupAssignor` provides a named custom classic assignor. Its
+`subscriptionUserData()` method encodes each member's metadata, and `assign()`
+receives the current cluster metadata and decoded member subscriptions. Return
+one assignment per member with its topic partitions and optional assignment
+metadata. Consumers can read the current assignment metadata through
+`assignmentUserData`, which returns a defensive copy. Kafka Streams uses this
+hook with the Kafka-compatible `StreamsPartitionAssignor` protocol.
+
 Call `consumer.subscribePattern('orders-.*')` with either group protocol.
 Classic groups resolve matching names from metadata and join with those topics;
 the consumer protocol sends the pattern in ConsumerGroupHeartbeat v1.
@@ -309,15 +347,37 @@ the consumer protocol sends the pattern in ConsumerGroupHeartbeat v1.
 Both group protocols support static membership with `groupInstanceId`. With
 the classic protocol, the coordinator keeps a static member registered
 through `close()`, so the same instance ID can resume its membership before
-`sessionTimeoutMs` expires. The consumer protocol also supports rack hints
-with `rackId` and an optional `groupRemoteAssignor`. The broker sets heartbeat
-and session timing. `subscribePattern()` uses ConsumerGroupHeartbeat v1 for
-broker-side matching with that protocol. Call `subscribe(topics)` to switch
-back to an explicit topic list.
+`sessionTimeoutMs` expires. Set `rackId` to enable best-effort rack-aware
+placement with the classic Range, Sticky, and Cooperative Sticky assignors.
+Range keeps co-partitioned topics aligned, and sticky placement balances work
+while favoring replica racks. The consumer protocol also sends `rackId` to the
+coordinator. Set `group.consumer.rack.aware.assignment.enable=true` on each
+broker to use rack-aware `uniform` and `range` assignment with that protocol;
+the default is `false`. Configure each broker's `broker.rack` to match the
+member rack IDs. The consumer protocol also accepts an optional
+`groupRemoteAssignor`. The broker sets heartbeat and session timing.
+`subscribePattern()` uses ConsumerGroupHeartbeat v1 for broker-side matching
+with that protocol. Call `subscribe(topics)` to switch back to an explicit
+topic list.
+For rack-local Fetch reads, configure matching `broker.rack` values and enable
+the broker's rack-aware replica selector.
 
-Classic-group `sessionTimeoutMs` defaults to `45_000`, heartbeat interval to
-`3_000`, and `rebalanceTimeoutMs` to `300_000`. The rebalance timeout follows
-Kafka's `max.poll.interval.ms` default.
+`maxPollIntervalMs` defaults to `300_000` (five minutes), matching Kafka's
+`max.poll.interval.ms`. Increase it when record processing takes longer. When
+unspecified, `rebalanceTimeoutMs` follows the poll interval; set it explicitly
+to tune group rebalances independently. Classic-group `sessionTimeoutMs`
+defaults to `45_000` and heartbeat interval to `3_000`.
+
+`maxPollRecords` defaults to `500`, matching Kafka's `max.poll.records`. Each
+`poll()` returns at most this many records across all assigned partitions;
+fetched records left over are retained for later polls. Consumer positions and
+commits advance only through records returned to the application. Polls select
+records round-robin across active partitions so each partition can make progress.
+
+If the poll interval expires, dynamic members leave the group. Static members
+stop heartbeating so Kafka can retain their membership through the session
+timeout. The next `poll()` resumes group coordination, and lost partitions are
+reported through `onPartitionsLost` when Kafka confirms that ownership ended.
 
 Pass a `rebalanceListener` to `kafka.consumer()` to run async work as
 assignments change. `onPartitionsRevoked(partitions)` runs while the previous
@@ -354,6 +414,7 @@ const consumer = kafka.shareConsumer({
 
 try {
   await consumer.subscribe(['orders']);
+  console.log(await consumer.clientInstanceId(5_000));
   const decoder = new TextDecoder();
 
   while (true) {

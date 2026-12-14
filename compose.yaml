@@ -1,0 +1,11 @@
+services:
+  kafka:
+    build:
+      context: .
+    ports:
+      - "127.0.0.1:9092:9092"
+    volumes:
+      - kafka-data:/var/lib/kafka
+
+volumes:
+  kafka-data:

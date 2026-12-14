@@ -51,10 +51,14 @@ export function brokerHeartbeatChangeFields(
 ): { readonly fenced?: 1 | -1; readonly inControlledShutdown?: 1 | -1 } {
   const fields: { fenced?: 1 | -1; inControlledShutdown?: 1 | -1 } = {};
   if (wantShutDown) {
-    if (!registration.fenced) {
-      fields.fenced = 1;
-    }
-    if (!registration.inControlledShutdown) {
+    if (wantFence) {
+      if (!registration.fenced) {
+        fields.fenced = 1;
+      }
+      if (registration.inControlledShutdown) {
+        fields.inControlledShutdown = -1;
+      }
+    } else if (!registration.fenced && !registration.inControlledShutdown) {
       fields.inControlledShutdown = 1;
     }
     return fields;
@@ -79,13 +83,17 @@ export function brokerHeartbeatChangeFields(
 
 export const directoryAssignmentMetadataVersion = 17;
 
-export const electionTimeoutMs = 1_500;
+export const electionTimeoutMs = 1_000;
+
+export const fetchTimeoutMs = 2_000;
+
+export const requestTimeoutMs = 2_000;
 
 export const heartbeatIntervalMs = 400;
 
 export const partitionLeadershipCheckIntervalMs = 1_000;
 
-export const brokerContactTimeoutMs = electionTimeoutMs * 2;
+export const brokerContactTimeoutMs = 3_000;
 
 export const maxPartitionLeadershipBatchSize = 100;
 

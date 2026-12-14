@@ -1,4 +1,4 @@
-import { compressBlock, compressBound } from 'lz4js';
+import { compressBound } from 'lz4js';
 import { KafkaProtocolError } from '../errors.js';
 
 const lz4FrameMagic = 0x184d2204;
@@ -419,7 +419,117 @@ function validateLz4FrameTrailer(
   }
 }
 
-export function encodeKafkaLz4(bytes: Uint8Array): Uint8Array {
+function findKafkaLz4BlockMatch(
+  bytes: Uint8Array,
+  position: number,
+  end: number,
+  searchDepth: number,
+  hashHeads: Int32Array,
+  previousPositions: Int32Array,
+): { readonly candidate: number; readonly length: number } | null {
+  const sequence = readUInt32LE(bytes, position);
+  const hash = Math.imul(sequence, 2_654_435_761) >>> 16;
+  let candidate = hashHeads[hash]!;
+  let bestCandidate = -1;
+  let bestLength = 0;
+  let depth = 0;
+  const maximumMatchLength = end - 5 - position;
+  while (candidate >= 0 && position - candidate <= 0xffff && depth < searchDepth) {
+    if (readUInt32LE(bytes, candidate) === sequence) {
+      let length = 4;
+      while (length < maximumMatchLength && bytes[candidate + length] === bytes[position + length]) {
+        length += 1;
+      }
+      if (length > bestLength) {
+        bestLength = length;
+        bestCandidate = candidate;
+        if (length === maximumMatchLength) {
+          break;
+        }
+      }
+    }
+    candidate = previousPositions[candidate]!;
+    depth += 1;
+  }
+  return bestCandidate < 0 ? null : { candidate: bestCandidate, length: bestLength };
+}
+
+function compressKafkaLz4Block(
+  bytes: Uint8Array,
+  compressionLevel: number,
+  hashHeads: Int32Array,
+  previousPositions: Int32Array,
+): Uint8Array {
+  const output = new Uint8Array(compressBound(bytes.byteLength));
+  hashHeads.fill(-1);
+  previousPositions.fill(-1);
+  const searchDepth = 1 + (compressionLevel - 1) * 8;
+  const end = bytes.byteLength;
+  let anchor = 0;
+  let position = 0;
+  let outputOffset = 0;
+
+  const insertPosition = (at: number): number => {
+    const hash = Math.imul(readUInt32LE(bytes, at), 2_654_435_761) >>> 16;
+    const previous = hashHeads[hash]!;
+    previousPositions[at] = previous;
+    hashHeads[hash] = at;
+    return previous;
+  };
+
+  const writeLength = (length: number): void => {
+    while (length >= 255) {
+      output[outputOffset++] = 255;
+      length -= 255;
+    }
+    output[outputOffset++] = length;
+  };
+
+  while (position + 4 < end - 5) {
+    const match = findKafkaLz4BlockMatch(bytes, position, end, searchDepth, hashHeads, previousPositions);
+    insertPosition(position);
+    if (match === null) {
+      position += 1;
+      continue;
+    }
+
+    const bestCandidate = match.candidate;
+    const bestLength = match.length;
+    const literalLength = position - anchor;
+    const matchCode = bestLength - 4;
+    const tokenOffset = outputOffset++;
+    output[tokenOffset] = (Math.min(literalLength, 15) << 4) | Math.min(matchCode, 15);
+    if (literalLength >= 15) {
+      writeLength(literalLength - 15);
+    }
+    output.set(bytes.subarray(anchor, position), outputOffset);
+    outputOffset += literalLength;
+    const distance = position - bestCandidate;
+    output[outputOffset++] = distance & 0xff;
+    output[outputOffset++] = distance >>> 8;
+    if (matchCode >= 15) {
+      writeLength(matchCode - 15);
+    }
+
+    const matchEnd = position + bestLength;
+    for (let skipped = position + 1; skipped < matchEnd && skipped + 4 < end - 5; skipped += 1) {
+      insertPosition(skipped);
+    }
+    position = matchEnd;
+    anchor = matchEnd;
+  }
+
+  const literalLength = end - anchor;
+  output[outputOffset++] = Math.min(literalLength, 15) << 4;
+  if (literalLength >= 15) {
+    writeLength(literalLength - 15);
+  }
+  output.set(bytes.subarray(anchor), outputOffset);
+  outputOffset += literalLength;
+  return output.subarray(0, outputOffset);
+}
+
+export function encodeKafkaLz4(bytes: Uint8Array, compressionLevel = 9): Uint8Array {
   const magic = Buffer.from([0x04, 0x22, 0x4d, 0x18]);
   const descriptor = Buffer.from([0x60, 0x40]);
   const descriptorChecksum = Buffer.from([
@@ -427,18 +537,12 @@ export function encodeKafkaLz4(bytes: Uint8Array): Uint8Array {
   ]);
   const frame: Buffer[] = [magic, descriptor, descriptorChecksum];
   const maximumBlockBytes = 64 * 1024;
-  const hashTable = new Uint32Array(1 << 16);
+  const hashHeads = new Int32Array(1 << 16);
+  const previousPositions = new Int32Array(maximumBlockBytes);
   for (let offset = 0; offset < bytes.byteLength; offset += maximumBlockBytes) {
     const block = bytes.subarray(offset, Math.min(offset + maximumBlockBytes, bytes.byteLength));
-    const compressed = new Uint8Array(compressBound(block.byteLength));
-    hashTable.fill(0);
-    const compressedLength = compressBlock(
-      block,
-      compressed,
-      0,
-      block.byteLength,
-      hashTable,
-    );
+    const compressed = compressKafkaLz4Block(block, compressionLevel, hashHeads, previousPositions);
+    const compressedLength = compressed.byteLength;
     const useCompressedBlock = compressedLength > 0 && compressedLength < block.byteLength;
     const blockBytes = useCompressedBlock
       ? Buffer.from(compressed.subarray(0, compressedLength))

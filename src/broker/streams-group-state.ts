@@ -7,10 +7,12 @@ import { computeGroupMetadataHash } from './group-metadata-hash.js';
 import type {
   KafkaStreamsGroupHeartbeatRequest,
   KafkaStreamsGroupHeartbeatResponse,
+  KafkaStreamsGroupEndpointPartitions,
   KafkaStreamsGroupKeyValue,
   KafkaStreamsGroupTaskIds,
   KafkaStreamsGroupTaskOffset,
   KafkaStreamsGroupStatus,
+  KafkaStreamsGroupSubtopology,
   KafkaStreamsGroupTopology,
 } from '../protocol/streams-group.js';
 import type {
@@ -56,6 +58,8 @@ export interface StreamsGroupState {
   failedDescriptionTopologyEpoch: number;
   assignmentEpoch: number;
   assignmentTimestamp: bigint;
+  endpointInformationEpoch: number;
+  shutdownRequestMemberId: string | undefined;
   topology: KafkaStreamsGroupTopology | null;
   readonly members: Map<string, StreamsGroupMemberState>;
   readonly targetAssignments: Map<string, StreamsGroupTargetAssignment>;
@@ -77,6 +81,8 @@ export function newStreamsGroupState(groupId: string): StreamsGroupState {
     failedDescriptionTopologyEpoch: -1,
     assignmentEpoch: 0,
     assignmentTimestamp: 0n,
+    endpointInformationEpoch: 0,
+    shutdownRequestMemberId: undefined,
     topology: null,
     members: new Map(),
     targetAssignments: new Map(),
@@ -617,6 +623,8 @@ export function streamsHeartbeatSuccess(
   includeAssignment: boolean,
   memberEpochOverride?: number,
   status: readonly KafkaStreamsGroupStatus[] = [],
+  endpointInformationEpoch = 0,
+  partitionsByUserEndpoint: readonly KafkaStreamsGroupEndpointPartitions[] | null = null,
 ): KafkaStreamsGroupHeartbeatResponse {
   const toTasks = (tasks: readonly KafkaStreamsGroupRecordTaskIds[]) => tasks.map(({ subtopologyId, partitions }) => ({
     subtopologyId,
@@ -636,8 +644,152 @@ export function streamsHeartbeatSuccess(
     standbyTasks: includeAssignment && assignment ? toTasks(assignment.standbyTasks) : null,
     warmupTasks: includeAssignment && assignment ? toTasks(assignment.warmupTasks) : null,
     ...(apiVersion >= 1 ? { topologyDescriptionRequired: false } : {}),
-    endpointInformationEpoch: 0,
-    partitionsByUserEndpoint: null,
+    endpointInformationEpoch,
+    partitionsByUserEndpoint,
+  };
+}
+
+export function streamsGroupEndpointPartitions(
+  group: StreamsGroupState,
+  logManager: Pick<KafkaLogManager, 'listTopics' | 'getTopicPartitionMetadata'>,
+): readonly KafkaStreamsGroupEndpointPartitions[] {
+  interface EndpointAssignments {
+    readonly userEndpoint: { readonly host: string; readonly port: number };
+    readonly active: Map<string, Set<number>>;
+    readonly standby: Map<string, Set<number>>;
+  }
+
+  const endpoints = new Map<string, EndpointAssignments>();
+  const topicNames = logManager.listTopics().map(({ name }) => name);
+  const sourceTopicsBySubtopology = new Map<string, readonly string[]>();
+  for (const subtopology of group.topology?.subtopologies ?? []) {
+    sourceTopicsBySubtopology.set(
+      subtopology.subtopologyId,
+      streamsGroupSubtopologySourceTopics(subtopology, topicNames),
+    );
+  }
+
+  const partitionCounts = new Map<string, number>();
+  const partitionCountForTopic = (topicName: string): number => {
+    const cached = partitionCounts.get(topicName);
+    if (cached !== undefined) {
+      return cached;
+    }
+    const count = logManager.getTopicPartitionMetadata(topicName).length;
+    partitionCounts.set(topicName, count);
+    return count;
+  };
+
+  for (const member of group.members.values()) {
+    const userEndpoint = member.metadata?.userEndpoint;
+    if (userEndpoint === null || userEndpoint === undefined) {
+      continue;
+    }
+    const endpointKey = `${userEndpoint.host}\u0000${userEndpoint.port}`;
+    let assignments = endpoints.get(endpointKey);
+    if (assignments === undefined) {
+      assignments = {
+        userEndpoint: { ...userEndpoint },
+        active: new Map(),
+        standby: new Map(),
+      };
+      endpoints.set(endpointKey, assignments);
+    }
+    const currentAssignment = member.currentAssignment;
+    if (currentAssignment === null) {
+      continue;
+    }
+    const addTasks = (
+      tasks: readonly KafkaStreamsGroupRecordTaskIds[],
+      target: Map<string, Set<number>>,
+    ): void => {
+      for (const task of tasks) {
+        const sourceTopics = sourceTopicsBySubtopology.get(task.subtopologyId) ?? [];
+        for (const partition of task.partitions) {
+          for (const topicName of sourceTopics) {
+            if (partition >= partitionCountForTopic(topicName)) {
+              continue;
+            }
+            const partitions = target.get(topicName) ?? new Set<number>();
+            partitions.add(partition);
+            target.set(topicName, partitions);
+          }
+        }
+      }
+    };
+    addTasks(currentAssignment.activeTasks, assignments.active);
+    addTasks(currentAssignment.standbyTasks, assignments.standby);
+    addTasks(currentAssignment.warmupTasks, assignments.standby);
+  }
+
+  const toTopicPartitions = (partitionsByTopic: ReadonlyMap<string, ReadonlySet<number>>) =>
+    [...partitionsByTopic.entries()]
+      .sort(([left], [right]) => compareKafkaStrings(left, right))
+      .map(([topic, partitions]) => ({
+        topic,
+        partitions: [...partitions].sort((left, right) => left - right),
+      }));
+
+  return [...endpoints.values()]
+    .sort((left, right) => compareKafkaStrings(left.userEndpoint.host, right.userEndpoint.host) ||
+      left.userEndpoint.port - right.userEndpoint.port)
+    .map(({ userEndpoint, active, standby }) => ({
+      userEndpoint,
+      activePartitions: toTopicPartitions(active),
+      standbyPartitions: toTopicPartitions(standby),
+    }));
+}
+
+function streamsGroupSubtopologySourceTopics(
+  subtopology: KafkaStreamsGroupSubtopology,
+  topicNames: readonly string[],
+): readonly string[] {
+  const sourceTopics = new Set(subtopology.sourceTopics);
+  for (const pattern of subtopology.sourceTopicRegex) {
+    const regex = compileConsumerGroupRegex(pattern);
+    if (regex === null) {
+      continue;
+    }
+    for (const topicName of topicNames) {
+      if (regex.matches(topicName)) {
+        sourceTopics.add(topicName);
+      }
+    }
+  }
+  for (const topic of subtopology.repartitionSourceTopics) {
+    sourceTopics.add(topic.name);
+  }
+  return [...sourceTopics].sort(compareKafkaStrings);
+}
+
+export function streamsGroupHeartbeatUserEndpoint(
+  request: KafkaStreamsGroupHeartbeatRequest,
+  priorMetadata: KafkaStreamsGroupMemberMetadataRecord | null | undefined,
+): KafkaStreamsGroupMemberMetadataRecord['userEndpoint'] {
+  if (request.memberEpoch === 0) {
+    return request.userEndpoint === null ? null : { ...request.userEndpoint };
+  }
+  if (request.userEndpoint !== null) {
+    return { ...request.userEndpoint };
+  }
+  return priorMetadata?.userEndpoint ? { ...priorMetadata.userEndpoint } : null;
+}
+
+export function streamsGroupHeartbeatEndpointInformation(
+  request: KafkaStreamsGroupHeartbeatRequest,
+  group: StreamsGroupState | undefined,
+  logManager: Pick<KafkaLogManager, 'listTopics' | 'getTopicPartitionMetadata'>,
+): {
+  readonly endpointInformationEpoch: number;
+  readonly partitionsByUserEndpoint: readonly KafkaStreamsGroupEndpointPartitions[] | null;
+} {
+  const endpointInformationEpoch = group?.endpointInformationEpoch ?? 0;
+  return {
+    endpointInformationEpoch,
+    partitionsByUserEndpoint: group !== undefined &&
+      request.endpointInformationEpoch !== endpointInformationEpoch
+      ? streamsGroupEndpointPartitions(group, logManager)
+      : null,
   };
 }
 
@@ -665,6 +817,12 @@ function isSupportedStreamsHeartbeatVersion(apiVersion: number): boolean {
 function hasValidStreamsHeartbeatFields(request: KafkaStreamsGroupHeartbeatRequest): boolean {
   if (request.memberEpoch < -2 || request.endpointInformationEpoch < -1 || request.instanceId === '' ||
     request.rackId === '' || request.rebalanceTimeoutMs < -1) {
+    return false;
+  }
+  if (request.userEndpoint !== null && (!request.userEndpoint.host ||
+    request.userEndpoint.host.trim() !== request.userEndpoint.host ||
+    !Number.isInteger(request.userEndpoint.port) || request.userEndpoint.port < 1 ||
+    request.userEndpoint.port > 65_535)) {
     return false;
   }
   if (request.memberEpoch === -2 && request.instanceId === null) {

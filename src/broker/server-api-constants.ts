@@ -114,6 +114,8 @@ export const brokerRequestDebug = debuglog('kafka:broker-request');
 
 export const defaultMaxRequestBytes = 100 * 1024 * 1024;
 
+export const defaultKafkaMessageMaxBytes = 1_048_588;
+
 export const defaultMaxUnauthenticatedRequestBytes = 1024 * 1024;
 
 export const defaultMaxBufferedRequestBytes = 512 * 1024 * 1024;
@@ -174,6 +176,13 @@ export const shareGroupApiKeys = new Set([
 ]);
 
 export const defaultReplicaLagTimeMaxMs = 30_000;
+export const defaultNumReplicaFetchers = 1;
+export const defaultReplicaFetchMaxBytes = 1024 * 1024;
+export const defaultReplicaFetchResponseMaxBytes = 10 * 1024 * 1024;
+export const defaultReplicaFetchMinBytes = 1;
+export const defaultReplicaFetchWaitMaxMs = 500;
+export const defaultReplicaFetchBackoffMs = 1_000;
+export const defaultReplicaSocketTimeoutMs = 30_000;
 
 type ApiRequestCategory = 'security' | 'protocol' | 'cluster' | 'topic' | 'record-offset' | 'transaction' | 'group';
 

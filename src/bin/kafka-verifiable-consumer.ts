@@ -341,10 +341,15 @@ function createConsumer(
   const sessionTimeoutMs = options.sessionTimeoutMs ?? parsePerfInteger(
     properties.get('session.timeout.ms'), 'session.timeout.ms', 45_000, 1,
   );
+  const maxPollIntervalMs = parsePerfInteger(
+    properties.get('max.poll.interval.ms'), 'max.poll.interval.ms', 300_000, 1,
+  );
+  const rackId = properties.get('client.rack');
   const consumer = client.consumer({
     groupId: options.groupId,
     groupProtocol: options.groupProtocol,
     ...(groupInstanceId === undefined ? {} : { groupInstanceId }),
+    ...(rackId === undefined ? {} : { rackId }),
     ...(options.groupProtocol === 'consumer' && groupRemoteAssignor !== undefined
       ? { groupRemoteAssignor }
       : {}),
@@ -357,11 +362,11 @@ function createConsumer(
         heartbeatIntervalMs: parsePerfInteger(
           properties.get('heartbeat.interval.ms'), 'heartbeat.interval.ms', 3_000, 1,
         ),
-        rebalanceTimeoutMs: parsePerfInteger(
-          properties.get('max.poll.interval.ms'), 'max.poll.interval.ms', 300_000, 1,
-        ),
+        rebalanceTimeoutMs: maxPollIntervalMs,
       }
       : {}),
+    maxPollIntervalMs,
+    maxPollRecords: parsePerfInteger(properties.get('max.poll.records'), 'max.poll.records', 500, 1),
     autoOffsetReset: options.resetPolicy,
     isolationLevel: consumerIsolationLevel(properties),
     enableAutoCommit: options.enableAutoCommit,

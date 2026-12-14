@@ -21,9 +21,8 @@ import {
 } from '../protocol/leader-epoch.js';
 import { type KafkaSaslSession } from './scram-authenticator.js';
 import { offsetCommitApiKey, offsetFetchApiKey } from '../protocol/consumer.js';
-import { decodeRaftFetchRequestV12, encodeRaftFetchResponseV12 } from '../raft/fetch-protocol.js';
 import { encodeFetchSnapshotResponse, fetchSnapshotApiKey } from '../raft/fetch-snapshot-protocol.js';
-import { fetchApiKey } from '../protocol/fetch.js';
+import { decodeFetchRequest, encodeFetchResponse, fetchApiKey } from '../protocol/fetch.js';
 import { type decodeBrokerRequest, decodeOffsetFetchRequest, decodeOffsetCommitRequest, encodeOffsetCommitResponse, encodeOffsetFetchResponse } from './protocol.js';
 import type { KafkaGroupCoordinator, KafkaOffsetCommitTopicRequest } from './group-coordinator.js';
 import type {
@@ -302,42 +301,62 @@ const dispatchRecordAndOffsetApiRequestHandlers: ReadonlyMap<number, dispatchRec
   [fetchApiKey, async (...args) => {
     const [context, request, signal, listener, clientHost, saslSession, quotaContext] = args;
     if (listener === 'controller') {
-            if (request.apiVersion !== 12) {
-              throw new KafkaProtocolError(`Controller Fetch API version ${request.apiVersion} is not supported`);
-            }
-            if (!context.isAuthorized(
-              saslSession.principal,
-              clientHost,
-              kafkaAclResourceTypes.cluster,
-              context.clusterResourceName,
-              kafkaAclOperations.clusterAction,
-            )) {
-              return encodeRaftFetchResponseV12({ errorCode: context.errors.clusterAuthorizationFailed, sessionId: 0, topics: [] });
-            }
-            const logManager = context.requireLogManager();
-            return context.requireController().handleFetchRequestV12(
-              decodeRaftFetchRequestV12(request.body),
-              logManager,
-              signal,
-              {
-                maxResponseBytes: context.maxResponseBytes,
-                reserveBytes: async (bytes) => quotaContext.reserveResponseBytes?.(bytes),
-                releaseBytes: (bytes) => quotaContext.releaseResponseBytes?.(bytes),
-              },
-            );
-          }
-          if (request.apiVersion < 4 || request.apiVersion > 18) {
-            throw new KafkaProtocolError(`Fetch API version ${request.apiVersion} is not supported`);
-          }
-          return context.fetchResponse(
-            request.body,
-            signal,
-            request.apiVersion,
-            saslSession.principal,
-            clientHost,
-            request.clientId,
-            quotaContext,
-          );
+      if (request.apiVersion < 4 || request.apiVersion > 18) {
+        throw new KafkaProtocolError(`Controller Fetch API version ${request.apiVersion} is not supported`);
+      }
+      const fetchRequest = decodeFetchRequest(request.apiVersion, request.body);
+      if (!context.isAuthorized(
+        saslSession.principal,
+        clientHost,
+        kafkaAclResourceTypes.cluster,
+        context.clusterResourceName,
+        kafkaAclOperations.clusterAction,
+      )) {
+        const topics = request.apiVersion < 13 ? fetchRequest.topics.map((topic) => ({
+          name: topic.name,
+          ...(topic.topicId === undefined ? {} : { topicId: topic.topicId }),
+          partitions: topic.partitions.map(({ partitionIndex }) => ({
+            partitionIndex,
+            errorCode: context.errors.clusterAuthorizationFailed,
+            highWatermark: -1n,
+            lastStableOffset: -1n,
+            logStartOffset: -1n,
+            abortedTransactions: null,
+            preferredReadReplica: -1,
+            records: null,
+          })),
+        })) : [];
+        return encodeFetchResponse(request.apiVersion, topics, {
+          throttleTimeMs: 0,
+          errorCode: context.errors.clusterAuthorizationFailed,
+          sessionId: fetchRequest.sessionId,
+        });
+      }
+      const logManager = context.requireLogManager();
+      return context.requireController().handleFetchApiRequest(
+        request.apiVersion,
+        fetchRequest,
+        logManager,
+        signal,
+        {
+          maxResponseBytes: context.maxResponseBytes,
+          reserveBytes: async (bytes) => quotaContext.reserveResponseBytes?.(bytes),
+          releaseBytes: (bytes) => quotaContext.releaseResponseBytes?.(bytes),
+        },
+      );
+    }
+    if (request.apiVersion < 4 || request.apiVersion > 18) {
+      throw new KafkaProtocolError(`Fetch API version ${request.apiVersion} is not supported`);
+    }
+    return context.fetchResponse(
+      request.body,
+      signal,
+      request.apiVersion,
+      saslSession.principal,
+      clientHost,
+      request.clientId,
+      quotaContext,
+    );
   }],
   [fetchSnapshotApiKey, async (...args) => {
     const [context, request, , listener, clientHost, saslSession, quotaContext] = args;

@@ -1,4 +1,5 @@
 import { randomBytes } from 'node:crypto';
+import type { KafkaCompressionType } from '../protocol/compression.js';
 
 import { access, mkdir, open, readFile, readdir, realpath, rename, rm, unlink, type FileHandle } from 'node:fs/promises';
 
@@ -62,6 +63,8 @@ import {
 } from './directory-state.js';
 
 import { syncDirectory } from './filesystem.js';
+
+import { defaultIndexIntervalBytes, defaultIndexSizeMaxBytes } from './partition-log-internal.js';
 
 import type { KafkaRemoteLogStorageProvider } from './remote-log-storage.js';
 
@@ -154,18 +157,42 @@ export interface KafkaLogManagerOptions {
   readonly nodeId: number;
   readonly staticControllerVoters?: readonly KafkaStaticControllerVoter[];
   readonly maxBatchBytes: number;
+  /** @internal */
+  readonly messageMaxBytes?: number;
+  /** @internal */
+  readonly maxDecompressedMessageBytes?: number;
+  /** @internal */
+  readonly maxBatchBytesConfigured?: boolean;
+  /** @internal */
+  readonly messageMaxBytesConfigured?: boolean;
   readonly producerIdExpirationMs?: number;
   readonly logSegmentBytes?: number;
+  readonly logIndexIntervalBytes?: number;
+  readonly logIndexSizeMaxBytes?: number;
   readonly logSegmentMs?: bigint;
+  readonly logSegmentJitterMs?: bigint;
+  readonly logSegmentDeleteDelayMs?: bigint;
   readonly logRetentionMs?: bigint;
   readonly logRetentionBytes?: bigint;
   readonly logLocalRetentionMs?: bigint;
   readonly logLocalRetentionBytes?: bigint;
   readonly logRemoteCopyLagMs?: bigint;
   readonly logRemoteCopyLagBytes?: bigint;
+  readonly compressionType?: KafkaCompressionType;
+  readonly compressionGzipLevel?: number;
+  readonly compressionLz4Level?: number;
+  readonly compressionZstdLevel?: number;
+  readonly logMessageTimestampType?: 'CreateTime' | 'LogAppendTime';
+  readonly logMessageTimestampBeforeMaxMs?: bigint;
+  readonly logMessageTimestampAfterMaxMs?: bigint;
   readonly minInSyncReplicas?: number;
+  readonly uncleanLeaderElectionEnable?: boolean | undefined;
   readonly logRetentionCheckIntervalMs?: number;
+  readonly replicaHighWatermarkCheckpointIntervalMs?: number;
   readonly logAppendSyncIntervalMs?: number;
+  readonly logFlushSchedulerIntervalMs?: bigint;
+  readonly logFlushIntervalMessages?: bigint;
+  readonly logFlushIntervalMs?: bigint;
   readonly remoteLogStorageProvider?: KafkaRemoteLogStorageProvider;
   /** @internal */
   readonly isMetadataLeader?: () => boolean;
@@ -273,7 +300,21 @@ export const legacyMetadataFile = 'metadata.json';
 
 export const defaultLogSegmentBytes = 1024 * 1024 * 1024;
 
+export const defaultLogIndexIntervalBytes = defaultIndexIntervalBytes;
+
+export const defaultLogFlushIntervalMessages = 0x7fff_ffff_ffff_ffffn;
+
+export const defaultLogFlushIntervalMs = 0x7fff_ffff_ffff_ffffn;
+
+export const defaultLogFlushSchedulerIntervalMs = 0x7fff_ffff_ffff_ffffn;
+
+export const defaultLogIndexSizeMaxBytes = defaultIndexSizeMaxBytes;
+
 export const defaultLogSegmentMs = 604_800_000n;
+
+export const defaultLogSegmentJitterMs = 0n;
+
+export const defaultLogSegmentDeleteDelayMs = 60_000n;
 
 export const defaultLogRetentionMs = 604_800_000n;
 
@@ -288,6 +329,8 @@ export const defaultMinCompactionLagMs = 0n;
 export const defaultMaxCompactionLagMs = 0x7fff_ffff_ffff_ffffn;
 
 export const defaultRetentionCheckIntervalMs = 300_000;
+
+export const defaultReplicaHighWatermarkCheckpointIntervalMs = 5_000;
 
 export const defaultMetadataSnapshotMaxRecordBytesBetweenSnapshots = 20n * 1024n * 1024n;
 
@@ -386,13 +429,34 @@ export function topicConfigInt32(
   configs: ReadonlyMap<string, string> | undefined,
   name: string,
   fallback: number | undefined,
+  minimum = 1024 * 1024,
+  maximum = 0x7fff_ffff,
 ): number | undefined {
   const value = configs?.get(name);
   if (value === undefined) {
     return fallback;
   }
   const parsed = Number(value);
-  if (!Number.isSafeInteger(parsed) || parsed < 1024 * 1024 || parsed > 0x7fff_ffff) {
+  if (!Number.isSafeInteger(parsed) || parsed < minimum || parsed > maximum) {
+    throw new KafkaProtocolError(`Kafka topic config ${name} has an invalid value`);
+  }
+  return parsed;
+}
+
+export function topicConfigNonNegativeInt32(
+  configs: ReadonlyMap<string, string> | undefined,
+  name: string,
+  fallback: number | undefined,
+): number | undefined {
+  const value = configs?.get(name);
+  if (value === undefined) {
+    return fallback;
+  }
+  if (!/^\d+$/u.test(value)) {
+    throw new KafkaProtocolError(`Kafka topic config ${name} has an invalid value`);
+  }
+  const parsed = Number(value);
+  if (!Number.isSafeInteger(parsed) || parsed < 0 || parsed > 0x7fff_ffff) {
     throw new KafkaProtocolError(`Kafka topic config ${name} has an invalid value`);
   }
   return parsed;

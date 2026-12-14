@@ -3,6 +3,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { createInterface } from 'node:readline';
 import { parseArgs } from 'node:util';
 import { KafkaProtocolError } from '../errors.js';
+import { defaultKafkaGzipCompressionLevel, defaultKafkaLz4CompressionLevel, defaultKafkaZstdCompressionLevel, isKafkaGzipCompressionLevel, isKafkaLz4CompressionLevel, isKafkaZstdCompressionLevel } from '../protocol/compression.js';
 import { KafkaClient, parseBrokerAddress } from '../client/index.js';
 import type { KafkaProduceMessage, KafkaRecordHeader } from '../protocol/produce.js';
 import { kafkaCommandConnectionOptions, loadKafkaCommandProperties } from './command-config.js';
@@ -197,6 +198,21 @@ function parseCompression(value: string | undefined): 'none' | 'gzip' | 'snappy'
   }
 }
 
+function parseCompressionLevel(
+  value: string | undefined,
+  option: string,
+  fallback: number,
+  isValid: (level: number) => boolean,
+): number {
+  if (value === undefined) {
+    return fallback;
+  }
+  if (!/^-?\d+$/u.test(value) || !isValid(Number(value))) {
+    throw new KafkaProtocolError(option + ' is outside the supported compression level range');
+  }
+  return Number(value);
+}
+
 function messageSize(message: KafkaProduceMessage): number {
   const size = (value: string | Uint8Array | null | undefined): number => {
     if (value === null || value === undefined) {
@@ -239,6 +255,9 @@ function parseConsoleProducerArgs() {
       'line-reader': { type: 'string' },
       sync: { type: 'boolean', default: false },
       'compression-codec': { type: 'string' },
+      'compression-gzip-level': { type: 'string' },
+      'compression-lz4-level': { type: 'string' },
+      'compression-zstd-level': { type: 'string' },
       timeout: { type: 'string' },
       'request-required-acks': { type: 'string' },
       'request-timeout-ms': { type: 'string' },
@@ -294,6 +313,9 @@ function parseThroughput(value: string | undefined): number {
 interface ProducerSettings {
   readonly acks: 0 | 1 | -1;
   readonly compression: 'none' | 'gzip' | 'snappy' | 'lz4' | 'zstd';
+  readonly compressionGzipLevel: number;
+  readonly compressionLz4Level: number;
+  readonly compressionZstdLevel: number;
   readonly batchSizeBytes: number;
   readonly maxMemoryBytes: number;
   readonly requestTimeoutMs: number;
@@ -314,6 +336,18 @@ function parseProducerSettings(values: ProducerCliValues, properties: ReadonlyMa
     acks,
     idempotent,
     compression: parseCompression(values['compression-codec'] ?? properties.get('compression.type')),
+    compressionGzipLevel: parseCompressionLevel(
+      values['compression-gzip-level'] ?? properties.get('compression.gzip.level'),
+      '--compression-gzip-level', defaultKafkaGzipCompressionLevel, isKafkaGzipCompressionLevel,
+    ),
+    compressionLz4Level: parseCompressionLevel(
+      values['compression-lz4-level'] ?? properties.get('compression.lz4.level'),
+      '--compression-lz4-level', defaultKafkaLz4CompressionLevel, isKafkaLz4CompressionLevel,
+    ),
+    compressionZstdLevel: parseCompressionLevel(
+      values['compression-zstd-level'] ?? properties.get('compression.zstd.level'),
+      '--compression-zstd-level', defaultKafkaZstdCompressionLevel, isKafkaZstdCompressionLevel,
+    ),
     batchSizeBytes: parseLong(
       values['batch-size'] ?? values['max-partition-memory-bytes'] ?? properties.get('batch.size'),
       '--batch-size',
@@ -350,6 +384,9 @@ async function createProducerRuntime(values: ProducerCliValues): Promise<Produce
     deliveryTimeoutMs: settings.maxBlockMs,
     metadataRefreshIntervalMs: settings.metadataRefreshIntervalMs,
     compression: settings.compression,
+    compressionGzipLevel: settings.compressionGzipLevel,
+    compressionLz4Level: settings.compressionLz4Level,
+    compressionZstdLevel: settings.compressionZstdLevel,
     batchSizeBytes: settings.batchSizeBytes,
     lingerMs: values.sync ? 0 : settings.lingerMs,
     idempotent: settings.idempotent,
