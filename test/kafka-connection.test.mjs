@@ -294,6 +294,98 @@ test('an aborted request discards its late response without closing the shared c
   assert.equal(connection.connected, true);
 });
 
+test('an aborted request cannot time out the shared connection later', async (t) => {
+  let resolveFirstRequest;
+  const firstRequest = new Promise((resolve) => { resolveFirstRequest = resolve; });
+  let first;
+  const server = createServer((socket) => readRequests(socket, (request) => {
+    if (!first) {
+      first = request;
+      resolveFirstRequest();
+      return;
+    }
+    socket.write(Buffer.concat([
+      encodeFrame(new KafkaEncoder().writeInt32(first.correlationId).writeInt16(111).toUint8Array()),
+      encodeFrame(new KafkaEncoder().writeInt32(request.correlationId).writeInt16(222).toUint8Array()),
+    ]));
+  }));
+  const port = await listen(server);
+  const connection = makeConnection(port, { requestTimeoutMs: 100 });
+  t.after(async () => {
+    connection.close();
+    await close(server);
+  });
+  await connection.connect();
+  const options = {
+    apiKey: 3, apiVersion: 0, body: new Uint8Array(), requestHeaderVersion: 1, responseHeaderVersion: 0,
+  };
+  const controller = new AbortController();
+  const aborted = connection.request({ ...options, signal: controller.signal });
+  await firstRequest;
+  controller.abort();
+  await assert.rejects(aborted, (cause) => cause?.name === 'AbortError');
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  const response = await connection.request(options);
+  assert.equal(new KafkaDecoder(response.body).readInt16(), 222);
+  assert.equal(connection.connected, true);
+});
+
+test('correlation IDs are not reused while a cancelled response is outstanding', async (t) => {
+  const received = [];
+  let resolveFirstRequest;
+  const firstRequest = new Promise((resolve) => { resolveFirstRequest = resolve; });
+  const server = createServer((socket) => readRequests(socket, (request) => {
+    received.push(request.correlationId);
+    if (received.length === 1) {
+      resolveFirstRequest();
+      return;
+    }
+    socket.write(encodeFrame(new KafkaEncoder().writeInt32(request.correlationId).toUint8Array()));
+  }));
+  const port = await listen(server);
+  const connection = makeConnection(port);
+  t.after(async () => {
+    connection.close();
+    await close(server);
+  });
+  await connection.connect();
+  const options = {
+    apiKey: 3, apiVersion: 0, body: new Uint8Array(), requestHeaderVersion: 1, responseHeaderVersion: 0,
+  };
+  const controller = new AbortController();
+  const aborted = connection.request({ ...options, signal: controller.signal });
+  await firstRequest;
+  controller.abort();
+  await assert.rejects(aborted, (cause) => cause?.name === 'AbortError');
+  connection.correlationId = 0x7fff_ffff;
+  await connection.request(options);
+  await connection.request(options);
+  assert.deepEqual(received, [1, 0x7fff_ffff, 2]);
+});
+
+test('too many unanswered cancelled requests close the connection', async (t) => {
+  const server = createServer((socket) => socket.resume());
+  const port = await listen(server);
+  const connection = makeConnection(port, { requestTimeoutMs: 30_000 });
+  t.after(async () => {
+    connection.close();
+    await close(server);
+  });
+  await connection.connect();
+  const options = {
+    apiKey: 3, apiVersion: 0, body: new Uint8Array(), requestHeaderVersion: 1, responseHeaderVersion: 0,
+  };
+  const pending = assert.rejects(connection.request(options), /too many discarded responses/u);
+  for (let index = 0; index < 4_097; index += 1) {
+    const controller = new AbortController();
+    const request = connection.request({ ...options, signal: controller.signal });
+    controller.abort();
+    await assert.rejects(request, (cause) => cause?.name === 'AbortError');
+  }
+  await pending;
+  assert.equal(connection.connected, false);
+});
+
 test('connection rejects pending requests when the peer closes or sends an unknown correlation ID', async (t) => {
   const server = createServer((socket) => readRequests(socket, ({ socket: clientSocket }) => clientSocket.destroy()));
   const port = await listen(server);

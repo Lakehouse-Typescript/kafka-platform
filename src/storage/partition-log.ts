@@ -154,7 +154,9 @@ export class KafkaPartitionLog extends PartitionLogCompaction {
     const legacyPrefix = `${legacyName}.`;
     if (entry.startsWith(legacyPrefix) && delayedDeletionDeadline(entry) !== undefined) {
       const suffix = entry.slice(legacyPrefix.length);
-      return /^(?:deleted|(?:offset-index|time-index|transaction-index|batch-index)\.deleted)\.(?:\d+\.)?[0-9a-f]{16}$/u.test(suffix);
+      if (/^(?:deleted|(?:offset-index|time-index|transaction-index|batch-index)\.deleted)\.(?:\d+\.)?[0-9a-f]{16}$/u.test(suffix)) {
+        return true;
+      }
     }
     const segmentPrefix = `${legacyName}.segment.`;
     if (!entry.startsWith(segmentPrefix)) {

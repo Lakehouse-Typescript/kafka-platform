@@ -32,6 +32,8 @@ interface KafkaDescribeConfigsBrokerOptions {
   readonly defaultPartitions?: number;
   readonly defaultReplicationFactor?: number;
   readonly offsetsTopicReplicationFactor?: number;
+  readonly offsetsTopicPartitions?: number;
+  readonly transactionStateTopicPartitions?: number;
   readonly minInSyncReplicas?: number; readonly uncleanLeaderElectionEnable?: boolean | undefined;
   readonly replicaLagTimeMaxMs?: number;
   readonly maxRequestBytes?: number;
@@ -106,6 +108,8 @@ export interface KafkaDescribeConfigsApiContext {
     readonly defaultPartitions: number;
     readonly defaultReplicationFactor: number;
     readonly offsetsTopicReplicationFactor: number;
+    readonly offsetsTopicPartitions: number;
+    readonly transactionStateTopicPartitions: number;
     readonly minInSyncReplicas: number;
     readonly replicaLagTimeMaxMs: number;
     readonly maxRequestBytes: number;

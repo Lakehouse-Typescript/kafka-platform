@@ -623,7 +623,8 @@ export class KafkaRaftControllerState {
         }
         await this.updateQuorumState((state) => {
           if (state.leaderEpoch !== candidateEpoch || state.votedId !== localId ||
-            state.votedDirectoryId !== localDirectoryId) {
+            state.votedDirectoryId !== localDirectoryId ||
+            (state.leaderId >= 0 && state.leaderId !== localId)) {
             return state;
           }
           return {

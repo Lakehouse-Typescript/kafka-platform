@@ -625,6 +625,70 @@ test('log manager applies delete retention to leaders and compaction to local co
   ]);
 });
 
+test('log maintenance skips partitions closed during a pass', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'kafka-log-manager-cleanup-close-'));
+  const events = [];
+  const manager = await openManager(root, { onLog: (event) => events.push(event) });
+  t.after(async () => {
+    await manager.close();
+    await rm(root, { recursive: true, force: true });
+  });
+  await manager.createTopicIfAbsent('closing', 1, 100, 1, undefined, new Map([['cleanup.policy', 'compact']]));
+  const log = manager.getTopic('closing')[0];
+  log.compactSegments = async () => {
+    await log.close();
+    throw new Error('Partition closed during maintenance');
+  };
+  await manager.cleanupRetentionOnce();
+  await manager.cleanupRetentionOnce();
+  assert.deepEqual(events, []);
+});
+
+test('log maintenance continues across partition failures and retries on later passes', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'kafka-log-manager-cleanup-isolation-'));
+  const events = [];
+  const manager = await openManager(root, { onLog: (event) => events.push(event) });
+  t.after(async () => {
+    await manager.close();
+    await rm(root, { recursive: true, force: true });
+  });
+  await manager.createTopicIfAbsent('tiered', 2, 100, 1, undefined,
+    new Map([['remote.storage.enable', 'true']]));
+  await manager.createTopicIfAbsent('local', 1, 100);
+  const calls = [];
+  const failure = new Error('remote storage unavailable');
+  let failing = true;
+  manager.offloadRemoteLogSegments = async (name, partition) => {
+    calls.push(['copy', name, partition]);
+    if (partition === 0 && failing) {
+      throw failure;
+    }
+  };
+  manager.cleanupExpiredRemoteLogSegments = async (name, partition) => calls.push(['remote retention', name, partition]);
+  manager.cleanupRemoteLocalSegments = async (name, partition) => calls.push(['local retention', name, partition]);
+  manager.getTopic('local')[0].cleanupExpiredSegments = async () => calls.push(['delete', 'local', 0]);
+
+  await manager.cleanupRetentionOnce();
+  assert.deepEqual(calls, [
+    ['copy', 'tiered', 0],
+    ['copy', 'tiered', 1], ['remote retention', 'tiered', 1], ['local retention', 'tiered', 1],
+    ['delete', 'local', 0],
+  ]);
+  assert.equal(events.length, 1);
+  assert.equal(events[0].cause, failure);
+  assert.match(events[0].message, /tiered-0/u);
+
+  calls.length = 0;
+  await manager.cleanupRetentionOnce();
+  assert.equal(events.length, 1);
+  failing = false;
+  calls.length = 0;
+  await manager.cleanupRetentionOnce();
+  assert.deepEqual(calls.slice(0, 3), [
+    ['copy', 'tiered', 0], ['remote retention', 'tiered', 0], ['local retention', 'tiered', 0],
+  ]);
+});
+
 test('log manager validates proposed controller voter identities before appending', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'kafka-log-manager-voter-set-'));
   const dataDirectory = join(root, 'data');
@@ -800,7 +864,9 @@ test('topic config sources expose broker defaults and committed topic overrides'
   assert.equal(manager.getTopicConfigSource('configured', 'min.insync.replicas'), 1);
   assert.equal(manager.getTopicConfigValues('missing').get('min.insync.replicas'), '2');
   assert.equal(manager.getTopicConfigValues('configured').get('min.insync.replicas'), '3');
-  assert.deepEqual([...manager.getTopicConfigValues('configured')].slice(0, 5), [
+  const values = manager.getTopicConfigValues('configured');
+  const names = ['cleanup.policy', 'segment.bytes', 'segment.ms', 'retention.ms', 'retention.bytes'];
+  assert.deepEqual(names.map((name) => [name, values.get(name)]), [
     ['cleanup.policy', 'delete'],
     ['segment.bytes', '10000'],
     ['segment.ms', '25'],
@@ -874,6 +940,8 @@ test('log manager validates delete retention configuration during cleanup', asyn
     new Map([['delete.retention.ms', '0']]));
   const configs = manager.topicConfigs.get('invalid-delete-retention');
   assert.ok(configs);
+  const getTopicConfigValues = manager.getTopicConfigValues.bind(manager);
+  manager.getTopicConfigValues = (name) => new Map([...getTopicConfigValues(name), ...configs]);
   for (const value of ['1.5', '-1', '9223372036854775808']) {
     configs.set('delete.retention.ms', value);
     await assert.rejects(manager.cleanupRetentionOnce(), /topic config delete\.retention\.ms has an invalid value/u);
@@ -2425,6 +2493,7 @@ test('log manager waits for pending topic deletion before recreating the topic',
   manager.pendingTopicDeletes.set('unrelated-topic-id', {
     name: 'unrelated-topic',
     offset: manager.metadataLogHighWatermark,
+    fileDeleteDelayMs: 0n,
   });
   assert.equal(manager.pendingTopicDeletes.has(originalTopicId), true);
   const recreated = await manager.createTopicIfAbsent(topic, 1, 100);

@@ -32,6 +32,7 @@ import type {
 import type { KafkaLogManager } from './log-manager.js';
 import type { KafkaPartitionLog } from './partition-log.js';
 import type { KafkaProducerIdManager } from './producer-id-manager.js';
+import { defaultMaxTransactionTimeoutMs, validateTransactionManagerOptions } from './transaction-manager-options.js';
 import {
   clientProducerIdentity,
   expectedProducerIdentity,
@@ -43,7 +44,6 @@ import {
 
 const stateFilename = 'transaction-state.json';
 const transactionStateTopic = '__transaction_state';
-const transactionStateTopicPartitions = 50;
 const consumerOffsetsTopic = '__consumer_offsets';
 
 
@@ -53,7 +53,6 @@ const consumerOffsetsTopic = '__consumer_offsets';
 
 
 
-const defaultMaxTransactionTimeoutMs = 900_000;
 const maxTransactionTimeoutMs = 0x7fff_ffff;
 
 const transactionStateWriteTimeoutMs = 30_000;
@@ -130,6 +129,7 @@ interface KafkaInitProducerIdOptions {
 
 export interface KafkaTransactionManagerOptions {
   readonly brokerId?: number;
+  readonly stateTopicPartitions?: number;
   readonly maxTransactionTimeoutMs?: number;
   readonly transaction2PcEnabled?: boolean;
   readonly writeTransactionMarkers: (request: KafkaTransactionMarkerDispatch) => Promise<void>;
@@ -187,7 +187,7 @@ export class KafkaTransactionManager {
     await mkdir(logDirectory, { recursive: true });
     const localTopic = logManager.getTopic(transactionStateTopic);
     const statePartitions = localTopic ?? (isControllerLeader
-      ? await logManager.ensureTopic(transactionStateTopic, transactionStateTopicPartitions)
+      ? await logManager.ensureTopic(transactionStateTopic, options.stateTopicPartitions ?? 50)
       : []);
     const loadedState = await loadTransactionCoordinatorState(logManager, statePartitions);
     const manager = new KafkaTransactionManager(
@@ -1280,18 +1280,6 @@ function outcomeFor(status: KafkaTransactionStatus): 'commit' | 'abort' | null {
     return 'abort';
   }
   return null;
-}
-
-function validateTransactionManagerOptions(options: KafkaTransactionManagerOptions): void {
-  if (options.brokerId !== undefined &&
-    (!Number.isSafeInteger(options.brokerId) || options.brokerId < 0 || options.brokerId > 0x7fff_ffff)) {
-    throw new KafkaProtocolError('Kafka transaction coordinator broker ID must be a non-negative INT32');
-  }
-  const maxTransactionTimeoutMs = options.maxTransactionTimeoutMs ?? defaultMaxTransactionTimeoutMs;
-  if (!Number.isSafeInteger(maxTransactionTimeoutMs) || maxTransactionTimeoutMs < 1 ||
-    maxTransactionTimeoutMs > 0x7fff_ffff) {
-    throw new KafkaProtocolError('Kafka maximum transaction timeout must be a positive INT32');
-  }
 }
 
 async function loadTransactionCoordinatorState(

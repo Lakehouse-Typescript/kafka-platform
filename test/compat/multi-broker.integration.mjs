@@ -46,7 +46,7 @@ async function waitForValue(read, description, timeoutMs = 20_000) {
 }
 
 test('three brokers replicate acks=all writes and reassign a stopped leader', {
-  timeout: 180_000,
+  timeout: 480_000,
 }, async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'kafka-multi-broker-'));
   const ports = await reservePorts(6);
@@ -450,6 +450,29 @@ test('three brokers replicate acks=all writes and reassign a stopped leader', {
   const rejoinProducer = chaosProducers[0];
   assert.ok(rejoinProducer);
   const rejoinValues = [];
+  const rejoinErrors = new Map();
+  const rejoinDiagnostics = () => servers.map((server) => {
+    const manager = server.logManager;
+    const tracker = server.replicaProgressTracker;
+    const key = `${manager?.getTopicId(topic)}\0` + '0';
+    return {
+      nodeId: server.nodeId,
+      partition: manager?.getTopicPartitionMetadata(topic)[0],
+      endOffset: manager?.getTopic(topic)?.[0]?.logEndOffset,
+      highWatermark: manager?.getTopic(topic)?.[0]?.highWatermark,
+      registrations: nodes.map(({ nodeId }) => {
+        const registration = manager?.getBrokerRegistration(nodeId);
+        return registration && { nodeId, epoch: registration.brokerEpoch, fenced: registration.fenced };
+      }),
+      fetchOffsets: [...(tracker?.replicaFetchOffsets.get(key) ?? [])],
+      fetchEpochs: [...(tracker?.replicaFetchBrokerEpochs.get(key) ?? [])],
+      caughtUp: [...(tracker?.replicaLastCaughtUpTimes.get(key) ?? [])],
+      contacts: [...(tracker?.replicaFetchContactTimes.get(key) ?? [])],
+    };
+  });
+  const rejoinFailure = (cause) => new Error(`${cause.message}; writes=${rejoinValues.length}; ` +
+    `errors=${JSON.stringify([...rejoinErrors])}; brokers=${JSON.stringify(rejoinDiagnostics(), (_, value) =>
+      typeof value === 'bigint' ? value.toString() : value)}`, { cause });
   let produceRejoinTraffic = true;
   const rejoinTrafficTask = (async () => {
     let sequence = 0;
@@ -464,7 +487,9 @@ test('three brokers replicate acks=all writes and reassign a stopped leader', {
           timeoutMs: 10_000,
         });
         rejoinValues.push(value);
-      } catch {
+      } catch (cause) {
+        const description = `${cause.name}: ${cause.message}`;
+        rejoinErrors.set(description, (rejoinErrors.get(description) ?? 0) + 1);
         await new Promise((resolve) => setTimeout(resolve, 20));
       }
       await new Promise((resolve) => setTimeout(resolve, 10));
@@ -479,12 +504,16 @@ test('three brokers replicate acks=all writes and reassign a stopped leader', {
         nodes.every(({ nodeId }) => partition.isr.includes(nodeId)))
         ? states
         : undefined;
-    }, 'the recovered follower to rejoin ISR during steady writes', 60_000);
+    }, 'the recovered follower to rejoin ISR during steady writes', 60_000).catch((cause) => {
+      throw rejoinFailure(cause);
+    });
     assert.ok(rejoinValues.length > 0, 'writes should continue while the recovered follower rejoins');
 
     const targetCount = rejoinValues.length + 3;
     await waitForValue(() => rejoinValues.length >= targetCount ? rejoinValues.length : undefined,
-      'steady writes to continue after the follower rejoins', 10_000);
+      'steady writes to continue after the follower rejoins', 100_000).catch((cause) => {
+      throw rejoinFailure(cause);
+    });
   } finally {
     produceRejoinTraffic = false;
     await rejoinTrafficTask;

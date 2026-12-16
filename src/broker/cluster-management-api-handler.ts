@@ -1,4 +1,5 @@
 import { KafkaProtocolError } from '../errors.js';
+import { remoteLogMetadataApiKey, remoteLogMetadataApiVersion } from '../protocol/remote-log-metadata.js';
 import { updateFeaturesApiKey, updateFeaturesMaxVersion } from '../protocol/update-features.js';
 import { kafkaAclOperations, kafkaAclResourceTypes } from './acl-authorizer.js';
 import { brokerHeartbeatApiKey, brokerHeartbeatMaxVersion, brokerRegistrationApiKey, brokerRegistrationMaxVersion, unregisterBrokerApiKey, unregisterBrokerMaxVersion } from '../protocol/broker-lifecycle.js';
@@ -42,6 +43,22 @@ export interface KafkaClusterManagementApiHandlerContext {
 type dispatchClusterManagementApiRequestHandler = (...args: Parameters<typeof dispatchClusterManagementApiRequest>) => ReturnType<typeof dispatchClusterManagementApiRequest>;
 
 const dispatchClusterManagementApiRequestHandlers: ReadonlyMap<number, dispatchClusterManagementApiRequestHandler> = new Map([
+  [remoteLogMetadataApiKey, async (...args) => {
+    const [context, request, listener, clientHost, saslSession] = args;
+    if (listener !== 'controller' || request.apiVersion !== remoteLogMetadataApiVersion) {
+      throw new KafkaProtocolError(`RemoteLogMetadata API version ${request.apiVersion} is not supported`);
+    }
+    return context.requireController().handleRemoteLogMetadataRequest(
+      request.body,
+      context.isAuthorized(
+        saslSession.principal,
+        clientHost,
+        kafkaAclResourceTypes.cluster,
+        context.clusterResourceName,
+        kafkaAclOperations.clusterAction,
+      ),
+    );
+  }],
   [updateFeaturesApiKey, async (...args) => {
     const [context, request, listener, clientHost, saslSession] = args;
     if (request.apiVersion < 0 || request.apiVersion > updateFeaturesMaxVersion) {

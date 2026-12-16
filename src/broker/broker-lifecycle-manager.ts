@@ -254,7 +254,8 @@ export class KafkaBrokerLifecycleManager {
         const sasl = this.context.controllerSasl();
         const response = await new KafkaRaftPeerClient({
           endpoint,
-          requestTimeoutMs: 1_000,
+          // Unfencing can require a metadata commit before the controller replies.
+          requestTimeoutMs: this.readyToUnfence && this.fenced && !wantFence && !wantShutDown ? 35_000 : 1_000,
           ...(tls === undefined ? {} : { tls }),
           ...(sasl === undefined ? {} : { sasl }),
         }).brokerHeartbeat(brokerHeartbeatMaxVersion, request);

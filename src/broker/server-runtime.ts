@@ -476,7 +476,7 @@ async submitInSyncReplicaChange(
           leaderEpoch: metadata.leaderEpoch,
           newIsr,
           newIsrWithEpochs,
-          leaderRecoveryState: currentRecord.leaderRecoveryState,
+          leaderRecoveryState: 0,
           partitionEpoch: currentRecord.partitionEpoch,
         }],
       }],

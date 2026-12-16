@@ -95,7 +95,7 @@ export class KafkaRemoteLogSegmentTransferManager {
       await this.storage.storeSegment(descriptor, files);
     } catch (cause) {
       if (current.state === 'COPY_SEGMENT_STARTED') {
-        await this.finishFailedCopy(current).catch((cleanupCause: unknown) => {
+        await this.finishFailedCopy({ ...current, brokerId: metadata.brokerId }).catch((cleanupCause: unknown) => {
           throw new AggregateError([cause, cleanupCause], 'Kafka remote segment copy and cleanup both failed');
         });
       }
@@ -104,7 +104,7 @@ export class KafkaRemoteLogSegmentTransferManager {
 
     if (current.state === 'COPY_SEGMENT_STARTED') {
       await this.metadataManager.updateRemoteLogSegmentMetadata(
-        metadataUpdate(current, current.brokerId, 'COPY_SEGMENT_FINISHED', current.customMetadata),
+        metadataUpdate(current, metadata.brokerId, 'COPY_SEGMENT_FINISHED', current.customMetadata),
       );
     }
     const finished = await this.metadataManager.getRemoteLogSegmentMetadataById(metadata);
@@ -162,7 +162,7 @@ export class KafkaRemoteLogSegmentTransferManager {
         throw new KafkaProtocolError('Kafka remote segment cannot enter the delete lifecycle after copy failure');
       }
       await this.metadataManager.updateRemoteLogSegmentMetadata(
-        metadataUpdate(current, current.brokerId, 'DELETE_SEGMENT_STARTED', current.customMetadata),
+        metadataUpdate(current, metadata.brokerId, 'DELETE_SEGMENT_STARTED', current.customMetadata),
       );
     }
     await this.storage.deleteSegment(identity);
@@ -171,7 +171,7 @@ export class KafkaRemoteLogSegmentTransferManager {
       throw new KafkaProtocolError('Kafka failed-copy cleanup state was not committed');
     }
     await this.metadataManager.updateRemoteLogSegmentMetadata(
-      metadataUpdate(deleting, deleting.brokerId, 'DELETE_SEGMENT_FINISHED', deleting.customMetadata),
+      metadataUpdate(deleting, metadata.brokerId, 'DELETE_SEGMENT_FINISHED', deleting.customMetadata),
     );
   }
 

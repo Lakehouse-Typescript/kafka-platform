@@ -1,6 +1,12 @@
 import { type AbortedTransaction, type CleanableCompactionPlan, type CleanableCompactionSegment, type CompactedSegmentRemovals, KafkaProtocolError, type LatestCompactedRecord, type LogSegment, type StableCompactionSegment, type StoredBatch, compareBigIntOffsets, createLogSegment, decodeRecordSetWithPosition, dirname, firstBigIntOffsetAtOrAfter, open } from './partition-log-internal.js';
 import { PartitionLogAppend } from './partition-log-append.js';
 
+interface KafkaLocalRemoteSegment {
+  readonly baseOffset: bigint;
+  readonly endOffset: bigint;
+  readonly customMetadata?: Uint8Array;
+}
+
 export class PartitionLogCompaction extends PartitionLogAppend {
   advanceLogStartOffset(offset: bigint): Promise<void> {
     const redirect = this.redirectTargetOrWait();
@@ -58,7 +64,7 @@ export class PartitionLogCompaction extends PartitionLogAppend {
   }
 
   cleanupLocalSegments(
-    remoteSegments: readonly { readonly baseOffset: bigint; readonly endOffset: bigint }[],
+    remoteSegments: readonly KafkaLocalRemoteSegment[],
     nowMs = Date.now(),
   ): Promise<void> {
     const redirect = this.redirectTargetOrWait();
@@ -70,7 +76,8 @@ export class PartitionLogCompaction extends PartitionLogAppend {
     }
     if (!Number.isSafeInteger(nowMs) || nowMs < 0 || !Array.isArray(remoteSegments) ||
       remoteSegments.some((segment) => !segment || typeof segment.baseOffset !== 'bigint' ||
-        typeof segment.endOffset !== 'bigint' || segment.baseOffset < 0n || segment.endOffset < segment.baseOffset)) {
+        typeof segment.endOffset !== 'bigint' || segment.baseOffset < 0n || segment.endOffset < segment.baseOffset ||
+        (segment.customMetadata !== undefined && !(segment.customMetadata instanceof Uint8Array)))) {
       return Promise.reject(new KafkaProtocolError('Kafka local retention input is invalid'));
     }
     if (!this.runtimeConfig.remoteStorageEnabled) {
@@ -188,16 +195,23 @@ export class PartitionLogCompaction extends PartitionLogAppend {
 
   /** @internal */
   protected async cleanupLocalSegmentsInOrder(
-    remoteSegments: readonly { readonly baseOffset: bigint; readonly endOffset: bigint }[],
+    remoteSegments: readonly KafkaLocalRemoteSegment[],
     nowMs: number,
   ): Promise<void> {
     await this.highWatermarkTail;
-    const remoteRanges = new Set(remoteSegments.map(({ baseOffset, endOffset }) =>
-      `${baseOffset.toString()}:${endOffset.toString()}`));
+    const remoteRanges = new Map(remoteSegments.map((segment) =>
+      [`${segment.baseOffset}:${segment.endOffset}`, segment]));
     const remotelyStoredCandidates: Array<{ readonly segment: LogSegment; readonly endOffset: bigint }> = [];
     for (const candidate of await this.collectRetainableSegments()) {
-      if (!remoteRanges.has(`${candidate.segment.baseOffset.toString()}:${(candidate.endOffset - 1n).toString()}`)) {
+      const remote = remoteRanges.get(`${candidate.segment.baseOffset}:${candidate.endOffset - 1n}`);
+      if (!remote) {
         break;
+      }
+      if (remote.customMetadata) {
+        const stat = await candidate.segment.file.stat({ bigint: true });
+        if (!this.remoteSegmentFingerprint(candidate.segment, stat).equals(Buffer.from(remote.customMetadata))) {
+          break;
+        }
       }
       remotelyStoredCandidates.push(candidate);
     }

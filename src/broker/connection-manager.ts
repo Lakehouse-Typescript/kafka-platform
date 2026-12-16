@@ -104,7 +104,7 @@ interface KafkaBrokerConnectionManagerOptions {
   readonly onRequestLog?: (event: KafkaBrokerRequestEvent) => void;
   readonly shouldLogRequest?: () => boolean;
   readonly canAcceptConnection: (listener: KafkaBrokerListener) => boolean;
-  readonly isClosing: () => boolean;
+  readonly isClosing: (listener: KafkaBrokerListener) => boolean;
   readonly applyTlsClientPrincipal: (
     socket: Socket,
     saslSession: KafkaSaslSession,
@@ -186,7 +186,7 @@ export class KafkaBrokerConnectionManager {
   }
 
   async acceptWithQuota(socket: Socket, listener: KafkaBrokerListener, listenerName: string): Promise<void> {
-    if (socket.destroyed || this.options.isClosing() || !this.options.canAcceptConnection(listener)) {
+    if (socket.destroyed || this.options.isClosing(listener) || !this.options.canAcceptConnection(listener)) {
       socket.destroy();
       return;
     }
@@ -194,7 +194,7 @@ export class KafkaBrokerConnectionManager {
       socket.destroy();
       return;
     }
-    if (socket.destroyed || this.options.isClosing() || !this.options.canAcceptConnection(listener)) {
+    if (socket.destroyed || this.options.isClosing(listener) || !this.options.canAcceptConnection(listener)) {
       socket.destroy();
       return;
     }
@@ -288,7 +288,7 @@ export class KafkaBrokerConnectionManager {
       }
       processingInputChunks = true;
       void (async () => {
-        while (pendingInputChunks.length > 0 && !socket.destroyed && !this.options.isClosing()) {
+        while (pendingInputChunks.length > 0 && !socket.destroyed && !this.options.isClosing(listener)) {
           const chunk = pendingInputChunks.shift();
           if (chunk) {
             await this.processInputChunk(inputState, chunk);
@@ -299,11 +299,11 @@ export class KafkaBrokerConnectionManager {
         socket.destroy();
       }).finally(() => {
         processingInputChunks = false;
-        if (pendingInputChunks.length > 0 && !socket.destroyed && !this.options.isClosing()) {
+        if (pendingInputChunks.length > 0 && !socket.destroyed && !this.options.isClosing(listener)) {
           processPendingInputChunks();
           return;
         }
-        if (!socket.destroyed && !this.options.isClosing()) {
+        if (!socket.destroyed && !this.options.isClosing(listener)) {
           scheduleIncompleteFrameTimer();
           refreshIdleTimeout();
           socket.resume();
@@ -312,7 +312,7 @@ export class KafkaBrokerConnectionManager {
     };
     socket.on('data', (chunk) => {
       this.setConnectionIdleTimeout(socket, 0);
-      if (this.options.isClosing()) {
+      if (this.options.isClosing(listener)) {
         socket.destroy();
         return;
       }
@@ -344,7 +344,7 @@ export class KafkaBrokerConnectionManager {
   }
 
   private async processInputChunk(state: KafkaBrokerConnectionInputState, chunk: Uint8Array): Promise<void> {
-    if (state.socket.destroyed || state.abortController.signal.aborted || this.options.isClosing()) {
+    if (state.socket.destroyed || state.abortController.signal.aborted || this.options.isClosing(state.listener)) {
       return;
     }
     const chunkReservation = chunk.byteLength * 2;
@@ -425,7 +425,7 @@ export class KafkaBrokerConnectionManager {
     state.queuedRequestBytes -= frameReservation;
     state.connectionBufferedRequestBytes -= frameReservation;
     this.releaseBufferedRequestBytes(frameReservation, state.address);
-    if (state.queuedRequests === 0 && !state.socket.destroyed && !this.options.isClosing()) {
+    if (state.queuedRequests === 0 && !state.socket.destroyed && !this.options.isClosing(state.listener)) {
       state.refreshIdleTimeout();
     }
   }

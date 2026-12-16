@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { KafkaProtocolError } from '../../dist/errors.js';
+import { kafkaPlatformVersion } from '../../dist/version.js';
 import { KafkaDecoder, KafkaEncoder } from '../../dist/protocol/codec.js';
 import {
   decodeApiVersionsBody,
@@ -66,7 +67,7 @@ test('ApiVersions v0 request matches the Kafka request envelope', () => {
   assert.ok(encodeApiVersionsRequest(1, null).byteLength > 0);
   const requestBody = new KafkaDecoder(encodeApiVersionsRequestBodyV3());
   assert.equal(requestBody.readCompactString(), 'kafka-platform');
-  assert.equal(requestBody.readCompactString(), '0.3.0');
+  assert.equal(requestBody.readCompactString(), kafkaPlatformVersion);
   requestBody.readTaggedFields();
   requestBody.expectEnd('ApiVersions v3 request');
 });

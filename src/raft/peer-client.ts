@@ -64,6 +64,14 @@ import {
 } from '../protocol/api-versions.js';
 import { decodeFetchResponse, encodeFetchRequest, fetchApiKey, fetchApiMaxVersion } from '../protocol/fetch.js';
 import {
+  decodeRemoteLogMetadataResponse,
+  encodeRemoteLogMetadataRequest,
+  remoteLogMetadataApiKey,
+  remoteLogMetadataApiVersion,
+  type KafkaRemoteLogMetadataRequest,
+  type KafkaRemoteLogMetadataResponse,
+} from '../protocol/remote-log-metadata.js';
+import {
   metadataTopicId,
   raftFetchApiVersion,
   type KafkaRaftFetchRequest,
@@ -110,6 +118,17 @@ export interface KafkaRaftPeerClientOptions {
 
 export class KafkaRaftPeerClient {
   constructor(private readonly options: KafkaRaftPeerClientOptions) {}
+
+  async commitRemoteLogMetadata(request: KafkaRemoteLogMetadataRequest): Promise<KafkaRemoteLogMetadataResponse> {
+    const body = await this.request(
+      remoteLogMetadataApiKey,
+      remoteLogMetadataApiVersion,
+      encodeRemoteLogMetadataRequest(request),
+      1,
+      Math.max(this.options.requestTimeoutMs ?? 5_000, 35_000),
+    );
+    return decodeRemoteLogMetadataResponse(body);
+  }
 
   async registerController(request: KafkaControllerRegistrationRequest): Promise<KafkaControllerLifecycleResponse> {
     const body = await this.request(
@@ -306,6 +325,8 @@ export class KafkaRaftPeerClient {
       apiVersion,
       encodeBrokerRegistrationRequest(apiVersion, request),
       1,
+      // The controller can wait 30 seconds for the registration to commit.
+      Math.max(this.options.requestTimeoutMs ?? 5_000, 35_000),
     );
     return decodeBrokerRegistrationResponse(body);
   }

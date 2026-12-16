@@ -75,6 +75,10 @@ export class KafkaRaftControllerPartitionApi extends KafkaRaftControllerQuorumAp
         current,
       );
     }
+    if ((partition.leaderRecoveryState !== 0 && partition.leaderRecoveryState !== 1) ||
+      (partition.leaderRecoveryState === 1 && (current.leaderRecoveryState === 0 || partition.newIsr.length > 1))) {
+      return alterPartitionResult(partition.partitionIndex, invalidRequest, current);
+    }
     if (!this.isValidAlterPartitionIsr(apiVersion, partition, current, logManager)) {
       return alterPartitionResult(partition.partitionIndex, ineligibleReplica, current);
     }
@@ -99,11 +103,11 @@ export class KafkaRaftControllerPartitionApi extends KafkaRaftControllerQuorumAp
         }
         return logManager.getBrokerRegistration(brokerId)?.brokerEpoch === brokerEpoch;
       }));
-    return validBrokerEpochs && partition.leaderRecoveryState === current.leaderRecoveryState &&
+    return validBrokerEpochs &&
       partition.newIsr.length > 0 && new Set(partition.newIsr).size === partition.newIsr.length &&
       partition.newIsr.every((replica) => current.replicas.includes(replica)) &&
       partition.newIsr.includes(current.leader) &&
-      partition.newIsr.every((replica) => this.isReplicaMetadataActive(replica, logManager));
+      partition.newIsr.every((replica) => this.isBrokerEligibleForPartitionLeadership(replica, logManager));
   }
 
   private async commitAlterPartitionIsr(
@@ -119,7 +123,10 @@ export class KafkaRaftControllerPartitionApi extends KafkaRaftControllerQuorumAp
       current.removingReplicas,
       partition.newIsr,
     );
-    if (sameReplicaSet(partition.newIsr, current.isr) && completion === undefined) {
+    const recoveryStateChanged = partition.leaderRecoveryState !== current.leaderRecoveryState;
+    const sameIsr = partition.newIsr.length === current.isr.length &&
+      partition.newIsr.every((replica) => current.isr.includes(replica));
+    if (sameIsr && completion === undefined && !recoveryStateChanged) {
       return alterPartitionResult(partition.partitionIndex, 0, current);
     }
     const nextIsr = completion?.isr ?? partition.newIsr;
@@ -131,6 +138,7 @@ export class KafkaRaftControllerPartitionApi extends KafkaRaftControllerQuorumAp
       expectedLeaderEpoch: partition.leaderEpoch,
       expectedPartitionEpoch: partition.partitionEpoch,
       isr: nextIsr,
+      ...(recoveryStateChanged ? { leaderRecoveryState: partition.leaderRecoveryState } : {}),
       ...(completion === undefined ? {} : {
         replicas: completion.replicas,
         addingReplicas: [],

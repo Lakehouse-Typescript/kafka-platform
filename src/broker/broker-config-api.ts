@@ -403,11 +403,7 @@ function createBrokerDescribeConfigValues(
       documentation: 'The default replication factor for automatically created topics.',
       isExplicit: context.broker.options.defaultReplicationFactor !== undefined,
     }],
-    ['offsets.topic.replication.factor', {
-      value: String(context.broker.offsetsTopicReplicationFactor), configType: 4,
-      documentation: 'The replication factor used when creating the consumer offsets topic.',
-      isExplicit: context.broker.options.offsetsTopicReplicationFactor !== undefined,
-    }],
+    ...internalTopicConfigValues(context),
     ['min.insync.replicas', {
       value: String(context.broker.minInSyncReplicas), configType: 3,
       documentation: 'The minimum number of in-sync replicas required for a successful all-replica write.',
@@ -889,4 +885,24 @@ function failedAlterConfigResource(
     resourceType: resource.resourceType,
     resourceName: resource.resourceName,
   };
+}
+
+function internalTopicConfigValues(context: KafkaDescribeConfigsApiContext): [string, BrokerDescribeConfigValue][] {
+  return [
+    ['offsets.topic.num.partitions', {
+      value: String(context.broker.offsetsTopicPartitions), configType: 3, readOnly: true,
+      documentation: 'The number of partitions used when creating the consumer offsets topic.',
+      isExplicit: context.broker.options.offsetsTopicPartitions !== undefined,
+    }],
+    ['transaction.state.log.num.partitions', {
+      value: String(context.broker.transactionStateTopicPartitions), configType: 3, readOnly: true,
+      documentation: 'The number of partitions used when creating the transaction state topic.',
+      isExplicit: context.broker.options.transactionStateTopicPartitions !== undefined,
+    }],
+    ['offsets.topic.replication.factor', {
+      value: String(context.broker.offsetsTopicReplicationFactor), configType: 4,
+      documentation: 'The replication factor used when creating the consumer offsets topic.',
+      isExplicit: context.broker.options.offsetsTopicReplicationFactor !== undefined,
+    }],
+  ];
 }

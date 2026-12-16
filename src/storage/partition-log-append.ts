@@ -3,6 +3,8 @@ import { KafkaProduceError, KafkaProtocolError, type PendingAppendGroup, appendB
 import { PartitionLogFetch } from './partition-log-fetch.js';
 
 export class PartitionLogAppend extends PartitionLogFetch {
+  private transactionMarkerRevision = 0;
+
   get lastFetchedEpoch(): number {
     if (this.redirectTarget) {
       return this.redirectTarget.lastFetchedEpoch;
@@ -348,23 +350,49 @@ export class PartitionLogAppend extends PartitionLogFetch {
     } catch (cause) {
       return Promise.reject(cause);
     }
-    this.sealPendingAppendGroup();
-    const operation = this.appendTail.then(async () => {
-      this.validateClientRecordSet(recordSet);
-      const decoded = decodeRecordSetWithPosition(recordSet);
-      if (decoded.batches.length === 0 || decoded.batches.some((batch) =>
-        !batch.isTransactional || batch.isControlBatch || batch.producerId !== producerId ||
-        batch.producerEpoch !== producerEpoch)) {
-        throw new KafkaProduceError(invalidTransactionState, 'Kafka transactional Produce batch metadata is invalid');
+    const enqueueAppend = (verifiedRevision?: number): Promise<bigint | undefined> => {
+      const redirect = this.redirectTargetOrWait();
+      if (redirect) {
+        return redirect.then((log) => log.appendTransactional(
+          recordSet, producerId, producerEpoch, leaderEpoch, ensureTransactionPartition,
+        ));
       }
-      const ongoingTransaction = this.ongoingTransactions.get(producerId);
-      if (ensureTransactionPartition && ongoingTransaction?.producerEpoch !== producerEpoch) {
+      if (this.isClosed) {
+        return Promise.reject(new KafkaProtocolError('Kafka partition log is closed'));
+      }
+      this.sealPendingAppendGroup();
+      const operation = this.appendTail.then(() => {
+        this.validateClientRecordSet(recordSet);
+        const decoded = decodeRecordSetWithPosition(recordSet);
+        if (decoded.batches.length === 0 || decoded.batches.some((batch) =>
+          !batch.isTransactional || batch.isControlBatch || batch.producerId !== producerId ||
+          batch.producerEpoch !== producerEpoch)) {
+          throw new KafkaProduceError(invalidTransactionState, 'Kafka transactional Produce batch metadata is invalid');
+        }
+        const ongoingTransaction = this.ongoingTransactions.get(producerId);
+        if (ensureTransactionPartition && ongoingTransaction?.producerEpoch !== producerEpoch &&
+          verifiedRevision !== this.transactionMarkerRevision) {
+          return undefined;
+        }
+        return this.appendBatches(recordSet, false, leaderEpoch);
+      });
+      this.appendTail = operation.then(() => undefined, () => undefined);
+      return operation;
+    };
+    const append = async (): Promise<bigint> => {
+      let offset = await enqueueAppend();
+      while (offset === undefined && ensureTransactionPartition) {
+        // Coordinator operations can themselves wait for a marker on this log.
+        const revision = this.transactionMarkerRevision;
         await ensureTransactionPartition(producerId, producerEpoch);
+        offset = await enqueueAppend(revision);
       }
-      return this.appendBatches(recordSet, false, leaderEpoch);
-    });
-    this.appendTail = operation.then(() => undefined, () => undefined);
-    return operation;
+      if (offset === undefined) {
+        throw new KafkaProtocolError('Kafka transaction partition verification is unavailable');
+      }
+      return offset;
+    };
+    return append();
   }
 
   appendCoordinatorGeneratedTransactionalBatch(
@@ -455,7 +483,9 @@ export class PartitionLogAppend extends PartitionLogFetch {
           'Kafka transaction marker coordinator epoch is stale',
         );
       }
-      return this.appendBatches(recordSet, false, leaderEpoch);
+      const offset = await this.appendBatches(recordSet, false, leaderEpoch);
+      this.transactionMarkerRevision += 1;
+      return offset;
     });
     this.appendTail = operation.then(() => undefined, () => undefined);
     return operation;

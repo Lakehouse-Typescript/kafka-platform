@@ -5,6 +5,7 @@ import { dirname, join } from 'node:path';
 import { KafkaProtocolError } from '../errors.js';
 import { compareOrderedScalars } from '../utils/comparison.js';
 import { syncDirectory } from './filesystem.js';
+import { verifyKafkaRemoteLogSegmentFiles } from './remote-log-verification.js';
 
 const remoteLogSegmentFileNames = [
   'log',
@@ -74,6 +75,8 @@ export interface KafkaRemoteLogStorageProvider {
   ): Promise<Uint8Array>;
   /** Returns matching segment descriptors in ascending base-offset order. */
   listSegments(scope: KafkaRemoteLogSegmentScope): Promise<readonly KafkaRemoteLogSegmentDescriptor[]>;
+  /** Verifies stored files against their integrity metadata and expected sizes. */
+  verifySegment?(descriptor: KafkaRemoteLogSegmentDescriptor, files: KafkaRemoteLogSegmentSources): Promise<void>;
   /** Removes the segment; removing an absent segment succeeds. */
   deleteSegment(identity: KafkaRemoteLogSegmentIdentity): Promise<void>;
   /** Releases provider resources when the owning broker shuts down. */
@@ -279,6 +282,27 @@ export class KafkaFileSystemRemoteLogStorage implements KafkaRemoteLogStoragePro
     }
     await mkdir(options.rootDirectory, { recursive: true });
     return new KafkaFileSystemRemoteLogStorage(await realpath(options.rootDirectory));
+  }
+
+  async verifySegment(descriptor: KafkaRemoteLogSegmentDescriptor, files: KafkaRemoteLogSegmentSources): Promise<void> {
+    validateDescriptor(descriptor);
+    const directory = this.segmentDirectory(descriptor);
+    const manifest = await this.readManifest(join(directory, 'manifest.json'), descriptor);
+    if (!sameDescriptor(deserializeDescriptor(manifest.descriptor), descriptor)) {
+      throw new KafkaProtocolError('Kafka remote log segment descriptor does not match its manifest');
+    }
+    for (const name of Object.keys(files) as KafkaRemoteLogSegmentFileName[]) {
+      const source = files[name];
+      const stored = manifest.files[name];
+      if (!source || !stored || BigInt(stored.sizeBytes) !== source.sizeBytes) {
+        throw new KafkaProtocolError(`Kafka remote log segment ${name} size does not match the local file`);
+      }
+      const info = await stat(join(directory, name), { bigint: true });
+      if (!info.isFile() || info.size !== source.sizeBytes) {
+        throw new KafkaProtocolError(`Kafka remote log segment ${name} size does not match its manifest`);
+      }
+    }
+    await verifyKafkaRemoteLogSegmentFiles(this, descriptor, files, false);
   }
 
   async storeSegment(

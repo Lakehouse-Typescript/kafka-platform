@@ -304,7 +304,6 @@ const dispatchRecordAndOffsetApiRequestHandlers: ReadonlyMap<number, dispatchRec
       if (request.apiVersion < 4 || request.apiVersion > 18) {
         throw new KafkaProtocolError(`Controller Fetch API version ${request.apiVersion} is not supported`);
       }
-      const fetchRequest = decodeFetchRequest(request.apiVersion, request.body);
       if (!context.isAuthorized(
         saslSession.principal,
         clientHost,
@@ -312,7 +311,14 @@ const dispatchRecordAndOffsetApiRequestHandlers: ReadonlyMap<number, dispatchRec
         context.clusterResourceName,
         kafkaAclOperations.clusterAction,
       )) {
-        const topics = request.apiVersion < 13 ? fetchRequest.topics.map((topic) => ({
+        if (request.apiVersion >= 7) {
+          return encodeFetchResponse(request.apiVersion, [], {
+            throttleTimeMs: 0,
+            errorCode: context.errors.clusterAuthorizationFailed,
+          });
+        }
+        const fetchRequest = decodeFetchRequest(request.apiVersion, request.body);
+        const topics = fetchRequest.topics.map((topic) => ({
           name: topic.name,
           ...(topic.topicId === undefined ? {} : { topicId: topic.topicId }),
           partitions: topic.partitions.map(({ partitionIndex }) => ({
@@ -325,13 +331,14 @@ const dispatchRecordAndOffsetApiRequestHandlers: ReadonlyMap<number, dispatchRec
             preferredReadReplica: -1,
             records: null,
           })),
-        })) : [];
+        }));
         return encodeFetchResponse(request.apiVersion, topics, {
           throttleTimeMs: 0,
           errorCode: context.errors.clusterAuthorizationFailed,
           sessionId: fetchRequest.sessionId,
         });
       }
+      const fetchRequest = decodeFetchRequest(request.apiVersion, request.body);
       const logManager = context.requireLogManager();
       return context.requireController().handleFetchApiRequest(
         request.apiVersion,

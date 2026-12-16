@@ -16,6 +16,7 @@ import {
   encodeFetchRequest,
 } from '../protocol/fetch.js';
 import { requestHeaderVersionForApi, responseHeaderVersionForApi } from '../protocol/frame.js';
+import { kafkaStorageError, notLeaderOrFollower, unknownTopicId } from '../protocol/error-codes.js';
 import { saslAuthenticateApiKey, saslHandshakeApiKey } from '../protocol/sasl.js';
 import { emitKafkaLog, type KafkaLogHandler } from '../observability.js';
 import type { KafkaLogManager, KafkaTopicPartitionMetadata } from '../storage/log-manager.js';
@@ -38,6 +39,7 @@ export interface KafkaReplicaBroker {
 
 export interface KafkaReplicaManagerOptions {
   readonly nodeId: number;
+  readonly getBrokerEpoch?: () => bigint | undefined;
   readonly brokers: readonly KafkaReplicaBroker[];
   readonly logManager: KafkaLogManager;
   readonly numReplicaFetchers?: number;
@@ -71,6 +73,7 @@ interface ReplicaWorker {
   fetchApiVersion: number | undefined;
   failureReported: boolean;
   partitionFailuresReported: Set<string>;
+  partitionFailureSince?: Map<string, number>;
   nextFetchStart: number;
 }
 
@@ -108,7 +111,14 @@ interface ReplicaFetchTopic {
 
 const reconcileIntervalMs = 200;
 const maxFetchPartitionsPerRequest = 1_000;
+const replicaMetadataGracePeriodMs = 10_000;
 const replicaDebug = debuglog('kafka:replica');
+
+class KafkaReplicaFetchError extends Error {
+  constructor(readonly errorCode: number) {
+    super(`Kafka replica Fetch failed with error code ${errorCode}`);
+  }
+}
 const interBrokerSaslApiVersions: readonly KafkaApiVersion[] = [
   { apiKey: saslHandshakeApiKey, minVersion: 0, maxVersion: 1 },
   { apiKey: saslAuthenticateApiKey, minVersion: 0, maxVersion: 2 },
@@ -247,9 +257,7 @@ export class KafkaReplicaManager {
             worker.partitions.set(partitionKey, target);
           }
         }
-        worker.partitionFailuresReported = new Set(
-          [...worker.partitionFailuresReported].filter((partitionKey) => assignment.partitions.has(partitionKey)),
-        );
+        pruneReplicaFailures(worker, assignment.partitions);
         desired.delete(key);
         continue;
       }
@@ -518,7 +526,9 @@ export class KafkaReplicaManager {
       apiVersion: fetchApiVersion,
       body: encodeFetchRequest(fetchApiVersion, {
         replicaId: this.options.nodeId,
-        replicaEpoch: this.options.logManager.getBrokerRegistration(this.options.nodeId)?.brokerEpoch ?? -1n,
+        replicaEpoch: this.options.getBrokerEpoch === undefined
+          ? this.options.logManager.getBrokerRegistration(this.options.nodeId)?.brokerEpoch ?? -1n
+          : this.options.getBrokerEpoch() ?? -1n,
         maxWaitMs: this.replicaFetchWaitMaxMs,
         minBytes: this.replicaFetchMinBytes,
         maxBytes: this.replicaFetchResponseMaxBytes,
@@ -587,6 +597,7 @@ export class KafkaReplicaManager {
     try {
       await this.applyFetchedPartition(worker, candidate, fetched);
       worker.partitionFailuresReported.delete(candidate.target.key);
+      worker.partitionFailureSince?.delete(candidate.target.key);
       retryAfter.delete(candidate.target.key);
     } catch (cause) {
       this.reportPartitionFailure(worker, candidate.target, cause);
@@ -634,7 +645,7 @@ export class KafkaReplicaManager {
       return;
     }
     if (fetched.errorCode !== 0) {
-      throw new Error(`Kafka replica Fetch failed with error code ${fetched.errorCode}`);
+      throw new KafkaReplicaFetchError(fetched.errorCode);
     }
     await this.applySuccessfulReplicaFetch(candidate, fetched);
   }
@@ -748,6 +759,18 @@ export class KafkaReplicaManager {
     if (worker.partitionFailuresReported.has(target.key)) {
       return;
     }
+    if (cause instanceof KafkaReplicaFetchError &&
+      [notLeaderOrFollower, unknownTopicId, kafkaStorageError].includes(cause.errorCode)) {
+      const failures = worker.partitionFailureSince ??= new Map();
+      const now = Date.now();
+      const since = failures.get(target.key) ?? now;
+      failures.set(target.key, since);
+      if (now - since < Math.max(replicaMetadataGracePeriodMs, this.replicaFetchBackoffMs * 3)) {
+        replicaDebug('replica %d waiting for %s-%d from leader %d: %O',
+          this.options.nodeId, target.topic, target.partition, worker.leaderId, cause);
+        return;
+      }
+    }
     emitKafkaLog(this.options.onLog, {
       level: 'warn',
       component: 'replica',
@@ -755,6 +778,17 @@ export class KafkaReplicaManager {
       cause,
     });
     worker.partitionFailuresReported.add(target.key);
+  }
+}
+
+function pruneReplicaFailures(worker: ReplicaWorker, partitions: ReadonlyMap<string, ReplicaPartitionTarget>): void {
+  worker.partitionFailuresReported = new Set(
+    [...worker.partitionFailuresReported].filter((key) => partitions.has(key)),
+  );
+  for (const key of worker.partitionFailureSince?.keys() ?? []) {
+    if (!partitions.has(key)) {
+      worker.partitionFailureSince?.delete(key);
+    }
   }
 }
 

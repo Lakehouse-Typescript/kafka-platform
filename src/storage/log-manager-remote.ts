@@ -40,7 +40,11 @@ import type {
 } from '../protocol/metadata-record.js';
 import { KafkaRemoteLogSegmentTransferManager } from './remote-log-transfer.js';
 import { fetchKafkaRemoteLogSegments, type KafkaRemoteLogFetchResult } from './remote-log-fetch.js';
+import { verifyKafkaRemoteLogSegment } from './remote-log-verification.js';
 import { compareOrderedScalars } from '../utils/comparison.js';
+import { KafkaBrokerError } from '../errors.js';
+import { fencedLeaderEpoch, notController, notLeaderOrFollower, staleBrokerEpoch } from '../protocol/error-codes.js';
+import type { KafkaRemoteLogMetadataRecord, KafkaRemoteLogMetadataRequest } from '../protocol/remote-log-metadata.js';
 
 export abstract class KafkaLogManagerRemote extends KafkaLogManagerRecovery {
   private remoteLogSegmentTransferManagerValue: KafkaRemoteLogSegmentTransferManager | undefined;
@@ -103,8 +107,12 @@ export abstract class KafkaLogManagerRemote extends KafkaLogManagerRecovery {
     return this.remoteLogSegmentTransferManagerValue;
   }
 
-  private canCommitRemoteLogMetadata(): boolean {
+  private isRemoteLogMetadataLeader(): boolean {
     return this.isLocalSingleVoter(this.controllerVotersValue) || this.options.isMetadataLeader?.() === true;
+  }
+
+  private canCommitRemoteLogMetadata(): boolean {
+    return this.isRemoteLogMetadataLeader() || this.options.forwardRemoteLogMetadata !== undefined;
   }
 
   protected async cleanupRemoteLocalSegments(
@@ -133,9 +141,45 @@ export abstract class KafkaLogManagerRemote extends KafkaLogManagerRecovery {
       .filter((segment) => segment.clusterId === scope.clusterId && segment.topicId === scope.topicId &&
         segment.partition === scope.partition && segment.state === 'COPY_SEGMENT_FINISHED' &&
         storedKeys.has(JSON.stringify([segment.clusterId, segment.topicId, segment.partition, segment.segmentId,
-          segment.startOffset.toString(), segment.endOffset.toString()])))
-      .map((segment) => ({ baseOffset: segment.startOffset, endOffset: segment.endOffset }));
-    await log.cleanupLocalSegments(remoteSegments);
+          segment.startOffset.toString(), segment.endOffset.toString()])));
+    if (remoteSegments.length === 0) {
+      return;
+    }
+    const byRange = new Map<string, KafkaRemoteLogSegmentMetadata[]>();
+    for (const segment of remoteSegments) {
+      const key = remoteSegmentRangeKey(segment.startOffset, segment.endOffset);
+      const entries = byRange.get(key) ?? [];
+      entries.push(segment);
+      byRange.set(key, entries);
+    }
+    const config = this.topicLogRuntimeConfig(topicName, this.topicConfigs.get(topicName));
+    const now = BigInt(Date.now());
+    const verified: Array<{ baseOffset: bigint; endOffset: bigint; customMetadata: Uint8Array }> = [];
+    await log.withCompletedRemoteLogSegments(async (segment) => {
+      const timeExpired = config.localRetentionMs >= 0n && (segment.maxTimestampMs < 0n ||
+        segment.maxTimestampMs < now - config.localRetentionMs);
+      const sizeExpired = config.localRetentionBytes >= 0n && segment.newerLogSizeBytes >= config.localRetentionBytes;
+      if (!timeExpired && !sizeExpired) {
+        return;
+      }
+      const remote = byRange.get(remoteSegmentRangeKey(segment.baseOffset, segment.endOffset))
+        ?.find((entry) => sameRemoteSegmentVersion(entry, segment));
+      if (!remote) {
+        return;
+      }
+      await verifyKafkaRemoteLogSegment(provider, {
+        ...scope,
+        segmentId: remote.segmentId,
+        baseOffset: remote.startOffset,
+        endOffset: remote.endOffset,
+      }, segment.files);
+      verified.push({
+        baseOffset: segment.baseOffset,
+        endOffset: segment.endOffset,
+        customMetadata: Uint8Array.from(segment.customMetadata),
+      });
+    });
+    await log.cleanupLocalSegments(verified, Number(now));
   }
 
   protected async cleanupExpiredRemoteLogSegments(
@@ -248,7 +292,7 @@ export abstract class KafkaLogManagerRemote extends KafkaLogManagerRecovery {
 
   protected async cleanupDeletedRemoteLogSegments(): Promise<void> {
     const transferManager = this.getRemoteLogSegmentTransferManager();
-    if (!transferManager || !this.canCommitRemoteLogMetadata()) {
+    if (!transferManager || !this.isRemoteLogMetadataLeader()) {
       return;
     }
     const activeTopicIds = new Set(this.topicNamesById.keys());
@@ -395,7 +439,10 @@ export abstract class KafkaLogManagerRemote extends KafkaLogManagerRecovery {
       const now = BigInt(Date.now());
       const latestEventTimestamp = matchingRange.reduce<bigint | undefined>((latest, metadata) =>
         latest === undefined || metadata.eventTimestampMs > latest ? metadata.eventTimestampMs : latest, undefined);
-      const copyStarted: KafkaRemoteLogSegmentMetadata = pendingCopy ?? {
+      const copyStarted: KafkaRemoteLogSegmentMetadata = pendingCopy ? {
+        ...pendingCopy,
+        brokerId: this.options.nodeId,
+      } : {
         ...scope,
         segmentId: generateKafkaUuid(),
         startOffset: segment.baseOffset,
@@ -456,37 +503,58 @@ export abstract class KafkaLogManagerRemote extends KafkaLogManagerRecovery {
     }
   }
 
-  async addRemoteLogSegmentMetadata(metadata: KafkaRemoteLogSegmentMetadata): Promise<void> {
+  /** @internal */
+  async commitRemoteLogMetadataFromBroker(request: KafkaRemoteLogMetadataRequest): Promise<bigint> {
+    const { record } = request;
+    if (record.type === 'remote-log-segment') {
+      await this.addRemoteLogSegmentMetadata(remoteLogSegmentMetadataFromRecord(record), request);
+    } else {
+      await this.updateRemoteLogSegmentMetadata(record, request);
+    }
+    return this.metadataLogHighWatermarkValue;
+  }
+
+  async addRemoteLogSegmentMetadata(
+    metadata: KafkaRemoteLogSegmentMetadata,
+    expected?: Pick<KafkaRemoteLogMetadataRequest, 'brokerEpoch' | 'leaderEpoch'>,
+  ): Promise<void> {
     validateKafkaRemoteLogSegmentMetadata(metadata);
     if (metadata.clusterId !== this.clusterId || metadata.state !== 'COPY_SEGMENT_STARTED') {
       throw new KafkaProtocolError('Kafka remote log segment metadata must match this cluster and begin with a copy');
     }
-    const topicName = this.topicNamesById.get(metadata.topicId);
-    if (topicName === undefined || !this.isTopicMetadataCommitted(topicName)) {
-      throw new KafkaProtocolError('Kafka remote log segment metadata requires a committed topic');
-    }
     await this.enqueueRemoteLogMetadataMutation(async () => {
+      const topicName = this.topicNamesById.get(metadata.topicId);
+      if (topicName === undefined || !this.isTopicMetadataCommitted(topicName)) {
+        throw new KafkaProtocolError('Kafka remote log segment metadata requires a committed topic');
+      }
+      if (expected) {
+        this.assertRemoteLogMetadataWriter(metadata, expected);
+      }
       const key = remoteLogSegmentKey(metadata);
       const current = this.latestRemoteLogSegmentEntry(key, false);
       if (current) {
         if (!sameRemoteLogSegmentContents(current.metadata, metadata)) {
           throw new KafkaProtocolError('Kafka remote log segment metadata already exists with different contents');
         }
-        if (!await this.waitForMetadataHighWatermark(current.endOffset, 30_000)) {
-          throw new KafkaMetadataCommitTimeoutError('__remote_log_metadata');
-        }
+        await this.waitForRemoteLogMetadataCommit(current.endOffset);
         return;
       }
       await this.appendAndCommitRemoteLogMetadata(remoteLogSegmentMetadataRecord(metadata));
     });
   }
 
-  async updateRemoteLogSegmentMetadata(update: KafkaRemoteLogSegmentMetadataUpdate): Promise<void> {
+  async updateRemoteLogSegmentMetadata(
+    update: KafkaRemoteLogSegmentMetadataUpdate,
+    expected?: Pick<KafkaRemoteLogMetadataRequest, 'brokerEpoch' | 'leaderEpoch'>,
+  ): Promise<void> {
     validateKafkaRemoteLogSegmentMetadataUpdate(update);
     if (update.clusterId !== this.clusterId) {
       throw new KafkaProtocolError('Kafka remote log segment metadata update belongs to a different cluster');
     }
     await this.enqueueRemoteLogMetadataMutation(async () => {
+      if (expected) {
+        this.assertRemoteLogMetadataWriter(update, expected);
+      }
       const current = this.latestRemoteLogSegmentMetadata(remoteLogSegmentKey(update), false);
       if (!current || update.eventTimestampMs < current.eventTimestampMs ||
         !isValidKafkaRemoteLogSegmentStateTransition(current.state, update.state)) {
@@ -670,21 +738,85 @@ export abstract class KafkaLogManagerRemote extends KafkaLogManagerRecovery {
   }
 
   private enqueueRemoteLogMetadataMutation<T>(operation: () => Promise<T>): Promise<T> {
-    const next = this.remoteLogMetadataTail.then(operation);
+    const next = this.remoteLogMetadataTail.then(() => {
+      if (!this.isRemoteLogMetadataLeader()) {
+        return operation();
+      }
+      const serialized = this.topicCreationTail.then(() => {
+        if (!this.isRemoteLogMetadataLeader()) {
+          throw new KafkaBrokerError(notController, 'Kafka remote metadata controller changed');
+        }
+        return operation();
+      });
+      this.topicCreationTail = serialized.then(() => undefined, () => undefined);
+      return serialized;
+    });
     this.remoteLogMetadataTail = next.then(() => undefined, () => undefined);
     return next;
   }
 
-  private async appendAndCommitRemoteLogMetadata(record: KafkaMetadataRecord): Promise<void> {
+  private async waitForRemoteLogMetadataCommit(offset: bigint): Promise<void> {
+    const deadline = Date.now() + 30_000;
+    while (this.metadataLogHighWatermarkValue < offset && !this.closed) {
+      if (!this.isRemoteLogMetadataLeader()) {
+        throw new KafkaBrokerError(notController, 'Kafka remote metadata controller changed');
+      }
+      const remaining = deadline - Date.now();
+      if (remaining <= 0 || this.metadataLogEndOffset < offset) {
+        throw new KafkaMetadataCommitTimeoutError('__remote_log_metadata');
+      }
+      await this.waitForDataAfter(this.dataGenerationValue, Math.min(remaining, 250));
+    }
+    if (this.metadataLogHighWatermarkValue < offset) {
+      throw new KafkaMetadataCommitTimeoutError('__remote_log_metadata');
+    }
+  }
+
+  private assertRemoteLogMetadataWriter(
+    record: Pick<KafkaRemoteLogSegmentMetadata, 'topicId' | 'partition' | 'brokerId'>,
+    expected: Pick<KafkaRemoteLogMetadataRequest, 'brokerEpoch' | 'leaderEpoch'>,
+  ): void {
+    if (!this.isRemoteLogMetadataLeader()) {
+      throw new KafkaBrokerError(notController, 'Kafka remote metadata requires the active controller');
+    }
+    const registration = this.getBrokerRegistration(record.brokerId);
+    if (!registration || registration.fenced || registration.brokerEpoch !== expected.brokerEpoch) {
+      throw new KafkaBrokerError(staleBrokerEpoch, 'Kafka remote metadata writer has a stale broker epoch');
+    }
+    const partition = this.getPartitionRecord(record.topicId, record.partition);
+    if (!partition || partition.leader !== record.brokerId) {
+      throw new KafkaBrokerError(notLeaderOrFollower, 'Kafka remote metadata writer is not the partition leader');
+    }
+    if (partition.leaderEpoch !== expected.leaderEpoch) {
+      throw new KafkaBrokerError(fencedLeaderEpoch, 'Kafka remote metadata writer has a stale leader epoch');
+    }
+  }
+
+  private async appendAndCommitRemoteLogMetadata(record: KafkaRemoteLogMetadataRecord): Promise<void> {
     this.assertOpen();
-    if (!this.isLocalSingleVoter(this.controllerVotersValue) && this.options.isMetadataLeader?.() !== true) {
-      throw new KafkaProtocolError('Kafka remote log metadata updates require the active metadata leader');
+    if (!this.isRemoteLogMetadataLeader()) {
+      const forward = this.options.forwardRemoteLogMetadata;
+      const partition = this.getPartitionRecord(record.topicId, record.partition);
+      if (!forward || !partition || partition.leader !== this.options.nodeId || record.brokerId !== this.options.nodeId) {
+        throw new KafkaProtocolError('Kafka remote log metadata updates require the partition leader');
+      }
+      const offset = await forward(record, partition.leaderEpoch);
+      const deadline = Date.now() + 30_000;
+      while (!this.closed && this.committedMetadataViewOffset < offset) {
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) {
+          throw new KafkaMetadataCommitTimeoutError('__remote_log_metadata');
+        }
+        await this.waitForDataAfter(this.dataGenerationValue, remaining);
+      }
+      if (this.committedMetadataViewOffset < offset) {
+        throw new KafkaMetadataCommitTimeoutError('__remote_log_metadata');
+      }
+      return;
     }
     const endOffset = await this.appendMetadataRecords([record]);
     this.applyMetadataRecord(record, endOffset);
-    if (!await this.waitForMetadataHighWatermark(endOffset, 30_000)) {
-      throw new KafkaMetadataCommitTimeoutError('__remote_log_metadata');
-    }
+    await this.waitForRemoteLogMetadataCommit(endOffset);
   }
 
   protected applyRemoteLogSegmentMetadataRecord(

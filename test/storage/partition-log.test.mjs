@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { appendFile, mkdir, mkdtemp, readFile, readdir, rm, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { KafkaProtocolError } from '../../dist/errors.js';
 import { crc32c } from '../../dist/protocol/crc32c.js';
 import { decodeRecordSetWithPosition } from '../../dist/protocol/record-batch.js';
@@ -49,6 +49,40 @@ function transactionMarker(producerId, producerEpoch, controlType, timestamp) {
     isControlBatch: true,
   });
 }
+
+test('transaction verification releases the append queue for markers and rechecks after a marker', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'kafka-partition-log-verification-'));
+  const log = await KafkaPartitionLog.open(options(join(root, 'orders-0.log'), { logSegmentBytes: 1_000_000 }));
+  t.after(async () => {
+    await log.close();
+    await rm(root, { recursive: true, force: true });
+  });
+  const timestamp = Date.now();
+  await log.appendTransactional(transactionalBatch('first', 'value', timestamp), 31n, 0, 1);
+  let verifications = 0;
+  const verify = async () => {
+    verifications += 1;
+    if (verifications === 1) {
+      let timer;
+      try {
+        await Promise.race([
+          log.appendTransactionMarker(transactionMarker(31n, 0, 1, timestamp + 1), 31n, 0, true, 1),
+          new Promise((_, reject) => {
+            timer = setTimeout(() => reject(new Error('Marker blocked by transaction verification')), 2_000);
+          }),
+        ]);
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+  };
+  const nextBatch = transactionalBatch('second', 'value', timestamp + 2, { producerId: 32n });
+  assert.equal(await log.appendTransactional(nextBatch, 32n, 0, 1, verify), 2n);
+  assert.equal(verifications, 2);
+  const followingBatch = transactionalBatch('third', 'value', timestamp + 3, { producerId: 32n, baseSequence: 1 });
+  assert.equal(await log.appendTransactional(followingBatch, 32n, 0, 1, verify), 3n);
+  assert.equal(verifications, 2);
+});
 
 test('partition log batches concurrent non-idempotent appends into one durable write', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'kafka-partition-log-append-batch-'));
@@ -748,7 +782,7 @@ test('partition log rejects malformed batches, duplicate sequences, and invalid 
 
   await assert.rejects(log.appendBatches(new Uint8Array(11)), /incomplete record batch/u);
   await assert.rejects(log.appendBatches(badLength), /invalid length/u);
-  await assert.rejects(log.appendBatches(oversizedBatch), /configured limit/u);
+  await assert.rejects(log.append(oversizedBatch), /configured limit/u);
   await assert.rejects(log.appendBatches(validBatch.subarray(0, validBatch.byteLength - 1)), /incomplete record batch/u);
   await assert.rejects(log.appendBatches(wrongOffsetRange), /invalid producer metadata or offset fields/u);
   await assert.rejects(log.appendBatches(sequenceLessBatch), /non-negative sequence number/u);
@@ -1528,12 +1562,18 @@ test('partition log repairs incomplete tails and removes stale segment artifacts
   ];
   await Promise.all(staleFiles.map(([file, contents]) => writeFile(file, contents)));
 
-  log = await KafkaPartitionLog.open(options(path));
+  log = await KafkaPartitionLog.open(options(path, { fileDeleteDelayMs: 0n }));
   assert.equal(log.logEndOffset, 1n);
   assert.equal((await log.fetch(0n, 1_000_000)).records !== null, true);
-  const remaining = await readdir(root);
-  assert.equal(remaining.some((entry) => entry.includes('.deleted.') || entry.includes('.cleaning.')), false);
-  assert.equal(remaining.includes(`${path}.segment.${'9'.repeat(20)}`), false);
+  let remaining = await readdir(root);
+  const deadline = Date.now() + 2000;
+  while (remaining.some((entry) => entry.includes('.deleted.')) && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    remaining = await readdir(root);
+  }
+  assert.equal(remaining.some((entry) => entry.includes('.deleted.') || entry.includes('.cleaning.')), false,
+    `Unexpected artifacts: ${remaining.join(', ')}`);
+  assert.equal(remaining.includes(`${basename(path)}.segment.${'9'.repeat(20)}`), false);
   await log.close();
 
   const singleReplicaPath = join(root, 'single-replica.log');
@@ -2001,7 +2041,8 @@ test('partition log reports cleanup failures for interrupted install directories
 
   const deletedPath = join(root, 'deleted.log');
   await mkdir(`${deletedPath}.deleted.${nonce}`);
-  await assert.rejects(KafkaPartitionLog.open(options(deletedPath)), { code: 'EISDIR' });
+  const deletedLog = await KafkaPartitionLog.open(options(deletedPath));
+  await deletedLog.close();
 
   const cleaningPath = join(root, 'cleaning.log');
   await mkdir(`${cleaningPath}.cleaning.${nonce}`);

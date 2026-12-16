@@ -18,6 +18,7 @@ import { createPartitionsApiKey, createTopicsApiKey, deleteRecordsApiKey, delete
 import { metadataApiKey } from '../protocol/metadata.js';
 import { envelopeApiKey } from '../protocol/envelope.js';
 import { updateFeaturesApiKey } from '../protocol/update-features.js';
+import { remoteLogMetadataApiKey } from '../protocol/remote-log-metadata.js';
 import { createAclsApiKey, deleteAclsApiKey, describeAclsApiKey } from '../protocol/acl.js';
 import { alterClientQuotasApiKey, describeClientQuotasApiKey } from '../protocol/client-quotas.js';
 
@@ -214,6 +215,7 @@ registerApiRequestCategory('security', [
 registerApiRequestCategory('protocol', [apiVersionsKey, getTelemetrySubscriptionsApiKey, pushTelemetryApiKey]);
 
 registerApiRequestCategory('cluster', [
+  remoteLogMetadataApiKey,
   updateFeaturesApiKey,
   describeClusterApiKey,
   describeQuorumApiKey,
@@ -303,6 +305,7 @@ registerApiRequestCategory('group', [
 ]);
 
 export const controllerListenerApiKeys = new Set([
+  remoteLogMetadataApiKey,
   saslHandshakeApiKey,
   saslAuthenticateApiKey,
   fetchApiKey,
@@ -348,6 +351,7 @@ export const controllerListenerApiKeys = new Set([
 ]);
 
 export const brokerListenerRestrictedApiKeys = new Set([
+  remoteLogMetadataApiKey,
   voteApiKey,
   beginQuorumEpochApiKey,
   endQuorumEpochApiKey,

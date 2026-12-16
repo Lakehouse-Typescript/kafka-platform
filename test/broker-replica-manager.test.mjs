@@ -6,10 +6,84 @@ import { encodeRecordBatch } from '../dist/protocol/produce.js';
 import { decodeFetchRequest, encodeFetchResponse, fetchApiKey } from '../dist/protocol/fetch.js';
 import { KafkaFrameDecoder, encodeFrame, requestHeaderVersionForApi } from '../dist/protocol/frame.js';
 import { KafkaReplicaManager } from '../dist/broker/replica-manager.js';
+import { KafkaReplicaProgressTracker } from '../dist/broker/replica-progress-tracker.js';
+import { kafkaStorageError, notLeaderOrFollower, unknownTopicId } from '../dist/protocol/error-codes.js';
 
 function createReplicaManager(options) {
   return new KafkaReplicaManager({ onLog: () => {}, ...options });
 }
+
+function getBrokerRegistration(nodeId) {
+  return nodeId === 1 ? { brokerEpoch: 42n } : undefined;
+}
+
+test('a recovering leader reports recovery before adding followers to ISR', async () => {
+  const metadata = { leaderId: 1, leaderEpoch: 2, replicas: [1, 2], isr: [1] };
+  let recoveryState = 1;
+  const updates = [];
+  const epochs = [];
+  const manager = {
+    getTopicId: () => 'orders-id',
+    getTopicPartitionMetadata: () => [metadata],
+    getPartitionRecord: () => ({ leaderRecoveryState: recoveryState }),
+    getBrokerRegistration: () => ({ brokerEpoch: 1n, fenced: false, inControlledShutdown: false }),
+  };
+  const tracker = new KafkaReplicaProgressTracker({
+    nodeId: 1,
+    getBrokerEpoch: () => 99n,
+    replicaLagTimeMaxMs: 10_000,
+    isClosing: () => false,
+    submitInSyncReplicaChange: async (_topic, _id, _partition, _metadata, isr, states) => {
+      updates.push(isr);
+      epochs.push(states);
+    },
+  });
+  const log = { logEndOffset: 0n, highWatermark: 0n, logStartOffset: 0n, endOffsetForLeaderEpoch: () => undefined };
+  const key = tracker.partitionKey('orders', 0, manager);
+  tracker.replicaFetchOffsets.set(key, new Map([[2, 0n]]));
+  tracker.replicaFetchContactTimes.set(key, new Map([[2, Date.now()]]));
+  tracker.replicaLastCaughtUpTimes.set(key, new Map([[2, Date.now()]]));
+  tracker.partitionLeaderEpochs.set(key, 2);
+  await tracker.refreshInSyncReplicasNow('orders', 0, metadata, log, manager);
+  assert.deepEqual(updates, [[1]]);
+  recoveryState = 0;
+  await tracker.refreshInSyncReplicasNow('orders', 0, metadata, log, manager);
+  assert.deepEqual(updates, [[1], [1, 2]]);
+  assert.equal(epochs[0][0].brokerEpoch, 99n);
+  metadata.isr = [2, 1];
+  await tracker.refreshInSyncReplicasNow('orders', 0, metadata, log, manager);
+  assert.deepEqual(updates, [[1], [1, 2]]);
+});
+
+test('replica fetch logs persistent metadata errors and clears the warning after recovery', async (t) => {
+  const metadata = { partition: 0, leaderId: 2, leaderEpoch: 1, replicas: [1, 2] };
+  const target = { key: 'orders\0' + 0, topic: 'orders', partition: 0, leaderId: 2 };
+  const warnings = [];
+  const manager = createReplicaManager({
+    nodeId: 1, brokers: [],
+    logManager: { getTopicPartitionMetadata: () => [metadata] },
+    onLog: (event) => warnings.push(event),
+  });
+  const worker = { leaderId: 2, controller: new AbortController(), partitionFailuresReported: new Set() };
+  const candidate = { target, metadata, log: {}, topicKey: 'name:orders' };
+  const retryAfter = new Map();
+  const fetch = (errorCode) => manager.applyReplicaFetchCandidate(worker, candidate,
+    new Map([['name:orders\0' + 0, { errorCode }]]), retryAfter, worker.controller.signal);
+  for (const errorCode of [notLeaderOrFollower, unknownTopicId, kafkaStorageError]) {
+    await fetch(errorCode);
+  }
+  assert.equal(warnings.length, 0);
+  assert.ok(retryAfter.has(target.key));
+  worker.partitionFailureSince.set(target.key, Date.now() - 11_000);
+  await fetch(kafkaStorageError);
+  await fetch(kafkaStorageError);
+  assert.equal(warnings.length, 1);
+  t.mock.method(manager, 'applySuccessfulReplicaFetch', async () => {});
+  await fetch(0);
+  assert.equal(worker.partitionFailureSince.has(target.key), false);
+  assert.equal(worker.partitionFailuresReported.has(target.key), false);
+  assert.equal(retryAfter.has(target.key), false);
+});
 
 test('replica manager starts once, skips unavailable or ineligible replicas, and closes idempotently', async () => {
   let topicListReads = 0;
@@ -52,6 +126,7 @@ test('replica manager closes an in-flight follower connection when its leader is
     listTopics: () => [{ name: 'orders', partitions: [partitionLog] }],
     getTopicPartitionMetadata: () => [metadata],
     getTopic: () => [partitionLog],
+    getBrokerRegistration,
     getTopicId: () => 'AQEBAQEBAQEBAQEBAQEBAQ',
   };
   const manager = createReplicaManager({
@@ -78,6 +153,7 @@ test('replica worker rejects incomplete connection and Fetch responses', async (
   const logManager = {
     getTopicPartitionMetadata: () => [metadata],
     getTopic: () => [log],
+    getBrokerRegistration,
     getTopicId: () => resolvedTopicId,
   };
   const manager = createReplicaManager({
@@ -160,6 +236,7 @@ test('replica worker reports one warning during a continuous fetch failure perio
     logManager: {
       getTopicPartitionMetadata: () => [{ partition: 0, leaderId: 2, leaderEpoch: 1, replicas: [1, 2] }],
       getTopic: () => [log],
+      getBrokerRegistration,
       getTopicId: () => 'AQEBAQEBAQEBAQEBAQEBAQ',
     },
     maxBatchBytes: 1_000_000,
@@ -298,6 +375,7 @@ test('replica manager negotiates Fetch and applies follower records and watermar
     listTopics: () => [{ name: 'orders', partitions: [partitionLog] }],
     getTopicPartitionMetadata: () => [metadata],
     getTopic: () => [partitionLog],
+    getBrokerRegistration,
     getTopicId: () => topicId,
     notifyRecordsAppended: () => { notified += 1; },
   };
@@ -327,6 +405,7 @@ test('replica manager fetches multiple local partitions together from one leader
   const topicId = 'AQEBAQEBAQEBAQEBAQEBAQ';
   let connectionCount = 0;
   const fetchRequests = [];
+  const replicaStates = [];
   const server = createServer((socket) => {
     connectionCount += 1;
     const frames = new KafkaFrameDecoder();
@@ -350,6 +429,7 @@ test('replica manager fetches multiple local partitions together from one leader
             .writeInt16(version.maxVersion)).toUint8Array();
         } else {
           const decodedRequest = decodeFetchRequest(apiVersion, request.readRawBytes(request.remaining));
+          replicaStates.push([decodedRequest.replicaId, decodedRequest.replicaEpoch]);
           const requestedPartitions = decodedRequest.topics.flatMap((topic) =>
             topic.partitions.map(({ partitionIndex }) => partitionIndex));
           fetchRequests.push(requestedPartitions);
@@ -417,6 +497,7 @@ test('replica manager fetches multiple local partitions together from one leader
     listTopics: () => [{ name: 'orders', partitions: partitionLogs }],
     getTopicPartitionMetadata: () => metadata,
     getTopic: () => partitionLogs,
+    getBrokerRegistration,
     getTopicId: () => topicId,
     notifyRecordsAppended() {},
   };
@@ -426,6 +507,7 @@ test('replica manager fetches multiple local partitions together from one leader
     brokers: [{ nodeId: 2, host: '127.0.0.1', port: address.port }],
     logManager,
     maxBatchBytes: 1_000_000,
+    getBrokerEpoch: () => 99n,
     onLog: (event) => warnings.push(event),
   });
   t.after(async () => {
@@ -439,6 +521,7 @@ test('replica manager fetches multiple local partitions together from one leader
     await new Promise((resolve) => setTimeout(resolve, 10));
   }
   assert.deepEqual(fetchRequests[0], [0, 1]);
+  assert.deepEqual(replicaStates[0], [1, 99n]);
   assert.equal(partitionLogs[0].logEndOffset, 0n);
   assert.equal(partitionLogs[0].highWatermark, 0n);
   assert.equal(partitionLogs[1].logEndOffset, 1n);
@@ -532,6 +615,7 @@ test('replica manager reconciles divergent epochs, out-of-range offsets, and fai
     listTopics: () => [{ name: 'orders', partitions: [partitionLog] }],
     getTopicPartitionMetadata: () => [metadata],
     getTopic: () => [partitionLog],
+    getBrokerRegistration,
     getTopicId: () => topicId,
     async truncateReplicaFullyAndStartAt(topic, partition, offset) {
       fullTruncations.push({ topic, partition, offset });
@@ -584,6 +668,7 @@ test('replica worker repairs diverging offsets and advances follower log waterma
         return [metadata];
       },
       getTopic: () => [log],
+      getBrokerRegistration,
       getTopicId: () => topicId,
       truncateReplicaFullyAndStartAt: async (...args) => afterResponse('truncate', args),
       notifyRecordsAppended: () => afterResponse('notify', []),

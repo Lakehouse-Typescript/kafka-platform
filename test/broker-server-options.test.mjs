@@ -37,8 +37,28 @@ import {
 } from '../dist/protocol/scram-admin.js';
 import { decodeProduceResponse, encodeProduceRequest } from '../dist/protocol/produce.js';
 import { kafkaAclOperations, kafkaAclResourceTypes } from '../dist/broker/acl-authorizer.js';
+import { integerOption } from '../dist/bin/kafka-server-value-parsers.js';
+import { kafkaTopicDirectProperties, kafkaTopicServerOptions } from '../dist/bin/kafka-server-topic-options.js';
 
 const base = { logDirectory: join(tmpdir(), 'kafka-server-options') };
+
+test('internal topic options map Kafka properties and parse configured counts', () => {
+  assert.deepEqual(new Map(kafkaTopicDirectProperties).get('offsets-topic-partitions'), 'offsets.topic.num.partitions');
+  assert.equal(new Map(kafkaTopicDirectProperties).get('transaction-state-topic-partitions'),
+    'transaction.state.log.num.partitions');
+  const values = {
+    'default-partitions': '1',
+    'default-replication-factor': '2',
+    'offsets-topic-partitions': '3',
+    'transaction-state-topic-partitions': '7',
+    'offsets-topic-replication-factor': undefined,
+  };
+  assert.deepEqual(kafkaTopicServerOptions(values, integerOption), {
+    defaultPartitions: 1, defaultReplicationFactor: 2, offsetsTopicPartitions: 3, transactionStateTopicPartitions: 7,
+  });
+  assert.throws(() => kafkaTopicServerOptions({ ...values, 'offsets-topic-partitions': 'abc' }, integerOption),
+    /offsets-topic-partitions must be an integer/u);
+});
 
 test('broker server rejects invalid listener, storage, broker, and feature settings', () => {
   const invalidOptions = [
@@ -55,6 +75,8 @@ test('broker server rejects invalid listener, storage, broker, and feature setti
     [{ port: 65_536 }, /Kafka listener BROKER has an invalid address/u],
     [{ nodeId: -1 }, /node ID must be a non-negative INT32/u],
     [{ defaultPartitions: 0 }, /partition count must be a positive INT32/u],
+    [{ offsetsTopicPartitions: 0 }, /offsets topic partition count must be a positive INT32/u],
+    [{ transactionStateTopicPartitions: 0x8000_0000 }, /transaction state topic partition count must be a positive INT32/u],
     [{ minInSyncReplicas: 0 }, /minimum in-sync replica count must be a positive INT32/u],
     [{ minInSyncReplicas: 0x8000_0000 }, /minimum in-sync replica count must be a positive INT32/u],
     [{ brokers: [] }, /membership must contain unique IDs and include this node/u],
@@ -154,13 +176,13 @@ test('broker server rejects invalid listener, storage, broker, and feature setti
     [{ groupInitialRebalanceDelayMs: 1.5 }, /group initial rebalance delay must be a non-negative INT32/u],
     [{ groupInitialRebalanceDelayMs: 0x8000_0000 }, /group initial rebalance delay must be a non-negative INT32/u],
     [{ producerIdExpirationMs: 0 }, /producer ID expiration must be a positive INT32/u],
-    [{ logSegmentBytes: 0 }, /log segment size must be a positive INT32/u],
-    [{ logSegmentMs: 0n }, /log segment and retention settings are invalid/u],
-    [{ logRetentionMs: -2n }, /log segment and retention settings are invalid/u],
-    [{ logRetentionBytes: -2n }, /log segment and retention settings are invalid/u],
-    [{ logRetentionCheckIntervalMs: 0 }, /log segment and retention settings are invalid/u],
-    [{ logAppendSyncIntervalMs: -1 }, /log segment and retention settings are invalid/u],
-    [{ logAppendSyncIntervalMs: 1001 }, /log segment and retention settings are invalid/u],
+    [{ logSegmentBytes: 0 }, /log segment size must be at least 1 MiB/u],
+    [{ logSegmentMs: 0n }, /log segment, retention, and timestamp settings are invalid/u],
+    [{ logRetentionMs: -2n }, /log segment, retention, and timestamp settings are invalid/u],
+    [{ logRetentionBytes: -2n }, /log segment, retention, and timestamp settings are invalid/u],
+    [{ logRetentionCheckIntervalMs: 0 }, /log segment, retention, and timestamp settings are invalid/u],
+    [{ logAppendSyncIntervalMs: -1 }, /log segment, retention, and timestamp settings are invalid/u],
+    [{ logAppendSyncIntervalMs: 1001 }, /log segment, retention, and timestamp settings are invalid/u],
   ];
 
   for (const [options, message] of invalidOptions) {

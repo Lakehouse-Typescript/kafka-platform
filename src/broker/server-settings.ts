@@ -42,6 +42,8 @@ export interface KafkaBrokerServerSettings {
   readonly defaultPartitions: number;
   readonly defaultReplicationFactor: number;
   readonly offsetsTopicReplicationFactor: number;
+  readonly offsetsTopicPartitions: number;
+  readonly transactionStateTopicPartitions: number;
   readonly minInSyncReplicas: number;
   readonly replicaLagTimeMaxMs: number;
   readonly autoLeaderRebalanceEnable: boolean;
@@ -427,7 +429,7 @@ function listenerSecurityProtocolId(protocol: KafkaBrokerListenerSecurityProtoco
 }
 
 function createTopicSettings(options: KafkaBrokerServerOptions, brokerCount: number): SettingsFor<
-  'autoCreateTopics' | 'defaultPartitions' | 'defaultReplicationFactor' | 'offsetsTopicReplicationFactor' |
+  'autoCreateTopics' | 'defaultPartitions' | 'defaultReplicationFactor' | 'offsetsTopicReplicationFactor' | 'offsetsTopicPartitions' | 'transactionStateTopicPartitions' |
   'minInSyncReplicas' | 'replicaLagTimeMaxMs'
 > {
   return {
@@ -435,6 +437,8 @@ function createTopicSettings(options: KafkaBrokerServerOptions, brokerCount: num
     defaultPartitions: options.defaultPartitions ?? 1,
     defaultReplicationFactor: options.defaultReplicationFactor ?? 1,
     offsetsTopicReplicationFactor: options.offsetsTopicReplicationFactor ?? Math.min(3, brokerCount),
+    offsetsTopicPartitions: options.offsetsTopicPartitions ?? 50,
+    transactionStateTopicPartitions: options.transactionStateTopicPartitions ?? 50,
     minInSyncReplicas: options.minInSyncReplicas ?? 1,
     replicaLagTimeMaxMs: options.replicaLagTimeMaxMs ?? defaultReplicaLagTimeMaxMs,
   };
@@ -733,6 +737,7 @@ if (!Number.isSafeInteger(settings.defaultReplicationFactor) || settings.default
       settings.defaultReplicationFactor > settings.brokers.length) {
       throw new KafkaProtocolError('Kafka default replication factor must fit the configured broker set');
     }
+validateInternalTopicPartitionCounts(settings);
 if (!Number.isSafeInteger(settings.offsetsTopicReplicationFactor) || settings.offsetsTopicReplicationFactor < 1 ||
       settings.offsetsTopicReplicationFactor > settings.brokers.length) {
       throw new KafkaProtocolError('Kafka offsets topic replication factor must fit the configured broker set');
@@ -1010,7 +1015,10 @@ if (!Number.isSafeInteger(settings.maxResponseBytes) || settings.maxResponseByte
 if (settings.maxBufferedResponseBytes < Math.min(settings.maxResponseBytes, defaultEncodedResponseBytes) * 2) {
       throw new KafkaProtocolError('Kafka aggregate buffered response limit must fit one maximum response');
     }
-if (!Number.isSafeInteger(settings.maxBatchBytes) || settings.maxBatchBytes < 61 ||
+if ((options.maxBatchBytes !== undefined &&
+      (!Number.isSafeInteger(options.maxBatchBytes) || options.maxBatchBytes < 61 ||
+        options.maxBatchBytes > 0x7fff_ffff)) ||
+      !Number.isSafeInteger(settings.maxBatchBytes) || settings.maxBatchBytes < 61 ||
       settings.maxBatchBytes > 0x7fff_ffff) {
       throw new KafkaProtocolError('Kafka record batch size limit must be between 61 and INT32_MAX');
     }
@@ -1170,5 +1178,14 @@ export function validateKafkaStorageAndConnectionSettings(options: KafkaBrokerSe
       settings.replicaSocketTimeoutMs > 0x7fff_ffff ||
       settings.replicaSocketTimeoutMs < settings.replicaFetchWaitMaxMs) {
     throw new KafkaProtocolError('Kafka replica fetch settings contain invalid limits or timeouts');
+  }
+}
+
+function validateInternalTopicPartitionCounts(settings: KafkaBrokerServerSettings): void {
+  for (const [name, count] of [['offsets topic', settings.offsetsTopicPartitions],
+    ['transaction state topic', settings.transactionStateTopicPartitions]] as const) {
+    if (!Number.isSafeInteger(count) || count < 1 || count > 0x7fff_ffff) {
+      throw new KafkaProtocolError(`Kafka ${name} partition count must be a positive INT32`);
+    }
   }
 }

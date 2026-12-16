@@ -8,6 +8,7 @@ import {
 } from '../broker/server.js';
 import type { KafkaAuthorizerFactory } from '../broker/acl-authorizer.js';
 import { printKafkaServerHelp } from './kafka-server-help.js';
+import { kafkaTopicDirectProperties, kafkaTopicOptionDefinitions, kafkaTopicServerOptions } from './kafka-server-topic-options.js';
 import { bigintOption, brokerCompressionOptions, brokerMaxDecompressedMessageBytesOption, brokerOption, compressionConfigDirectProperties, compressionLevelOptionDefinitions, integerOption, kafkaControlledShutdownDirectProperties, kafkaControlledShutdownOptionDefinitions, kafkaControlledShutdownServerOptions, kafkaLeaderElectionOptionDefinitions, kafkaLeaderRebalanceDirectProperties, kafkaLeaderRebalanceServerOptions, kafkaLogFlushDirectProperties, kafkaLogFlushOptionDefinitions, kafkaLogFlushServerOptions, kafkaReplicaFetchDirectProperties, kafkaReplicaFetchOptionDefinitions, kafkaReplicaFetchServerOptions, kafkaReplicaHighWatermarkCheckpointDirectProperties, kafkaReplicaHighWatermarkCheckpointOptionDefinitions, kafkaReplicaHighWatermarkCheckpointServerOptions, logMessageTimestampTypeOption } from './kafka-server-value-parsers.js';
 import {
   booleanProperty,
@@ -152,20 +153,7 @@ const parsed = parseArgs({
       default: process.env.KAFKA_CONTROLLER_QUORUM_VOTERS,
     },
     ...controllerQuorumOptionDefinitions,
-    'default-partitions': {
-      type: 'string',
-      default: process.env.KAFKA_DEFAULT_PARTITIONS ?? '1',
-    },
-    'default-replication-factor': {
-      type: 'string',
-      default: process.env.KAFKA_DEFAULT_REPLICATION_FACTOR ?? '1',
-    },
-    'offsets-topic-replication-factor': {
-      type: 'string',
-      ...(process.env.KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR === undefined ? {} : {
-        default: process.env.KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR,
-      }),
-    },
+    ...kafkaTopicOptionDefinitions(),
     'replica-lag-time-max-ms': {
       type: 'string',
       default: process.env.KAFKA_REPLICA_LAG_TIME_MAX_MS ?? '30000',
@@ -493,9 +481,7 @@ function resolvePropertyBackedValues(
     ['node-id', 'node.id'],
     ...controllerQuorumDirectProperties,
     ['broker-rack', 'broker.rack'],
-    ['default-partitions', 'num.partitions'],
-    ['default-replication-factor', 'default.replication.factor'],
-    ['offsets-topic-replication-factor', 'offsets.topic.replication.factor'],
+    ...kafkaTopicDirectProperties,
     ['replica-lag-time-max-ms', 'replica.lag.time.max.ms'],
     ['replica-selector', 'replica.selector.class'],
     ['min-in-sync-replicas', 'min.insync.replicas'],
@@ -1356,13 +1342,7 @@ function createBrokerServerOptions(
     nodeId: integerOption('node-id', values['node-id'] ?? '1'),
     ...(values['broker-rack'] === undefined ? {} : { brokerRack: values['broker-rack'] }),
     replicaSelector: replicaSelectorOption(values['replica-selector']),
-    defaultPartitions: integerOption('default-partitions', values['default-partitions']),
-    defaultReplicationFactor: integerOption('default-replication-factor', values['default-replication-factor']),
-    ...(values['offsets-topic-replication-factor'] === undefined ? {} : {
-      offsetsTopicReplicationFactor: integerOption(
-        'offsets-topic-replication-factor', values['offsets-topic-replication-factor'],
-      ),
-    }),
+    ...kafkaTopicServerOptions(values, integerOption),
     replicaLagTimeMaxMs: integerOption('replica-lag-time-max-ms', values['replica-lag-time-max-ms']),
     ...(values['min-in-sync-replicas'] === undefined ? {} : {
       minInSyncReplicas: integerOption('min-in-sync-replicas', values['min-in-sync-replicas']),

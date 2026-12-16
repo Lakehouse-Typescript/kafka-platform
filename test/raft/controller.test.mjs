@@ -57,6 +57,124 @@ import { decodeAlterPartitionResponseV2 } from '../../dist/raft/alter-partition-
 const clusterId = 'AQEBAQEBAQEBAQEBAQEBAQ';
 const incarnationId = 'AgICAgICAgICAgICAgICAg';
 
+test('a voter accepts the elected leader in its epoch without losing its earlier vote', async (t) => {
+  const { identity, controller } = await createFixture(t);
+  const local = identity.controllerVoters.find(({ nodeId }) => nodeId === identity.nodeId);
+  const remote = {
+    ...local,
+    nodeId: 2,
+    directoryId: 'AgICAgICAgICAgICAgICAg',
+    endpoints: [{ name: 'CONTROLLER', host: '127.0.0.1', port: 19094 }],
+  };
+  const originalVoters = Object.getOwnPropertyDescriptor(controller, 'currentVoters');
+  const originalState = controller.quorumState;
+  Object.defineProperty(controller, 'currentVoters', { configurable: true, value: [local, remote] });
+  controller.quorumState = {
+    ...originalState,
+    leaderId: -1,
+    votedId: identity.nodeId,
+    votedDirectoryId: identity.directoryId,
+  };
+  const request = {
+    clusterId,
+    voterId: identity.nodeId,
+    topics: [{
+      name: '__cluster_metadata',
+      partitions: [{
+        partitionIndex: 0,
+        voterDirectoryId: identity.directoryId,
+        leaderId: remote.nodeId,
+        leaderEpoch: controller.epoch,
+      }],
+    }],
+    leaderEndpoints: remote.endpoints,
+  };
+  try {
+    const response = decodeBeginQuorumEpochResponse(await controller.handleBeginQuorumEpochRequest(request));
+    assert.equal(response.topics[0]?.partitions[0]?.errorCode, 0);
+    assert.equal(controller.leaderId, remote.nodeId);
+    assert.equal(controller.quorumState.votedId, identity.nodeId);
+    assert.equal(controller.quorumState.votedDirectoryId, identity.directoryId);
+    const conflict = decodeBeginQuorumEpochResponse(await controller.handleBeginQuorumEpochRequest({
+      ...request,
+      topics: [{
+        ...request.topics[0],
+        partitions: [{ ...request.topics[0].partitions[0], leaderId: identity.nodeId }],
+      }],
+      leaderEndpoints: local.endpoints,
+    }));
+    assert.equal(conflict.topics[0]?.partitions[0]?.errorCode, 74);
+  } finally {
+    controller.quorumState = originalState;
+    if (originalVoters) {
+      Object.defineProperty(controller, 'currentVoters', originalVoters);
+    } else {
+      delete controller.currentVoters;
+    }
+  }
+});
+
+test('an election cannot replace a leader announced while votes are in flight', async (t) => {
+  const { identity, controller } = await createFixture(t);
+  const local = identity.controllerVoters.find(({ nodeId }) => nodeId === identity.nodeId);
+  const remote = {
+    ...local,
+    nodeId: 2,
+    directoryId: 'AgICAgICAgICAgICAgICAg',
+    endpoints: [{ name: 'CONTROLLER', host: '127.0.0.1', port: 19094 }],
+  };
+  const third = { ...remote, nodeId: 3, directoryId: 'AwMDAwMDAwMDAwMDAwMDAw' };
+  const originalVoters = Object.getOwnPropertyDescriptor(controller, 'currentVoters');
+  const originalState = controller.quorumState;
+  const originalRequestVotes = controller.requestVotes;
+  Object.defineProperty(controller, 'currentVoters', { configurable: true, value: [local, remote, third] });
+  controller.quorumState = { ...originalState, leaderId: -1, votedId: -1 };
+  let votesRequested;
+  let releaseVotes;
+  const requested = new Promise((resolve) => { votesRequested = resolve; });
+  const votes = new Promise((resolve) => { releaseVotes = resolve; });
+  controller.requestVotes = async (_epoch, preVote) => {
+    if (preVote) {
+      return [local.nodeId, remote.nodeId];
+    }
+    votesRequested();
+    return votes;
+  };
+  try {
+    const election = controller.runElection();
+    await requested;
+    const response = decodeBeginQuorumEpochResponse(await controller.handleBeginQuorumEpochRequest({
+      clusterId,
+      voterId: identity.nodeId,
+      topics: [{
+        name: '__cluster_metadata',
+        partitions: [{
+          partitionIndex: 0,
+          voterDirectoryId: identity.directoryId,
+          leaderId: remote.nodeId,
+          leaderEpoch: controller.epoch,
+        }],
+      }],
+      leaderEndpoints: remote.endpoints,
+    }));
+    assert.equal(response.topics[0]?.partitions[0]?.errorCode, 0);
+    releaseVotes([local.nodeId, third.nodeId]);
+    await election;
+    assert.equal(controller.leaderId, remote.nodeId);
+    assert.equal(controller.isLeader, false);
+    assert.equal(controller.quorumState.votedId, local.nodeId);
+  } finally {
+    releaseVotes([local.nodeId]);
+    controller.requestVotes = originalRequestVotes;
+    controller.quorumState = originalState;
+    if (originalVoters) {
+      Object.defineProperty(controller, 'currentVoters', originalVoters);
+    } else {
+      delete controller.currentVoters;
+    }
+  }
+});
+
 async function createFixture(t, logManagerOverrides = {}) {
   const root = await mkdtemp(join(tmpdir(), 'kafka-raft-controller-'));
   const logDirectory = join(root, 'store');
@@ -778,11 +896,14 @@ test('Raft controller serves quorum, feature, broker, producer ID, and directory
   })).errorCode, 42);
 
   const originalFinalizedFeatures = logManager.getFinalizedFeatureLevels;
+  const originalLegacyOverrides = new Map(controller.legacyVoterOverrides);
   logManager.getFinalizedFeatureLevels = () => new Map([['kraft.version', 0]]);
   try {
-    assert.equal((await updateVoter()).errorCode, 35);
+    assert.equal((await updateVoter({ minSupportedKRaftVersion: 0 })).errorCode, 0);
+    assert.equal(controller.legacyVoterOverrides.get(1)?.endpoints[0]?.port, 19094);
   } finally {
     logManager.getFinalizedFeatureLevels = originalFinalizedFeatures;
+    controller.legacyVoterOverrides = originalLegacyOverrides;
   }
   const originalAppendControllerVoterSet = logManager.appendControllerVoterSet;
   const originalWaitForMetadataHighWatermark = logManager.waitForMetadataHighWatermark;
@@ -1431,15 +1552,25 @@ test('Raft controller validates AlterPartition leaders, epochs, ISR, and reassig
     [10, base],
     [11, { ...base, replicas: [1, 2] }],
     [12, { ...base, replicas: [1, 2, 3], removingReplicas: [3] }],
+    [13, { ...base, replicas: [1, 4] }],
+    [14, { ...base, replicas: [1, 5] }],
+    [15, { ...base, leaderRecoveryState: 1 }],
+    [16, { ...base, leaderRecoveryState: 1, replicas: [1, 2] }],
+    [17, base],
+    [18, { ...base, replicas: [1, 2], isr: [1, 2] }],
   ]);
   const committedChanges = [];
-  logManager.getBrokerRegistration = () => ({ brokerEpoch: 5n });
+  logManager.getBrokerRegistration = (brokerId) => brokerId === 5 ? undefined : ({
+    brokerEpoch: 5n,
+    fenced: brokerId === 3,
+    inControlledShutdown: brokerId === 4,
+  });
   logManager.getPartitionRecord = (_requestedTopicId, partitionIndex) => records.get(partitionIndex);
   logManager.commitPartitionChange = async (change) => {
     committedChanges.push(change);
     return { status: 'updated', record: records.get(change.partitionId) };
   };
-  controller.isReplicaMetadataActive = (replicaId) => replicaId !== 3;
+  controller.isReplicaMetadataActive = () => false;
   const partition = (partitionIndex, overrides = {}) => ({
     partitionIndex,
     leaderEpoch: base.leaderEpoch,
@@ -1470,11 +1601,13 @@ test('Raft controller validates AlterPartition leaders, epochs, ISR, and reassig
           partition(10, { newIsr: [2] }),
           partition(11, { newIsr: [1, 2] }),
           partition(0),
+          partition(13, { newIsr: [1, 4] }),
+          partition(14, { newIsr: [1, 5] }),
         ],
       }],
     }));
     assert.deepEqual(response.topics[0]?.partitions.map(({ errorCode }) => errorCode), [
-      0, 100, 6, 74, 108, 107, 107, 108, 0, 107, 107, 107, 0, 42,
+      0, 100, 6, 74, 108, 107, 107, 108, 0, 42, 107, 107, 0, 42, 107, 107,
     ]);
     assert.deepEqual(committedChanges.map(({ partitionId, replicas, isr, leader }) => ({
       partitionId,
@@ -1498,6 +1631,27 @@ test('Raft controller validates AlterPartition leaders, epochs, ISR, and reassig
       }],
     }));
     assert.deepEqual(incompleteCompletions.topics[0]?.partitions.map(({ errorCode }) => errorCode), [0, 0]);
+
+    const recovery = decodeAlterPartitionResponseV2(await controller.handleAlterPartitionRequestV2({
+      brokerId: 1,
+      brokerEpoch: 5n,
+      topics: [{ topicId, partitions: [
+        partition(15, { leaderRecoveryState: 0 }),
+        partition(16, { leaderRecoveryState: 1, newIsr: [1, 2] }),
+        partition(17, { leaderRecoveryState: 2 }),
+      ] }],
+    }));
+    assert.deepEqual(recovery.topics[0]?.partitions.map(({ errorCode }) => errorCode), [0, 42, 42]);
+    assert.equal(committedChanges.at(-1)?.partitionId, 15);
+    assert.equal(committedChanges.at(-1)?.leaderRecoveryState, 0);
+    const changeCount = committedChanges.length;
+    const reordered = decodeAlterPartitionResponseV2(await controller.handleAlterPartitionRequestV2({
+      brokerId: 1,
+      brokerEpoch: 5n,
+      topics: [{ topicId, partitions: [partition(18, { newIsr: [2, 1] })] }],
+    }));
+    assert.equal(reordered.topics[0]?.partitions[0]?.errorCode, 0);
+    assert.equal(committedChanges.length, changeCount);
 
     controller.logManager = undefined;
     assert.equal(decodeAlterPartitionResponseV2(await controller.handleAlterPartitionRequestV2({
@@ -1994,6 +2148,7 @@ test('Raft controller campaigns, reaches quorum, sends heartbeats, and steps dow
     rejectHeartbeats = true;
     await controller.sendBeginQuorumEpochRequests();
     await controller.sendBeginQuorumEpochRequests();
+    controller.lastLeaderContactAt = Date.now() - controller.fetchTimeoutMs - 1;
     await controller.sendBeginQuorumEpochRequests();
     assert.equal(controller.isLeader, false);
     assert.equal(controller.leaderId, -1);
@@ -2045,7 +2200,7 @@ test('Raft controller records replica catch-up, resigns a removed leader, and cl
     controller.recordReplicaFetch(identity.nodeId, logManager.metadataLogEndOffset, logManager);
 
     const leaderEndOffset = logManager.metadataLogEndOffset;
-    controller.recordReplicaFetch(2, leaderEndOffset + 10n, logManager);
+    controller.recordReplicaFetch(2, leaderEndOffset + 10n, logManager, remoteVoter.directoryId);
     assert.equal(controller.replicaFetchOffsets.get(2), leaderEndOffset);
     assert.equal(logManager.metadataLogHighWatermark, leaderEndOffset);
     await Promise.resolve();
@@ -2055,7 +2210,7 @@ test('Raft controller records replica catch-up, resigns a removed leader, and cl
     controller.replicaLastFetchAt.set(2, previousFetchAt);
     controller.replicaLastLeaderEndOffset.set(2, 1n);
     controller.replicaLastCaughtUpAt.set(2, -1);
-    controller.recordReplicaFetch(2, 1n, logManager);
+    controller.recordReplicaFetch(2, 1n, logManager, remoteVoter.directoryId);
     assert.equal(controller.replicaLastCaughtUpAt.get(2), previousFetchAt);
 
     controller.quorumState = { ...controller.quorumState, leaderId: identity.nodeId };

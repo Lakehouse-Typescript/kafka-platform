@@ -39,9 +39,7 @@ export class KafkaRaftControllerRequestApi extends KafkaRaftControllerPartitionA
       await this.updateQuorumState((state) => {
         if (partition.leaderEpoch < state.leaderEpoch ||
           (partition.leaderEpoch === state.leaderEpoch && state.leaderId >= 0 &&
-            state.leaderId !== partition.leaderId) ||
-          (partition.leaderEpoch === state.leaderEpoch && state.votedId >= 0 &&
-            state.votedId !== partition.leaderId)) {
+            state.leaderId !== partition.leaderId)) {
           errorCode = fencedLeaderEpoch;
           return state;
         }
@@ -49,8 +47,8 @@ export class KafkaRaftControllerRequestApi extends KafkaRaftControllerPartitionA
           ...state,
           leaderId: partition.leaderId,
           leaderEpoch: partition.leaderEpoch,
-          votedId: partition.leaderId,
-          votedDirectoryId: leader.directoryId,
+          votedId: partition.leaderEpoch > state.leaderEpoch ? partition.leaderId : state.votedId,
+          votedDirectoryId: partition.leaderEpoch > state.leaderEpoch ? leader.directoryId : state.votedDirectoryId,
         };
       });
       if (errorCode === 0) {

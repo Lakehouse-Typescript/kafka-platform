@@ -129,6 +129,8 @@ interface KafkaBrokerServerApiHost extends KafkaBrokerServerRuntime {
   readonly defaultPartitions: number;
   readonly defaultReplicationFactor: number;
   readonly offsetsTopicReplicationFactor: number;
+    readonly offsetsTopicPartitions: number;
+    readonly transactionStateTopicPartitions: number;
   readonly describeApiHandler: KafkaDescribeApiHandler;
   fetchResponse(body: Uint8Array, signal: AbortSignal, apiVersion: number, principal: string, clientHost: string, clientId: string | null, quotaContext: KafkaRequestQuotaContext, listenerName?: string): Promise<Uint8Array | null>;
   fetchResponseReservationBytes(): number;
@@ -1166,6 +1168,8 @@ describeConfigsResponse(
         defaultPartitions: this.host.defaultPartitions,
         defaultReplicationFactor: this.host.defaultReplicationFactor,
         offsetsTopicReplicationFactor: this.host.offsetsTopicReplicationFactor,
+        offsetsTopicPartitions: this.host.offsetsTopicPartitions,
+        transactionStateTopicPartitions: this.host.transactionStateTopicPartitions,
         minInSyncReplicas: this.host.minInSyncReplicas,
         replicaLagTimeMaxMs: this.host.replicaLagTimeMaxMs,
         maxRequestBytes: this.host.maxRequestBytes,

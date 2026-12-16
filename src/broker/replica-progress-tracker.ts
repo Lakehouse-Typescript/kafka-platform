@@ -47,6 +47,7 @@ interface PendingInSyncReplicaRefresh {
 
 export interface KafkaReplicaProgressTrackerOptions {
   readonly nodeId: number;
+  readonly getBrokerEpoch?: () => bigint | undefined;
   readonly minInSyncReplicas: number;
   readonly replicaLagTimeMaxMs: number;
   readonly isClosing: () => boolean;
@@ -361,6 +362,11 @@ export class KafkaReplicaProgressTracker {
       return;
     }
     const key = this.partitionKey(topic, partition, logManager);
+    const topicId = logManager.getTopicId(topic);
+    if (!topicId) {
+      return;
+    }
+    const recovering = logManager.getPartitionRecord(topicId, partition)?.leaderRecoveryState === 1;
     const now = Date.now();
     this.resetForLeaderEpoch(key, metadata.leaderEpoch, metadata.isr, now);
     const currentTask = this.partitionIsrUpdateTasks.get(key);
@@ -370,6 +376,52 @@ export class KafkaReplicaProgressTracker {
     }
     const firstSeenAt = this.partitionFirstSeenAt.get(key) ?? now;
     this.partitionFirstSeenAt.set(key, firstSeenAt);
+    const newIsr = recovering
+      ? [this.options.nodeId]
+      : this.desiredInSyncReplicas(key, metadata, partitionLog, logManager, now, firstSeenAt);
+    if (newIsr.length === 0 ||
+      !recovering && newIsr.length === metadata.isr.length &&
+      newIsr.every((replicaId) => metadata.isr.includes(replicaId))) {
+      return;
+    }
+    const newIsrWithEpochs = newIsr.map((replicaId) => {
+      const registration = logManager.getBrokerRegistration(replicaId);
+      const fetchedEpoch = this.replicaFetchBrokerEpochs.get(key)?.get(replicaId);
+      return {
+        brokerId: replicaId,
+        brokerEpoch: replicaId === this.options.nodeId
+          ? this.localBrokerEpoch(logManager)
+          : fetchedEpoch ?? registration?.brokerEpoch ?? -1n,
+      };
+    });
+    const task = this.options.submitInSyncReplicaChange(
+      topic, topicId, partition, metadata, newIsr, newIsrWithEpochs, logManager,
+    ).catch(() => undefined);
+    this.partitionIsrUpdateTasks.set(key, task);
+    try {
+      await task;
+    } finally {
+      if (this.partitionIsrUpdateTasks.get(key) === task) {
+        this.partitionIsrUpdateTasks.delete(key);
+      }
+    }
+  }
+
+  private localBrokerEpoch(logManager: KafkaLogManager): bigint {
+    if (this.options.getBrokerEpoch) {
+      return this.options.getBrokerEpoch() ?? -1n;
+    }
+    return logManager.getBrokerRegistration(this.options.nodeId)?.brokerEpoch ?? -1n;
+  }
+
+  private desiredInSyncReplicas(
+    key: string,
+    metadata: KafkaTopicPartitionMetadata,
+    partitionLog: KafkaPartitionLog,
+    logManager: KafkaLogManager,
+    now: number,
+    firstSeenAt: number,
+  ): number[] {
     const offsets = this.replicaFetchOffsets.get(key);
     const caughtUpTimes = this.replicaLastCaughtUpTimes.get(key);
     const desired = new Set<number>([this.options.nodeId]);
@@ -397,43 +449,7 @@ export class KafkaReplicaProgressTracker {
         desired.add(replicaId);
       }
     }
-    const newIsr = metadata.replicas.filter((replicaId) => desired.has(replicaId));
-    if (newIsr.length === 0 ||
-      newIsr.length === metadata.isr.length && newIsr.every((replicaId, index) => replicaId === metadata.isr[index])) {
-      return;
-    }
-    const topicId = logManager.getTopicId(topic);
-    if (!topicId) {
-      return;
-    }
-    const newIsrWithEpochs = newIsr.map((replicaId) => {
-      const registration = logManager.getBrokerRegistration(replicaId);
-      const fetchedEpoch = this.replicaFetchBrokerEpochs.get(key)?.get(replicaId);
-      return {
-        brokerId: replicaId,
-        brokerEpoch: replicaId === this.options.nodeId
-          ? registration?.brokerEpoch ?? -1n
-          : fetchedEpoch ?? registration?.brokerEpoch ?? -1n,
-      };
-    });
-    const task = this.options.submitInSyncReplicaChange(
-      topic,
-      topicId,
-      partition,
-      metadata,
-      newIsr,
-      newIsrWithEpochs,
-      logManager,
-    )
-      .catch(() => undefined);
-    this.partitionIsrUpdateTasks.set(key, task);
-    try {
-      await task;
-    } finally {
-      if (this.partitionIsrUpdateTasks.get(key) === task) {
-        this.partitionIsrUpdateTasks.delete(key);
-      }
-    }
+    return metadata.replicas.filter((replicaId) => desired.has(replicaId));
   }
 
   private startQueuedInSyncReplicaRefreshes(): void {

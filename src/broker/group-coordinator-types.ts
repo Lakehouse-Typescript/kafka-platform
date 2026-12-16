@@ -16,6 +16,7 @@ export interface KafkaCoordinatorAddress {
 
 export interface KafkaGroupCoordinatorOptions {
   readonly offsetsTopicReplicationFactor?: number;
+  readonly offsetsTopicPartitions?: number;
   readonly initialRebalanceDelayMs?: number;
   readonly consumerHeartbeatIntervalMs?: number;
   readonly consumerSessionTimeoutMs?: number;

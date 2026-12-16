@@ -8,6 +8,8 @@ import { createServer as createTlsServer, TLSSocket, type PeerCertificate, type 
 
 
 import { KafkaProtocolError } from '../errors.js';
+import { closeListeningServer, listen } from './server-listeners.js';
+import { createKafkaRemoteLogMetadataForwarder } from './remote-log-metadata-client.js';
 import {
   createKafkaGssapiServerProvider,
   type KafkaGssapiAuthenticator,
@@ -228,6 +230,7 @@ export interface KafkaBrokerServerOptions extends KafkaBrokerLogFlushOptions {
   readonly autoCreateTopics?: boolean; readonly autoLeaderRebalanceEnable?: boolean;
   readonly leaderImbalanceCheckIntervalSeconds?: number; readonly controlledShutdownEnable?: boolean;
   readonly defaultPartitions?: number; readonly defaultReplicationFactor?: number; readonly offsetsTopicReplicationFactor?: number;
+  readonly offsetsTopicPartitions?: number; readonly transactionStateTopicPartitions?: number;
   readonly minInSyncReplicas?: number; readonly uncleanLeaderElectionEnable?: boolean | undefined;
   readonly replicaLagTimeMaxMs?: number;
   readonly brokers?: readonly (KafkaBrokerServerAddress & { readonly nodeId: number })[];
@@ -567,6 +570,8 @@ export class KafkaBrokerServer {
   private get defaultPartitions(): number { return this.settings.defaultPartitions; }
   private get defaultReplicationFactor(): number { return this.settings.defaultReplicationFactor; }
   private get offsetsTopicReplicationFactor(): number { return this.settings.offsetsTopicReplicationFactor; }
+  private get offsetsTopicPartitions(): number { return this.settings.offsetsTopicPartitions; }
+  private get transactionStateTopicPartitions(): number { return this.settings.transactionStateTopicPartitions; }
   private get minInSyncReplicas(): number { return this.settings.minInSyncReplicas; }
   private get replicaLagTimeMaxMs(): number { return this.settings.replicaLagTimeMaxMs; }
   private get brokers(): readonly (KafkaBrokerServerAddress & { readonly nodeId: number })[] { return this.settings.brokers; }
@@ -618,6 +623,7 @@ export class KafkaBrokerServer {
   private delegationTokenExpiryTask: Promise<void> | undefined;
   private linuxIoMetricsReporter: KafkaLinuxIoMetricsReporter | undefined;
   private closing = false;
+  private drainingController = false;
   private closeTask: Promise<void> | undefined;
   private readonly brokerLifecycle: KafkaBrokerLifecycleManager;
 
@@ -838,7 +844,7 @@ export class KafkaBrokerServer {
         this.controller && this.logManager &&
         (listener === 'controller' || (this.groupCoordinator && !this.brokerFenced)),
       ),
-      isClosing: () => this.closing,
+      isClosing: (listener) => this.closing && (listener !== 'controller' || !this.drainingController),
       applyTlsClientPrincipal: (socket, saslSession, listener, listenerName) =>
         this.applyTlsClientPrincipal(socket, saslSession, listener, listenerName),
       getShareFetchManager: () => this.shareFetchManager,
@@ -885,6 +891,7 @@ export class KafkaBrokerServer {
     });
     this.replicaProgressTracker = new KafkaReplicaProgressTracker({
       nodeId: this.nodeId,
+      getBrokerEpoch: () => this.brokerEpochValue,
       minInSyncReplicas: this.minInSyncReplicas,
       replicaLagTimeMaxMs: this.replicaLagTimeMaxMs,
       isClosing: () => this.closing,
@@ -1296,11 +1303,11 @@ export class KafkaBrokerServer {
       replicaHighWatermarkCheckpointIntervalMs: this.settings.replicaHighWatermarkCheckpointIntervalMs, logAppendSyncIntervalMs: this.logAppendSyncIntervalMs, ...kafkaLogFlushManagerOptions(this.options, this.settings),
       ...(this.options.remoteLogStorageProvider === undefined ? {} : {
         remoteLogStorageProvider: this.options.remoteLogStorageProvider,
+        forwardRemoteLogMetadata: createKafkaRemoteLogMetadataForwarder(() => ({ endpoint: this.controller?.leaderEndpoint,
+          brokerEpoch: this.brokerEpochValue, tls: this.controllerTls, sasl: this.controllerSasl,
+        })),
       }),
-      isMetadataLeader: () => {
-        const controller = this.controller;
-        return controller?.isLeader === true && controller.hasCurrentMetadataLeader;
-      },
+      isMetadataLeader: () => this.controller?.isLeader === true && this.controller.hasCurrentMetadataLeader,
       ...(this.options.metadataSnapshotMaxRecordBytesBetweenSnapshots === undefined ? {} : {
         metadataSnapshotMaxRecordBytesBetweenSnapshots:
           this.options.metadataSnapshotMaxRecordBytesBetweenSnapshots,
@@ -1310,8 +1317,7 @@ export class KafkaBrokerServer {
       }),
       ...(this.options.onLog === undefined ? {} : { onLog: this.options.onLog }),
       brokerIds: this.hasBrokerRole ? this.brokers.map(({ nodeId }) => nodeId) : [this.nodeId],
-      defaultReplicationFactor: this.hasBrokerRole ? this.defaultReplicationFactor : 1,
-      defaultPartitions: this.defaultPartitions,
+      defaultReplicationFactor: this.hasBrokerRole ? this.defaultReplicationFactor : 1, defaultPartitions: this.defaultPartitions,
     };
   }
 
@@ -1377,6 +1383,7 @@ export class KafkaBrokerServer {
       controller.isLeader,
       {
         brokerId: this.nodeId,
+        stateTopicPartitions: this.transactionStateTopicPartitions,
         maxTransactionTimeoutMs: this.maxTransactionTimeoutMs,
         transaction2PcEnabled: this.transaction2PcEnabled,
         writeTransactionMarkers: (request) => this.runtime.writeTransactionMarkers(logManager, request),
@@ -1466,6 +1473,7 @@ export class KafkaBrokerServer {
       }),
       streamsGroupDefaultReplicationFactor: this.options.defaultReplicationFactor ?? 1,
       offsetsTopicReplicationFactor: this.offsetsTopicReplicationFactor,
+      offsetsTopicPartitions: this.offsetsTopicPartitions,
       ...(this.options.streamsGroupTopologyDescriptionPlugin === undefined ? {} : {
         streamsGroupTopologyDescriptionPlugin: this.options.streamsGroupTopologyDescriptionPlugin,
       }),
@@ -1488,6 +1496,7 @@ export class KafkaBrokerServer {
     const replicaManager = new KafkaReplicaManager({
       nodeId: this.nodeId, brokers: this.runtime.brokerAddresses(),
       logManager,
+      getBrokerEpoch: () => this.brokerEpochValue,
       ...kafkaReplicaFetchManagerOptions(this.settings),
       ...(this.options.onLog === undefined ? {} : { onLog: this.options.onLog }),
       ...(this.brokerTls === undefined ? {} : { tls: this.brokerTls }),
@@ -1523,6 +1532,8 @@ export class KafkaBrokerServer {
       return this.closeTask;
     }
     this.closing = true;
+    // Keep quorum traffic flowing while the broker drains.
+    this.drainingController = true;
     const closeTask = this.closeServer();
     this.closeTask = closeTask;
     return closeTask;
@@ -1535,7 +1546,11 @@ export class KafkaBrokerServer {
     }
     this.linuxIoMetricsReporter?.stop();
     this.linuxIoMetricsReporter = undefined;
-    await this.runtime.stopBrokerLifecycle(this.settings.controlledShutdownEnable, () => this.replicaManager?.beginControlledShutdown());
+    try {
+      await this.runtime.stopBrokerLifecycle(this.settings.controlledShutdownEnable, () => this.replicaManager?.beginControlledShutdown());
+    } finally {
+      this.drainingController = false;
+    }
     await this.runtime.stopReplicaIsrRefresh();
     await this.runtime.stopDelegationTokenExpirySweep();
     const server = this.server;
@@ -1898,31 +1913,6 @@ export class KafkaBrokerServer {
 
 
 
-}
-
-async function listen(server: Server, port: number, host: string): Promise<void> {
-  await new Promise<void>((resolve, reject) => {
-    const onError = (error: Error): void => {
-      server.off('listening', onListening);
-      reject(error);
-    };
-    const onListening = (): void => {
-      server.off('error', onError);
-      resolve();
-    };
-    server.once('error', onError);
-    server.once('listening', onListening);
-    server.listen(port, host);
-  });
-}
-
-async function closeListeningServer(server: Server | undefined): Promise<void> {
-  if (!server?.listening) {
-    return;
-  }
-  await new Promise<void>((resolve, reject) => {
-    server.close((error) => error ? reject(error) : resolve());
-  });
 }
 
 function resolveKafkaBrokerAuthorizer(

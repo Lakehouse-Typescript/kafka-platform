@@ -1150,6 +1150,8 @@ protected override metadataLogPath(): string {
     }
     await this.cleanupDeletedRemoteLogSegments();
     let partitionsVisited = 0;
+    let failedPartitions = 0;
+    let firstFailure: { readonly topic: string; readonly partition: number; readonly cause: unknown } | undefined;
     for (const [name, partitions] of this.topics) {
       if (!this.isTopicMetadataCommitted(name)) {
         continue;
@@ -1165,34 +1167,75 @@ protected override metadataLogPath(): string {
       );
       const partitionRecords = this.partitionMetadata.get(name);
       for (let partition = 0; partition < partitions.length; partition += 1) {
+        if (this.closed) {
+          return;
+        }
         if (partitionsVisited > 0 && partitionsVisited % 64 === 0) {
           await new Promise<void>((resolve) => setImmediate(resolve));
         }
         partitionsVisited += 1;
         const log = partitions[partition];
-        if (!log) {
+        if (!log || log.closed) {
           continue;
         }
-        const isLeader = partitionRecords?.get(partition)?.leader === this.options.nodeId;
-        if (isLeader && remoteStorageEnabled) {
-          if (!remoteLogCopyDisabled) {
-            await this.offloadRemoteLogSegments(name, partition, log);
+        try {
+          await this.cleanupPartitionRetention(name, partition, log, {
+            isLeader: partitionRecords?.get(partition)?.leader === this.options.nodeId,
+            remoteStorageEnabled,
+            remoteLogCopyDisabled,
+            deleteEnabled: !internalTopicsWithoutDeleteRetention.has(name) && cleanupPolicies.has('delete'),
+            compactEnabled: cleanupPolicies.has('compact'),
+            deleteRetentionMs,
+          });
+        } catch (cause) {
+          if (this.closed || log.closed) {
+            continue;
           }
-          await this.cleanupExpiredRemoteLogSegments(name, partition, log);
-          if (!remoteLogCopyDisabled) {
-            await this.cleanupRemoteLocalSegments(name, partition, log);
-          } else if (!internalTopicsWithoutDeleteRetention.has(name) && cleanupPolicies.has('delete')) {
-            await log.cleanupExpiredSegments();
-          }
-        }
-        if (isLeader && !remoteStorageEnabled && !internalTopicsWithoutDeleteRetention.has(name) &&
-          cleanupPolicies.has('delete')) {
-          await log.cleanupExpiredSegments();
-        }
-        if (cleanupPolicies.has('compact')) {
-          await log.compactSegments(deleteRetentionMs);
+          failedPartitions += 1;
+          firstFailure ??= { topic: name, partition, cause };
         }
       }
+    }
+    if (firstFailure && Date.now() - this.retentionWarningAt >= 10_000) {
+      emitKafkaLog(this.options.onLog, {
+        level: 'warn',
+        component: 'storage',
+        message: `Kafka log maintenance failed for ${failedPartitions} partition(s), starting with ${firstFailure.topic}-${firstFailure.partition}; retrying on the next interval`,
+        cause: firstFailure.cause,
+      });
+      this.retentionWarningAt = Date.now();
+    }
+  }
+
+  private async cleanupPartitionRetention(
+    name: string,
+    partition: number,
+    log: KafkaPartitionLog,
+    settings: {
+      readonly isLeader: boolean;
+      readonly remoteStorageEnabled: boolean;
+      readonly remoteLogCopyDisabled: boolean;
+      readonly deleteEnabled: boolean;
+      readonly compactEnabled: boolean;
+      readonly deleteRetentionMs: bigint;
+    },
+  ): Promise<void> {
+    if (settings.isLeader && settings.remoteStorageEnabled) {
+      if (!settings.remoteLogCopyDisabled) {
+        await this.offloadRemoteLogSegments(name, partition, log);
+      }
+      await this.cleanupExpiredRemoteLogSegments(name, partition, log);
+      if (!settings.remoteLogCopyDisabled) {
+        await this.cleanupRemoteLocalSegments(name, partition, log);
+      } else if (settings.deleteEnabled) {
+        await log.cleanupExpiredSegments();
+      }
+    }
+    if (settings.isLeader && !settings.remoteStorageEnabled && settings.deleteEnabled) {
+      await log.cleanupExpiredSegments();
+    }
+    if (settings.compactEnabled) {
+      await log.compactSegments(settings.deleteRetentionMs);
     }
   }
 }

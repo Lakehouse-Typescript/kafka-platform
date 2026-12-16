@@ -50,6 +50,8 @@ export function printKafkaServerHelp(): void {
     '  inter.broker.listener.name, and listener.name.<name>.sasl.enabled.mechanisms in the file.',
     '  --default-partitions <number>    Partitions for new topics (default: 1)',
     '  --default-replication-factor <number> Replicas for new topics (default: 1)',
+    '  --offsets-topic-partitions <number> Partitions for new consumer offsets topic (default: 50)',
+    '  --transaction-state-topic-partitions <number> Partitions for new transaction state topic (default: 50)',
     '  --offsets-topic-replication-factor <number> Replicas for new consumer offsets topic (default: up to 3)',
     '  --replica-lag-time-max-ms <ms>   Follower lag time before ISR removal (default: 30000)',
     '  --num-replica-fetchers <number> Fetcher workers per leader broker (default: 1)',

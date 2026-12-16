@@ -196,6 +196,11 @@ export interface KafkaLogManagerOptions {
   readonly remoteLogStorageProvider?: KafkaRemoteLogStorageProvider;
   /** @internal */
   readonly isMetadataLeader?: () => boolean;
+  /** @internal */
+  readonly forwardRemoteLogMetadata?: (
+    record: KafkaRemoteLogSegmentRecord | KafkaRemoteLogSegmentUpdateRecord,
+    leaderEpoch: number,
+  ) => Promise<bigint>;
   readonly metadataSnapshotMaxRecordBytesBetweenSnapshots?: bigint;
   readonly metadataSnapshotMaxIntervalMs?: bigint;
   readonly defaultPartitions: number;

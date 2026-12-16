@@ -63,11 +63,20 @@ test('Raft peer client routes every controller and broker request to its respons
     close: KafkaConnection.prototype.close,
   };
   const calls = [];
+  const requestTimeouts = [];
   let closeCount = 0;
   KafkaConnection.prototype.connect = async function connect() {};
   KafkaConnection.prototype.request = async function request(options) {
     calls.push(options);
-    const body = responseBodies.get(options.apiKey);
+    requestTimeouts.push({ apiKey: options.apiKey, timeoutMs: this.options.requestTimeoutMs });
+    const body = options.apiKey === 18 && options.apiVersion === 0
+      ? new KafkaEncoder().writeInt16(0).writeArray([
+        { apiKey: 18, minVersion: 0, maxVersion: 5 },
+        { apiKey: 1, minVersion: 12, maxVersion: 12 },
+        { apiKey: 56, minVersion: 2, maxVersion: 3 },
+      ], (version, output) => output.writeInt16(version.apiKey)
+        .writeInt16(version.minVersion).writeInt16(version.maxVersion)).toUint8Array()
+      : responseBodies.get(options.apiKey);
     assert.ok(body, `No fake response for API key ${options.apiKey}`);
     return { correlationId: 1, body };
   };
@@ -130,12 +139,16 @@ test('Raft peer client routes every controller and broker request to its respons
       wantFence: false, wantShutDown: false, offlineLogDirs: [], cordonedLogDirs: null,
     }), heartbeatResponse);
 
-    assert.equal(calls.length, 13);
+    assert.deepEqual(calls.map(({ apiKey, apiVersion }) => [apiKey, apiVersion]), [
+      [70, 0], [94, 0], [18, 3], [55, 2], [52, 2], [53, 1], [54, 1],
+      [18, 0], [18, 3], [1, 12], [59, 1], [18, 0], [18, 3], [56, 3], [67, 0], [62, 4], [63, 2],
+    ]);
     assert.equal(calls[0].requestHeaderVersion, 2);
     assert.equal(calls[0].responseHeaderVersion, 1);
     assert.equal(calls[2].apiVersion, 3);
     assert.equal(calls[2].responseHeaderVersion, 0);
-    assert.equal(closeCount, calls.length);
+    assert.equal(requestTimeouts.find(({ apiKey }) => apiKey === 62)?.timeoutMs, 35_000);
+    assert.equal(closeCount, calls.length - 4);
   } finally {
     KafkaConnection.prototype.connect = originalMethods.connect;
     KafkaConnection.prototype.request = originalMethods.request;
@@ -148,6 +161,11 @@ function encodeApiVersionsBody() {
     name: 'kraft.version', minVersion: 1, maxVersion: 2,
   }], (feature, output) => output.writeCompactString(feature.name)
     .writeInt16(feature.minVersion).writeInt16(feature.maxVersion).writeTaggedFields()).toUint8Array();
-  return new KafkaEncoder().writeInt16(0).writeCompactArray([], () => undefined).writeInt32(0)
+  return new KafkaEncoder().writeInt16(0).writeCompactArray([
+    { apiKey: 18, minVersion: 0, maxVersion: 5 },
+    { apiKey: 1, minVersion: 12, maxVersion: 12 },
+    { apiKey: 56, minVersion: 2, maxVersion: 3 },
+  ], (version, output) => output.writeInt16(version.apiKey)
+    .writeInt16(version.minVersion).writeInt16(version.maxVersion).writeTaggedFields()).writeInt32(0)
     .writeTaggedFields(new Map([[0, supportedFeatures]])).toUint8Array();
 }

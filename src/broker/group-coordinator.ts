@@ -578,7 +578,7 @@ static async open(
     options: KafkaGroupCoordinatorOptions = {},
   ): Promise<KafkaGroupCoordinator> {
     if (!logManager.getTopic(offsetsTopic) && isControllerLeader) {
-      await ensureKafkaOffsetsTopic(logManager, options.offsetsTopicReplicationFactor);
+      await ensureKafkaOffsetsTopic(logManager, options.offsetsTopicReplicationFactor, options.offsetsTopicPartitions);
     }
     const coordinator = new KafkaGroupCoordinator(logManager, broker, options);
     await coordinator.recoverOffsets();

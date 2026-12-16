@@ -92,10 +92,10 @@ export function decodeApiVersionsBody(body: Uint8Array): readonly KafkaApiVersio
   return versions;
 }
 
-export function encodeApiVersionsRequestBodyV3(): Uint8Array {
+export function encodeApiVersionsRequestBodyV3(softwareVersion = kafkaPlatformVersion): Uint8Array {
   return new KafkaEncoder()
     .writeCompactString('kafka-platform')
-    .writeCompactString(kafkaPlatformVersion)
+    .writeCompactString(softwareVersion)
     .writeTaggedFields()
     .toUint8Array();
 }

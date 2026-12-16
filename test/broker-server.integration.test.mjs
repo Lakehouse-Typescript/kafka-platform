@@ -7,7 +7,7 @@ import { connect as createTlsConnection } from 'node:tls';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createTestBrokerServer } from './fixtures/broker-test-harness.mjs';
+import { createTestBrokerServer as createBrokerHarness } from './fixtures/broker-test-harness.mjs';
 import { KafkaClient } from '../dist/client/kafka-client.js';
 import { KafkaConnection } from '../dist/network/kafka-connection.js';
 import { authenticateKafkaConnection } from '../dist/client/sasl.js';
@@ -240,6 +240,11 @@ import {
 
 const clusterId = 'AQEBAQEBAQEBAQEBAQEBAQ';
 
+function createTestBrokerServer(options) {
+  // Most tests use a single broker and do not exercise leadership transfer on shutdown.
+  return createBrokerHarness({ controlledShutdownEnable: false, ...options });
+}
+
 async function reservePort() {
   const server = createServer();
   await new Promise((resolve, reject) => {
@@ -419,6 +424,53 @@ test('broker reports request traffic and failure details through its request obs
   assert.ok(failedEvent.failure instanceof Error);
 });
 
+test('controller traffic remains available while the broker drains', async (t) => {
+  const { broker, address } = await startBroker(t, { controlledShutdownEnable: true });
+  const controllerAddress = broker.controllerAddress;
+  assert.ok(controllerAddress);
+  let enterDrain;
+  const draining = new Promise((resolve) => { enterDrain = resolve; });
+  let releaseDrain;
+  const gate = new Promise((resolve) => { releaseDrain = resolve; });
+  const stop = broker.runtime.stopBrokerLifecycle.bind(broker.runtime);
+  broker.runtime.stopBrokerLifecycle = async (...args) => {
+    enterDrain();
+    await gate;
+    return stop(false, ...args.slice(1));
+  };
+  const closing = broker.close();
+  await draining;
+  const connection = new KafkaConnection({
+    host: controllerAddress.host, port: controllerAddress.port, clientId: 'shutdown-test',
+    connectionTimeoutMs: 1_000, requestTimeoutMs: 1_000, tls: controllerTestTls,
+  });
+  try {
+    await connection.connect();
+    const response = await connection.request({
+      apiKey: 18, apiVersion: 0, body: new Uint8Array(), requestHeaderVersion: 1, responseHeaderVersion: 0,
+    });
+    assert.ok(response.body.byteLength > 0);
+    const client = new KafkaConnection({
+      host: address.host, port: address.port, clientId: 'shutdown-test',
+      connectionTimeoutMs: 1_000, requestTimeoutMs: 1_000,
+    });
+    try {
+      await assert.rejects(async () => {
+        await client.connect();
+        await client.request({
+          apiKey: 18, apiVersion: 0, body: new Uint8Array(), requestHeaderVersion: 1, responseHeaderVersion: 0,
+        });
+      });
+    } finally {
+      client.close();
+    }
+  } finally {
+    connection.close();
+    releaseDrain();
+    await closing;
+  }
+});
+
 test('controller listener requires a trusted client certificate on loopback', async (t) => {
   const { broker } = await startBroker(t);
   const controllerAddress = broker.controllerAddress;
@@ -552,11 +604,11 @@ test('broker validates listener, storage, membership, security, and size options
     [{ maxResponseBytes: 0 }, /response size limit must be a positive/u],
     [{ maxBatchBytes: 60 }, /record batch size limit must be between/u],
     [{ producerIdExpirationMs: 0 }, /producer ID expiration must be a positive/u],
-    [{ logSegmentBytes: 0 }, /log segment size must be a positive/u],
-    [{ logSegmentMs: 0n }, /log segment and retention settings are invalid/u],
-    [{ logRetentionMs: -2n }, /log segment and retention settings are invalid/u],
-    [{ logRetentionBytes: -2n }, /log segment and retention settings are invalid/u],
-    [{ logRetentionCheckIntervalMs: 0 }, /log segment and retention settings are invalid/u],
+    [{ logSegmentBytes: 0 }, /log segment size must be at least 1 MiB/u],
+    [{ logSegmentMs: 0n }, /log segment, retention, and timestamp settings are invalid/u],
+    [{ logRetentionMs: -2n }, /log segment, retention, and timestamp settings are invalid/u],
+    [{ logRetentionBytes: -2n }, /log segment, retention, and timestamp settings are invalid/u],
+    [{ logRetentionCheckIntervalMs: 0 }, /log segment, retention, and timestamp settings are invalid/u],
     [{ tls: { key: 'private-key' } }, /listener BROKER TLS requires/u],
     [{ controllerTls: { cert: 'certificate' } }, /Kafka controller TLS requires/u],
   ];
@@ -681,13 +733,17 @@ test('broker heartbeat retries controller endpoints and surfaces controller erro
   const originalEndpoints = broker.brokerLifecycleEndpoints;
   const originalBrokerHeartbeat = KafkaRaftPeerClient.prototype.brokerHeartbeat;
   const originalBrokerEpoch = broker.brokerEpochValue;
+  const originalBrokerFenced = broker.brokerFenced;
+  const originalReadyToUnfence = broker.brokerReadyToUnfence;
   const endpoints = [1, 2, 3, 4].map((port) => ({ name: 'CONTROLLER', host: '127.0.0.1', port }));
   const attempts = [];
+  const heartbeatTimeouts = [];
   broker.brokerEpochValue = 1n;
   controller.quorumState = { ...originalQuorumState, leaderId: originalQuorumState.leaderId + 1 };
   broker.brokerLifecycleEndpoints = () => endpoints;
   KafkaRaftPeerClient.prototype.brokerHeartbeat = async function brokerHeartbeat() {
     attempts.push(this.options.endpoint.port);
+    heartbeatTimeouts.push(this.options.requestTimeoutMs);
     if (this.options.endpoint.port === 1) {
       return { errorCode: 41, isFenced: true, shouldShutDown: false };
     }
@@ -702,6 +758,14 @@ test('broker heartbeat retries controller endpoints and surfaces controller erro
   try {
     assert.equal((await broker.sendBrokerHeartbeat(logManager, controller))?.errorCode, 0);
     assert.deepEqual(attempts, [1, 2, 3, 4]);
+    assert.deepEqual(heartbeatTimeouts, [1_000, 1_000, 1_000, 1_000]);
+
+    broker.brokerFenced = true;
+    broker.brokerReadyToUnfence = true;
+    assert.equal((await broker.sendBrokerHeartbeat(logManager, controller))?.errorCode, 0);
+    assert.deepEqual(heartbeatTimeouts.slice(4), [35_000, 35_000, 35_000, 35_000]);
+    broker.brokerFenced = originalBrokerFenced;
+    broker.brokerReadyToUnfence = originalReadyToUnfence;
 
     broker.brokerLifecycleEndpoints = () => [endpoints[0]];
     KafkaRaftPeerClient.prototype.brokerHeartbeat = async () => ({
@@ -715,6 +779,8 @@ test('broker heartbeat retries controller endpoints and surfaces controller erro
     broker.brokerEpochValue = undefined;
     assert.equal(await broker.sendBrokerHeartbeat(logManager, controller), undefined);
   } finally {
+    broker.brokerFenced = originalBrokerFenced;
+    broker.brokerReadyToUnfence = originalReadyToUnfence;
     broker.brokerEpochValue = originalBrokerEpoch;
     broker.brokerLifecycleEndpoints = originalEndpoints;
     controller.quorumState = originalQuorumState;
@@ -1512,12 +1578,12 @@ test('controller listener denies Raft mutations and fetches before decoding thei
   const { broker } = await startBroker(t);
   const originalAuthorization = broker.isAuthorized;
   broker.isAuthorized = () => false;
-  const dispatch = (apiKey, apiVersion) => broker.dispatch({
+  const dispatch = (apiKey, apiVersion, body = new Uint8Array()) => broker.dispatch({
     apiKey,
     apiVersion,
     correlationId: 1,
     clientId: 'raft-authz-test',
-    body: new Uint8Array(),
+    body,
   }, new AbortController().signal, 'controller', '127.0.0.1', 'raft-authz-test:1', createKafkaSaslSession(), {
     throttleTimeMs: 0,
     awaitedWaitMs: 0,
@@ -1529,6 +1595,14 @@ test('controller listener denies Raft mutations and fetches before decoding thei
     assert.equal(decodeAlterPartitionResponseV2(await dispatch(56, 2)).errorCode, 31);
     assert.equal(decodeRaftFetchResponseV12(await dispatch(1, 12)).errorCode, 31);
     assert.equal(decodeFetchSnapshotResponse(0, await dispatch(59, 0)).errorCode, 31);
+    for (const version of [4, 6]) {
+      const body = encodeFetchRequest(version, {
+        maxWaitMs: 0, minBytes: 1, maxBytes: 1024,
+        topics: [{ name: '__cluster_metadata', partitions: [{ partitionIndex: 0, fetchOffset: 0n, maxBytes: 1024 }] }],
+      });
+      const response = decodeFetchResponse(version, await dispatch(1, version, body));
+      assert.equal(response.topics[0]?.partitions[0]?.errorCode, 31);
+    }
   } finally {
     broker.isAuthorized = originalAuthorization;
   }
@@ -1736,13 +1810,13 @@ test('broker records follower progress, advances the high watermark, and removes
     isrUpdates.push([...newIsr]);
   };
   try {
-    await broker.recordFollowerFetch('replica-progress', 0, broker.nodeId, 5n, 0n, metadata, log, logManager);
-    await broker.recordFollowerFetch('replica-progress', 0, 3, 5n, 0n, metadata, log, logManager);
-    await broker.recordFollowerFetch('replica-progress', 0, 2, 0n, -1n, metadata, log, logManager);
+    await broker.recordFollowerFetch('replica-progress', 0, broker.nodeId, -1n, 5n, 0n, metadata, log, logManager);
+    await broker.recordFollowerFetch('replica-progress', 0, 3, -1n, 5n, 0n, metadata, log, logManager);
+    await broker.recordFollowerFetch('replica-progress', 0, 2, -1n, 0n, -1n, metadata, log, logManager);
     assert.deepEqual(isrUpdates, [[broker.nodeId]]);
 
-    await broker.recordFollowerFetch('replica-progress', 0, 2, 6n, 0n, metadata, log, logManager);
-    await broker.recordFollowerFetch('replica-progress', 0, 2, 5n, 1n, metadata, log, logManager);
+    await broker.recordFollowerFetch('replica-progress', 0, 2, -1n, 6n, 0n, metadata, log, logManager);
+    await broker.recordFollowerFetch('replica-progress', 0, 2, -1n, 5n, 1n, metadata, log, logManager);
     assert.equal(log.highWatermark, 5n);
     assert.equal(broker.replicaFetchOffsets.get(key).get(2), 5n);
     assert.equal(broker.replicaLogStartOffsets.get(key).get(2), 1n);
@@ -1787,12 +1861,12 @@ test('broker lets an out-of-sync follower rejoin ISR while writes continue', asy
     ? { fenced: false, inControlledShutdown: false }
     : originalRegistration(brokerId);
   try {
-    await broker.recordFollowerFetch('replica-rejoin', 0, 2, 9n, 0n, metadata, log, logManager);
+    await broker.recordFollowerFetch('replica-rejoin', 0, 2, -1n, 9n, 0n, metadata, log, logManager);
     assert.equal(log.highWatermark, 10n);
     assert.deepEqual(isrUpdates, []);
 
     log.logEndOffset = 11n;
-    await broker.recordFollowerFetch('replica-rejoin', 0, 2, 10n, 0n, metadata, log, logManager);
+    await broker.recordFollowerFetch('replica-rejoin', 0, 2, -1n, 10n, 0n, metadata, log, logManager);
     assert.equal(log.highWatermark, 10n);
     assert.deepEqual(isrUpdates, [[broker.nodeId, 2]]);
   } finally {
@@ -1888,7 +1962,7 @@ test('broker submits ISR changes to the controller and skips missing voter or pa
     value: { ...logManager.storageIdentity, controllerVoters: [] },
   });
   try {
-    await broker.submitInSyncReplicaChange('isr-submit-orders', topicId, 0, metadata, metadata.isr, logManager);
+    await broker.submitInSyncReplicaChange('isr-submit-orders', topicId, 0, metadata, metadata.isr, [], logManager);
   } finally {
     if (originalStorageIdentity) {
       Object.defineProperty(logManager, 'storageIdentity', originalStorageIdentity);
@@ -1897,7 +1971,7 @@ test('broker submits ISR changes to the controller and skips missing voter or pa
     }
   }
   await broker.submitInSyncReplicaChange(
-    'isr-submit-orders', 'AgICAgICAgICAgICAgICAg', 0, metadata, metadata.isr, logManager,
+    'isr-submit-orders', 'AgICAgICAgICAgICAgICAg', 0, metadata, metadata.isr, [], logManager,
   );
 
   const originalAlterPartition = KafkaRaftPeerClient.prototype.alterPartition;
@@ -1908,7 +1982,7 @@ test('broker submits ISR changes to the controller and skips missing voter or pa
     return response;
   };
   try {
-    await broker.submitInSyncReplicaChange('isr-submit-orders', topicId, 0, metadata, metadata.isr, logManager);
+    await broker.submitInSyncReplicaChange('isr-submit-orders', topicId, 0, metadata, metadata.isr, [], logManager);
     assert.equal(requests[0]?.brokerId, broker.nodeId);
     assert.equal(requests[0]?.topics[0]?.partitions[0]?.partitionIndex, 0);
     assert.deepEqual(requests[0]?.topics[0]?.partitions[0]?.newIsr, metadata.isr);
@@ -1922,7 +1996,7 @@ test('broker submits ISR changes to the controller and skips missing voter or pa
         leaderEpoch: metadata.leaderEpoch,
       }] }],
     };
-    await broker.submitInSyncReplicaChange('isr-submit-orders', topicId, 0, metadata, metadata.isr, logManager);
+    await broker.submitInSyncReplicaChange('isr-submit-orders', topicId, 0, metadata, metadata.isr, [], logManager);
 
     response = {
       errorCode: 0,
@@ -1933,7 +2007,7 @@ test('broker submits ISR changes to the controller and skips missing voter or pa
         leaderEpoch: metadata.leaderEpoch,
       }] }],
     };
-    await broker.submitInSyncReplicaChange('isr-submit-orders', topicId, 0, metadata, metadata.isr, logManager);
+    await broker.submitInSyncReplicaChange('isr-submit-orders', topicId, 0, metadata, metadata.isr, [], logManager);
     assert.equal(requests.length, 3);
   } finally {
     KafkaRaftPeerClient.prototype.alterPartition = originalAlterPartition;

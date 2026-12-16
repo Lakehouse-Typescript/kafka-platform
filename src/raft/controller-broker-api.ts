@@ -11,10 +11,43 @@ import { decodeAllocateProducerIdsRequest, encodeAllocateProducerIdsResponse } f
 import { assignReplicasToDirsMaxVersion, decodeAssignReplicasToDirsRequest, encodeAssignReplicasToDirsResponse, type KafkaAssignReplicasToDirsResponse } from '../protocol/assign-replicas-to-dirs.js';
 import { noDirectoryId, directoryAssignmentMetadataVersion, brokerSessionTimeoutMs, supportedRegistrationFeatureLevels, metadataCommitResultErrorCode, brokerHeartbeatChangeFields } from './controller-helpers.js';
 import { KafkaRaftControllerState } from './controller-state.js';
+import { decodeRemoteLogMetadataRequest, encodeRemoteLogMetadataResponse } from '../protocol/remote-log-metadata.js';
 
 const producerIdDebug = debuglog('kafka:producer-id');
 
 export class KafkaRaftControllerBrokerApi extends KafkaRaftControllerState {
+  async handleRemoteLogMetadataRequest(body: Uint8Array, authorized: boolean): Promise<Uint8Array> {
+    const failure = (errorCode: number): Uint8Array =>
+      encodeRemoteLogMetadataResponse({ errorCode, committedOffset: -1n });
+    if (!authorized) {
+      return failure(clusterAuthorizationFailed);
+    }
+    if (!this.isLeader || !this.hasCurrentMetadataLeader) {
+      return failure(notController);
+    }
+    if (!this.logManager) {
+      return failure(brokerNotAvailable);
+    }
+    let request;
+    try {
+      request = decodeRemoteLogMetadataRequest(body);
+    } catch {
+      return failure(invalidRequest);
+    }
+    try {
+      const committedOffset = await this.logManager.commitRemoteLogMetadataFromBroker(request);
+      return encodeRemoteLogMetadataResponse({ errorCode: 0, committedOffset });
+    } catch (cause) {
+      if (cause instanceof KafkaBrokerError) {
+        return failure(cause.errorCode);
+      }
+      if (cause instanceof KafkaProtocolError) {
+        return failure(invalidRequest);
+      }
+      return failure(cause instanceof KafkaMetadataCommitTimeoutError ? requestTimedOut : unknownServerError);
+    }
+  }
+
   async handleAllocateProducerIdsRequest(
       apiVersion: number,
       body: Uint8Array,

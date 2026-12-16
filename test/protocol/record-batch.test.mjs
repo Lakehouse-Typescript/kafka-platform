@@ -145,7 +145,7 @@ test('Record batches decode values, headers, tombstones, positions, and producer
   assert.deepEqual(decoded.batches[0], {
     baseOffset: 10n, leaderEpoch: 2, lastOffsetDelta: 2, maxTimestamp: 110n,
     producerId: 42n, producerEpoch: 3, baseSequence: 8, recordCount: 3,
-    checksum: decoded.batches[0].checksum, isTransactional: true, isControlBatch: false,
+    checksum: decoded.batches[0].checksum, isTransactional: true, isControlBatch: false, usesLogAppendTime: false,
     deleteHorizonMs: null,
   });
 

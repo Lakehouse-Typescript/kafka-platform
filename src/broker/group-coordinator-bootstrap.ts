@@ -2,19 +2,18 @@ import { KafkaMetadataCommitTimeoutError } from '../errors.js';
 import type { KafkaLogManager } from '../storage/log-manager.js';
 import { offsetsTopic } from './offset-coordinator.js';
 
-const defaultOffsetsTopicPartitions = 50;
-
 export async function ensureKafkaOffsetsTopic(
   logManager: KafkaLogManager,
   replicationFactor: number | undefined,
+  partitions = 50,
 ): Promise<void> {
   if (replicationFactor === undefined) {
-    await logManager.ensureTopic(offsetsTopic, defaultOffsetsTopicPartitions);
+    await logManager.ensureTopic(offsetsTopic, partitions);
     return;
   }
   const result = await logManager.createTopicIfAbsent(
     offsetsTopic,
-    defaultOffsetsTopicPartitions,
+    partitions,
     30_000,
     replicationFactor,
   );

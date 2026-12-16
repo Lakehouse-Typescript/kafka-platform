@@ -44,7 +44,6 @@ interface PendingRequest {
   readonly timer: ReturnType<typeof setTimeout>;
   readonly signal: AbortSignal | undefined;
   abortListener: (() => void) | undefined;
-  cancelled: boolean;
 }
 
 export interface KafkaResponse {
@@ -53,6 +52,7 @@ export interface KafkaResponse {
 }
 
 const int32Max = 0x7fff_ffff;
+const maxDiscardedResponses = 4_096;
 const connectionRequestObserverDebug = debuglog('kafka:client-request');
 
 export class KafkaConnection {
@@ -60,6 +60,7 @@ export class KafkaConnection {
   private state: 'new' | 'connecting' | 'connected' | 'closed' = 'new';
   private correlationId = 1;
   private readonly pending = new Map<number, PendingRequest>();
+  private readonly discardedResponses = new Set<number>();
   private readonly frameDecoder: KafkaFrameDecoder;
   private connectTimer: ReturnType<typeof setTimeout> | undefined;
   private connectResolve: (() => void) | undefined;
@@ -223,17 +224,23 @@ export class KafkaConnection {
         timer,
         signal: options.signal,
         abortListener: undefined,
-        cancelled: false,
       };
       this.pending.set(correlationId, pending);
       if (pending.signal) {
         pending.abortListener = () => {
-          pending.cancelled = true;
+          this.pending.delete(correlationId);
+          this.clearPendingRequest(pending);
+          this.discardedResponses.add(correlationId);
           pending.reject(pending.signal?.reason ?? new KafkaTransportError('Kafka request aborted'));
+          if (this.discardedResponses.size > maxDiscardedResponses) {
+            this.fail(new KafkaTransportError('Kafka connection has too many discarded responses'));
+          }
         };
         pending.signal.addEventListener('abort', pending.abortListener, { once: true });
         if (pending.signal.aborted) {
           pending.abortListener();
+          this.discardedResponses.delete(correlationId);
+          return;
         }
       }
       try {
@@ -343,6 +350,7 @@ export class KafkaConnection {
     }
     this.frameDecoder.reset();
     this.rejectPending(new KafkaTransportError('Kafka connection closed'));
+    this.discardedResponses.clear();
     const socket = this.socket;
     this.socket = undefined;
     socket?.end();
@@ -352,6 +360,9 @@ export class KafkaConnection {
     try {
       for (const frame of this.frameDecoder.push(chunk)) {
         const correlationId = new KafkaDecoder(frame).readInt32();
+        if (this.discardedResponses.delete(correlationId)) {
+          continue;
+        }
         const pending = this.pending.get(correlationId);
         if (!pending) {
           throw new KafkaProtocolError(
@@ -365,9 +376,7 @@ export class KafkaConnection {
         );
         this.pending.delete(correlationId);
         this.clearPendingRequest(pending);
-        if (!pending.cancelled) {
-          pending.resolve({ correlationId, body });
-        }
+        pending.resolve({ correlationId, body });
       }
     } catch (cause) {
       const error = cause instanceof Error
@@ -391,6 +400,7 @@ export class KafkaConnection {
       this.connectReject = undefined;
     }
     this.rejectPending(error);
+    this.discardedResponses.clear();
     this.socket?.destroy();
     this.socket = undefined;
   }
@@ -412,9 +422,15 @@ export class KafkaConnection {
   }
 
   private nextCorrelationId(): number {
-    const value = this.correlationId;
-    this.correlationId = value === int32Max ? 1 : value + 1;
-    return value;
+    const first = this.correlationId;
+    do {
+      const value = this.correlationId;
+      this.correlationId = value === int32Max ? 1 : value + 1;
+      if (!this.pending.has(value) && !this.discardedResponses.has(value)) {
+        return value;
+      }
+    } while (this.correlationId !== first);
+    throw new KafkaTransportError('Kafka connection has no available correlation IDs');
   }
 
   private encodeRequestFrame(options: KafkaRequestOptions, correlationId: number): Uint8Array {

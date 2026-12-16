@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import type { BigIntStats } from 'node:fs';
 import { advanceProducerState, type FetchBatchSelection, type FileHandle, type KafkaFetchedBatches, type KafkaPartitionLogRemoteSegmentSnapshot, KafkaProtocolError, type LeaderEpochEndOffset, type OversizedFetchSelection, type SelectedFetchBatch, type StoredBatch, decodeRecordSetWithPosition, encodeOffsetIndex, encodePartitionStateSnapshot, encodeTimeIndex, encodeTransactionIndex, filterRecordBatchFromOffset, open } from './partition-log-internal.js';
 import { PartitionLogRecovery } from './partition-log-recovery.js';
 import type { KafkaRemoteLogSegmentFileSource } from './remote-log-storage.js';
@@ -42,6 +43,21 @@ function remoteLogFileHandleSource(file: FileHandle, sizeBytes: bigint): KafkaRe
 }
 
 export class PartitionLogFetch extends PartitionLogRecovery {
+  protected remoteSegmentFingerprint(segment: import('./partition-log-internal.js').LogSegment, fileStat: BigIntStats): Buffer {
+    if (!fileStat.isFile() || fileStat.size !== BigInt(segment.size) || segment.batchIndexChecksum === undefined) {
+      throw new KafkaProtocolError(`Kafka log segment ${segment.path} is not ready for remote storage`);
+    }
+    return createHash('sha256').update([
+      segment.baseOffset.toString(),
+      fileStat.dev.toString(),
+      fileStat.ino.toString(),
+      fileStat.size.toString(),
+      fileStat.mtimeNs.toString(),
+      fileStat.ctimeNs.toString(),
+      segment.batchIndexChecksum.toString(),
+    ].join('\0')).digest();
+  }
+
   fetch(
     offset: bigint,
     maxBytes: number,
@@ -276,17 +292,7 @@ export class PartitionLogFetch extends PartitionLogRecovery {
       return 'skipped';
     }
     const { producerSnapshot, leaderEpochIndex } = this.remotePartitionStateSnapshots(range, lastBatch.endOffset);
-    const fileFingerprint = createHash('sha256')
-      .update([
-        segment.baseOffset.toString(),
-        fileStat.dev.toString(),
-        fileStat.ino.toString(),
-        fileStat.size.toString(),
-        fileStat.mtimeNs.toString(),
-        fileStat.ctimeNs.toString(),
-        segment.batchIndexChecksum.toString(),
-      ].join('\0'))
-      .digest();
+    const fileFingerprint = this.remoteSegmentFingerprint(segment, fileStat);
     const batchIndexFile = await open(this.batchIndexPath(segment), 'r');
     try {
       const batchIndexStat = await batchIndexFile.stat({ bigint: true });
