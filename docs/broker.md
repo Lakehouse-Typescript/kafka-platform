@@ -142,7 +142,8 @@ defaults.
 `kafka-server` reads the KRaft role, quorum, storage, listener, and supported
 broker settings from the properties file. Common supported broker keys include
 `num.partitions`, `default.replication.factor`,
-`offsets.topic.replication.factor`, `min.insync.replicas`,
+`offsets.topic.replication.factor`, `offsets.topic.num.partitions`,
+`transaction.state.log.num.partitions`, `min.insync.replicas`,
 `unclean.leader.election.enable`, `auto.leader.rebalance.enable`,
 `leader.imbalance.check.interval.seconds`, `replica.lag.time.max.ms`,
 `num.replica.fetchers`, `replica.fetch.max.bytes`,
@@ -422,6 +423,8 @@ to display the metadata version required by that feature level.
 | Automatic topic creation | Enabled | `--auto-create-topics`, `--no-auto-create-topics` |
 | Partitions and replicas for new topics | 1 each | `--default-partitions`, `--default-replication-factor` |
 | Consumer offsets topic replicas | Up to 3, capped by configured broker count | `--offsets-topic-replication-factor` (`KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR`) |
+| Consumer offsets topic partitions | 50 | `--offsets-topic-partitions` (`KAFKA_OFFSETS_TOPIC_PARTITIONS`) |
+| Transaction state topic partitions | 50 | `--transaction-state-topic-partitions` (`KAFKA_TRANSACTION_STATE_TOPIC_PARTITIONS`) |
 | Minimum ISR for `acks=all` writes | 1 | `--min-in-sync-replicas` (`KAFKA_MIN_IN_SYNC_REPLICAS`) or `min.insync.replicas` |
 | Follower Fetch per-partition and response limits | 1 MiB; 10 MiB | `replica.fetch.max.bytes`, `replica.fetch.response.max.bytes` |
 | Follower Fetch minimum, wait, and error backoff | 1 byte; 500 ms; 1 second | `replica.fetch.min.bytes`, `replica.fetch.wait.max.ms`, `replica.fetch.backoff.ms` |
@@ -465,6 +468,8 @@ to display the metadata version required by that feature level.
 The consumer offsets topic uses its own replica count, independent of the default
 for user-created topics. Use `alterPartitionReassignments()` to apply the
 configured replica count to an existing offsets topic.
+The offsets and transaction state partition counts apply when their topics are
+created. Keep the settings consistent across brokers in a cluster.
 
 Small concurrent appends can share a data sync during the configured delay.
 With the default 1 ms setting, record sets of 8 KiB or larger bypass that delay

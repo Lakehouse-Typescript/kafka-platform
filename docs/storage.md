@@ -1,17 +1,14 @@
 # Remote log storage
 
-The storage entry point exposes a provider contract for complete Kafka log
-segments, a durable filesystem implementation, and a remote-segment metadata
-manager backed by the broker's replicated metadata log. Applications use these
-APIs to upload segment files, serve byte ranges, list segments, and track each
-segment's committed lifecycle.
+Use this API to store Kafka log segments outside the broker and read them later.
+It includes a filesystem provider and a metadata manager that stores segment
+state in the replicated Kafka metadata log. Providers can upload, read, and list
+segment files, including selected byte ranges.
 
-`KafkaBrokerServer` accepts a `remoteLogStorageProvider` implementation. The
-broker owns the provider for that server instance and calls its optional
-`close()` method during shutdown. `KafkaLogManager` exposes the provider and a
-`KafkaRemoteLogSegmentTransferManager` bound to the broker's metadata manager.
-Applications that manage segment files directly can use the transfer manager
-to commit copy and delete state around provider operations.
+Pass a `remoteLogStorageProvider` to `KafkaBrokerServer`. The broker owns it and
+calls its optional `close()` method when it stops. `KafkaLogManager` exposes the
+provider and a `KafkaRemoteLogSegmentTransferManager`. Use the transfer manager
+to record copy and delete progress when you manage segment files yourself.
 
 ## Broker-managed uploads
 
@@ -25,10 +22,17 @@ Repeated attempts use the committed segment lifecycle and provider identity to
 resume safely. If truncation changes a segment, the broker stores the new
 version before retiring overlapping remote copies.
 
-The active metadata leader performs automatic work for partitions it leads, so
-a single-broker deployment covers every enabled partition. The broker keeps
-local copies available through Fetch, and the provider preserves complete remote
-segments for later reads.
+Each partition leader uploads its own segments. In a multi-broker cluster, it
+sends lifecycle updates to the active metadata controller. The controller
+checks broker and partition leader epochs before committing each update. It also
+uses the shared remote storage namespace to remove files for deleted topics, so
+configure every broker and controller with access to that namespace.
+
+Controller connections use the configured TLS and SASL settings. When
+authorization is enabled, they need the cluster action permission. Brokers
+continue to serve local copies through Fetch, while the provider keeps complete
+remote segments available for later reads. Enable tiering when every broker and
+controller supports the platform's controller metadata API.
 
 Set **remote.copy.lag.ms** or **remote.copy.lag.bytes** to delay new uploads and
 reduce the time that the same segment occupies both tiers. A value of **0** makes
@@ -40,6 +44,13 @@ zero value in either setting makes uploads immediately eligible.
 The corresponding broker defaults are **log.remote.copy.lag.ms** and
 **log.remote.copy.lag.bytes**. Completed remote copies remain available while
 local segments stay in place until copied.
+
+Before removing a local segment, the broker verifies the remote files and
+checks that the local segment still matches the uploaded version. The
+filesystem provider verifies stored checksums. Other providers can implement
+`verifySegment()` using their integrity checks. The broker compares file
+contents with the local copy when that method is absent. Failed verification
+keeps the local segment available and is retried during maintenance.
 
 ListOffsets v9 latest-tiered lookups use the highest committed segment present
 in the provider. Version 11 earliest-pending-upload lookups return the next

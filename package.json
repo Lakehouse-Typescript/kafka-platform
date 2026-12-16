@@ -4,11 +4,11 @@
   "description": "A TypeScript Kafka broker and client built on the Apache Kafka protocol",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/iceberg-capybara/kafka-platform.git"
+    "url": "git+https://github.com/Lakehouse-Typescript/kafka-platform.git"
   },
-  "homepage": "https://github.com/iceberg-capybara/kafka-platform#readme",
+  "homepage": "https://github.com/Lakehouse-Typescript/kafka-platform#readme",
   "bugs": {
-    "url": "https://github.com/iceberg-capybara/kafka-platform/issues"
+    "url": "https://github.com/Lakehouse-Typescript/kafka-platform/issues"
   },
   "keywords": [
     "apache-kafka",
@@ -135,12 +135,13 @@
     "start": "node dist/bin/kafka-server.js",
     "start:schema-registry": "node dist/schema-registry/bin/schema-registry.js",
     "coverage": "npm run build && node --test --experimental-test-coverage \"test/**/*.test.mjs\"",
-    "test": "npm run build && node --test \"test/**/*.test.mjs\"",
+    "test": "npm run build && node --test --test-concurrency=4 \"test/**/*.test.mjs\"",
     "test:package": "node scripts/verify-package-install.mjs",
     "test:librdkafka-idempotence": "node scripts/test-librdkafka-idempotence.mjs",
     "test:chaos": "npm run build && node --test test/compat/crash-recovery.integration.mjs",
     "test:kafka4": "npm run build && node --test test/compat/kafka4.integration.mjs test/compat/kafka4-broker.integration.mjs test/compat/kafka-connect.integration.mjs",
     "test:multi-broker": "npm run build && node --test test/compat/multi-broker.integration.mjs",
+    "test:multi-broker-tiered": "npm run build && node --test test/compat/multi-broker-tiered.integration.mjs",
     "benchmark:throughput": "npm run build && node scripts/benchmark-throughput.mjs",
     "protocol:reference:update": "node scripts/update-kafka-api-reference.mjs",
     "protocol:wire-reference:update": "node scripts/update-kafka-wire-reference.mjs",

@@ -144,6 +144,10 @@ stores in the process options; their writes use the same recoverable changelog
 and processing guarantee as the rest of the topology. `processValues()` offers
 the fixed-key form and preserves the stream's key and partitioning.
 
+Set `loggingEnabled: false` on a processor store to keep its state local.
+Committed local values are retained when a worker is replaced on the same
+instance. A task started on a different instance begins with an empty store.
+
 ~~~ts
 import type {
   KafkaStreamsProcessorContext,
@@ -682,6 +686,10 @@ thread uses its own transactional producer, and its identity stays stable when
 the process restarts with the same `stateDir`. The runtime reads committed
 records. Keep external callback side effects idempotent, using the source topic,
 partition, and offset as an operation key when needed.
+
+When a group change fences a transactional offset commit, the runtime aborts
+the transaction, restores committed task state, and resumes from committed
+source offsets under the current assignment.
 
 Local task state stores can buffer writes until the corresponding batch commits.
 Enable this Kafka Streams behavior with `enable.transactional.statestores` in

@@ -19,11 +19,9 @@ The `client` entry point groups client classes, their option and result types,
 SASL options, and client-facing error classes. Use the storage entry point for
 direct log-manager and partition-log access.
 
-Manage Kafka Connect workers from `kafka-platform/connect` with
-`KafkaConnectRestClient`. It exposes typed connector, task, plugin discovery and
-config metadata, expanded listing, logger administration, plugin validation,
-topic, and connector offset operations over the worker's HTTP REST API. See the
-[Kafka Connect guide](connect.md) for examples.
+Use `KafkaConnectRestClient` from `kafka-platform/connect` to manage workers and
+connectors. It can inspect tasks, validate plugins, and manage offsets and log
+levels. See the [Kafka Connect guide](connect.md) for examples.
 
 Start distributed, standalone, and MirrorMaker 2 workers from an installed
 Apache Kafka distribution with `launchKafkaConnectWorker` or the matching
@@ -113,6 +111,7 @@ class KafkaClient {
   fetchMetadata(
     topics?: readonly KafkaMetadataTopicInput[],
     requestTimeoutMs?: number,
+    allowAutoTopicCreation?: boolean,
   ): Promise<KafkaMetadata>;
   send(options: KafkaSendOptions): Promise<readonly KafkaRecordMetadata[]>;
   flush(): Promise<void>;

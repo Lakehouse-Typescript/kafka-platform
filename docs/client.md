@@ -18,14 +18,14 @@ On this page
 Use Node.js 22.15 or later. Install Kafka Platform from npm:
 
 ```sh
-npm install kafka-platform@0.3.0
+npm install kafka-platform@0.4.0
 ```
 
 To install from this checkout, run `npm ci` and `npm pack` here. Then install
 the archive created by `npm pack` in your application:
 
 ```sh
-npm install /path/to/kafka-platform-0.3.0.tgz
+npm install /path/to/kafka-platform-0.4.0.tgz
 ```
 
 Give the client one or more broker addresses to bootstrap. The client
@@ -161,6 +161,10 @@ immediately. With linger enabled, `send()` resolves when its buffered records
 are acknowledged; call `flush()` to send queued records immediately.
 Calls with different topics, acknowledgement settings, or timeouts are sent
 in separate requests.
+`flush()` waits for sends submitted before the call to settle. Each send
+provides its own delivery result.
+`send()` captures record keys, values, and headers at submission, so callers
+can reuse their buffers after calling it.
 
 ## Consume records
 
@@ -216,6 +220,7 @@ members and retains static members; `REMAIN_IN_GROUP` keeps any member
 registered until its session timeout, and `LEAVE_GROUP` explicitly removes any
 member. If the timeout expires, the consumer closes its broker connections and
 releases its local state. Manual `commit()` remains available.
+Concurrent `close()` calls share the first call's result and options.
 
 ```ts
 await consumer.close({
@@ -392,6 +397,9 @@ Use `consumer.listTopics()` to inspect available topic metadata, or
 `consumer.partitionsFor(topic)` to inspect one topic. Both return snapshots and
 accept `KafkaConsumerMetadataOptions` for a request timeout and abort signal.
 `partitionsFor()` returns an empty array when the topic is unknown.
+Set `allowAutoTopicCreation: false` to look up a topic without creating it.
+The same setting is available as the third argument to `fetchMetadata()` and
+requires Metadata v4 or later.
 
 Use `shareGroupHeartbeat()` and `describeShareGroups()` to manage share group
 membership and inspect its state. Use `streamsGroupHeartbeat()` and

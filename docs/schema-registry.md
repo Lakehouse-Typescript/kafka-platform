@@ -6,16 +6,16 @@ and a typed HTTP client in the `kafka-platform` package.
 ## Features
 
 - Register and look up Avro, JSON Schema, and Protocol Buffers schemas.
-- Register logical type DDL directly and render native schemas with `format=logical`.
-- Manage subjects, versions, references, schema IDs, GUIDs, compatibility,
-  metadata, modes, and contexts through the REST API.
+- Register logical type DDL and render native schemas with `format=logical`.
+- Manage subjects, versions, references, IDs, compatibility, metadata, modes,
+  and contexts through the REST API.
 - Validate JSON Schema drafts 4, 6, 7, 2019-09, and 2020-12.
 - Resolve Avro, JSON Schema, and Protocol Buffers references during registration
   and compatibility checks.
-- Preserve named `CHECK` rules across Avro, JSON Schema, and Protocol Buffers
-  conversions, with `CASE`, `EXTRACT`, `POSITION`, `SUBSTRING`, collection quantifiers,
-  typed literals, and common predicates translated to CEL.
-- Add Flink and Iceberg v2 validity and evolution checks with
+- Preserve named `CHECK` rules when converting Avro, JSON Schema, and Protocol
+  Buffers. Translate common expressions, typed literals, and collection checks
+  to CEL.
+- Check Flink and Iceberg v2 validity and evolution with
   `compatibilityPolicy=LOGICAL`, alongside native compatibility checks.
 - Configure logical compatibility rules with `SCHEMA_LOGICAL_CHECKS`.
 - Store registry state in memory or in a compacted Kafka topic.
@@ -97,6 +97,16 @@ The default compacted topic is `_schemas`, using the standard Schema Registry
 Kafka record format. Set `SCHEMA_REGISTRY_KAFKA_TOPIC` and
 `SCHEMA_REGISTRY_KAFKA_REPLICATION_FACTOR` to customize its name and replication
 factor. The topic uses one partition so registry updates share an ordered log.
+Registry instances coordinate writes through Kafka transactions. Each writer
+replays committed records before allocating IDs, and retries when another
+instance takes over the transactional writer.
+Reads wait for the local replica to catch up with committed Kafka records.
+When using `KafkaRegistryStore.connect`, set `readConsistency: 'local'` to
+read directly from the replica cache when brief replication lag is acceptable.
+The server supports the same setting through
+`SCHEMA_REGISTRY_KAFKA_READ_CONSISTENCY=local`.
+The default `committed` mode uses a Kafka barrier for each read and requires
+permission to write to the registry topic.
 On startup, the server imports an existing TypeScript snapshot from
 `__schema_registry_typescript` when the target topic is empty. Set
 `SCHEMA_REGISTRY_KAFKA_LEGACY_TOPIC` to read a snapshot from another topic. Snapshot import

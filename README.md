@@ -1,80 +1,37 @@
 # kafka-platform
 
-[![CI](https://github.com/iceberg-capybara/kafka-platform/actions/workflows/ci.yml/badge.svg)](https://github.com/iceberg-capybara/kafka-platform/actions/workflows/ci.yml)
+[![CI](https://github.com/Lakehouse-Typescript/kafka-platform/actions/workflows/ci.yml/badge.svg)](https://github.com/Lakehouse-Typescript/kafka-platform/actions/workflows/ci.yml)
 
-Run a Kafka broker in Node.js, or use the TypeScript client with an existing
-Kafka cluster. The broker stores records on disk and manages cluster metadata
-with KRaft, Kafka's metadata quorum protocol. The broker, client, storage, and
-protocol code are building blocks for a broader Kafka platform in TypeScript.
+Kafka Platform provides a Kafka broker and TypeScript tools for Kafka apps.
+Run one or more brokers, or connect an app to an existing Kafka cluster. The
+broker uses KRaft to manage cluster metadata.
 
-## What you can do
+## Features
 
-- Run a single-node or multi-node Kafka broker.
-- Produce and consume records with the TypeScript client.
-- Build typed Kafka Streams topologies with transforms, grouped-stream and
-  grouped-table aggregations, windows, stream merges, materialized tables, and joins.
-- Use producer transactions, consumer groups, share-group consumers with per-record acknowledgements, and Kafka administration APIs.
-- Route rejected and over-limit share-group records to configured dead-letter topics.
-- Start Apache Kafka Connect distributed and standalone workers plus
-  MirrorMaker 2, and manage connectors and replication flows through the
-  Connect REST API.
-- Prepare Kafka Connect internal topics from distributed worker properties.
-- Run Apache Kafka Connect source and sink connectors against the broker.
-- Configure TLS, SASL, ACLs, quotas, replication, and storage.
-- Work with Kafka protocol codecs and storage APIs directly.
+- Run a single-node or multi-node broker with local or remote storage.
+- Produce and consume records, use transactions, and manage topics and groups.
+- Build Kafka Streams apps with joins, windows, and state stores.
+- Run Schema Registry and manage Kafka Connect through its REST API.
+- Configure TLS, SASL, access control, and quotas.
 
-The [protocol guide](docs/protocol.md) lists the API versions supported by each
-listener. CI checks interoperability with Apache Kafka 4.0.2 and 4.4.0,
-including multi-broker replication and crash recovery.
-
-## Schema Registry
-
-Schema Registry is available in the `kafka-platform` package. Import its typed
-API from `kafka-platform/schema-registry`, or install the `schema-registry`
-command with the same package:
-
-```sh
-npm install kafka-platform@0.4.0
-SCHEMA_REGISTRY_STORAGE=memory npx schema-registry
-```
-
-The service listens on `0.0.0.0:8081` by default. See the
-[Schema Registry guide](docs/schema-registry.md) for Kafka-backed storage,
-authentication, TLS, and client usage.
-
-Start it with in-memory storage for local development:
-
-```sh
-npm run build
-SCHEMA_REGISTRY_STORAGE=memory npm run start:schema-registry
-```
-
-## Install the package
-
-Use Node.js 22.15 or later. Install Kafka Platform from npm:
-
-```sh
-npm install kafka-platform@0.4.0
-```
+See the [protocol guide](docs/protocol.md) for supported Kafka APIs. CI checks
+compatibility with Apache Kafka 4.0.2 and 4.4.0.
 
 ## Quickstart
 
-Start a local broker from this repository with Docker Compose. In a first
-terminal, clone the repository and run:
+You need Node.js 22.15 or later and Docker Compose.
+
+In a terminal, clone the repository and start a local broker:
 
 ```sh
-git clone https://github.com/iceberg-capybara/kafka-platform.git
+git clone https://github.com/Lakehouse-Typescript/kafka-platform.git
 cd kafka-platform
 docker compose up --build
 ```
 
-The broker listens on `localhost:9092`. Compose prepares its KRaft storage and
-controller certificate on first start, then keeps broker data in a named
-volume across restarts. For direct host setup, see [Run a broker](docs/broker.md).
+The broker listens at `localhost:9092`.
 
-### Produce and consume a record
-
-In a second terminal, create an npm project and install the package:
+In another terminal, create an app and install the package:
 
 ```sh
 mkdir kafka-platform-quickstart
@@ -83,8 +40,8 @@ npm init -y
 npm install kafka-platform@0.4.0
 ```
 
-Save the following as `example.mjs` and run `node example.mjs`. The broker
-creates the `orders` topic on first use.
+Save this as `example.mjs` and run `node example.mjs`. The broker creates the
+`orders` topic when the app first writes to it.
 
 ```js
 import { KafkaClient } from 'kafka-platform/client';
@@ -100,9 +57,12 @@ try {
     topic: 'orders',
     messages: [{ key: 'order-42', value: 'Order created' }],
   });
-
   await consumer.subscribe(['orders']);
-  for (const record of await consumer.poll()) {
+  let records = [];
+  while (records.length === 0) {
+    records = await consumer.poll();
+  }
+  for (const record of records) {
     console.log(Buffer.from(record.value ?? []).toString('utf8'));
   }
   await consumer.commit();
@@ -111,51 +71,45 @@ try {
 }
 ```
 
-The program prints:
+To stop the broker, press Ctrl+C. Run `docker compose down` to stop it and keep
+its data. Add `--volumes` to remove the data too.
 
-```text
-Order created
+## Package imports
+
+- Broker and shared APIs: `kafka-platform`
+- Kafka client: `kafka-platform/client`
+- Kafka Streams: `kafka-platform/streams`
+- Kafka Connect client and worker launcher: `kafka-platform/connect`
+- Schema Registry client: `kafka-platform/schema-registry`
+- Protocol and storage APIs: `kafka-platform/protocol`, `kafka-platform/storage`
+
+To start Schema Registry for local development, run this from an app with the
+package installed:
+
+```sh
+SCHEMA_REGISTRY_STORAGE=memory npx schema-registry
 ```
 
-Stop the broker with Ctrl+C. Run `docker compose down` to stop it while
-keeping its data, or `docker compose down --volumes` to remove the data too.
+The service listens at `0.0.0.0:8081`. See the
+[Schema Registry guide](docs/schema-registry.md) for more options.
 
 ## Guides
 
-| I want to… | Guide |
-| --- | --- |
-| Look up package classes, methods, and types | [TypeScript API reference](docs/api.md) |
-| Contribute to the project | [Contributing](CONTRIBUTING.md) |
-| Review package capabilities by release | [Changelog](CHANGELOG.md) |
-| Report a potential security issue | [Security policy](SECURITY.md) |
-| Connect an app, send records, or join a consumer group | [TypeScript client](docs/client.md) |
-| Build and run a Kafka Streams topology | [TypeScript Streams](docs/streams.md) |
-| Create, inspect, pause, or restart Kafka Connect connectors | [Kafka Connect client](docs/connect.md) |
-| Configure storage, start a cluster, or embed a broker | [Run a broker](docs/broker.md) |
-| Store Kafka log segments and commit lifecycle metadata | [Remote log storage](docs/storage.md) |
-| Produce, consume, and benchmark records; list all group types and manage consumer, share, and Streams groups, reset classic Streams applications, inspect offsets and log directories, plan replica placement, and administer feature levels, transactions, quorum membership, leader elections, ACLs, configs, quotas, SCRAM credentials, and delegation tokens from a terminal | [Kafka command line](docs/cli.md) |
-| Set up TLS, SASL including GSSAPI, ACLs, or delegation tokens | [Secure a broker](docs/security.md) |
-| Inspect API versions or look up Kafka wire behavior | [Kafka protocol](docs/protocol.md) and `kafka-cluster api-versions` |
+- [Client](docs/client.md) — connect, produce, and consume.
+- [Streams](docs/streams.md) — build stream-processing apps.
+- [Broker](docs/broker.md) — configure and run brokers.
+- [Command line](docs/cli.md) — administer Kafka from a terminal.
+- [Kafka Connect](docs/connect.md) — manage connectors and MirrorMaker 2.
+- [Storage](docs/storage.md) — configure local and remote log storage.
+- [Security](docs/security.md) — configure TLS, SASL, and access control.
+- [Protocol](docs/protocol.md) — check supported Kafka APIs.
+- [API reference](docs/api.md) — find classes, methods, and types.
+- [Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md) · [Security policy](SECURITY.md)
 
 ## Development
 
-Run `npm test` to build the package and run the tests. Run `npm run lint` and
-`npm run typecheck` to check the TypeScript source. With Docker running, use
-`npm run test:kafka4` to exercise the TypeScript client against Apache Kafka
-4.0 and Apache's Java console client against the TypeScript broker. Set
-`KAFKA_JAVA_CLIENT_BIN_DIR` to a local Kafka `bin` directory to run the
-broker-side check without Docker. Run `npm run test:multi-broker` to verify an
-`acks=-1` write across a three-broker cluster.
-
-Run `npm run benchmark:throughput` for three independent single-broker runs
-with 100-byte records. The JSON reports cold-start consume throughput, first
-poll latency, post-rebalance consume throughput, and median rates. Use
-`-- --records=200000 --batch-size=200` to adjust the workload.
-
-CI checks lint, types, and tests on Node.js 22 and 24, and verifies the packed
-package on Node.js 22. It also checks client and broker interoperability with
-Apache Kafka 4.0.2 and 4.4.0, including multi-broker replication and crash
-recovery.
+Run `npm test`, `npm run lint`, and `npm run typecheck` to check the project.
+Run `npm run test:multi-broker` to test replication across three brokers.
 
 ## License
 
