@@ -17,6 +17,7 @@ interface StateStoreTransaction {
   readonly pendingBytesByStore: Map<string, number>;
   pendingBytes: number;
   active: boolean;
+  unloggedOnly: boolean;
 }
 
 const stateStoreDelete = Symbol('kafka-streams-state-store-delete');
@@ -50,6 +51,7 @@ function unwrapProxy<T extends object>(value: T, proxies: WeakMap<object, object
 /** @internal */
 export class KafkaStreamsStateStoreBuffer {
   private readonly stateStoresByName: ReadonlyMap<string, KafkaStreamsStateStore>;
+  private readonly hasUnloggedStores: boolean;
   private readonly transactions = new Set<StateStoreTransaction>();
   private readonly transactionStorage = new AsyncLocalStorage<StateStoreTransaction>();
   private readonly pendingBytesByStore = new Map<string, number>();
@@ -59,6 +61,7 @@ export class KafkaStreamsStateStoreBuffer {
 
   constructor(stateStores: readonly KafkaStreamsStateStore[]) {
     this.stateStoresByName = new Map(stateStores.map((stateStore) => [stateStore.name, stateStore]));
+    this.hasUnloggedStores = stateStores.some(({ loggingEnabled }) => loggingEnabled === false);
   }
 
   get uncommittedBytes(): number {
@@ -80,6 +83,7 @@ export class KafkaStreamsStateStoreBuffer {
       pendingBytesByStore: new Map(),
       pendingBytes: 0,
       active: false,
+      unloggedOnly: false,
     };
     this.transactions.add(transaction);
     return this.transactionStorage.run(transaction, async () => {
@@ -94,7 +98,7 @@ export class KafkaStreamsStateStoreBuffer {
     });
   }
 
-  begin(): void {
+  begin(unloggedOnly = false): void {
     const transaction = this.transactionStorage.getStore();
     if (transaction === undefined) {
       throw new KafkaProtocolError('Kafka Streams state-store transaction context is missing');
@@ -102,6 +106,10 @@ export class KafkaStreamsStateStoreBuffer {
     if (transaction.active) {
       throw new KafkaProtocolError('Kafka Streams state-store buffer already has an active transaction');
     }
+    if (unloggedOnly && !this.hasUnloggedStores) {
+      return;
+    }
+    transaction.unloggedOnly = unloggedOnly;
     transaction.active = true;
   }
 
@@ -350,7 +358,7 @@ export class KafkaStreamsStateStoreBuffer {
     value: KafkaStreamsWindowJoinStoredValue,
   ): void {
     const transaction = this.transactionStorage.getStore();
-    if (transaction === undefined || !transaction.active) {
+    if (transaction === undefined || !transaction.active || (transaction.unloggedOnly && stateStore.loggingEnabled !== false)) {
       base.set(key, value);
       return;
     }
@@ -368,7 +376,7 @@ export class KafkaStreamsStateStoreBuffer {
     key: string,
   ): boolean {
     const transaction = this.transactionStorage.getStore();
-    if (transaction === undefined || !transaction.active) {
+    if (transaction === undefined || !transaction.active || (transaction.unloggedOnly && stateStore.loggingEnabled !== false)) {
       return base.delete(key);
     }
     if (this.read(base, key) === undefined) {

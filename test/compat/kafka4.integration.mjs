@@ -75,8 +75,10 @@ test('client produces and consumes through Apache Kafka 4.x', { timeout: 90_000 
 
     await waitForBroker(transactionalClient);
     transactionalClient.beginTransaction();
-    await transactionalClient.send({ topic, messages: [{ key: 'transaction', value: `committed-${id}` }] });
-    await transactionalClient.commitTransaction();
+    const transactionSend = transactionalClient.send({
+      topic, messages: [{ key: 'transaction', value: `committed-${id}` }],
+    });
+    await Promise.all([transactionSend, transactionalClient.commitTransaction()]);
     transactionalClient.beginTransaction();
     await transactionalClient.send({ topic, messages: [{ key: 'transaction', value: `aborted-${id}` }] });
     await transactionalClient.abortTransaction();

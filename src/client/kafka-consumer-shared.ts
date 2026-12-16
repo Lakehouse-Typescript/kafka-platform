@@ -236,6 +236,7 @@ export interface KafkaConsumerPollOptions {
 export interface KafkaConsumerMetadataOptions {
   readonly requestTimeoutMs?: number;
   readonly signal?: AbortSignal;
+  readonly allowAutoTopicCreation?: boolean;
 }
 
 export type KafkaConsumerRebalanceCallback = (

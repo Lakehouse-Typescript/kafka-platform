@@ -12,7 +12,8 @@ export async function ensureKafkaStreamsChangelogTopic(options: {
   readonly signal: AbortSignal;
   readonly logConfig?: Readonly<Record<string, string>>;
 }): Promise<void> {
-  let changelogPartitions = await options.consumer.partitionsFor(options.changelogTopic, { signal: options.signal });
+  const lookupOptions = { signal: options.signal, allowAutoTopicCreation: false };
+  let changelogPartitions = await options.consumer.partitionsFor(options.changelogTopic, lookupOptions);
   if (changelogPartitions.length === 0) {
     const created = await options.client.admin.topics.createTopics({
       topics: [{
@@ -32,7 +33,7 @@ export async function ensureKafkaStreamsChangelogTopic(options: {
           `Kafka error ${result?.errorCode ?? 'unknown'}`}`,
       );
     }
-    changelogPartitions = await options.consumer.partitionsFor(options.changelogTopic, { signal: options.signal });
+    changelogPartitions = await options.consumer.partitionsFor(options.changelogTopic, lookupOptions);
   }
   if (changelogPartitions.length !== options.partitionCount) {
     throw new KafkaProtocolError(

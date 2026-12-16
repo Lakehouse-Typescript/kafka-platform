@@ -113,7 +113,7 @@ import { KafkaStreamsAssignedStateRuntime } from './streams-assigned-state-runti
 import { KafkaStreamsTopologyExecutor } from './streams-topology-executor.js';
 import { KafkaStreamsThreadRuntime } from './streams-thread-runtime.js';
 import { KafkaStreamsThreadScalingRuntime } from './streams-thread-scaling-runtime.js';
-import { KafkaStreamsApplicationShutdownError } from './streams-errors.js';
+import { KafkaStreamsApplicationShutdownError, throwKafkaStreamsOffsetCommitError } from './streams-errors.js';
 import { closeKafkaStreamsResources } from './streams-close-runtime.js';
 import { kafkaStreamsLocalThreadMetadata } from './streams-thread-metadata.js';
 import {
@@ -611,7 +611,7 @@ export class KafkaStreams {
       classicAssignorOptions,
       stateRuntime: this.stateRuntime,
       clearQueryablePartitions: () => this.stateStorePositionTracker.clearQueryablePartitions(),
-      processingControl: this.processingControl,
+      getProcessingControl: () => this.processingControl,
       classicAssignmentMembership: this.classicAssignmentMembership,
     });
   }
@@ -1319,9 +1319,7 @@ export class KafkaStreams {
           producer.beginTransaction();
           this.transactionClients.get(threadIndex)!.active = true;
         }
-        if (this.enableTransactionalStateStores) {
-          this.stateStoreBuffer.begin();
-        }
+        this.stateStoreBuffer.begin(!this.enableTransactionalStateStores);
       };
 
       const outputBatches = new Map<string, KafkaStreamsSinkBatch>();
@@ -1362,19 +1360,15 @@ export class KafkaStreams {
         if (exactlyOnce) {
           if (committedOffsets.length > 0) {
             await producer.sendOffsetsToTransaction(
-              this.applicationId,
-              committedOffsets,
-              consumer.groupMetadata(),
-            );
+              this.applicationId, committedOffsets, consumer.groupMetadata(),
+            ).catch(throwKafkaStreamsOffsetCommitError);
           }
           await producer.commitTransaction();
           transaction!.active = false;
         } else if (committedOffsets.length > 0) {
           await consumer.commit(committedOffsets);
         }
-        if (this.enableTransactionalStateStores) {
-          this.stateStoreBuffer.commit();
-        }
+        this.stateStoreBuffer.commit();
         this.stateStorePositionTracker.commit();
         try {
           await persistCommittedKafkaStreamsStateStoreSnapshots({
@@ -1490,9 +1484,7 @@ export class KafkaStreams {
       try {
         await abortKafkaStreamsTransaction(this.transactionClients, threadIndex);
       } catch {}
-      if (this.enableTransactionalStateStores) {
-        this.stateStoreBuffer.abort();
-      }
+      this.stateStoreBuffer.abort();
       this.stateStorePositionTracker.rollback();
       throw cause;
     }

@@ -1,5 +1,5 @@
-import { memberIdRequired, unknownMemberId } from '../protocol/error-codes.js';
-import { KafkaProtocolError, KafkaTransportError } from '../errors.js';
+import { illegalGeneration, memberIdRequired, rebalanceInProgress, unknownMemberId } from '../protocol/error-codes.js';
+import { KafkaBrokerError, KafkaProtocolError, KafkaTransportError } from '../errors.js';
 import type { KafkaMetadata } from '../protocol/metadata.js';
 import { consumerGroupHeartbeatApiKey, decodeConsumerGroupHeartbeatResponse, encodeConsumerGroupHeartbeatRequest, type KafkaConsumerGroupTopicPartitions, type KafkaConsumerGroupHeartbeatResponse } from '../protocol/consumer-group.js';
 import { emitKafkaLog } from '../observability.js';
@@ -16,6 +16,16 @@ import { KafkaConsumerBase } from './kafka-consumer-base.js';
 import { performance } from 'node:perf_hooks';
 
 type KafkaConsumerCloseOutcome = { readonly failed: false } | { readonly failed: true; readonly error: unknown };
+
+function isRetryableClassicGroupSync(cause: unknown): boolean {
+  return isKafkaTransportFailure(cause) ||
+    (cause instanceof KafkaBrokerError && isRetryableClassicGroupError(cause.errorCode));
+}
+
+function isRetryableClassicGroupError(errorCode: number): boolean {
+  return coordinatorErrorCodes.has(errorCode) ||
+    [illegalGeneration, unknownMemberId, rebalanceInProgress].includes(errorCode);
+}
 
 interface KafkaConsumerCloseTimeout {
   pause(): void;
@@ -102,6 +112,8 @@ function deferCooperativeStickyTransfers(
 }
 
 export abstract class KafkaConsumerGroup extends KafkaConsumerBase {
+  private closeOperation: Promise<void> | undefined;
+
   private unsubscribeOperation: Promise<void> | undefined;
 
   private closeTimeoutState: KafkaConsumerCloseTimeout | undefined;
@@ -213,6 +225,7 @@ export abstract class KafkaConsumerGroup extends KafkaConsumerBase {
     let retryBackoffMs = 25;
     let lastCoordinatorError: Error | undefined;
     let joined: ReturnType<typeof decodeJoinGroupResponse> | undefined;
+    let syncedAssignment: Uint8Array | undefined;
     let memberIdRetryUsed = false;
     while (true) {
       if (!this.currentCoordinator) {
@@ -308,7 +321,7 @@ export abstract class KafkaConsumerGroup extends KafkaConsumerBase {
         this.memberId = joined.memberId;
         continue;
       }
-      if (coordinatorErrorCodes.has(joined.errorCode) || joined.errorCode === unknownMemberId) {
+      if (isRetryableClassicGroupError(joined.errorCode)) {
         lastCoordinatorError = brokerError(joined.errorCode, 'JoinGroup');
         await this.handleCoordinatorError(joined.errorCode);
         joined = undefined;
@@ -323,6 +336,16 @@ export abstract class KafkaConsumerGroup extends KafkaConsumerBase {
         retryBackoffMs = Math.min(retryBackoffMs * 2, 1_000);
         continue;
       }
+      if (joined.errorCode === 0) {
+        try {
+          syncedAssignment = await this.syncJoinedConsumerGroup(joined, signal);
+        } catch (cause) {
+          await this.waitForClassicGroupSyncRetry(cause, retryDeadline, retryBackoffMs, signal);
+          joined = undefined;
+          retryBackoffMs = Math.min(retryBackoffMs * 2, 1_000);
+          continue;
+        }
+      }
       break;
     }
     if (!joined) {
@@ -334,7 +357,7 @@ export abstract class KafkaConsumerGroup extends KafkaConsumerBase {
     if (joined.errorCode === 0) {
       this.rejoinReason = null;
     }
-    const assignment = await this.syncJoinedConsumerGroup(joined, signal);
+    const assignment = syncedAssignment ?? await this.syncJoinedConsumerGroup(joined, signal);
     const assignmentCallbacks = await this.applyClassicGroupAssignment(
       assignment,
       previouslyAssigned,
@@ -349,6 +372,17 @@ export abstract class KafkaConsumerGroup extends KafkaConsumerBase {
     if (callbackFailed) {
       throw callbackError;
     }
+  }
+
+  private async waitForClassicGroupSyncRetry(
+    cause: unknown, deadline: number, backoffMs: number, signal?: AbortSignal,
+  ): Promise<void> {
+    throwIfAborted(signal);
+    const remainingMs = deadline - Date.now();
+    if (!isRetryableClassicGroupSync(cause) || remainingMs <= 0) {throw cause;}
+    if (isKafkaTransportFailure(cause)) {this.currentCoordinator = undefined;}
+    this.needsRejoin = true;
+    await waitForAbort(new Promise<void>((resolve) => setTimeout(resolve, Math.min(backoffMs, remainingMs))), signal);
   }
 
   protected async applyClassicGroupAssignment(
@@ -1029,13 +1063,31 @@ export abstract class KafkaConsumerGroup extends KafkaConsumerBase {
   }
 
   async close(options: KafkaConsumerCloseOptions = {}): Promise<void> {
-    const { timeoutMs, groupMembershipOperation } = resolveConsumerCloseOptions(options);
-    if (this.closed || this.closing) {
+    const resolvedOptions = resolveConsumerCloseOptions(options);
+    if (this.closed && !this.closeOperation) {
       return;
     }
     if (this.rebalanceCallbackDepth > 0) {
       throw new KafkaTransportError('Cannot close the consumer while a rebalance callback is running');
     }
+    if (this.closeOperation) {
+      return this.closeOperation;
+    }
+    const operation = this.closeInternal(resolvedOptions);
+    this.closeOperation = operation;
+    try {
+      await operation;
+    } finally {
+      if (this.closeOperation === operation) {
+        this.closeOperation = undefined;
+      }
+    }
+  }
+
+  private async closeInternal({
+    timeoutMs,
+    groupMembershipOperation,
+  }: ReturnType<typeof resolveConsumerCloseOptions>): Promise<void> {
     this.closing = true;
     const retainsMembership = groupMembershipOperation === 'REMAIN_IN_GROUP' ||
       (groupMembershipOperation === 'DEFAULT' && this.groupInstanceId !== null);
@@ -1189,6 +1241,9 @@ export abstract class KafkaConsumerGroup extends KafkaConsumerBase {
   }
 
   private finishClose(): void {
+    if (this.closed) {
+      return;
+    }
     this.closed = true;
     this.closing = false;
     this.releaseTelemetryMetrics();

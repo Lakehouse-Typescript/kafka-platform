@@ -51,20 +51,40 @@ export abstract class KafkaClientProducer extends KafkaClientConnection {
   async send(options: KafkaSendOptions): Promise<readonly KafkaRecordMetadata[]> {
     const deliveryDeadlineMs = Date.now() + this.deliveryTimeoutMs;
     const timeoutMs = this.validateSendOptions(options);
-    if (this.lingerMs > 0) {
-      return this.sendBuffered(options, timeoutMs, deliveryDeadlineMs);
-    }
+    const snapshot = { ...options, messages: options.messages.map(snapshotProduceMessage) };
+    const operation = this.lingerMs > 0
+      ? this.sendBuffered(snapshot, timeoutMs, deliveryDeadlineMs)
+      : this.sendUnbuffered(snapshot, timeoutMs, deliveryDeadlineMs);
+    const completion = operation.then(() => undefined, (cause: unknown) => {
+      if (this.transactionalId !== undefined && this.transactionActive) {
+        this.transactionFailure ??= cause instanceof Error ? cause : new Error(String(cause));
+      }
+    });
+    this.pendingSends.add(completion);
+    void completion.then(() => this.pendingSends.delete(completion));
+    return operation;
+  }
+
+  private async sendUnbuffered(
+    options: KafkaSendOptions,
+    timeoutMs: number,
+    deliveryDeadlineMs: number,
+  ): Promise<readonly KafkaRecordMetadata[]> {
     await this.connectForDeliveryDeadline(deliveryDeadlineMs);
     this.onProducerQueueTime(0);
-    return this.sendImmediately(options, timeoutMs, false, deliveryDeadlineMs);
+    return this.sendImmediately(options, timeoutMs, false, deliveryDeadlineMs, true);
   }
 
   async flush(): Promise<void> {
-    while (this.bufferedSendPreparations.size > 0) {
-      await Promise.all(this.bufferedSendPreparations);
+    const sends = [...this.pendingSends];
+    const sendTail = this.idempotentSendTail;
+    await Promise.all(this.bufferedSendPreparations);
+    try {
+      await this.flushPendingBufferedProduceBatch();
+    } finally {
+      await Promise.all(sends);
+      await sendTail;
     }
-    await this.flushPendingBufferedProduceBatch();
-    await this.idempotentSendTail;
   }
 
   protected validateSendOptions(options: KafkaSendOptions): number {
@@ -91,6 +111,9 @@ export abstract class KafkaClientProducer extends KafkaClientConnection {
       }
       if (this.transactionPreparing) {
         throw new KafkaProtocolError('A Kafka transaction is being prepared');
+      }
+      if (this.transactionEnding) {
+        throw new KafkaProtocolError('A Kafka transaction is being completed');
       }
       if (this.transactionPrepared) {
         throw new KafkaProtocolError('A prepared Kafka transaction only allows commit, abort, or completion');
@@ -500,7 +523,7 @@ export abstract class KafkaClientProducer extends KafkaClientConnection {
 
     const messages = options.messages.map((message) => {
       const selectedPartition = this.selectPartition(message, partitions, options.topic);
-      return snapshotProduceMessage({ ...message, partition: selectedPartition.partitionIndex });
+      return { ...message, partition: selectedPartition.partitionIndex };
     });
     const enqueuedAt = performance.now();
     const estimatedBytesByPartition = new Map<number, number>();

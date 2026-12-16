@@ -139,6 +139,7 @@ export class KafkaShareConsumer {
   private heartbeatInFlight: Promise<void> | undefined;
   private heartbeatQueue: Promise<void> = Promise.resolve();
   private membershipOperation: Promise<void> | undefined;
+  private closeOperation: Promise<void> | undefined;
   private heartbeatError: unknown;
   private lastPollAt = Date.now();
   private currentAcquisitionLockTimeoutMs: number | undefined;
@@ -358,9 +359,24 @@ export class KafkaShareConsumer {
   }
 
   async close(): Promise<void> {
+    if (this.closeOperation) {
+      return this.closeOperation;
+    }
     if (this.closed) {
       return;
     }
+    const operation = this.closeInternal();
+    this.closeOperation = operation;
+    try {
+      await operation;
+    } finally {
+      if (this.closeOperation === operation) {
+        this.closeOperation = undefined;
+      }
+    }
+  }
+
+  private async closeInternal(): Promise<void> {
     this.closing = true;
     if (this.heartbeatTimer !== undefined) {
       clearTimeout(this.heartbeatTimer);

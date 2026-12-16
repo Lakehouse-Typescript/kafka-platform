@@ -587,8 +587,12 @@ export function deriveScramSaltedPassword(
   });
 }
 
-export function metadataRequestBody(topics: readonly KafkaMetadataTopicInput[] | undefined, apiVersion: number): Uint8Array {
-  return encodeMetadataRequest(apiVersion, topics ?? null, true);
+export function metadataRequestBody(
+  topics: readonly KafkaMetadataTopicInput[] | undefined,
+  apiVersion: number,
+  allowAutoTopicCreation = true,
+): Uint8Array {
+  return encodeMetadataRequest(apiVersion, topics ?? null, allowAutoTopicCreation);
 }
 
 export function assertMetadataSuccess(metadata: KafkaMetadata): void {
@@ -696,6 +700,7 @@ export async function requestKafkaAdminOnController(
   apiKey: number,
   supportedVersions: ApiVersionRange,
   bodyForVersion: (apiVersion: number) => Uint8Array,
+  minimumTimeoutMs?: number,
 ): Promise<{ readonly response: KafkaResponse; readonly apiVersion: number }> {
   const apiVersion = negotiateApiVersion(apiVersions, apiKey, supportedVersions);
   const response = await connection.request({
@@ -704,6 +709,7 @@ export async function requestKafkaAdminOnController(
     body: bodyForVersion(apiVersion),
     requestHeaderVersion: requestHeaderVersion(apiKey, apiVersion),
     responseHeaderVersion: responseHeaderVersion(apiKey, apiVersion),
+    ...(minimumTimeoutMs === undefined ? {} : { minimumTimeoutMs }),
   });
   return { response, apiVersion };
 }

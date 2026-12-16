@@ -1,4 +1,4 @@
-import { concurrentTransactions, kafkaErrorNames as brokerErrorNames, unknownTopicId } from '../protocol/error-codes.js';
+import { brokerNotAvailable, concurrentTransactions, kafkaErrorNames as brokerErrorNames, requestTimedOut, unknownTopicId } from '../protocol/error-codes.js';
 import { KafkaBrokerError, KafkaProtocolError, KafkaTransportError } from '../errors.js';
 import { decodeDescribeTransactionsResponse, describeTransactionsApiKey, describeTransactionsMaxVersion, describeTransactionsMinVersion, encodeDescribeTransactionsRequest, type KafkaDescribeTransactionsResponse } from '../protocol/transaction-admin.js';
 import { decodeAddOffsetsToTxnResponse, decodeAddPartitionsToTxnResponse, decodeEndTxnResponse, decodeTxnOffsetCommitResponse, decodeWriteTxnMarkersResponse, encodeAddOffsetsToTxnRequest, encodeAddPartitionsToTxnRequest, encodeEndTxnRequest, encodeTxnOffsetCommitRequest, encodeWriteTxnMarkersRequest, addOffsetsToTxnApiKey, addOffsetsToTxnApiMaxVersion, addPartitionsToTxnApiKey, addPartitionsToTxnClientApiMaxVersion, endTxnApiKey, endTxnApiMaxVersion, endTxnApiMaxVersionBeforeTransactionV2, txnOffsetCommitApiKey, txnOffsetCommitApiMaxVersion, txnOffsetCommitApiMaxVersionBeforeTransactionV2, writeTxnMarkersApiKey, writeTxnMarkersApiMaxVersion, writeTxnMarkersApiMinVersion, type KafkaTxnOffsetCommitTopic, type KafkaTxnOffsetCommitTopicV0 } from '../protocol/transaction.js';
@@ -27,7 +27,7 @@ export abstract class KafkaClientTransactions extends KafkaClientAdmin {
     if (typeof keepPreparedTxn !== 'boolean') {
       throw new KafkaProtocolError('keepPreparedTxn must be a boolean');
     }
-    if (this.transactionActive || this.transactionPreparing || this.transactionPrepared) {
+    if (this.transactionActive || this.transactionPreparing || this.transactionEnding || this.transactionPrepared) {
       throw new KafkaProtocolError('Complete the active Kafka transaction before initializing it again');
     }
     const transactionalId = this.transactionalId;
@@ -93,12 +93,18 @@ export abstract class KafkaClientTransactions extends KafkaClientAdmin {
     if (this.transactionPreparing) {
       throw new KafkaProtocolError('A Kafka transaction is already being prepared');
     }
+    if (this.transactionEnding) {
+      throw new KafkaProtocolError('A Kafka transaction is being completed');
+    }
     if (this.transactionFailure) {
       throw this.transactionFailure;
     }
     this.transactionPreparing = true;
     try {
       await this.flush();
+      if (this.transactionFailure) {
+        throw this.transactionFailure;
+      }
       await this.ensureProducerIdentity();
       if (this.transactionProducerIdentity === undefined || this.producerId === undefined) {
         throw new KafkaProtocolError('Kafka transaction producer identity is not initialized');
@@ -115,6 +121,9 @@ export abstract class KafkaClientTransactions extends KafkaClientAdmin {
   }
 
   async completeTransaction(preparedTxnState: KafkaPreparedTxnState | string): Promise<void> {
+    if (this.transactionEnding) {
+      throw new KafkaProtocolError('A Kafka transaction is being completed');
+    }
     if (this.transactionPreparing) {
       throw new KafkaProtocolError('Wait for Kafka transaction preparation to finish before completing it');
     }
@@ -275,7 +284,7 @@ export abstract class KafkaClientTransactions extends KafkaClientAdmin {
     if (this.transactionalId === undefined) {
       throw new KafkaProtocolError('Configure transactionalId to use Kafka transactions');
     }
-    if (this.transactionActive) {
+    if (this.transactionActive || this.transactionEnding) {
       throw new KafkaProtocolError('A Kafka transaction is already active');
     }
     this.transactionFailure = undefined;
@@ -313,6 +322,9 @@ export abstract class KafkaClientTransactions extends KafkaClientAdmin {
     if (this.transactionPreparing) {
       throw new KafkaProtocolError('A Kafka transaction is being prepared');
     }
+    if (this.transactionEnding) {
+      throw new KafkaProtocolError('A Kafka transaction is being completed');
+    }
     if (this.transactionPrepared) {
       throw new KafkaProtocolError('A prepared Kafka transaction only allows commit, abort, or completion');
     }
@@ -338,9 +350,6 @@ export abstract class KafkaClientTransactions extends KafkaClientAdmin {
   ): Promise<void> {
     if (!this.transactionActive) {
       throw new KafkaProtocolError('No Kafka transaction is active');
-    }
-    if (this.transactionPreparing) {
-      throw new KafkaProtocolError('Wait for Kafka transaction preparation to finish before completing it');
     }
     if (this.transactionFailure) {
       throw this.transactionFailure;
@@ -602,25 +611,32 @@ export abstract class KafkaClientTransactions extends KafkaClientAdmin {
     if (!this.transactionActive) {
       throw new KafkaProtocolError('No Kafka transaction is active');
     }
-    await this.flushPendingBufferedProduceBatch().catch(() => undefined);
-    await this.idempotentSendTail;
-    this.validateTransactionEnd(committed);
-    if (!this.transactionHasOperations) {
-      await this.endEmptyTransaction();
-      return;
+    if (this.transactionPreparing || this.transactionEnding) {
+      throw new KafkaProtocolError('Wait for the Kafka transaction operation to finish');
     }
-    const identity = await this.transactionProducerIdentityForEnd(committed);
-    const maximum = this.transactionV2ForCurrentTransaction
-      ? endTxnApiMaxVersion
-      : endTxnApiMaxVersionBeforeTransactionV2;
-    const { apiVersion, result } = await this.sendEndTransaction(
-      transactionalId,
-      identity,
-      committed,
-      maximum,
-    );
-    this.updateProducerIdentityAfterEnd(apiVersion, result);
-    await this.finishTransactionProtocolAfterEnd(apiVersion);
+    this.transactionEnding = true;
+    try {
+      await this.flush().catch(() => undefined);
+      this.validateTransactionEnd(committed);
+      if (!this.transactionHasOperations) {
+        await this.endEmptyTransaction();
+        return;
+      }
+      const identity = await this.transactionProducerIdentityForEnd(committed);
+      const maximum = this.transactionV2ForCurrentTransaction
+        ? endTxnApiMaxVersion
+        : endTxnApiMaxVersionBeforeTransactionV2;
+      const { apiVersion, result } = await this.sendEndTransaction(
+        transactionalId,
+        identity,
+        committed,
+        maximum,
+      );
+      this.updateProducerIdentityAfterEnd(apiVersion, result);
+      await this.finishTransactionProtocolAfterEnd(apiVersion);
+    } finally {
+      this.transactionEnding = false;
+    }
   }
 
   private validateTransactionEnd(committed: boolean): void {
@@ -683,6 +699,8 @@ export abstract class KafkaClientTransactions extends KafkaClientAdmin {
         committed,
       }),
       (body, requestApiVersion) => decodeEndTxnResponse(requestApiVersion, body).errorCode,
+      Date.now() + this.deliveryTimeoutMs,
+      (errorCode) => [brokerNotAvailable, concurrentTransactions, requestTimedOut].includes(errorCode),
     );
     const result = decodeEndTxnResponse(responseApiVersion, response.body);
     if (result.errorCode !== 0) {

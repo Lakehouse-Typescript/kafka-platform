@@ -127,6 +127,8 @@ export abstract class KafkaClientBase {
 
   protected bufferedSendPreparations = new Set<Promise<void>>();
 
+  protected pendingSends = new Set<Promise<void>>();
+
   protected pendingBufferedProduceBatch!: PendingBufferedProduceBatch | undefined;
 
   protected producerId!: bigint | undefined;
@@ -142,6 +144,8 @@ export abstract class KafkaClientBase {
   protected transactionActive = false;
 
   protected transactionPreparing = false;
+
+  protected transactionEnding = false;
 
   protected transactionPrepared = false;
 

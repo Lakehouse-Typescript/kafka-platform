@@ -340,7 +340,11 @@ export abstract class KafkaClientConnection extends KafkaClientBase {
   async fetchMetadata(
     topics?: readonly KafkaMetadataTopicInput[],
     requestTimeoutMs?: number,
+    allowAutoTopicCreation = true,
   ): Promise<KafkaMetadata> {
+    if (typeof allowAutoTopicCreation !== 'boolean') {
+      throw new KafkaProtocolError('allowAutoTopicCreation must be a boolean');
+    }
     const timeoutMs = requestTimeoutMs === undefined
       ? undefined
       : positiveInteger(requestTimeoutMs, 'requestTimeoutMs');
@@ -356,12 +360,12 @@ export abstract class KafkaClientConnection extends KafkaClientBase {
         const version = negotiateApiVersion(
           this.apiVersionList,
           metadataApiKey,
-          { minimum: 0, maximum: 13 },
+          { minimum: allowAutoTopicCreation ? 0 : 4, maximum: 13 },
         );
         const response = await connection.request({
           apiKey: metadataApiKey,
           apiVersion: version,
-          body: metadataRequestBody(topics, version),
+          body: metadataRequestBody(topics, version, allowAutoTopicCreation),
           requestHeaderVersion: requestHeaderVersion(metadataApiKey, version),
           responseHeaderVersion: responseHeaderVersion(metadataApiKey, version),
           ...(timeoutMs === undefined ? {} : { timeoutMs }),
@@ -391,8 +395,8 @@ export abstract class KafkaClientConnection extends KafkaClientBase {
           const { response, apiVersion } = await this.requestToBrokerWithVersion(
             broker,
             metadataApiKey,
-            { minimum: 0, maximum: 13 },
-            (version) => metadataRequestBody(topics, version),
+            { minimum: allowAutoTopicCreation ? 0 : 4, maximum: 13 },
+            (version) => metadataRequestBody(topics, version, allowAutoTopicCreation),
             true,
             timeoutMs === undefined ? {} : { timeoutMs },
           );
@@ -517,6 +521,7 @@ export abstract class KafkaClientConnection extends KafkaClientBase {
     apiKey: number,
     supportedVersions: { readonly minimum: number; readonly maximum: number },
     bodyForVersion: (apiVersion: number) => Uint8Array,
+    minimumTimeoutMs?: number,
   ): Promise<{ readonly response: KafkaResponse; readonly apiVersion: number }> {
     if (this.brokers.length === 0) {
       const controllerConnection = await this.connectionForControllerBootstrap();
@@ -526,6 +531,7 @@ export abstract class KafkaClientConnection extends KafkaClientBase {
         apiKey,
         supportedVersions,
         bodyForVersion,
+        minimumTimeoutMs,
       );
     }
     const metadataResponse = await this.requestBootstrapBroker(
@@ -544,6 +550,7 @@ export abstract class KafkaClientConnection extends KafkaClientBase {
         body: bodyForVersion(apiVersion),
         requestHeaderVersion: requestHeaderVersion(apiKey, apiVersion),
         responseHeaderVersion: responseHeaderVersion(apiKey, apiVersion),
+        ...(minimumTimeoutMs === undefined ? {} : { minimumTimeoutMs }),
       });
       return { response, apiVersion };
     }
@@ -552,6 +559,7 @@ export abstract class KafkaClientConnection extends KafkaClientBase {
       apiKey,
       { minimum: apiVersion, maximum: apiVersion },
       bodyForVersion(apiVersion),
+      minimumTimeoutMs === undefined ? {} : { minimumTimeoutMs },
     );
     return { response, apiVersion };
   }

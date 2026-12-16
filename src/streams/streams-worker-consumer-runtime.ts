@@ -21,7 +21,7 @@ export function createKafkaStreamsWorkerConsumer(options: {
   readonly classicAssignorOptions: Omit<KafkaStreamsClassicAssignorOptions, 'uniqueField'>;
   readonly stateRuntime: KafkaStreamsStateRuntime;
   readonly clearQueryablePartitions: () => void;
-  readonly processingControl: KafkaStreamsProcessingControl;
+  readonly getProcessingControl: () => KafkaStreamsProcessingControl;
   readonly classicAssignmentMembership: KafkaStreamsClassicGroupMembership | undefined;
 }): ReturnType<KafkaClient['consumer']> {
   const { threadIndex } = options;
@@ -47,7 +47,7 @@ export function createKafkaStreamsWorkerConsumer(options: {
       options.stateRuntime.transition('rebalancing');
     },
     (partitions) => {
-      options.processingControl.applyPause(partitions);
+      options.getProcessingControl().applyPause(partitions);
       options.stateRuntime.transition('rebalancing');
     },
     classicGroupAssignor,

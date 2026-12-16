@@ -74,11 +74,33 @@ export interface KafkaStreamsAssignedStateRuntimeOptions {
 export class KafkaStreamsAssignedStateRuntime {
   private restoredStateAssignment = '';
   private lastStateRestoreMs = 0;
+  private restoreFromChangelog = false;
+  private readonly pendingUnloggedState = new Map<string, Map<number, Map<string, KafkaStreamsWindowJoinStoredValue>>>();
 
   constructor(private readonly options: KafkaStreamsAssignedStateRuntimeOptions) {}
 
   invalidateAssignment(): void {
     this.restoredStateAssignment = '';
+  }
+
+  discardUncommittedState(): void {
+    this.restoreFromChangelog = true;
+    // A classic consumer can briefly have no assignment while its replacement rejoins.
+    // Keep committed local values for unlogged stores across that interval.
+    for (const store of this.options.stateStores) {
+      if (store.loggingEnabled !== false) {
+        continue;
+      }
+      const partitions = this.options.stateValues.get(store.name);
+      if (partitions !== undefined) {
+        const saved = this.pendingUnloggedState.get(store.name) ?? new Map();
+        for (const [partition, values] of partitions) {
+          saved.set(partition, new Map(values));
+        }
+        this.pendingUnloggedState.set(store.name, saved);
+      }
+    }
+    this.invalidateAssignment();
   }
 
   async restore(signal: AbortSignal): Promise<void> {
@@ -148,6 +170,9 @@ export class KafkaStreamsAssignedStateRuntime {
         membership,
         signal,
       );
+    }
+    if (assignment.length > 0) {
+      this.pendingUnloggedState.clear();
     }
     this.setRestoredAssignment(signature);
   }
@@ -337,8 +362,17 @@ export class KafkaStreamsAssignedStateRuntime {
     const resumeState = new Map<number, KafkaStreamsLocalStateStoreResumePoint>();
     const changelogOffsets = new Map<number, bigint>();
     const snapshotOffsets = new Map<number, bigint>();
+    const stateStore = options.stateStores.find(({ name }) => name === storeName);
+    const discardMemory = this.restoreFromChangelog && stateStore?.loggingEnabled !== false;
     for (const partition of taskPartitions) {
+      if (discardMemory) {
+        continue;
+      }
       const values = previousValues.get(partition);
+      if (stateStore?.loggingEnabled === false) {
+        valuesByPartition.set(partition, new Map(values ?? this.pendingUnloggedState.get(storeName)?.get(partition)));
+        continue;
+      }
       const nextOffset = previousOffsets.get(partition);
       if (values !== undefined && nextOffset !== undefined) {
         const copy = new Map(values);
@@ -394,6 +428,7 @@ export class KafkaStreamsAssignedStateRuntime {
   private setRestoredAssignment(signature: string): void {
     this.restoredStateAssignment = signature;
     this.lastStateRestoreMs = Date.now();
+    this.restoreFromChangelog = false;
   }
 }
 

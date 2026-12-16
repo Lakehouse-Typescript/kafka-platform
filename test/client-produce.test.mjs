@@ -111,9 +111,10 @@ function transactionalOffsetClient({
   metadataError = 0,
   metadataTopicId = 'AQEBAQEBAQEBAQEBAQEBAQ',
   transactionV2 = false,
+  enable2Pc = false,
 } = {}) {
   const client = new KafkaClient({
-    brokers: ['broker-a:9092'], transactionalId: 'transaction-a', deliveryTimeoutMs: 80,
+    brokers: ['broker-a:9092'], transactionalId: 'transaction-a', deliveryTimeoutMs: 80, enable2Pc,
   });
   client.connection = { connected: true, close() { this.connected = false; } };
   client.state = 'connected';
@@ -126,6 +127,7 @@ function transactionalOffsetClient({
   if (transactionV2) {
     client.finalizedFeatures = [{ name: 'transaction.version', maxVersionLevel: 2 }];
     client.transactionV2Enabled = true;
+    client.transactionV2ForCurrentTransaction = true;
   }
   client.ensureProducerIdentity = async () => {};
   client.transactionCoordinator = brokers[0];
@@ -167,6 +169,21 @@ function transactionalOffsetClient({
   client.beginTransaction();
   return { client, requests };
 }
+
+test('preparing a transaction drains offsets already submitted', async (t) => {
+  const { client, requests } = transactionalOffsetClient({ enable2Pc: true });
+  t.after(() => client.disconnect());
+  let release;
+  client.idempotentSendTail = new Promise((resolve) => { release = resolve; });
+  const offsets = client.sendOffsetsToTransaction('group-a', [{ topic: 'events', partition: 0, offset: 1n }]);
+  const prepared = client.prepareTransaction();
+  const settled = Promise.allSettled([offsets, prepared]);
+  release();
+  const results = await settled;
+  assert.deepEqual(results.map((result) => result.status), ['fulfilled', 'fulfilled']);
+  assert.deepEqual(requests.map(({ apiKey }) => apiKey), [25, 28]);
+  assert.equal(client.transactionPrepared, true);
+});
 
 test('client send chooses explicit, keyed, and round-robin partitions and routes leaders', async (t) => {
   const topicPartitions = [partition(0, 1), partition(1, 2), partition(2, 1), partition(3, 2)];
@@ -508,6 +525,192 @@ test('client flush includes sends still resolving metadata', async (t) => {
 
   assert.equal(requests.length, 1);
   assert.equal((await pending)[0]?.baseOffset, 100n);
+});
+
+test('flush waits for an immediate non-idempotent send to be acknowledged', async (t) => {
+  const { client } = connectedClient([partition(0)], { lingerMs: 0, idempotent: false });
+  t.after(() => client.disconnect());
+  let entered;
+  const requestStarted = new Promise((resolve) => { entered = resolve; });
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const request = client.requestToBrokerWithVersion.bind(client);
+  client.requestToBrokerWithVersion = async (...args) => {
+    entered();
+    await gate;
+    return request(...args);
+  };
+  const sent = client.send({ topic: 'events', acks: 1, messages: [{ value: 'pending' }] });
+  await requestStarted;
+  let flushed = false;
+  const flush = client.flush().then(() => { flushed = true; });
+  try {
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(flushed, false);
+  } finally {
+    release();
+    await Promise.allSettled([sent, flush]);
+  }
+  assert.equal((await sent)[0]?.baseOffset, 100n);
+  await flush;
+});
+
+test('send captures record bytes and options before connecting', async (t) => {
+  for (const lingerMs of [0, 1_000]) {
+    const { client, requests } = connectedClient([partition(0)], { lingerMs, idempotent: false, deliveryTimeoutMs: 200 });
+    t.after(() => client.disconnect());
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    client.connectForDeliveryDeadline = async () => gate;
+    const key = Buffer.from('key');
+    const value = Buffer.from('value');
+    const header = Buffer.from('header');
+    const options = { topic: 'events', messages: [{ key, value, headers: [{ key: 'name', value: header }] }] };
+    const sent = client.send(options);
+    key.fill(0);
+    value.fill(0);
+    header.fill(0);
+    options.topic = 'changed';
+    options.messages[0].headers[0].key = 'changed';
+    options.messages.push({ value: 'extra' });
+    release();
+    const flush = client.flush();
+    await Promise.all([sent, flush]);
+    const topic = requests[0]?.request.topics[0];
+    assert.equal(topic?.name, 'events');
+    const records = decodeRecordSetWithPosition(topic?.partitions[0]?.recordSet ?? new Uint8Array()).records;
+    assert.equal(records.length, 1);
+    assert.equal(Buffer.from(records[0].key ?? []).toString(), 'key');
+    assert.equal(Buffer.from(records[0].value ?? []).toString(), 'value');
+    assert.equal(records[0].headers[0].key, 'name');
+    assert.equal(Buffer.from(records[0].headers[0].value ?? []).toString(), 'header');
+  }
+});
+
+test('flush does not wait for sends submitted after it starts', async (t) => {
+  const { client } = connectedClient([partition(0)], { lingerMs: 0 });
+  t.after(() => client.disconnect());
+  let releaseFirst;
+  let releaseSecond;
+  let firstStarted;
+  let secondStarted;
+  const firstGate = new Promise((resolve) => { releaseFirst = resolve; });
+  const secondGate = new Promise((resolve) => { releaseSecond = resolve; });
+  const firstEntered = new Promise((resolve) => { firstStarted = resolve; });
+  const secondEntered = new Promise((resolve) => { secondStarted = resolve; });
+  const request = client.requestToBrokerWithVersion.bind(client);
+  client.requestToBrokerWithVersion = async (...args) => {
+    firstStarted();
+    await firstGate;
+    return request(...args);
+  };
+  client.sendIdempotently = async () => {
+    secondStarted();
+    await secondGate;
+    return [];
+  };
+  const first = client.send({ topic: 'events', acks: 1, messages: [{ value: 'first' }] });
+  await firstEntered;
+  let flushed = false;
+  const flush = client.flush().then(() => { flushed = true; });
+  const second = client.send({ topic: 'events', messages: [{ value: 'second' }] });
+  try {
+    await secondEntered;
+    releaseFirst();
+    await first;
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(flushed, true);
+  } finally {
+    releaseFirst();
+    releaseSecond();
+    await Promise.allSettled([first, second, flush]);
+  }
+});
+
+test('transaction completion waits for submitted sends to connect', async (t) => {
+  for (const lingerMs of [0, 1_000]) {
+    const { client } = connectedClient([partition(0)], { lingerMs, transactionalId: 'transaction-a' });
+    t.after(() => client.disconnect());
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    client.connectForDeliveryDeadline = async () => gate;
+    client.producerId = 7n;
+    client.producerEpoch = 2;
+    const events = [];
+    client.sendIdempotently = async () => {
+      assert.equal(client.transactionActive, true);
+      events.push('produce');
+      client.transactionHasOperations = true;
+      return [{ topic: 'events', partition: 0, baseOffset: 100n }];
+    };
+    client.sendEndTransaction = async () => {
+      events.push('commit');
+      return { apiVersion: 5, result: { producerId: 7n, producerEpoch: 2 } };
+    };
+    client.beginTransaction();
+    const sent = client.send({ topic: 'events', messages: [{ value: 'pending' }] });
+    const committed = client.commitTransaction();
+    const settled = Promise.allSettled([sent, committed]);
+    try {
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(client.transactionActive, true);
+      assert.deepEqual(events, []);
+    } finally {
+      release();
+      await settled;
+    }
+    assert.deepEqual(events, ['produce', 'commit']);
+    await Promise.all([sent, committed]);
+  }
+});
+
+test('transaction completion rejects new work while draining submitted sends', async (t) => {
+  const { client } = connectedClient([partition(0)], { lingerMs: 0, transactionalId: 'transaction-a' });
+  t.after(() => client.disconnect());
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  client.connectForDeliveryDeadline = async () => gate;
+  client.producerId = 7n;
+  client.producerEpoch = 2;
+  client.sendIdempotently = async () => {
+    client.transactionHasOperations = true;
+    return [{ topic: 'events', partition: 0, baseOffset: 100n }];
+  };
+  client.sendEndTransaction = async () => ({ apiVersion: 5, result: { producerId: 7n, producerEpoch: 2 } });
+  client.beginTransaction();
+  const sent = client.send({ topic: 'events', messages: [{ value: 'pending' }] });
+  const committed = client.commitTransaction();
+  try {
+    await assert.rejects(client.send({ topic: 'events', messages: [{ value: 'late' }] }), /being completed/);
+    await assert.rejects(client.commitTransaction(), /finish/);
+    assert.throws(() => client.sendOffsetsToTransaction('group', [{ topic: 'events', partition: 0, offset: 1n }]), /being completed/);
+    assert.throws(() => client.beginTransaction(), /already active/);
+  } finally {
+    release();
+    await Promise.allSettled([sent, committed]);
+  }
+  await Promise.all([sent, committed]);
+});
+
+test('a submitted send failure prevents commit and allows abort', async (t) => {
+  const { client } = connectedClient([partition(0)], { lingerMs: 0, transactionalId: 'transaction-a' });
+  t.after(() => client.disconnect());
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  client.connectForDeliveryDeadline = async () => {
+    await gate;
+    throw new Error('connection failed');
+  };
+  client.beginTransaction();
+  const sent = client.send({ topic: 'events', messages: [{ value: 'pending' }] });
+  const committed = client.commitTransaction();
+  const settled = Promise.allSettled([sent, committed]);
+  release();
+  const results = await settled;
+  assert.deepEqual(results.map((result) => result.status), ['rejected', 'rejected']);
+  assert.match(results[1].reason.message, /connection failed/);
+  await client.abortTransaction();
+  assert.equal(client.transactionActive, false);
 });
 
 test('client automatically flushes a lingered send after its timer', async (t) => {
@@ -1131,7 +1334,6 @@ test('client sends transactional offsets after fencing the transaction coordinat
     [{ coordinatorError: 15 }, KafkaBrokerError],
     [{ commitError: 3 }, KafkaBrokerError],
     [{ metadataError: 3, transactionV2: true }, KafkaBrokerError],
-    [{ metadataTopicId: 'AAAAAAAAAAAAAAAAAAAAAA', transactionV2: true }, KafkaProtocolError],
   ]) {
     const failed = transactionalOffsetClient(options);
     t.after(() => failed.client.disconnect());
@@ -1141,6 +1343,12 @@ test('client sends transactional offsets after fencing the transaction coordinat
     );
     assert.ok(failed.client.transactionFailure instanceof errorType);
   }
+  const legacyTopicId = transactionalOffsetClient({
+    metadataTopicId: 'AAAAAAAAAAAAAAAAAAAAAA', transactionV2: true,
+  });
+  t.after(() => legacyTopicId.client.disconnect());
+  await legacyTopicId.client.sendOffsetsToTransaction('group-a', offsets);
+  assert.deepEqual(legacyTopicId.requests.map(({ apiKey, apiVersion }) => [apiKey, apiVersion]), [[28, 5]]);
 });
 
 test('transaction producer identity initializes once and reports unsupported or failed initialization', async (t) => {
@@ -1410,6 +1618,30 @@ test('transactional partition registration refreshes a stale coordinator route',
   assert.deepEqual(targets, [1, 2]);
   assert.equal(lookups, 1);
   assert.equal(client.transactionPartitions.has('["events",2]'), true);
+});
+
+test('transaction completion retries temporary marker delivery failures', async (t) => {
+  const client = new KafkaClient({ brokers: ['broker-a:9092'], transactionalId: 'transaction-retry' });
+  t.after(() => client.disconnect());
+  client.apiVersionList = [{ apiKey: 26, minVersion: 0, maxVersion: 5 }];
+  client.finalizedFeatures = [{ name: 'transaction.version', maxVersionLevel: 2 }];
+  client.transactionV2Enabled = true;
+  client.producerId = 7n;
+  client.producerEpoch = 2;
+  client.transactionCoordinator = brokers[0];
+  const errors = [8, 7, 51, 0];
+  const requests = [];
+  client.requestBroker = async (_target, _apiKey, versions, body) => {
+    requests.push(decodeEndTxnRequest(versions.maximum, body));
+    return { body: encodeEndTxnResponse(versions.maximum, errors.shift(), 0, 8n, 3) };
+  };
+  routeVersionedBrokerRequestsToMock(client);
+  client.beginTransaction();
+  client.transactionHasOperations = true;
+  await client.commitTransaction();
+  assert.equal(requests.length, 4);
+  assert.ok(requests.every((request) => request.committed && request.producerId === 7n && request.producerEpoch === 2));
+  assert.equal(client.transactionActive, false);
 });
 
 test('transaction commit updates producer state and abort clears a failed transaction', async (t) => {

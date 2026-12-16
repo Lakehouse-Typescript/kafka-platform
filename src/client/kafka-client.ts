@@ -324,8 +324,8 @@ export class KafkaClient extends KafkaClientTransactions {
       requestBrokerWithVersion: (broker, apiKey, versions, bodyForVersion, requestOptions) =>
         this.requestBrokerWithVersion(broker, apiKey, versions, bodyForVersion, requestOptions),
       requestAdminBroker: (apiKey, versions, body) => this.requestAdminBroker(apiKey, versions, body),
-      requestAdminBrokerWithVersion: (apiKey, versions, bodyForVersion) =>
-        this.requestAdminBrokerWithVersion(apiKey, versions, bodyForVersion),
+      requestAdminBrokerWithVersion: (apiKey, versions, bodyForVersion, minimumTimeoutMs) =>
+        this.requestAdminBrokerWithVersion(apiKey, versions, bodyForVersion, minimumTimeoutMs),
     });
   }
 

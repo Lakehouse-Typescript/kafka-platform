@@ -35,6 +35,22 @@ import { encodeFindCoordinatorResponseV1 } from '../dist/protocol/consumer.js';
 import { decodeOffsetDeleteRequestV0, encodeOffsetDeleteResponseV0 } from '../dist/protocol/offset-admin.js';
 
 const broker = { nodeId: 1, host: 'broker-a', port: 9092 };
+
+test('topic creation allows time for the broker to return its result', async () => {
+  const client = new KafkaClient({ brokers: ['broker-a:9092'] });
+  const requests = [];
+  const stop = new Error('request captured');
+  client.requestAdminBrokerWithVersion = async (apiKey, versions, body, minimumTimeoutMs) => {
+    requests.push({ apiKey, versions, body: body(2), minimumTimeoutMs });
+    throw stop;
+  };
+  for (const timeoutMs of [0, 30_000, 0x7fff_ffff]) {
+    await assert.rejects(client.createTopics({ topics: [{ name: 'orders' }], timeoutMs }), (error) => error === stop);
+  }
+  assert.deepEqual(requests.map(({ minimumTimeoutMs }) => minimumTimeoutMs), [5_000, 35_000, 0x7fff_ffff]);
+  assert.ok(requests.every(({ apiKey, body }) => apiKey === 19 && body.byteLength > 0));
+});
+
 const directoryId = 'AQEBAQEBAQEBAQEBAQEBAQ';
 const versions = [
   { apiKey: 3, minVersion: 1, maxVersion: 1 },

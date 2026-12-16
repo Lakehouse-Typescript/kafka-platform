@@ -254,7 +254,7 @@ export interface KafkaAdminApiTransport {
   requestAdminBroker(apiKey: number, supportedVersions: KafkaAdminApiVersionRange, body: Uint8Array):
     Promise<KafkaResponse>;
   requestAdminBrokerWithVersion(apiKey: number, supportedVersions: KafkaAdminApiVersionRange,
-    bodyForVersion: (apiVersion: number) => Uint8Array):
+    bodyForVersion: (apiVersion: number) => Uint8Array, minimumTimeoutMs?: number):
       Promise<{ readonly response: KafkaResponse; readonly apiVersion: number }>;
 }
 
@@ -535,10 +535,11 @@ export class KafkaAdminApi {
       timeoutMs,
       validateOnly: options.validateOnly ?? false,
     });
-    const response = await this.api.requestAdminBroker(
+    const { response } = await this.api.requestAdminBrokerWithVersion(
       createTopicsApiKey,
       { minimum: createTopicsApiVersion, maximum: createTopicsApiVersion },
-      body,
+      () => body,
+      Math.min(0x7fff_ffff, timeoutMs + 5_000),
     );
     return decodeCreateTopicsResponseV2(response.body);
   }

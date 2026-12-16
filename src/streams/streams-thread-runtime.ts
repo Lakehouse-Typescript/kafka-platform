@@ -6,10 +6,11 @@ import type { KafkaStreamsGroupMembership } from './streams-group-runtime.js';
 import type { KafkaStreamsProcessingControl } from './streams-processing-control.js';
 import type { KafkaStreamsProcessorRuntime } from './streams-processor-runtime.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { KafkaProtocolError } from '../errors.js';
+import { KafkaBrokerError, KafkaProtocolError } from '../errors.js';
+import { staleMemberEpoch } from '../protocol/error-codes.js';
 import { validateKafkaStreamsPatternSourceAssignments } from './streams-pattern.js';
 import { waitForKafkaStreamsGroupInterval } from './streams-group-runtime.js';
-import { KafkaStreamsApplicationShutdownError } from './streams-errors.js';
+import { KafkaStreamsApplicationShutdownError, KafkaStreamsTaskMigrationError } from './streams-errors.js';
 
 type KafkaStreamsConsumer = ReturnType<KafkaClient['consumer']>;
 
@@ -186,6 +187,14 @@ export class KafkaStreamsThreadRuntime {
         if (signal.aborted) {
           return;
         }
+        if (cause instanceof KafkaStreamsTaskMigrationError) {
+          const replacementConsumer = await this.replaceFailedThread(threadIndex, signal, controller);
+          if (replacementConsumer === undefined) {
+            return;
+          }
+          consumer = replacementConsumer;
+          continue;
+        }
         this.options.onThreadFailure();
         this.options.onThreadStateChanged(threadIndex, 'DEAD');
         this.setWorkerUnavailable(threadIndex);
@@ -297,9 +306,19 @@ export class KafkaStreamsThreadRuntime {
       }
       this.options.processingControl.applyPause(consumer.assignment);
       const pollStartedAtMs = Date.now();
-      const records = await consumer.poll({ signal }).finally(() => {
+      let records: readonly KafkaConsumerRecord[];
+      try {
+        records = await consumer.poll({ signal });
+      } catch (cause) {
+        if (membership !== undefined && cause instanceof KafkaBrokerError && cause.errorCode === staleMemberEpoch) {
+          // The next heartbeat can update membership while an OffsetFetch is in flight.
+          await waitForKafkaStreamsGroupInterval(100, signal);
+          continue;
+        }
+        throw cause;
+      } finally {
         this.options.recordThreadLatency(threadIndex, 'poll', Date.now() - pollStartedAtMs);
-      });
+      }
       this.options.recordThreadRecords(threadIndex, 'poll', records.length);
       if (signal.aborted) {
         return;
@@ -364,7 +383,7 @@ export class KafkaStreamsThreadRuntime {
       if (forceReset) {
         await this.options.processorRuntime.syncAssignment([], undefined);
         this.runtimeAssignmentSignature = undefined;
-        this.options.assignedStateRuntime.invalidateAssignment();
+        this.options.assignedStateRuntime.discardUncommittedState();
       }
       const groupAssignmentChanged = await this.options.applyGroupAssignment(signal);
       const assignment = this.options.consumerAssignments();
@@ -384,9 +403,9 @@ export class KafkaStreamsThreadRuntime {
         }
         await this.options.processorRuntime.syncAssignment(assignment, membership?.activeTasks);
         this.options.onAssignmentRestoring();
-        await this.options.assignedStateRuntime.restore(signal);
-        this.runtimeAssignmentSignature = signature;
       }
+      await this.options.assignedStateRuntime.restore(signal);
+      this.runtimeAssignmentSignature = signature;
       if (signal.aborted) {
         return;
       }

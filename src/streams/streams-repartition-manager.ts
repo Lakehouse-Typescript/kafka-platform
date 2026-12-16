@@ -200,7 +200,8 @@ export class KafkaStreamsRepartitionManager {
     requiredPartitions: number,
     signal: AbortSignal,
   ): Promise<number> {
-    let partitions = await this.consumer.partitionsFor(topicName, { signal });
+    const lookupOptions = { signal, allowAutoTopicCreation: false };
+    let partitions = await this.consumer.partitionsFor(topicName, lookupOptions);
     if (partitions.length === 0) {
       const created = await this.client.admin.topics.createTopics({
         topics: [{
@@ -220,7 +221,7 @@ export class KafkaStreamsRepartitionManager {
             `Kafka error ${result?.errorCode ?? 'unknown'}`}`,
         );
       }
-      partitions = await this.consumer.partitionsFor(topicName, { signal });
+      partitions = await this.consumer.partitionsFor(topicName, lookupOptions);
     }
     if (partitions.length !== requiredPartitions) {
       throw new KafkaProtocolError(

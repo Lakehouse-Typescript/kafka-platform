@@ -311,7 +311,7 @@ export abstract class KafkaConsumerBase {
     }
     throwIfAborted(options.signal);
     const metadata = await waitForAbort(
-      this.client.fetchMetadata([topic], options.requestTimeoutMs),
+      this.client.fetchMetadata([topic], options.requestTimeoutMs, options.allowAutoTopicCreation),
       options.signal,
     );
     const topicMetadata = metadata.topics.find((entry) => entry.name === topic);
