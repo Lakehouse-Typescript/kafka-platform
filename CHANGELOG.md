@@ -2,7 +2,7 @@
 
 Release notes follow package versions and highlight user-facing capabilities.
 
-## 0.4.0 (unreleased)
+## 0.4.0
 
 - Match more Kafka broker settings for compression, timestamps, retention, log
   rolling, flush, replication, and leader election.
