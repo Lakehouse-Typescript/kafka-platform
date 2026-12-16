@@ -105,68 +105,16 @@ function candidateFor(
   const available = previous.filter(sameRole);
 
   if (schemaType === 'JSON' && peer.role === 'BRANCH') {
-    const positional = peer.name?.startsWith('connect_union_field_') ?? false;
-    if (!positional && peer.name !== null) {
-      const matches = available.filter((candidate) => candidate.shape.name === peer.name);
-      if (matches.length > 1) {throw ambiguity(version, `branch hint '${peer.name}' is repeated`);}
-      if (matches.length === 1) {return matches[0];}
-    }
-    const content = peer.contentKeys ?? [];
-    if (content.length > 0) {
-      const exact = available.filter((candidate) => sameStrings(content, candidate.shape.contentKeys));
-      const sameCurrent = peers.filter((other) => other !== peer &&
-        sameStrings(content, other.contentKeys));
-      if (exact.length === 1 && sameCurrent.length === 0) {return exact[0];}
-      const values = jsonValueFamilies(content);
-      if (values) {
-        const byFamily = available.filter((candidate) => sameStrings(values,
-          jsonValueFamilies(candidate.shape.contentKeys)));
-        const currentByFamily = peers.filter((other) => other !== peer && sameStrings(values,
-          jsonValueFamilies(other.contentKeys)));
-        if (byFamily.length === 1 && currentByFamily.length === 0) {return byFamily[0];}
-      }
-    }
-    if (peer.branchTitle) {
-      const titled = available.filter((candidate) => candidate.shape.branchTitle === peer.branchTitle);
-      const currentTitled = peers.filter((other) => other !== peer && other.branchTitle === peer.branchTitle);
-      if (titled.length === 1 && currentTitled.length === 0) {return titled[0];}
-    }
-    if (positional) {
-      const position = Number(peer.name!.slice('connect_union_field_'.length));
-      const candidate = available.find((entry) => entry.shape.name === peer.name);
-      if (Number.isSafeInteger(position) && candidate &&
-        sharedStrings(content, candidate.shape.contentKeys)) {return candidate;}
-    }
-    return undefined;
+    return jsonBranchCandidate(peer, peers, available, version);
   }
 
-  if (schemaType === 'PROTOBUF') {
-    if (peer.memberNumbers?.length) {
-      const ranked = available
-        .map((candidate) => ({ candidate, shared: overlap(peer.memberNumbers, candidate.shape.memberNumbers) }))
-        .filter((entry) => entry.shared > 0)
-        .sort((a, b) => b.shared - a.shared);
-      if (ranked.length === 0) {return undefined;}
-      if (ranked.length > 1 && ranked[0]!.shared === ranked[1]!.shared) {
-        throw ambiguity(version, `oneof '${peer.name ?? ''}' overlaps multiple previous oneofs equally`);
-      }
-      return ranked[0]!.candidate;
-    }
-    if (peer.number !== undefined) {
-      const matches = available.filter((candidate) => candidate.shape.number === peer.number);
-      if (matches.length > 1) {throw ambiguity(version, `field number ${peer.number} is repeated`);}
-      return matches[0];
-    }
+  if (schemaType === 'PROTOBUF' && (peer.memberNumbers?.length || peer.number !== undefined)) {
+    return protobufCandidate(peer, available, version);
   }
 
   if (schemaType === 'AVRO') {
-    const aliases = peer.aliases ?? [];
-    const aliasMatches = aliases.flatMap((alias) => available.filter((candidate) => candidate.shape.name === alias));
-    const uniqueAliasMatches = [...new Set(aliasMatches)];
-    if (uniqueAliasMatches.length > 1) {
-      throw ambiguity(version, `aliases of '${peer.name ?? ''}' name multiple previous entities`);
-    }
-    if (uniqueAliasMatches.length === 1) {return uniqueAliasMatches[0];}
+    const alias = avroAliasCandidate(peer, available, version);
+    if (alias) {return alias;}
   }
 
   if (peer.name !== null) {
@@ -175,14 +123,43 @@ function candidateFor(
     if (matches.length === 1) {return matches[0];}
   }
 
-  if (schemaType === 'AVRO' && peer.role === 'NAMED_TYPE' && peer.name) {
+  if (schemaType === 'AVRO') {
+    const match = avroSpecialCandidate(peer, available, version);
+    if (match) {return match;}
+  }
+
+  if (schemaType !== 'PROTOBUF' || peer.number === undefined) {
+    const matches = available.filter((candidate) => candidate.shape.name === peer.name);
+    if (matches.length > 1) {throw ambiguity(version, `name '${peer.name ?? ''}' is repeated`);}
+    return matches[0];
+  }
+  return undefined;
+}
+
+function avroAliasCandidate(
+  peer: SchemaLocation, available: readonly AnnotatedLocation[], version: number,
+): AnnotatedLocation | undefined {
+  const aliases = peer.aliases ?? [];
+  const aliasMatches = aliases.flatMap((alias) => available.filter((candidate) => candidate.shape.name === alias));
+  const uniqueAliasMatches = [...new Set(aliasMatches)];
+  if (uniqueAliasMatches.length > 1) {
+    throw ambiguity(version, `aliases of '${peer.name ?? ''}' name multiple previous entities`);
+  }
+  if (uniqueAliasMatches.length === 1) {return uniqueAliasMatches[0];}
+  return undefined;
+}
+
+function avroSpecialCandidate(
+  peer: SchemaLocation, available: readonly AnnotatedLocation[], version: number,
+): AnnotatedLocation | undefined {
+  if (peer.role === 'NAMED_TYPE' && peer.name) {
     const matches = available.filter((candidate) => candidate.shape.name !== null &&
       shortName(candidate.shape.name) === shortName(peer.name!));
     if (matches.length > 1) {throw ambiguity(version, `short name '${shortName(peer.name)}' is ambiguous`);}
     if (matches.length === 1) {return matches[0];}
   }
 
-  if (schemaType === 'AVRO' && peer.role === 'BRANCH') {
+  if (peer.role === 'BRANCH') {
     const families = [new Set(['int', 'long', 'float', 'double']), new Set(['string', 'bytes'])];
     const family = families.find((members) => members.has(peer.name ?? ''));
     if (family) {
@@ -192,14 +169,64 @@ function candidateFor(
     }
   }
 
-  if (schemaType === 'JSON' && peer.role === 'BRANCH' && peer.name?.startsWith('connect_union_field_')) {
-    const index = Number(peer.name.slice('connect_union_field_'.length));
-    return Number.isSafeInteger(index) ? available[index] : undefined;
-  }
+  return undefined;
+}
 
-  if (schemaType !== 'PROTOBUF' || peer.number === undefined) {
+function jsonBranchCandidate(
+  peer: SchemaLocation, peers: readonly SchemaLocation[], available: readonly AnnotatedLocation[], version: number,
+): AnnotatedLocation | undefined {
+  const positional = peer.name?.startsWith('connect_union_field_') ?? false;
+  if (!positional && peer.name !== null) {
     const matches = available.filter((candidate) => candidate.shape.name === peer.name);
-    if (matches.length > 1) {throw ambiguity(version, `name '${peer.name ?? ''}' is repeated`);}
+    if (matches.length > 1) {throw ambiguity(version, `branch hint '${peer.name}' is repeated`);}
+    if (matches.length === 1) {return matches[0];}
+  }
+  const content = peer.contentKeys ?? [];
+  if (content.length > 0) {
+    const exact = available.filter((candidate) => sameStrings(content, candidate.shape.contentKeys));
+    const sameCurrent = peers.filter((other) => other !== peer &&
+      sameStrings(content, other.contentKeys));
+    if (exact.length === 1 && sameCurrent.length === 0) {return exact[0];}
+    const values = jsonValueFamilies(content);
+    if (values) {
+      const byFamily = available.filter((candidate) => sameStrings(values,
+        jsonValueFamilies(candidate.shape.contentKeys)));
+      const currentByFamily = peers.filter((other) => other !== peer && sameStrings(values,
+        jsonValueFamilies(other.contentKeys)));
+      if (byFamily.length === 1 && currentByFamily.length === 0) {return byFamily[0];}
+    }
+  }
+  if (peer.branchTitle) {
+    const titled = available.filter((candidate) => candidate.shape.branchTitle === peer.branchTitle);
+    const currentTitled = peers.filter((other) => other !== peer && other.branchTitle === peer.branchTitle);
+    if (titled.length === 1 && currentTitled.length === 0) {return titled[0];}
+  }
+  if (positional) {
+    const position = Number(peer.name!.slice('connect_union_field_'.length));
+    const candidate = available.find((entry) => entry.shape.name === peer.name);
+    if (Number.isSafeInteger(position) && candidate &&
+      sharedStrings(content, candidate.shape.contentKeys)) {return candidate;}
+  }
+  return undefined;
+}
+
+function protobufCandidate(
+  peer: SchemaLocation, available: readonly AnnotatedLocation[], version: number,
+): AnnotatedLocation | undefined {
+  if (peer.memberNumbers?.length) {
+    const ranked = available
+      .map((candidate) => ({ candidate, shared: overlap(peer.memberNumbers, candidate.shape.memberNumbers) }))
+      .filter((entry) => entry.shared > 0)
+      .sort((a, b) => b.shared - a.shared);
+    if (ranked.length === 0) {return undefined;}
+    if (ranked.length > 1 && ranked[0]!.shared === ranked[1]!.shared) {
+      throw ambiguity(version, `oneof '${peer.name ?? ''}' overlaps multiple previous oneofs equally`);
+    }
+    return ranked[0]!.candidate;
+  }
+  if (peer.number !== undefined) {
+    const matches = available.filter((candidate) => candidate.shape.number === peer.number);
+    if (matches.length > 1) {throw ambiguity(version, `field number ${peer.number} is repeated`);}
     return matches[0];
   }
   return undefined;
@@ -278,8 +305,6 @@ function annotateVersion(
       throw new SchemaRegistryError(422, 42218, `Version ${version} nests types more than ${maxLocationDepth} deep`);
     }
     const children: AnnotatedLocation[] = [];
-    const kind = shape.kind;
-
     if (shape.typeUse) {
       const namedShape: SchemaLocation = {
         name: shape.typeUse.name,
@@ -304,6 +329,18 @@ function annotateVersion(
       return { shape, children };
     }
 
+    return annotateChildren(shape, previous, path, names, depth);
+  };
+
+  const annotateChildren = (
+    shape: SchemaLocation,
+    previous: AnnotatedLocation | undefined,
+    path: readonly number[],
+    names: readonly (string | null)[] | null,
+    depth: number,
+  ): AnnotatedLocation => {
+    const children: AnnotatedLocation[] = [];
+    const kind = shape.kind;
     if (kind === 'STRUCT' || kind === 'UNION') {
       const peers = shape.children ?? [];
       const priorPeers = previous?.shape.kind === kind ? previous.children : [];

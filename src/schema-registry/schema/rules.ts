@@ -45,47 +45,59 @@ export function validateRuleSet(ruleSet: SchemaRuleSet | undefined): void {
     if (group.rules === undefined || group.rules === null) {continue;}
     if (!Array.isArray(group.rules)) {invalidRuleSet(`${group.name} must be an array`);}
     for (const rawRule of group.rules) {
-      if (!isObject(rawRule)) {invalidRuleSet('Rule must be an object');}
-      const rule = rawRule as Partial<SchemaRule>;
-      if (names.has(rule.name)) {
-        invalidRuleSet(`Found rule with duplicate name '${String(rule.name)}'`);
-      }
-      names.add(rule.name);
-      validateRuleName(rule.name);
-      if (rule.type === undefined || rule.type === null) {invalidRuleSet('Missing rule type');}
-      if (typeof rule.type !== 'string') {invalidRuleSet('Rule type must be a string');}
-      if (rule.kind !== undefined && !ruleKinds.includes(rule.kind as (typeof ruleKinds)[number])) {
-        invalidRuleSet(`Invalid rule kind '${String(rule.kind)}'`);
-      }
-      const mode = rule.mode ?? 'WRITEREAD';
-      if (!ruleModes.includes(mode as (typeof ruleModes)[number])) {
-        invalidRuleSet(`Invalid rule mode '${String(mode)}'`);
-      }
-      for (const action of [rule.onSuccess, rule.onFailure]) {
-        if (action !== undefined && typeof action !== 'string') {invalidRuleSet('Rule action must be a string');}
-        if (mode !== 'WRITEREAD' && mode !== 'UPDOWN' && typeof action === 'string' && action.includes(',')) {
-          invalidRuleSet('Multiple actions only valid with WRITEREAD and UPDOWN');
-        }
-      }
-      if (rule.doc !== undefined && typeof rule.doc !== 'string') {invalidRuleSet('Rule doc must be a string');}
-      if (rule.expr !== undefined && typeof rule.expr !== 'string') {invalidRuleSet('Rule expr must be a string');}
-      if (rule.disabled !== undefined && typeof rule.disabled !== 'boolean') {
-        invalidRuleSet('Rule disabled must be a boolean');
-      }
-      if (rule.tags !== undefined && (!Array.isArray(rule.tags) || rule.tags.some((tag) => typeof tag !== 'string'))) {
-        invalidRuleSet('Rule tags must be an array of strings');
-      }
-      if (rule.params !== undefined && (!isObject(rule.params) ||
-        Object.values(rule.params).some((value) => typeof value !== 'string'))) {
-        invalidRuleSet('Rule params must be a string map');
-      }
-      if (group.migration && !['UPGRADE', 'DOWNGRADE', 'UPDOWN'].includes(mode)) {
-        invalidRuleSet('Migration rules can only be UPGRADE, DOWNGRADE, UPDOWN');
-      }
-      if (!group.migration && !['WRITE', 'READ', 'WRITEREAD'].includes(mode)) {
-        invalidRuleSet(`${group.name === 'domainRules' ? 'Domain' : 'Encoding'} rules can only be WRITE, READ, WRITEREAD`);
-      }
+      validateRule(rawRule, names, group);
     }
+  }
+}
+
+function validateRule(rawRule: unknown, names: Set<unknown>, group: { name: RuleGroup; migration: boolean }): void {
+  if (!isObject(rawRule)) {invalidRuleSet('Rule must be an object');}
+  const rule = rawRule as Partial<SchemaRule>;
+  if (names.has(rule.name)) {
+    invalidRuleSet(`Found rule with duplicate name '${String(rule.name)}'`);
+  }
+  names.add(rule.name);
+  validateRuleName(rule.name);
+  if (rule.type === undefined || rule.type === null) {invalidRuleSet('Missing rule type');}
+  if (typeof rule.type !== 'string') {invalidRuleSet('Rule type must be a string');}
+  if (rule.kind !== undefined && !ruleKinds.includes(rule.kind as (typeof ruleKinds)[number])) {
+    invalidRuleSet(`Invalid rule kind '${String(rule.kind)}'`);
+  }
+  const mode = rule.mode ?? 'WRITEREAD';
+  if (!ruleModes.includes(mode as (typeof ruleModes)[number])) {
+    invalidRuleSet(`Invalid rule mode '${String(mode)}'`);
+  }
+  validateRuleActions(rule, mode);
+  validateRuleFields(rule);
+  if (group.migration && !['UPGRADE', 'DOWNGRADE', 'UPDOWN'].includes(mode)) {
+    invalidRuleSet('Migration rules can only be UPGRADE, DOWNGRADE, UPDOWN');
+  }
+  if (!group.migration && !['WRITE', 'READ', 'WRITEREAD'].includes(mode)) {
+    invalidRuleSet(`${group.name === 'domainRules' ? 'Domain' : 'Encoding'} rules can only be WRITE, READ, WRITEREAD`);
+  }
+}
+
+function validateRuleActions(rule: Partial<SchemaRule>, mode: string): void {
+  for (const action of [rule.onSuccess, rule.onFailure]) {
+    if (action !== undefined && typeof action !== 'string') {invalidRuleSet('Rule action must be a string');}
+    if (mode !== 'WRITEREAD' && mode !== 'UPDOWN' && typeof action === 'string' && action.includes(',')) {
+      invalidRuleSet('Multiple actions only valid with WRITEREAD and UPDOWN');
+    }
+  }
+}
+
+function validateRuleFields(rule: Partial<SchemaRule>): void {
+  if (rule.doc !== undefined && typeof rule.doc !== 'string') {invalidRuleSet('Rule doc must be a string');}
+  if (rule.expr !== undefined && typeof rule.expr !== 'string') {invalidRuleSet('Rule expr must be a string');}
+  if (rule.disabled !== undefined && typeof rule.disabled !== 'boolean') {
+    invalidRuleSet('Rule disabled must be a boolean');
+  }
+  if (rule.tags !== undefined && (!Array.isArray(rule.tags) || rule.tags.some((tag) => typeof tag !== 'string'))) {
+    invalidRuleSet('Rule tags must be an array of strings');
+  }
+  if (rule.params !== undefined && (!isObject(rule.params) ||
+    Object.values(rule.params).some((value) => typeof value !== 'string'))) {
+    invalidRuleSet('Rule params must be a string map');
   }
 }
 

@@ -19,6 +19,7 @@ export interface KafkaRegistryStoreOptions {
   legacyTopic?: string;
   replicationFactor?: number;
   transactionalId?: string;
+  readConsistency?: 'committed' | 'local';
   kafkaClientOptions?: Omit<KafkaClientOptions, 'brokers' | 'clientId' | 'transactionalId' | 'idempotent'>;
   startupTimeoutMs?: number;
 }
@@ -29,6 +30,7 @@ export class KafkaRegistryStore implements RegistryStore {
   private readonly legacyTopic: string;
   private readonly replicationFactor: number;
   private readonly transactionalId: string;
+  private readonly readConsistency: 'committed' | 'local';
   private readonly startupTimeoutMs: number;
   private readonly instanceId = randomUUID();
   private readonly kafkaClientOptions: KafkaRegistryStoreOptions['kafkaClientOptions'];
@@ -57,6 +59,10 @@ export class KafkaRegistryStore implements RegistryStore {
     this.legacyTopic = options.legacyTopic ?? '__schema_registry_typescript';
     this.replicationFactor = options.replicationFactor ?? 1;
     this.transactionalId = options.transactionalId ?? `schema-registry-${this.topic}`;
+    this.readConsistency = options.readConsistency ?? 'committed';
+    if (this.readConsistency !== 'committed' && this.readConsistency !== 'local') {
+      throw new Error('Kafka Registry readConsistency must be committed or local');
+    }
     this.startupTimeoutMs = options.startupTimeoutMs ?? 30_000;
     this.kafkaClientOptions = options.kafkaClientOptions;
     const clientId = options.clientId ?? 'schema-registry-typescript';
@@ -89,7 +95,10 @@ export class KafkaRegistryStore implements RegistryStore {
 
   async read<T>(operation: (state: Readonly<RegistryState>) => T | Promise<T>): Promise<T> {
     await this.ensureConnected();
-    const snapshot = await this.withLock(() => structuredClone(this.state));
+    const snapshot = await this.withLock(async () => {
+      if (this.readConsistency === 'committed') {await this.synchronizeState();}
+      return structuredClone(this.state);
+    });
     return operation(snapshot);
   }
 
@@ -105,8 +114,8 @@ export class KafkaRegistryStore implements RegistryStore {
           const records = diffRegistryState(this.state, draft);
           if (records.length > 0) {
             await this.writeRecords(records);
+            await this.synchronizeState();
           }
-          this.state = draft;
           return result;
         } catch (error) {
           if (!isProducerFenced(error) || attempt >= 7) {throw error;}
@@ -164,9 +173,7 @@ export class KafkaRegistryStore implements RegistryStore {
     if (this.registryRecordCount === 0) {
       const legacyState = await this.readLegacySnapshot();
       if (legacyState) {
-        this.state = legacyState;
         await this.writeInitialRecords(recordsForRegistryState(legacyState));
-        await this.synchronizeState();
       }
     }
     this.connected = true;
@@ -225,6 +232,7 @@ export class KafkaRegistryStore implements RegistryStore {
       idempotent: true,
     });
     await this.producer.connect();
+    await this.producer.initTransactions();
   }
 
   private releaseWriter(): void {
@@ -304,11 +312,21 @@ export class KafkaRegistryStore implements RegistryStore {
 
   private async writeInitialRecords(records: readonly KafkaRegistryRecord[]): Promise<void> {
     if (records.length === 0) {return;}
-    await this.acquireWriter();
-    try {
-      await this.writeRecords(records);
-    } finally {
-      this.releaseWriter();
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        await this.acquireWriter();
+        await this.synchronizeState();
+        if (this.registryRecordCount === 0) {
+          await this.writeRecords(records);
+          await this.synchronizeState();
+        }
+        return;
+      } catch (error) {
+        if (!isProducerFenced(error) || attempt >= 7) {throw error;}
+        await delay(10 + Math.floor(Math.random() * 40) + attempt * 15);
+      } finally {
+        this.releaseWriter();
+      }
     }
   }
 
@@ -387,12 +405,6 @@ function migrateSnapshot(value: RegistryState): RegistryState {
     typeof value.globalConfig.compatibilityLevel !== 'string') {
     throw new Error('Kafka Schema Registry state record is invalid');
   }
-  const contextForSubject = (subject: string): string => {
-    const match = /^:([^:]*):/u.exec(subject);
-    if (!match) {return '.';}
-    const context = match[1] ?? '';
-    return context === '' || context === '.' ? '.' : `:${context}:`;
-  };
   const migrated: RegistryState = {
     ...value,
     globalConfigExplicit: typeof value.globalConfigExplicit === 'boolean'
@@ -407,8 +419,45 @@ function migrateSnapshot(value: RegistryState): RegistryState {
     fingerprints: {},
   };
   migrated.contexts['.'] = true;
-  for (const [oldKey, schema] of Object.entries(value.schemas)) {
-    const context = schema.context ?? (oldKey.startsWith('[') ? '.' : '.');
+  migrateSchemas(value, migrated);
+  migrateContexts(migrated);
+  migrated.associations = migrated.associations.map((association) => ({
+    ...association,
+    guid: association.guid ?? randomUUID(),
+  }));
+  return migrated;
+}
+
+function migrateContexts(migrated: RegistryState): void {
+  for (const [subject, versions] of Object.entries(migrated.subjects)) {
+    const context = contextForSubject(subject);
+    migrated.contexts[context] = true;
+    for (const version of versions) {
+      version.context ??= context;
+      migrated.nextSchemaIds[version.context] = Math.max(migrated.nextSchemaIds[version.context] ?? 1, version.id + 1);
+    }
+  }
+  for (const context of Object.keys(migrated.contextModes)) {migrated.contexts[context] = true;}
+  for (const subject of [...Object.keys(migrated.subjectConfigs), ...Object.keys(migrated.subjectModes)]) {
+    const context = contextForSubject(subject);
+    migrated.contexts[context] = true;
+  }
+  for (const [context, nextId] of Object.entries(migrated.nextSchemaIds)) {
+    if (!Number.isSafeInteger(nextId) || nextId < 1) {throw new Error('Kafka Schema Registry state record is invalid');}
+    migrated.contexts[context] = true;
+  }
+}
+
+function contextForSubject(subject: string): string {
+    const match = /^:([^:]*):/u.exec(subject);
+    if (!match) {return '.';}
+    const context = match[1] ?? '';
+    return context === '' || context === '.' ? '.' : `:${context}:`;
+}
+
+function migrateSchemas(value: RegistryState, migrated: RegistryState): void {
+  for (const schema of Object.values(value.schemas)) {
+    const context = schema.context ?? '.';
     const key = JSON.stringify([context, schema.id]);
     const legacySchema = schema.canonicalSchema ?? schema.schema;
     const canonicalSchema = schema.schemaType === 'PROTOBUF'
@@ -427,28 +476,6 @@ function migrateSnapshot(value: RegistryState): RegistryState {
     migrated.nextSchemaIds[context] = Math.max(migrated.nextSchemaIds[context] ?? 1, schema.id + 1);
     migrated.fingerprints[JSON.stringify([context, fingerprint])] = schema.id;
   }
-  for (const [subject, versions] of Object.entries(migrated.subjects)) {
-    const context = contextForSubject(subject);
-    migrated.contexts[context] = true;
-    for (const version of versions) {
-      version.context ??= context;
-      migrated.nextSchemaIds[version.context] = Math.max(migrated.nextSchemaIds[version.context] ?? 1, version.id + 1);
-    }
-  }
-  for (const context of Object.keys(migrated.contextModes)) {migrated.contexts[context] = true;}
-  for (const subject of [...Object.keys(migrated.subjectConfigs), ...Object.keys(migrated.subjectModes)]) {
-    const context = contextForSubject(subject);
-    migrated.contexts[context] = true;
-  }
-  for (const [context, nextId] of Object.entries(migrated.nextSchemaIds)) {
-    if (!Number.isSafeInteger(nextId) || nextId < 1) {throw new Error('Kafka Schema Registry state record is invalid');}
-    migrated.contexts[context] = true;
-  }
-  migrated.associations = migrated.associations.map((association) => ({
-    ...association,
-    guid: association.guid ?? randomUUID(),
-  }));
-  return migrated;
 }
 
 function toKafkaMessages(records: readonly KafkaRegistryRecord[]): Array<{ key: string; value: string | null }> {

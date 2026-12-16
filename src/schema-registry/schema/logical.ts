@@ -184,6 +184,41 @@ function localLogicalName(name: string, namespace?: string): string {
 function logicalTypeDdl(schema: LogicalType, namespace?: string): string {
   const suffix = schema.nullable === false ? ' NOT NULL' : '';
   let value: string;
+  const composite = logicalCompositeDdl(schema, namespace);
+  if (composite !== undefined) {return composite + suffix;}
+  switch (schema.type) {
+    case 'DECIMAL':
+      value = 'DECIMAL(' + (schema.precision ?? 38) + ', ' + (schema.scale ?? 0) + ')';
+      break;
+    case 'CHAR':
+    case 'BINARY':
+      value = schema.length === undefined || schema.length === Number.MAX_SAFE_INTEGER
+        ? schema.type : schema.type + '(' + schema.length + ')';
+      break;
+    case 'VARCHAR':
+      value = schema.length === undefined || schema.length === Number.MAX_SAFE_INTEGER
+        ? 'STRING' : 'VARCHAR(' + schema.length + ')';
+      break;
+    case 'VARBINARY':
+      value = schema.length === undefined || schema.length === Number.MAX_SAFE_INTEGER
+        ? 'BYTES' : 'VARBINARY(' + schema.length + ')';
+      break;
+    case 'TIME':
+    case 'TIMESTAMP':
+    case 'TIMESTAMP_LTZ':
+      value = schema.precision === undefined ? schema.type : schema.type + '(' + schema.precision + ')';
+      break;
+    case 'NAMED_TYPE_REF':
+      value = logicalIdentifier(localLogicalName(schema.ref ?? schema.name ?? 'unknown', namespace));
+      break;
+    default:
+      value = schema.type;
+  }
+  return value + suffix;
+}
+
+function logicalCompositeDdl(schema: LogicalType, namespace?: string): string | undefined {
+  let value: string;
   switch (schema.type) {
     case 'STRUCT':
       value = 'STRUCT(' + [
@@ -217,34 +252,9 @@ function logicalTypeDdl(schema: LogicalType, namespace?: string): string {
     case 'MULTISET':
       value = 'MULTISET<' + (schema.element ? logicalTypeDdl(schema.element, namespace) : 'VARIANT') + '>';
       break;
-    case 'DECIMAL':
-      value = 'DECIMAL(' + (schema.precision ?? 38) + ', ' + (schema.scale ?? 0) + ')';
-      break;
-    case 'CHAR':
-    case 'BINARY':
-      value = schema.length === undefined || schema.length === Number.MAX_SAFE_INTEGER
-        ? schema.type : schema.type + '(' + schema.length + ')';
-      break;
-    case 'VARCHAR':
-      value = schema.length === undefined || schema.length === Number.MAX_SAFE_INTEGER
-        ? 'STRING' : 'VARCHAR(' + schema.length + ')';
-      break;
-    case 'VARBINARY':
-      value = schema.length === undefined || schema.length === Number.MAX_SAFE_INTEGER
-        ? 'BYTES' : 'VARBINARY(' + schema.length + ')';
-      break;
-    case 'TIME':
-    case 'TIMESTAMP':
-    case 'TIMESTAMP_LTZ':
-      value = schema.precision === undefined ? schema.type : schema.type + '(' + schema.precision + ')';
-      break;
-    case 'NAMED_TYPE_REF':
-      value = logicalIdentifier(localLogicalName(schema.ref ?? schema.name ?? 'unknown', namespace));
-      break;
-    default:
-      value = schema.type;
+    default: return undefined;
   }
-  return value + suffix;
+  return value;
 }
 
 export function logicalSchemaToDdl(schema: LogicalSchema, schemaType: SchemaType): string {
@@ -657,18 +667,7 @@ export function validateLogicalSchema(schema: LogicalSchema, modes: readonly Log
         add(mode, 'EMPTY_STRUCT', path, subject + ' has no fields. Add at least one field or, for a union, at least one type.');
       }
       if (mode === 'ICEBERG_V2') {
-        const seen = new Map<string, string>();
-        const reported = new Set<string>();
-        for (const field of fields) {
-          const key = field.name.toLocaleLowerCase('en-US');
-          const first = seen.get(key);
-          if (first !== undefined && !reported.has(key)) {
-            reported.add(key);
-            add(mode, 'FIELD_NAME_CASE_COLLISION', path,
-              "Fields '" + first + "' and '" + field.name + "' differ only by letter case. Rename one of them.");
-          }
-          if (first === undefined) {seen.set(key, field.name);}
-        }
+        checkFieldNameCollisions(fields, path, mode, add);
       }
       for (const field of fields) {walk(field.schema, childPath(path, field.name), mode, active, walked);}
       return;
@@ -682,36 +681,7 @@ export function validateLogicalSchema(schema: LogicalSchema, modes: readonly Log
       if (input.value) {walk(input.value, path + '{}', mode, active, walked);}
       return;
     }
-    if (input.type === 'DECIMAL') {
-      if (input.precision === undefined || input.precision < 1 || input.precision > maxDecimalPrecision) {
-        add(mode, 'PRECISION_OUT_OF_RANGE', path,
-          "DECIMAL precision '" + input.precision + "' falls outside the supported range. Use a precision from 1 to 38.");
-      }
-      if (input.scale !== undefined && (input.scale < 0 || input.scale > (input.precision ?? 0))) {
-        add(mode, 'SCALE_OUT_OF_RANGE', path,
-          "DECIMAL scale '" + input.scale + "' falls outside the supported range. Use a scale from 0 to '" + input.precision + "'.");
-      }
-      return;
-    }
-    if (input.type === 'TIMESTAMP' || input.type === 'TIMESTAMP_LTZ') {
-      if (mode === 'ICEBERG_V2' && (input.precision ?? 0) > maxIcebergTimestampPrecision) {
-        add(mode, 'UNREPRESENTABLE_TYPE', path,
-          input.type + '(' + input.precision + ") exceeds the supported precision. Use a precision of 6 or lower.");
-      }
-      return;
-    }
-    if (input.type === 'CHAR' || input.type === 'BINARY' || input.type === 'VARCHAR' || input.type === 'VARBINARY') {
-      const zeroMeansUnbounded = input.type === 'VARCHAR' || input.type === 'VARBINARY';
-      const min = zeroMeansUnbounded ? 0 : 1;
-      if ((input.length ?? -1) < min) {
-        add(mode, 'LENGTH_OUT_OF_RANGE', path,
-          "'" + input.type + "' length '" + input.length + "' is too small. Use a length of at least '" + min + "'.");
-      }
-      return;
-    }
-    if (input.type === 'VARIANT' && mode === 'ICEBERG_V2') {
-      add(mode, 'UNREPRESENTABLE_TYPE', path, "This version doesn't support VARIANT for Iceberg tables. Use a different type.");
-    }
+    validateLogicalScalar(input, path, mode, add);
   };
   for (const mode of modes) {
     const rootNames = schema.root.name ? new Set([schema.root.name]) : new Set<string>();
@@ -730,6 +700,60 @@ export function validateLogicalSchema(schema: LogicalSchema, modes: readonly Log
   return [...merged.values()];
 }
 
+function validateLogicalScalar(
+  input: LogicalType, path: string, mode: LogicalMode,
+  add: (mode: LogicalMode, rule: string, path: string, message: string) => void,
+): void {
+  if (input.type === 'DECIMAL') {
+    if (input.precision === undefined || input.precision < 1 || input.precision > maxDecimalPrecision) {
+      add(mode, 'PRECISION_OUT_OF_RANGE', path,
+        "DECIMAL precision '" + input.precision + "' falls outside the supported range. Use a precision from 1 to 38.");
+    }
+    if (input.scale !== undefined && (input.scale < 0 || input.scale > (input.precision ?? 0))) {
+      add(mode, 'SCALE_OUT_OF_RANGE', path,
+        "DECIMAL scale '" + input.scale + "' falls outside the supported range. Use a scale from 0 to '" + input.precision + "'.");
+    }
+    return;
+  }
+  if (input.type === 'TIMESTAMP' || input.type === 'TIMESTAMP_LTZ') {
+    if (mode === 'ICEBERG_V2' && (input.precision ?? 0) > maxIcebergTimestampPrecision) {
+      add(mode, 'UNREPRESENTABLE_TYPE', path,
+        input.type + '(' + input.precision + ") exceeds the supported precision. Use a precision of 6 or lower.");
+    }
+    return;
+  }
+  if (input.type === 'CHAR' || input.type === 'BINARY' || input.type === 'VARCHAR' || input.type === 'VARBINARY') {
+    const zeroMeansUnbounded = input.type === 'VARCHAR' || input.type === 'VARBINARY';
+    const min = zeroMeansUnbounded ? 0 : 1;
+    if ((input.length ?? -1) < min) {
+      add(mode, 'LENGTH_OUT_OF_RANGE', path,
+        "'" + input.type + "' length '" + input.length + "' is too small. Use a length of at least '" + min + "'.");
+    }
+    return;
+  }
+  if (input.type === 'VARIANT' && mode === 'ICEBERG_V2') {
+    add(mode, 'UNREPRESENTABLE_TYPE', path, "This version doesn't support VARIANT for Iceberg tables. Use a different type.");
+  }
+}
+
+function checkFieldNameCollisions(
+  fields: readonly LogicalField[], path: string, mode: LogicalMode,
+  add: (mode: LogicalMode, rule: string, path: string, message: string) => void,
+): void {
+    const seen = new Map<string, string>();
+    const reported = new Set<string>();
+    for (const field of fields) {
+      const key = field.name.toLocaleLowerCase('en-US');
+      const first = seen.get(key);
+      if (first !== undefined && !reported.has(key)) {
+        reported.add(key);
+        add(mode, 'FIELD_NAME_CASE_COLLISION', path,
+          "Fields '" + first + "' and '" + field.name + "' differ only by letter case. Rename one of them.");
+      }
+      if (first === undefined) {seen.set(key, field.name);}
+    }
+}
+
 export function compareLogicalSchemas(
   original: LogicalSchema,
   update: LogicalSchema,
@@ -746,9 +770,7 @@ export function compareLogicalSchemas(
   const add = (mode: LogicalMode, rule: string, path: string, message: string): void => {
     if (enabledRules.has(rule)) {findings.push({ mode, rule, path, message });}
   };
-  const compare = (beforeInput: LogicalType, afterInput: LogicalType, path: string,
-    mode: LogicalMode, seen: Set<string>, checkChildNullability = false): void => {
-    const effectivelyOptional = (field: LogicalField, previous?: LogicalField): boolean => {
+    const effectivelyOptional = (field: LogicalField, mode: LogicalMode, previous?: LogicalField): boolean => {
       if (effectiveNullable(field)) {return true;}
       if (mode === 'FLINK') {return previous === undefined && nonNullDefault(field);}
       const resolved = resolve(field.schema, updateNames);
@@ -757,6 +779,119 @@ export function compareLogicalSchemas(
       return isContainer && field.hasDefault === true &&
         (previous === undefined || effectiveNullable(previous));
     };
+
+  function checkFieldRename(oldField: LogicalField, field: LogicalField, fieldPath: string, mode: LogicalMode,
+    beforeNames: Set<string>, afterNames: Set<string>): void {
+    if (mode === 'ICEBERG_V2' && !pairByProvenanceId && schemaType && oldField.name !== field.name) {
+      let guidance = "Keep '" + oldField.name + "', and add '" + field.name + "' as a new optional field.";
+      const newNameIsNew = !beforeNames.has(field.name);
+      const oldNameRemains = afterNames.has(oldField.name);
+      if (!(newNameIsNew && !oldNameRemains) && schemaType === 'AVRO') {
+        guidance = "Remove the alias '" + oldField.name + "' from '" + field.name + "'.";
+      } else if (!(newNameIsNew && !oldNameRemains) && schemaType === 'PROTOBUF' &&
+        oldField.fieldNumber !== undefined) {
+        guidance = 'Give field number ' + oldField.fieldNumber + " back to '" + oldField.name + "'" +
+          (newNameIsNew ? ", and give '" + field.name + "' a new field number." : '.');
+      } else if (!(newNameIsNew && !oldNameRemains) && schemaType === 'PROTOBUF' &&
+        oldField.schema.type === 'UNION' && field.schema.type === 'UNION') {
+        const oldNumbers = new Set((oldField.schema.branches ?? []).flatMap((branch) =>
+          branch.fieldNumber === undefined ? [] : [branch.fieldNumber]));
+        const sharedMember = field.schema.branches?.find((branch) =>
+          branch.fieldNumber !== undefined && oldNumbers.has(branch.fieldNumber))?.name;
+        if (sharedMember) {guidance = "Name the oneof holding '" + sharedMember + "' '" + oldField.name + "' again.";}
+      }
+      add(mode, 'FIELD_RENAMED', fieldPath,
+        "Field '" + oldField.name + "' was renamed to '" + field.name + "'. Renaming a field isn't supported. " + guidance);
+    }
+  }
+
+  function compareFields(before: LogicalType, after: LogicalType, path: string, mode: LogicalMode, nextSeen: Set<string>): void {
+    const beforeFields = fieldViews(before);
+    const afterFields = fieldViews(after);
+    const partners = fieldPairing(beforeFields, afterFields,
+      pairByProvenanceId || mode === 'ICEBERG_V2' ? schemaType : undefined, pairByProvenanceId);
+    const paired = new Set<number>();
+    const beforeNames = new Set(beforeFields.map((field) => field.name));
+    const afterNames = new Set(afterFields.map((field) => field.name));
+    let lastOriginalIndex = -1;
+    let lastFieldName: string | undefined;
+    for (let afterIndex = 0; afterIndex < afterFields.length; afterIndex += 1) {
+      const field = afterFields[afterIndex]!;
+      const fieldPath = childPath(path, field.name);
+      const beforeIndex = partners[afterIndex]!;
+      const oldField = beforeIndex < 0 ? undefined : beforeFields[beforeIndex];
+      if (oldField) {checkFieldRename(oldField, field, fieldPath, mode, beforeNames, afterNames);}
+      if (!oldField) {
+        if (!effectivelyOptional(field, mode)) {
+          add(mode, 'REQUIRED_FIELD_ADDED', fieldPath,
+            "This schema adds '" + field.name + "' as a required field. Add it as an optional field by setting its default value to null.");
+        }
+        continue;
+      }
+      paired.add(beforeIndex);
+      if (mode === 'ICEBERG_V2' && beforeIndex < lastOriginalIndex) {
+        add(mode, 'FIELD_REORDERED', fieldPath,
+          "The order of fields '" + lastFieldName + "' and '" + field.name + "' changed. Restore the original order.");
+      }
+      if (mode === 'ICEBERG_V2') {
+        lastOriginalIndex = beforeIndex;
+        lastFieldName = field.name;
+      }
+      if (effectiveNullable(oldField) && !effectivelyOptional(field, mode, oldField)) {
+        add(mode, 'NULLABLE_TO_NON_NULLABLE', fieldPath,
+          "Field '" + field.name + "' changed to NOT NULL, but existing data may contain null values. Keep the field nullable.");
+      }
+      if (mode === 'FLINK' && !effectiveNullable(field) && nonNullDefault(oldField) && !nonNullDefault(field)) {
+        add(mode, 'NON_NULLABLE_DEFAULT_REMOVED', fieldPath,
+          "Field '" + field.name + "' lost its default while NOT NULL. Keep the default or make the field nullable.");
+      }
+      compare(oldField.schema, field.schema, fieldPath, mode, nextSeen);
+    }
+    if (mode === 'ICEBERG_V2') {
+      for (let index = 0; index < beforeFields.length; index += 1) {
+        if (!paired.has(index)) {
+          const oldField = beforeFields[index]!;
+          add(mode, 'FIELD_DELETED', childPath(path, oldField.name),
+            "Schema no longer includes field '" + oldField.name + "'. Restore the field.");
+        }
+      }
+    }
+    return;
+  }
+
+  function compareCollection(before: LogicalType, after: LogicalType, path: string, mode: LogicalMode,
+    nextSeen: Set<string>, beforeKind: string): void {
+  if (beforeKind === 'LIST') {
+    if (before.element && after.element) {compare(before.element, after.element, path + '[]', mode, nextSeen,
+      mode === 'FLINK');}
+    return;
+  }
+  if (beforeKind === 'MULTISET') {
+    if (before.element && after.element) {compare(before.element, after.element, path + '[]', mode, nextSeen, true);}
+    return;
+  }
+  if (beforeKind === 'MAP') {
+    const beforeKey = before.type === 'MULTISET' ? before.element : before.key;
+    const afterKey = after.type === 'MULTISET' ? after.element : after.key;
+    const beforeValue = before.type === 'MULTISET' ? { type: 'INT' as const, nullable: false } : before.value;
+    const afterValue = after.type === 'MULTISET' ? { type: 'INT' as const, nullable: false } : after.value;
+    if (mode === 'FLINK') {
+      if (beforeKey && afterKey) {compare(beforeKey, afterKey, path + '{key}', mode, nextSeen, true);}
+      if (beforeValue && afterValue) {compare(beforeValue, afterValue, path + '{}', mode, nextSeen, true);}
+      return;
+    }
+    if (beforeKey && afterKey && erasedKey(beforeKey, originalNames) !== erasedKey(afterKey, updateNames)) {
+      add(mode, 'MAP_KEY_TYPE_MISMATCH', path,
+        "The key type of map '" + fieldNameOf(path) + "' changed from '" + describeType(beforeKey) +
+        "' to '" + describeType(afterKey) + "'. Keep '" + describeType(beforeKey) + "'.");
+    }
+    if (beforeValue && afterValue) {compare(beforeValue, afterValue, path + '{}', mode, nextSeen);}
+    return;
+  }
+  }
+
+  const compare = (beforeInput: LogicalType, afterInput: LogicalType, path: string,
+    mode: LogicalMode, seen: Set<string>, checkChildNullability = false): void => {
     if (checkChildNullability && mode === 'FLINK' && nullable(beforeInput) && !nullable(afterInput)) {
       add(mode, 'NULLABLE_TO_NON_NULLABLE', path,
         "Items in '" + fieldNameOf(path) + "' changed to NOT NULL, but existing data may " +
@@ -782,103 +917,11 @@ export function compareLogicalSchemas(
       return;
     }
     if (beforeKind === 'STRUCT') {
-      const beforeFields = fieldViews(before);
-      const afterFields = fieldViews(after);
-      const partners = fieldPairing(beforeFields, afterFields,
-        pairByProvenanceId || mode === 'ICEBERG_V2' ? schemaType : undefined, pairByProvenanceId);
-      const paired = new Set<number>();
-      const beforeNames = new Set(beforeFields.map((field) => field.name));
-      const afterNames = new Set(afterFields.map((field) => field.name));
-      let lastOriginalIndex = -1;
-      let lastFieldName: string | undefined;
-      for (let afterIndex = 0; afterIndex < afterFields.length; afterIndex += 1) {
-        const field = afterFields[afterIndex]!;
-        const fieldPath = childPath(path, field.name);
-        const beforeIndex = partners[afterIndex]!;
-        const oldField = beforeIndex < 0 ? undefined : beforeFields[beforeIndex];
-        if (oldField && mode === 'ICEBERG_V2' && !pairByProvenanceId && schemaType && oldField.name !== field.name) {
-          let guidance = "Keep '" + oldField.name + "', and add '" + field.name + "' as a new optional field.";
-          const newNameIsNew = !beforeNames.has(field.name);
-          const oldNameRemains = afterNames.has(oldField.name);
-          if (!(newNameIsNew && !oldNameRemains) && schemaType === 'AVRO') {
-            guidance = "Remove the alias '" + oldField.name + "' from '" + field.name + "'.";
-          } else if (!(newNameIsNew && !oldNameRemains) && schemaType === 'PROTOBUF' &&
-            oldField.fieldNumber !== undefined) {
-            guidance = 'Give field number ' + oldField.fieldNumber + " back to '" + oldField.name + "'" +
-              (newNameIsNew ? ", and give '" + field.name + "' a new field number." : '.');
-          } else if (!(newNameIsNew && !oldNameRemains) && schemaType === 'PROTOBUF' &&
-            oldField.schema.type === 'UNION' && field.schema.type === 'UNION') {
-            const oldNumbers = new Set((oldField.schema.branches ?? []).flatMap((branch) =>
-              branch.fieldNumber === undefined ? [] : [branch.fieldNumber]));
-            const sharedMember = field.schema.branches?.find((branch) =>
-              branch.fieldNumber !== undefined && oldNumbers.has(branch.fieldNumber))?.name;
-            if (sharedMember) {guidance = "Name the oneof holding '" + sharedMember + "' '" + oldField.name + "' again.";}
-          }
-          add(mode, 'FIELD_RENAMED', fieldPath,
-            "Field '" + oldField.name + "' was renamed to '" + field.name + "'. Renaming a field isn't supported. " + guidance);
-        }
-        if (!oldField) {
-          if (!effectivelyOptional(field)) {
-            add(mode, 'REQUIRED_FIELD_ADDED', fieldPath,
-              "This schema adds '" + field.name + "' as a required field. Add it as an optional field by setting its default value to null.");
-          }
-          continue;
-        }
-        paired.add(beforeIndex);
-        if (mode === 'ICEBERG_V2' && beforeIndex < lastOriginalIndex) {
-          add(mode, 'FIELD_REORDERED', fieldPath,
-            "The order of fields '" + lastFieldName + "' and '" + field.name + "' changed. Restore the original order.");
-        }
-        if (mode === 'ICEBERG_V2') {
-          lastOriginalIndex = beforeIndex;
-          lastFieldName = field.name;
-        }
-        if (effectiveNullable(oldField) && !effectivelyOptional(field, oldField)) {
-          add(mode, 'NULLABLE_TO_NON_NULLABLE', fieldPath,
-            "Field '" + field.name + "' changed to NOT NULL, but existing data may contain null values. Keep the field nullable.");
-        }
-        if (mode === 'FLINK' && !effectiveNullable(field) && nonNullDefault(oldField) && !nonNullDefault(field)) {
-          add(mode, 'NON_NULLABLE_DEFAULT_REMOVED', fieldPath,
-            "Field '" + field.name + "' lost its default while NOT NULL. Keep the default or make the field nullable.");
-        }
-        compare(oldField.schema, field.schema, fieldPath, mode, nextSeen);
-      }
-      if (mode === 'ICEBERG_V2') {
-        for (let index = 0; index < beforeFields.length; index += 1) {
-          if (!paired.has(index)) {
-            const oldField = beforeFields[index]!;
-            add(mode, 'FIELD_DELETED', childPath(path, oldField.name),
-              "Schema no longer includes field '" + oldField.name + "'. Restore the field.");
-          }
-        }
-      }
+      compareFields(before, after, path, mode, nextSeen);
       return;
     }
-    if (beforeKind === 'LIST') {
-      if (before.element && after.element) {compare(before.element, after.element, path + '[]', mode, nextSeen,
-        mode === 'FLINK');}
-      return;
-    }
-    if (beforeKind === 'MULTISET') {
-      if (before.element && after.element) {compare(before.element, after.element, path + '[]', mode, nextSeen, true);}
-      return;
-    }
-    if (beforeKind === 'MAP') {
-      const beforeKey = before.type === 'MULTISET' ? before.element : before.key;
-      const afterKey = after.type === 'MULTISET' ? after.element : after.key;
-      const beforeValue = before.type === 'MULTISET' ? { type: 'INT' as const, nullable: false } : before.value;
-      const afterValue = after.type === 'MULTISET' ? { type: 'INT' as const, nullable: false } : after.value;
-      if (mode === 'FLINK') {
-        if (beforeKey && afterKey) {compare(beforeKey, afterKey, path + '{key}', mode, nextSeen, true);}
-        if (beforeValue && afterValue) {compare(beforeValue, afterValue, path + '{}', mode, nextSeen, true);}
-        return;
-      }
-      if (beforeKey && afterKey && erasedKey(beforeKey, originalNames) !== erasedKey(afterKey, updateNames)) {
-        add(mode, 'MAP_KEY_TYPE_MISMATCH', path,
-          "The key type of map '" + fieldNameOf(path) + "' changed from '" + describeType(beforeKey) +
-          "' to '" + describeType(afterKey) + "'. Keep '" + describeType(beforeKey) + "'.");
-      }
-      if (beforeValue && afterValue) {compare(beforeValue, afterValue, path + '{}', mode, nextSeen);}
+    if (beforeKind === 'LIST' || beforeKind === 'MULTISET' || beforeKind === 'MAP') {
+      compareCollection(before, after, path, mode, nextSeen, beforeKind);
       return;
     }
     comparePrimitives(before, after, path, mode, add);
@@ -905,46 +948,7 @@ function comparePrimitives(
   add: (mode: LogicalMode, rule: string, path: string, message: string) => void,
 ): void {
   if (mode === 'FLINK') {
-    const from = flinkRoot(original);
-    const to = flinkRoot(update);
-    if (!flinkImplicitSources[to].has(from)) {
-      add(mode, 'UNSUPPORTED_TYPE_CHANGE', path,
-        describeChange(path, original, update) + 'Keep the original type.');
-      return;
-    }
-    const fromParams = flinkParamKind(from);
-    const toParams = flinkParamKind(to);
-    const reject = (reason: string): void => {
-      add(mode, 'UNSUPPORTED_TYPE_CHANGE', path, describeChange(path, original, update) + reason);
-    };
-    if (fromParams === 'FIXED_LENGTH' && toParams === 'VARIABLE_LENGTH') {
-      if (flinkLength(update) < flinkLength(original)) {reject('Increase the length or keep the original length.');}
-      return;
-    }
-    if (fromParams === toParams) {
-      if (fromParams === 'FIXED_LENGTH' && flinkLength(update) !== flinkLength(original)) {
-        reject('Keep the original length.');
-      } else if (fromParams === 'VARIABLE_LENGTH' && flinkLength(update) < flinkLength(original)) {
-        reject('Increase the length or keep the original length.');
-      } else if (fromParams === 'PRECISION' && update.precision !== original.precision) {
-        reject('Keep the original time precision.');
-      } else if (fromParams === 'PRECISION_AND_SCALE' &&
-        ((update.scale ?? 0) !== (original.scale ?? 0) ||
-          (update.precision ?? 0) < (original.precision ?? 0))) {
-        reject('Keep the same scale and use the same or greater precision.');
-      }
-      return;
-    }
-    if (toParams === 'PRECISION_AND_SCALE') {
-      const requiredDigits: Partial<Record<FlinkTypeRoot, number>> = {
-        TINYINT: 3, SMALLINT: 5, INTEGER: 10, BIGINT: 19,
-      };
-      const digits = requiredDigits[from] ?? 0;
-      if (digits > 0 && (update.precision ?? 0) - (update.scale ?? 0) < digits) {
-        reject("'" + describeType(update) + "' can't hold all values of '" + describeType(original) +
-          "'. Keep the original type.");
-      }
-    }
+    compareFlinkPrimitives(original, update, path, mode, add);
     return;
   }
 
@@ -978,4 +982,51 @@ function comparePrimitives(
       describeChange(path, original, update) + "'" + describeType(update) + "' can't hold all values of '" +
       describeType(original) + "'. Keep the original type.");
   }
+}
+
+function compareFlinkPrimitives(
+  original: LogicalType, update: LogicalType, path: string, mode: LogicalMode,
+  add: (mode: LogicalMode, rule: string, path: string, message: string) => void,
+): void {
+  const from = flinkRoot(original);
+  const to = flinkRoot(update);
+  if (!flinkImplicitSources[to].has(from)) {
+    add(mode, 'UNSUPPORTED_TYPE_CHANGE', path,
+      describeChange(path, original, update) + 'Keep the original type.');
+    return;
+  }
+  const fromParams = flinkParamKind(from);
+  const toParams = flinkParamKind(to);
+  const reject = (reason: string): void => {
+    add(mode, 'UNSUPPORTED_TYPE_CHANGE', path, describeChange(path, original, update) + reason);
+  };
+  if (fromParams === 'FIXED_LENGTH' && toParams === 'VARIABLE_LENGTH') {
+    if (flinkLength(update) < flinkLength(original)) {reject('Increase the length or keep the original length.');}
+    return;
+  }
+  if (fromParams === toParams) {
+    if (fromParams === 'FIXED_LENGTH' && flinkLength(update) !== flinkLength(original)) {
+      reject('Keep the original length.');
+    } else if (fromParams === 'VARIABLE_LENGTH' && flinkLength(update) < flinkLength(original)) {
+      reject('Increase the length or keep the original length.');
+    } else if (fromParams === 'PRECISION' && update.precision !== original.precision) {
+      reject('Keep the original time precision.');
+    } else if (fromParams === 'PRECISION_AND_SCALE' &&
+      ((update.scale ?? 0) !== (original.scale ?? 0) ||
+        (update.precision ?? 0) < (original.precision ?? 0))) {
+      reject('Keep the same scale and use the same or greater precision.');
+    }
+    return;
+  }
+  if (toParams === 'PRECISION_AND_SCALE') {
+    const requiredDigits: Partial<Record<FlinkTypeRoot, number>> = {
+      TINYINT: 3, SMALLINT: 5, INTEGER: 10, BIGINT: 19,
+    };
+    const digits = requiredDigits[from] ?? 0;
+    if (digits > 0 && (update.precision ?? 0) - (update.scale ?? 0) < digits) {
+      reject("'" + describeType(update) + "' can't hold all values of '" + describeType(original) +
+        "'. Keep the original type.");
+    }
+  }
+  return;
 }

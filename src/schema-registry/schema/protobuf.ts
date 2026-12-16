@@ -124,54 +124,7 @@ function protoText(value: unknown): string | undefined {
   return undefined;
 }
 
-function protobufLogicalSchema(schema: ParsedSchema): LogicalSchema {
-  const parsed = schema.value as ParsedProto;
-  const messages = new Map(parsed.messages);
-  const enums = new Map(parsed.enums);
-  const collectReferences = (references: readonly ResolvedSchemaReference[], visited = new Set<string>()): void => {
-    for (const reference of references) {
-      const key = reference.subject + '\0' + reference.version;
-      if (visited.has(key)) {continue;}
-      visited.add(key);
-      collectReferences(reference.references, visited);
-      if (reference.schemaType !== 'PROTOBUF') {continue;}
-      try {
-        const file = parseProto(reference.schema, reference.name);
-        const refMessages = new Map<string, ProtoMessage>();
-        const refEnums = new Map<string, ProtoEnum>();
-        collectDeclarations(file.declarations, file.packageName ?? '', refMessages, refEnums);
-        for (const [name, value] of refMessages) {
-          if (!messages.has(name)) {messages.set(name, value);}
-        }
-        for (const [name, value] of refEnums) {
-          if (!enums.has(name)) {
-            enums.set(name, value);
-          }
-        }
-      } catch {
-        continue;
-      }
-    }
-  };
-  collectReferences(schema.resolvedReferences ?? []);
-  const allNames = new Set([...messages.keys(), ...enums.keys()]);
-  const qualify = (name: string, scope: string): string => resolvedTypeName(name, scope, allNames).replace(/^\./, '');
-  const enumNode = (enumeration: ProtoEnum, fullName: string): LogicalType => {
-    const symbols = enumeration.values.map((value) => value.name);
-    const recordNumbers = enumeration.values.some((value, index) => value.number !== index);
-    const enumValues = enumeration.values.map((value) => {
-      const metadata = protoMetadata(value.options, 'enum_value');
-      const params = Object.fromEntries(Object.entries(metadata.params ?? {})
-        .filter(([key]) => !key.startsWith('avro.') && !key.startsWith('protobuf.')));
-      if (recordNumbers) {params['protobuf.enum.number'] = String(value.number);}
-      return { name: value.name, ...(metadata.comment !== undefined ? { comment: metadata.comment } : {}), params };
-    });
-    return {
-      type: 'ENUM', nullable: false, name: fullName, symbols, enumValues,
-      ...protoMetadata(enumeration.options, 'enum'),
-    };
-  };
-  const scalarNode = (type: string, params: Record<string, unknown>, nullable: boolean): LogicalType => {
+function protoScalarNode(type: string, params: Record<string, unknown>, nullable: boolean): LogicalType {
     if (type === 'double') {return { type: 'DOUBLE', nullable };}
     if (type === 'float') {return { type: 'FLOAT', nullable };}
     if (type === 'bool') {return { type: 'BOOLEAN', nullable };}
@@ -201,43 +154,67 @@ function protobufLogicalSchema(schema: ParsedSchema): LogicalSchema {
       return { type: 'VARBINARY', nullable, length: maximum ?? Number.MAX_SAFE_INTEGER };
     }
     return { type: 'VARIANT', nullable };
+}
+
+function collectProtoReferences(references: readonly ResolvedSchemaReference[], messages: Map<string, ProtoMessage>,
+  enums: Map<string, ProtoEnum>, visited = new Set<string>()): void {
+  for (const reference of references) {
+    const key = reference.subject + '\0' + reference.version;
+    if (visited.has(key)) {continue;}
+    visited.add(key);
+    collectProtoReferences(reference.references, messages, enums, visited);
+    if (reference.schemaType !== 'PROTOBUF') {continue;}
+    try {
+      const file = parseProto(reference.schema, reference.name);
+      const refMessages = new Map<string, ProtoMessage>();
+      const refEnums = new Map<string, ProtoEnum>();
+      collectDeclarations(file.declarations, file.packageName ?? '', refMessages, refEnums);
+      for (const [name, value] of refMessages) {
+        if (!messages.has(name)) {messages.set(name, value);}
+      }
+      for (const [name, value] of refEnums) {
+        if (!enums.has(name)) {
+          enums.set(name, value);
+        }
+      }
+    } catch {
+      continue;
+    }
+  }
+}
+
+function protobufLogicalSchema(schema: ParsedSchema): LogicalSchema {
+  const parsed = schema.value as ParsedProto;
+  const messages = new Map(parsed.messages);
+  const enums = new Map(parsed.enums);
+  collectProtoReferences(schema.resolvedReferences ?? [], messages, enums);
+  const allNames = new Set([...messages.keys(), ...enums.keys()]);
+  const qualify = (name: string, scope: string): string => resolvedTypeName(name, scope, allNames).replace(/^\./, '');
+  const enumNode = (enumeration: ProtoEnum, fullName: string): LogicalType => {
+    const symbols = enumeration.values.map((value) => value.name);
+    const recordNumbers = enumeration.values.some((value, index) => value.number !== index);
+    const enumValues = enumeration.values.map((value) => {
+      const metadata = protoMetadata(value.options, 'enum_value');
+      const params = Object.fromEntries(Object.entries(metadata.params ?? {})
+        .filter(([key]) => !key.startsWith('avro.') && !key.startsWith('protobuf.')));
+      if (recordNumbers) {params['protobuf.enum.number'] = String(value.number);}
+      return { name: value.name, ...(metadata.comment !== undefined ? { comment: metadata.comment } : {}), params };
+    });
+    return {
+      type: 'ENUM', nullable: false, name: fullName, symbols, enumValues,
+      ...protoMetadata(enumeration.options, 'enum'),
+    };
   };
   const fieldNode = (field: ProtoField, scope: string, isNullable = false): LogicalType => {
     const params = protoFieldParams(field);
     const fullName = qualify(field.type, scope);
     if (params['flink.wrapped'] === 'true') {
-      const wrapper = messages.get(fullName);
-      if (wrapper) {
-        const payload = wrapper.fields.find((candidate) => candidate.name === 'value');
-        if (payload?.mapKeyType) {
-          const key = scalarNode(payload.mapKeyType, {}, false);
-          const value = fieldNode(payload, fullName, false);
-          return params['flink.type'] === 'multiset'
-            ? { type: 'MULTISET', nullable: true, element: key }
-            : { type: 'MAP', nullable: true, key, value };
-        }
-        if (payload?.label === 'repeated') {
-          return { type: 'ARRAY', nullable: true, element: fieldNode(payload, fullName, false) };
-        }
-        const oneof = wrapper.oneofs.find((entry) => entry.name === 'value' && !entry.synthetic);
-        if (oneof) {
-          return { type: 'UNION', nullable: true,
-            branches: oneof.fields.map((member): LogicalField => ({
-              name: member.name, fieldNumber: member.number, schema: fieldNode(member, fullName, true),
-              ...protoMetadata(member.options, 'field'),
-            })) };
-        }
-        if (payload) {return { ...fieldNode(payload, fullName, false), nullable: true };}
-      }
+      const wrappedType = wrappedFieldNode(fullName, params);
+      if (wrappedType) {return wrappedType;}
     }
     const wrapped = fullName.startsWith('google.protobuf.') ? fullName.slice('google.protobuf.'.length) : '';
-    if (wrapped === 'BoolValue') {return { type: 'BOOLEAN', nullable: true };}
-    if (wrapped === 'Int32Value' || wrapped === 'UInt32Value') {return { type: 'INT', nullable: true };}
-    if (wrapped === 'Int64Value' || wrapped === 'UInt64Value') {return { type: 'BIGINT', nullable: true };}
-    if (wrapped === 'FloatValue') {return { type: 'FLOAT', nullable: true };}
-    if (wrapped === 'DoubleValue') {return { type: 'DOUBLE', nullable: true };}
-    if (wrapped === 'StringValue') {return { type: 'VARCHAR', nullable: true, length: Number.MAX_SAFE_INTEGER };}
-    if (wrapped === 'BytesValue') {return { type: 'VARBINARY', nullable: true, length: Number.MAX_SAFE_INTEGER };}
+    const wrapperType = protoWrapperType(wrapped);
+    if (wrapperType) {return wrapperType;}
     if (fullName === 'google.type.Date') {return { type: 'DATE', nullable: isNullable };}
     if (fullName === 'google.type.TimeOfDay') {return { type: 'TIME', nullable: isNullable, precision: protoNumber(params['flink.precision']) ?? 9 };}
     if (fullName === 'google.protobuf.Timestamp') {return {
@@ -254,8 +231,34 @@ function protobufLogicalSchema(schema: ParsedSchema): LogicalSchema {
     const enumeration = enums.get(fullName);
     if (enumeration) {return { type: 'NAMED_TYPE_REF', nullable: isNullable, ref: fullName };}
     if (!protobufScalarTypes.has(field.type)) {return { type: 'NAMED_TYPE_REF', nullable: isNullable, ref: fullName };}
-    return scalarNode(field.type, params, isNullable);
+    return protoScalarNode(field.type, params, isNullable);
   };
+  function wrappedFieldNode(fullName: string, params: Record<string, unknown>): LogicalType | undefined {
+    const wrapper = messages.get(fullName);
+    if (wrapper) {
+      const payload = wrapper.fields.find((candidate) => candidate.name === 'value');
+      if (payload?.mapKeyType) {
+        const key = protoScalarNode(payload.mapKeyType, {}, false);
+        const value = fieldNode(payload, fullName, false);
+        return params['flink.type'] === 'multiset'
+          ? { type: 'MULTISET', nullable: true, element: key }
+          : { type: 'MAP', nullable: true, key, value };
+      }
+      if (payload?.label === 'repeated') {
+        return { type: 'ARRAY', nullable: true, element: fieldNode(payload, fullName, false) };
+      }
+      const oneof = wrapper.oneofs.find((entry) => entry.name === 'value' && !entry.synthetic);
+      if (oneof) {
+        return { type: 'UNION', nullable: true,
+          branches: oneof.fields.map((member): LogicalField => ({
+            name: member.name, fieldNumber: member.number, schema: fieldNode(member, fullName, true),
+            ...protoMetadata(member.options, 'field'),
+          })) };
+      }
+      if (payload) {return { ...fieldNode(payload, fullName, false), nullable: true };}
+    }
+    return undefined;
+  }
   const messageNode = (message: ProtoMessage, fullName: string, active: Set<string>): LogicalType => {
     if (active.has(fullName)) {return { type: 'NAMED_TYPE_REF', nullable: false, ref: fullName };}
     const namespace = fullName.slice(0, Math.max(0, fullName.lastIndexOf('.')));
@@ -291,7 +294,7 @@ function protobufLogicalSchema(schema: ParsedSchema): LogicalSchema {
       let defaultValue: unknown;
       let hasDefault = false;
       if (field.mapKeyType) {
-        const key = scalarNode(field.mapKeyType, {}, false);
+        const key = protoScalarNode(field.mapKeyType, {}, false);
         const value = fieldNode(field, namespace, false);
         fieldSchema = params['flink.type'] === 'multiset'
           ? { type: 'MULTISET', nullable: false, element: key }
@@ -327,25 +330,7 @@ function protobufLogicalSchema(schema: ParsedSchema): LogicalSchema {
   const namedTypes: Record<string, LogicalType> = {};
   for (const [name, enumeration] of enums) {namedTypes[name] = enumNode(enumeration, name);}
   for (const [name, message] of messages) {namedTypes[name] = messageNode(message, name, new Set([name]));}
-  let rootFile = parsed.file;
-  const declaredTypes = parsed.file.declarations.some((declaration) =>
-    declaration.kind === 'message' || declaration.kind === 'enum');
-  const publicImports = parsed.file.imports.filter((entry) => entry.modifier === 'public');
-  if (!declaredTypes && publicImports.length > 0) {
-    if (publicImports.length !== 1) {
-      throw invalidSchema('A Protocol Buffers public-import wrapper must contain exactly one public import');
-    }
-    const importPath = publicImports[0]!.path;
-    const imported = parsed.files.find((file) => file.sourceName === importPath);
-    if (!imported) {
-      throw invalidSchema(`Could not resolve Protocol Buffers public import '${importPath}'`);
-    }
-    if (imported.imports.some((entry) => entry.modifier === 'public') &&
-      !imported.declarations.some((declaration) => declaration.kind === 'message' || declaration.kind === 'enum')) {
-      throw invalidSchema(`Protocol Buffers public import '${importPath}' re-exports another file`);
-    }
-    rootFile = imported;
-  }
+  const rootFile = protoRootFile(parsed);
   const topMessages = rootFile.declarations.filter((declaration): declaration is ProtoMessage => declaration.kind === 'message');
   if (topMessages.length === 0) {
     const subject = rootFile === parsed.file ? 'Protocol Buffers schema' :
@@ -369,6 +354,44 @@ function protobufLogicalSchema(schema: ParsedSchema): LogicalSchema {
     };
   }
   return { root, namedTypes, ...(rootFile.packageName ? { namespace: rootFile.packageName } : {}) };
+}
+
+function protoWrapperType(name: string): LogicalType | undefined {
+  switch (name) {
+    case 'BoolValue': return { type: 'BOOLEAN', nullable: true };
+    case 'Int32Value':
+    case 'UInt32Value': return { type: 'INT', nullable: true };
+    case 'Int64Value':
+    case 'UInt64Value': return { type: 'BIGINT', nullable: true };
+    case 'FloatValue': return { type: 'FLOAT', nullable: true };
+    case 'DoubleValue': return { type: 'DOUBLE', nullable: true };
+    case 'StringValue': return { type: 'VARCHAR', nullable: true, length: Number.MAX_SAFE_INTEGER };
+    case 'BytesValue': return { type: 'VARBINARY', nullable: true, length: Number.MAX_SAFE_INTEGER };
+    default: return undefined;
+  }
+}
+
+function protoRootFile(parsed: ParsedProto): ParsedProto['file'] {
+  let rootFile = parsed.file;
+  const declaredTypes = parsed.file.declarations.some((declaration) =>
+    declaration.kind === 'message' || declaration.kind === 'enum');
+  const publicImports = parsed.file.imports.filter((entry) => entry.modifier === 'public');
+  if (!declaredTypes && publicImports.length > 0) {
+    if (publicImports.length !== 1) {
+      throw invalidSchema('A Protocol Buffers public-import wrapper must contain exactly one public import');
+    }
+    const importPath = publicImports[0]!.path;
+    const imported = parsed.files.find((file) => file.sourceName === importPath);
+    if (!imported) {
+      throw invalidSchema(`Could not resolve Protocol Buffers public import '${importPath}'`);
+    }
+    if (imported.imports.some((entry) => entry.modifier === 'public') &&
+      !imported.declarations.some((declaration) => declaration.kind === 'message' || declaration.kind === 'enum')) {
+      throw invalidSchema(`Protocol Buffers public import '${importPath}' re-exports another file`);
+    }
+    rootFile = imported;
+  }
+  return rootFile;
 }
 
 function protoString(value: string): string {
@@ -667,6 +690,7 @@ function protoSchemaTags(file: ProtoFile): SchemaTags[] {
 }
 
 function withoutSchemaTagOptions<T>(value: T): T {
+  if (value instanceof Uint8Array) {return value;}
   if (Array.isArray(value)) {return value.map(withoutSchemaTagOptions) as T;}
   if (typeof value !== 'object' || value === null) {return value;}
   const object = value as Record<string, unknown>;

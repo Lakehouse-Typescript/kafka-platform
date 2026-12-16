@@ -36,6 +36,24 @@ interface KafkaKey {
   associationType?: unknown;
 }
 
+interface KafkaAssociationKey extends KafkaKey {
+  subject: string;
+  resourceName: string;
+  resourceNamespace: string;
+  resourceType: string;
+  associationType: string;
+}
+
+function isAssociationKey(key: KafkaKey): key is KafkaAssociationKey {
+  return typeof key.subject === 'string' && typeof key.resourceName === 'string' &&
+    typeof key.resourceNamespace === 'string' && typeof key.resourceType === 'string' &&
+    typeof key.associationType === 'string';
+}
+
+function isAssociationValue(value: unknown): value is Record<string, unknown> & { guid: string; resourceId: string } {
+  return isObject(value) && typeof value.guid === 'string' && typeof value.resourceId === 'string';
+}
+
 export function diffRegistryState(before: RegistryState, after: RegistryState): KafkaRegistryRecord[] {
   const previous = recordsByKey(before);
   const current = recordsByKey(after);
@@ -110,24 +128,7 @@ function recordsByKey(state: RegistryState): Map<string, string> {
     for (const version of [...state.subjects[subject]!].sort((left, right) => left.version - right.version)) {
       const schema = state.schemas[schemaStoreKey(version.context, version.id)];
       if (!schema) {continue;}
-      const contentGuid = schema.guid || schemaGuid(schema.canonicalSchema || schema.schema,
-        schema.references, schema.metadata, schema.ruleSet);
-      const value: Record<string, unknown> = {
-        subject,
-        version: version.version,
-        id: schema.id,
-        md5: guidToMd5(contentGuid),
-        schemaType: schema.schemaType,
-        schema: schema.canonicalSchema || schema.schema,
-        deleted: version.deleted,
-      };
-      if (schema.references.length > 0) {value.references = schema.references;}
-      const metadata = mergeMetadata(schema.metadata, version.metadata);
-      if (metadata) {value.metadata = metadata;}
-      const ruleSet = mergeRuleSets(schema.ruleSet, version.ruleSet);
-      if (ruleSet) {value.ruleSet = ruleSet;}
-      const createTs = timestampValue(version.createdAt);
-      if (createTs !== undefined) {value.createTs = createTs;}
+      const value = schemaVersionValue(subject, version, schema);
       const key = JSON.stringify({ keytype: 'SCHEMA', subject, version: version.version, magic: 1 });
       records.set(key, JSON.stringify(value));
     }
@@ -201,6 +202,28 @@ function recordsByKey(state: RegistryState): Map<string, string> {
   return records;
 }
 
+function schemaVersionValue(subject: string, version: SubjectVersion, schema: RegistrySchema): Record<string, unknown> {
+  const contentGuid = schema.guid || schemaGuid(schema.canonicalSchema || schema.schema,
+    schema.references, schema.metadata, schema.ruleSet);
+  const value: Record<string, unknown> = {
+    subject,
+    version: version.version,
+    id: schema.id,
+    md5: guidToMd5(contentGuid),
+    schemaType: schema.schemaType,
+    schema: schema.canonicalSchema || schema.schema,
+    deleted: version.deleted,
+  };
+  if (schema.references.length > 0) {value.references = schema.references;}
+  const metadata = mergeMetadata(schema.metadata, version.metadata);
+  if (metadata) {value.metadata = metadata;}
+  const ruleSet = mergeRuleSets(schema.ruleSet, version.ruleSet);
+  if (ruleSet) {value.ruleSet = ruleSet;}
+  const createTs = timestampValue(version.createdAt);
+  if (createTs !== undefined) {value.createTs = createTs;}
+  return value;
+}
+
 function configValue(subject: string | undefined, config: Partial<RegistryConfig>): Record<string, unknown> {
   return {
     ...(subject === undefined ? {} : { subject }),
@@ -231,12 +254,7 @@ function applySchemaRecord(state: RegistryState, key: KafkaKey, value: unknown, 
   const versions = state.subjects[subject] ?? [];
   const existingIndex = versions.findIndex((entry) => entry.version === versionNumber);
   if (value === undefined || value === null) {
-    if (existingIndex >= 0) {versions.splice(existingIndex, 1);}
-    if (versions.length === 0) {delete state.subjects[subject];}
-    else {state.subjects[subject] = versions;}
-    if (versions.length === 0) {delete state.deletedSubjects[subject];}
-    else {state.deletedSubjects[subject] = versions.every((entry) => entry.deleted);}
-    removeOrphanSchemas(state);
+    removeSchemaVersion(state, subject, versions, existingIndex);
     return;
   }
   if (!isObject(value) || typeof value.schema !== 'string' || !Number.isSafeInteger(value.id) || Number(value.id) < 0) {return;}
@@ -284,12 +302,32 @@ function applySchemaRecord(state: RegistryState, key: KafkaKey, value: unknown, 
     createdAt: new Date(createTs).toISOString(),
     ...(versionMetadata.versionMetadata ? { metadata: versionMetadata.versionMetadata } : {}),
   };
+  saveSchemaVersion(state, subject, versions, existingIndex, version);
+  rebuildFingerprintIndex(state);
+}
+
+function saveSchemaVersion(
+  state: RegistryState, subject: string, versions: SubjectVersion[], existingIndex: number, version: SubjectVersion,
+): void {
   if (existingIndex >= 0) {versions.splice(existingIndex, 1, version);}
   else {versions.push(version);}
   versions.sort((left, right) => left.version - right.version);
   state.subjects[subject] = versions;
-  state.deletedSubjects[subject] = versions.length > 0 && versions.every((entry) => entry.deleted);
-  rebuildFingerprintIndex(state);
+  state.deletedSubjects[subject] = versions.every((entry) => entry.deleted);
+}
+
+function removeSchemaVersion(
+  state: RegistryState, subject: string, versions: SubjectVersion[], existingIndex: number,
+): void {
+  if (existingIndex >= 0) {versions.splice(existingIndex, 1);}
+  if (versions.length === 0) {
+    delete state.subjects[subject];
+    delete state.deletedSubjects[subject];
+  } else {
+    state.subjects[subject] = versions;
+    state.deletedSubjects[subject] = versions.every((entry) => entry.deleted);
+  }
+  removeOrphanSchemas(state);
 }
 
 function applyConfigRecord(state: RegistryState, key: KafkaKey, value: unknown): void {
@@ -331,9 +369,7 @@ function applyModeRecord(state: RegistryState, key: KafkaKey, value: unknown): v
 }
 
 function applyAssociationRecord(state: RegistryState, key: KafkaKey, value: unknown, timestamp?: string): void {
-  if (typeof key.subject !== 'string' || typeof key.resourceName !== 'string' ||
-    typeof key.resourceNamespace !== 'string' || typeof key.resourceType !== 'string' ||
-    typeof key.associationType !== 'string') {return;}
+  if (!isAssociationKey(key)) {return;}
   const tenant = typeof key.tenant === 'string' ? key.tenant : DEFAULT_TENANT;
   if (tenant !== DEFAULT_TENANT) {return;}
   const matchesKey = (association: RegistryAssociation): boolean =>
@@ -345,12 +381,21 @@ function applyAssociationRecord(state: RegistryState, key: KafkaKey, value: unkn
     if (existingIndex >= 0) {state.associations.splice(existingIndex, 1);}
     return;
   }
-  if (!isObject(value) || typeof value.guid !== 'string' || typeof value.resourceId !== 'string') {return;}
+  if (!isAssociationValue(value)) {return;}
   const associationType = typeof value.associationType === 'string' ? value.associationType : key.associationType;
   if (associationType !== 'key' && associationType !== 'value') {return;}
   const previous = existingIndex >= 0 ? state.associations[existingIndex] : undefined;
   const created = validTimestamp(value.createTs) ?? previous?.createTs ?? validTimestamp(timestamp) ?? Date.now();
-  const association: RegistryAssociation = {
+  const association = associationRecordValue(key, value, associationType, created);
+  if (existingIndex >= 0) {state.associations.splice(existingIndex, 1, association);}
+  else {state.associations.push(association);}
+}
+
+function associationRecordValue(
+  key: KafkaAssociationKey, value: Record<string, unknown> & { guid: string; resourceId: string },
+  associationType: 'key' | 'value', created: number,
+): RegistryAssociation {
+  return {
     subject: typeof value.subject === 'string' ? value.subject : key.subject,
     guid: value.guid,
     resourceName: typeof value.resourceName === 'string' ? value.resourceName : key.resourceName,
@@ -363,8 +408,6 @@ function applyAssociationRecord(state: RegistryState, key: KafkaKey, value: unkn
     createTs: created,
     updateTs: created,
   };
-  if (existingIndex >= 0) {state.associations.splice(existingIndex, 1, association);}
-  else {state.associations.push(association);}
 }
 
 function applyContextRecord(state: RegistryState, key: KafkaKey, value: unknown): void {

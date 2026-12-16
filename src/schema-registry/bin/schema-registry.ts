@@ -70,10 +70,15 @@ const kafkaClientOptions = {
   ...(sasl === undefined ? {} : { sasl }),
 };
 const clientId = process.env.SCHEMA_REGISTRY_KAFKA_CLIENT_ID ?? kafkaProperties.get('client.id');
+const readConsistency = process.env.SCHEMA_REGISTRY_KAFKA_READ_CONSISTENCY ?? 'committed';
+if (readConsistency !== 'committed' && readConsistency !== 'local') {
+  throw new Error('SCHEMA_REGISTRY_KAFKA_READ_CONSISTENCY must be committed or local');
+}
 const store = process.env.SCHEMA_REGISTRY_STORAGE === 'memory'
   ? new InMemoryRegistryStore()
   : await KafkaRegistryStore.connect({
       brokers,
+      readConsistency,
       ...(clientId === undefined ? {} : { clientId }),
       ...(process.env.SCHEMA_REGISTRY_KAFKA_TOPIC
         ? { topic: process.env.SCHEMA_REGISTRY_KAFKA_TOPIC }

@@ -277,8 +277,33 @@ function descriptorType(type: string, scope: string, group: ProtoMessage | undef
   };
 }
 
+function protobufCamelCase(name: string, capitalizeFirst: boolean): string {
+  let result = '';
+  let capitalize = capitalizeFirst;
+  for (const character of name) {
+    if (character === '_') {
+      capitalize = true;
+    } else {
+      result += capitalize ? character.toUpperCase() : character;
+      capitalize = false;
+    }
+  }
+  return result;
+}
+
 function mapEntryName(name: string): string {
-  return `${name.replace(/_([a-z])/g, (_match, letter: string) => letter.toUpperCase())}Entry`;
+  return `${protobufCamelCase(name, true)}Entry`;
+}
+
+function protobufBytesDefault(bytes: Uint8Array): string {
+  return Array.from(bytes, (byte) => {
+    if (byte === 9) {return '\\t';}
+    if (byte === 10) {return '\\n';}
+    if (byte === 13) {return '\\r';}
+    if (byte === 34 || byte === 39 || byte === 92) {return `\\${String.fromCharCode(byte)}`;}
+    if (byte >= 32 && byte <= 126) {return String.fromCharCode(byte);}
+    return `\\${byte.toString(8).padStart(3, '0')}`;
+  }).join('');
 }
 
 function fieldDescriptor(field: ProtoField, scope: string, maps: DescriptorTypeMaps,
@@ -297,18 +322,20 @@ function fieldDescriptor(field: ProtoField, scope: string, maps: DescriptorTypeM
   } else if (isMap) {
     label = 'repeated';
   }
-  if (field.labelSpecified || isMap || oneofIndex !== undefined || proto3Optional) {
-    value.label = enumNumber('google.protobuf.FieldDescriptorProto.Label', {
-      identifier: labelDescriptorTypes[label],
-    });
-  }
+  value.label = enumNumber('google.protobuf.FieldDescriptorProto.Label', {
+    identifier: labelDescriptorTypes[label],
+  });
   if (oneofIndex !== undefined) {value.oneofIndex = oneofIndex;}
   if (proto3Optional) {value.proto3Optional = true;}
   if (extendee) {value.extendee = `.${scopedTypeName(extendee, scope, maps.knownTypes)}`;}
   const defaultOption = field.options.find((option) => option.name === 'default');
-  if (defaultOption) {value.defaultValue = scalarText(defaultOption.value) ?? String(defaultOption.value);}
+  if (defaultOption) {
+    value.defaultValue = field.type === 'bytes' && defaultOption.stringValueBytes
+      ? protobufBytesDefault(defaultOption.stringValueBytes)
+      : scalarText(defaultOption.value) ?? String(defaultOption.value);
+  }
   const jsonName = field.options.find((option) => option.name === 'json_name');
-  if (jsonName) {value.jsonName = scalarText(jsonName.value);}
+  value.jsonName = (jsonName ? scalarText(jsonName.value) : undefined) ?? protobufCamelCase(field.name, false);
   const options = optionMessage('google.protobuf.FieldOptions', field.options, optionsMetaName);
   if (options) {value.options = options;}
   return value;
@@ -322,12 +349,14 @@ function mapEntryDescriptor(field: ProtoField, scope: string, maps: DescriptorTy
       {
         name: 'key',
         number: 1,
+        jsonName: 'key',
         label: enumNumber('google.protobuf.FieldDescriptorProto.Label', { identifier: 'LABEL_OPTIONAL' }),
         ...descriptorType(field.mapKeyType!, scope, undefined, maps),
       },
       {
         name: 'value',
         number: 2,
+        jsonName: 'value',
         label: enumNumber('google.protobuf.FieldDescriptorProto.Label', { identifier: 'LABEL_OPTIONAL' }),
         ...valueType,
       },
@@ -347,22 +376,18 @@ function messageDescriptor(message: ProtoMessage, parentScope: string, maps: Des
     } : {}),
   }));
   const fields: MessageValue[] = [];
-  const added = new Set<string>();
-  for (const oneof of message.oneofs) {
-    const index = oneofIndexes.get(oneof.name)!;
-    for (const field of oneof.fields) {
-      fields.push(fieldDescriptor(field, scope, maps, 'field_meta', index));
-      added.add(field.name);
-    }
-  }
   const nestedMessages = [...message.messages];
   const groupNames = new Set(message.fields.flatMap((field) => field.group ? [field.group.name] : []));
-  const mapEntries: MessageValue[] = [];
+  const nestedTypes: { position: { line: number; column: number }; descriptor: MessageValue }[] = [];
   for (const field of message.fields) {
-    if (added.has(field.name)) {continue;}
     if (field.mapKeyType !== undefined) {
-      mapEntries.push(mapEntryDescriptor(field, scope, maps));
+      nestedTypes.push({ position: field.span.start, descriptor: mapEntryDescriptor(field, scope, maps) });
       fields.push(fieldDescriptor(field, scope, maps));
+      continue;
+    }
+    const oneofIndex = field.oneof === undefined ? undefined : oneofIndexes.get(field.oneof);
+    if (oneofIndex !== undefined) {
+      fields.push(fieldDescriptor(field, scope, maps, 'field_meta', oneofIndex));
       continue;
     }
     const proto3Optional = syntax === 'proto3' && field.labelSpecified && field.label === 'optional';
@@ -375,12 +400,11 @@ function messageDescriptor(message: ProtoMessage, parentScope: string, maps: Des
     }
   }
   const groups = message.fields.flatMap((field) => field.group ? [field.group] : []);
-  const nestedType = [
-    ...nestedMessages.filter((nested) => !groupNames.has(nested.name))
-      .map((nested) => messageDescriptor(nested, scope, maps, syntax)),
-    ...groups.map((group) => messageDescriptor(group, scope, maps, syntax)),
-    ...mapEntries,
-  ];
+  for (const nested of [...nestedMessages.filter((entry) => !groupNames.has(entry.name)), ...groups]) {
+    nestedTypes.push({ position: nested.span.start, descriptor: messageDescriptor(nested, scope, maps, syntax) });
+  }
+  const nestedType = nestedTypes.sort((left, right) =>
+    left.position.line - right.position.line || left.position.column - right.position.column).map((entry) => entry.descriptor);
   const enums = message.enums.map((enumeration) => enumDescriptor(enumeration));
   const reservedRange = message.reservedRanges.map((range) => ({ start: range.start, end: range.end + 1 }));
   const extensionRange = message.extensionRanges.map((range) => {
@@ -437,8 +461,8 @@ function serviceDescriptor(service: ProtoService, scope: string, maps: Descripto
       name: method.name,
       inputType: `.${scopedTypeName(method.inputType, scope, maps.knownTypes)}`,
       outputType: `.${scopedTypeName(method.outputType, scope, maps.knownTypes)}`,
-      clientStreaming: method.clientStreaming,
-      serverStreaming: method.serverStreaming,
+      ...(method.clientStreaming ? { clientStreaming: true } : {}),
+      ...(method.serverStreaming ? { serverStreaming: true } : {}),
       ...(optionMessage('google.protobuf.MethodOptions', method.options) ? {
         options: optionMessage('google.protobuf.MethodOptions', method.options),
       } : {}),
@@ -517,7 +541,9 @@ export function serializeProtobufDescriptor(file: ProtoFile, source: string,
     weakDependency: dependencies.flatMap((entry, index) => entry.modifier === 'weak' ? [index] : []),
     ...(file.packageName ? { package: file.packageName } : {}),
     ...(fileOptions ? { options: fileOptions } : {}),
-    ...(hasSyntaxDeclaration(source) ? { syntax: file.syntax === 'editions' ? 'editions' : file.syntax } : {}),
+    ...(hasSyntaxDeclaration(source) && file.syntax !== 'proto2' ? {
+      syntax: file.syntax === 'editions' ? 'editions' : file.syntax,
+    } : {}),
     ...(file.edition === undefined ? {} : {
       edition: enumNumber('google.protobuf.Edition', { identifier: `EDITION_${file.edition}` }) ?? file.edition,
     }),

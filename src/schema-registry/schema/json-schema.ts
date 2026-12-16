@@ -142,10 +142,8 @@ function jsonTagTargets(root: JsonSchema): Map<string, { entity: SchemaEntity; n
       ordered.forEach((branch, index) => visit(branch, `${scope}${pathKeyword}.${index}.`, false, visited));
     }
     if (node.not !== undefined) {visit(node.not, `${scope}not.`, false, visited);}
-    if (node.if !== undefined || node.then !== undefined || node.else !== undefined) {
-      for (const key of ['if', 'then', 'else'] as const) {
-        if (node[key] !== undefined) {visit(node[key], `${scope}conditional.${key}.`, false, visited);}
-      }
+    for (const key of ['if', 'then', 'else'] as const) {
+      if (node[key] !== undefined) {visit(node[key], `${scope}conditional.${key}.`, false, visited);}
     }
   };
   visit(root, '', true, new Set());
@@ -209,66 +207,16 @@ function jsonLocationShape(value: JsonSchema, name: string | null, active: Set<o
   const next = new Set(active).add(value);
   const declaredType = value.type;
   if (Array.isArray(declaredType)) {
-    const branches = declaredType.map((type, index): SchemaLocation => ({
-      ...jsonLocationShape({ type }, `connect_union_field_${index}`, next, 'BRANCH', [null]),
-      contentKeys: jsonBranchContent({ type }),
-    }));
-    return {
-      name,
-      kind: branches.length === 1 ? branches[0]!.kind : 'UNION',
-      ...(role ? { role } : {}),
-      ...(nativeNames === undefined ? {} : { nativeNames }),
-      ...(branches.length === 1 ? {} : { children: branches }),
-    };
+    return jsonTypeUnionShape(declaredType, name, next, role, nativeNames);
   }
   if (Array.isArray(value.anyOf) || Array.isArray(value.oneOf)) {
-    const branches = (Array.isArray(value.anyOf) ? value.anyOf : value.oneOf as unknown[])
-      .filter(isSchema).map((branch, index): SchemaLocation => {
-        const title = typeof branch === 'object' && branch !== null && typeof branch.title === 'string'
-          ? branch.title : null;
-        return {
-          ...jsonLocationShape(branch, `connect_union_field_${index}`, next, 'BRANCH',
-            title === null ? [null] : [title]),
-          ...(title === null ? {} : { branchTitle: title }),
-          contentKeys: jsonBranchContent(branch),
-        };
-      });
-    return {
-      name,
-      kind: 'UNION',
-      ...(role ? { role } : {}),
-      ...(nativeNames === undefined ? {} : { nativeNames }),
-      children: branches,
-    };
+    return jsonBranchUnionShape(value, name, next, role, nativeNames);
   }
   const properties = value.properties && typeof value.properties === 'object' && !Array.isArray(value.properties)
     ? value.properties as Record<string, unknown>
     : undefined;
   if (declaredType === 'object' || properties) {
-    const children = Object.entries(properties ?? {}).map(([propertyName, property]) =>
-      jsonLocationShape(isSchema(property) ? property : true, propertyName, next, 'FIELD', [propertyName]));
-    const additional = value.additionalProperties;
-    if (children.length === 0 && additional !== false) {
-      const item = jsonLocationShape(isSchema(additional) ? additional : true, null, next, 'ELEMENT', [null]);
-      return {
-        name,
-        kind: `MAP<SCALAR, ${item.kind}>`,
-        ...(role ? { role } : {}),
-        ...(nativeNames === undefined ? {} : { nativeNames }),
-        children: [
-          { name: null, kind: 'SCALAR', role: 'ELEMENT', nativeNames: [null] },
-          { ...item, name: null, role: 'ELEMENT', nativeNames: [null] },
-        ],
-      };
-    }
-    return {
-      name,
-      kind: 'STRUCT',
-      ...(role ? { role } : {}),
-      ...(nativeNames === undefined ? {} : { nativeNames }),
-      entryNames: [],
-      children,
-    };
+    return jsonObjectLocationShape(value, name, next, properties, role, nativeNames);
   }
   if (value.items !== undefined) {
     const itemValue = Array.isArray(value.items) ? value.items[0] ?? true : value.items;
@@ -286,6 +234,70 @@ function jsonLocationShape(value: JsonSchema, name: string | null, active: Set<o
     kind: 'SCALAR',
     ...(role ? { role } : {}),
     ...(nativeNames === undefined ? {} : { nativeNames }),
+  };
+}
+
+function jsonObjectLocationShape(value: Record<string, unknown>, name: string | null, next: Set<object>,
+  properties: Record<string, unknown> | undefined, role?: SchemaLocation['role'],
+  nativeNames?: readonly (string | null)[] | null): SchemaLocation {
+  const children = Object.entries(properties ?? {}).map(([propertyName, property]) =>
+    jsonLocationShape(isSchema(property) ? property : true, propertyName, next, 'FIELD', [propertyName]));
+  const additional = value.additionalProperties;
+  if (children.length === 0 && additional !== false) {
+    const item = jsonLocationShape(isSchema(additional) ? additional : true, null, next, 'ELEMENT', [null]);
+    return {
+      name,
+      kind: `MAP<SCALAR, ${item.kind}>`,
+      ...(role ? { role } : {}),
+      ...(nativeNames === undefined ? {} : { nativeNames }),
+      children: [
+        { name: null, kind: 'SCALAR', role: 'ELEMENT', nativeNames: [null] },
+        { ...item, name: null, role: 'ELEMENT', nativeNames: [null] },
+      ],
+    };
+  }
+  return {
+    name,
+    kind: 'STRUCT',
+    ...(role ? { role } : {}),
+    ...(nativeNames === undefined ? {} : { nativeNames }),
+    entryNames: [],
+    children,
+  };
+}
+
+function jsonTypeUnionShape(declaredType: unknown[], name: string | null, next: Set<object>, role?: SchemaLocation['role'], nativeNames?: readonly (string | null)[] | null): SchemaLocation {
+  const branches = declaredType.map((type, index): SchemaLocation => ({
+    ...jsonLocationShape({ type }, `connect_union_field_${index}`, next, 'BRANCH', [null]),
+    contentKeys: jsonBranchContent({ type }),
+  }));
+  return {
+    name,
+    kind: branches.length === 1 ? branches[0]!.kind : 'UNION',
+    ...(role ? { role } : {}),
+    ...(nativeNames === undefined ? {} : { nativeNames }),
+    ...(branches.length === 1 ? {} : { children: branches }),
+  };
+}
+
+function jsonBranchUnionShape(value: Record<string, unknown>, name: string | null, next: Set<object>, role?: SchemaLocation['role'], nativeNames?: readonly (string | null)[] | null): SchemaLocation {
+  const branches = (Array.isArray(value.anyOf) ? value.anyOf : value.oneOf as unknown[])
+    .filter(isSchema).map((branch, index): SchemaLocation => {
+      const title = typeof branch === 'object' && branch !== null && typeof branch.title === 'string'
+        ? branch.title : null;
+      return {
+        ...jsonLocationShape(branch, `connect_union_field_${index}`, next, 'BRANCH',
+          title === null ? [null] : [title]),
+        ...(title === null ? {} : { branchTitle: title }),
+        contentKeys: jsonBranchContent(branch),
+      };
+    });
+  return {
+    name,
+    kind: 'UNION',
+    ...(role ? { role } : {}),
+    ...(nativeNames === undefined ? {} : { nativeNames }),
+    children: branches,
   };
 }
 
@@ -393,13 +405,7 @@ function resolveExternalReferences(schema: JsonSchema, references: readonly Reso
   return expand(schema, schema, new Set());
 }
 
-function jsonLogicalSchema(schema: ParsedSchema, edition: 'V1' | 'V2'): LogicalSchema {
-  if (!isSchema(schema.value)) {return { root: { type: 'VARIANT', nullable: false } };}
-  const root = schema.value;
-  const resources = referenceSchemaMap(schema.resolvedReferences ?? []);
-  const namedTypes: Record<string, LogicalType> = {};
-  const activeRefs = new Set<string>();
-  const metadata = (node: Record<string, unknown>): Pick<LogicalType, 'comment' | 'tags' | 'params' | 'rules'> => {
+function jsonLogicalMetadata(node: Record<string, unknown>): Pick<LogicalType, 'comment' | 'tags' | 'params' | 'rules'> {
     const tags = Array.isArray(node['confluent:tags'])
       ? node['confluent:tags'].filter((tag): tag is string => typeof tag === 'string') : [];
     const params = typeof node['confluent:params'] === 'object' && node['confluent:params'] !== null &&
@@ -411,8 +417,9 @@ function jsonLogicalSchema(schema: ParsedSchema, edition: 'V1' | 'V2'): LogicalS
       ...(params ? { params: Object.fromEntries(Object.entries(params).map(([key, value]) => [key, String(value)])) } : {}),
       ...(rules.length ? { rules } : {}),
     };
-  };
-  const unionTag = (branch: JsonSchema): { key: string; value: string } | undefined => {
+}
+
+function jsonUnionTag(branch: JsonSchema): { key: string; value: string } | undefined {
     if (typeof branch !== 'object' || branch === null || Array.isArray(branch)) {return undefined;}
     const properties = typeof branch.properties === 'object' && branch.properties !== null && !Array.isArray(branch.properties)
       ? branch.properties as Record<string, unknown> : {};
@@ -432,112 +439,236 @@ function jsonLogicalSchema(schema: ParsedSchema, edition: 'V1' | 'V2'): LogicalS
       found = { key, value };
     }
     return found;
-  };
+}
+
+function jsonLogicalScalar(node: Record<string, unknown>, schemaType: string | undefined, optional: boolean): LogicalType | undefined {
+  if (schemaType === 'null') {return { type: 'VARIANT', nullable: true };}
+  if (schemaType === 'boolean') {return { type: 'BOOLEAN', nullable: optional };}
+  if (schemaType === 'integer' || schemaType === 'number') {return jsonLogicalNumber(node, schemaType, optional);}
+  if (schemaType === 'string') {return jsonLogicalString(node, optional);}
+  if (schemaType === 'enum' || node.const !== undefined) {
+    const values = Array.isArray(node.enum) ? node.enum : [node.const];
+    const symbols: string[] = [];
+    const sourceIndexes: number[] = [];
+    const seen = new Set<string>();
+    values.forEach((value, index) => {
+      if (value === null) {return;}
+      const symbol = String(value);
+      if (seen.has(symbol)) {return;}
+      seen.add(symbol);
+      symbols.push(symbol);
+      sourceIndexes.push(index);
+    });
+    const enumValues = logicalEnumValuesFromValue(node['confluent:enum'], symbols, sourceIndexes);
+    return { type: 'ENUM', nullable: optional || values.includes(null), ...jsonLogicalMetadata(node), symbols,
+      ...(enumValues ? { enumValues } : {}) };
+  }
+  return undefined;
+}
+function jsonLogicalNumber(node: Record<string, unknown>, schemaType: string, optional: boolean): LogicalType {
+  const connectType = node['connect.type'];
+  const title = node.title;
+  const parameters = typeof node['connect.parameters'] === 'object' && node['connect.parameters'] !== null
+    ? node['connect.parameters'] as Record<string, unknown> : {};
+  if (connectType === 'bytes' && title === 'org.apache.kafka.connect.data.Decimal') {
+    return {
+      type: 'DECIMAL', nullable: optional,
+      precision: typeof parameters['connect.decimal.precision'] === 'number' ? parameters['connect.decimal.precision'] : 38,
+      scale: typeof parameters.scale === 'number' ? parameters.scale : 18,
+    };
+  }
+  if (connectType === 'int8') {return { type: 'TINYINT', nullable: optional };}
+  if (connectType === 'int16') {return { type: 'SMALLINT', nullable: optional };}
+  if (connectType === 'int32') {
+    if (title === 'org.apache.kafka.connect.data.Date') {return { type: 'DATE', nullable: optional };}
+    if (title === 'org.apache.kafka.connect.data.Time') {return { type: 'TIME', nullable: optional, precision: Number(node['flink.precision'] ?? 3) };}
+    return { type: 'INT', nullable: optional };
+  }
+  if (connectType === 'int64') {
+    let logicalType: LogicalType['type'] = 'BIGINT';
+    if (title === 'org.apache.kafka.connect.data.Timestamp') {
+      logicalType = 'TIMESTAMP_LTZ';
+    } else if (node['flink.type'] === 'timestamp') {
+      logicalType = 'TIMESTAMP';
+    }
+    const timestamp = title === 'org.apache.kafka.connect.data.Timestamp' ||
+      node['flink.type'] === 'timestamp';
+    return {
+      type: logicalType,
+      nullable: optional,
+      ...(timestamp ? { precision: Number(node['flink.precision'] ?? 3) } : {}),
+    };
+  }
+  if (connectType === 'float32') {return { type: 'FLOAT', nullable: optional };}
+  if (connectType === 'float64') {return { type: 'DOUBLE', nullable: optional };}
+  return { type: schemaType === 'integer' ? 'BIGINT' : 'DOUBLE', nullable: optional };
+}
+
+function jsonLogicalString(node: Record<string, unknown>, optional: boolean): LogicalType {
+  const connectType = node['connect.type'];
+  const minLength = Number(node['flink.minLength'] ?? node.minLength ?? NaN);
+  const maxLength = Number(node['flink.maxLength'] ?? node.maxLength ?? NaN);
+  if (connectType === 'bytes') {
+    if (Number.isFinite(minLength) && minLength === maxLength) {return { type: 'BINARY', nullable: optional, length: maxLength };}
+    return { type: 'VARBINARY', nullable: optional, length: Number.isFinite(maxLength) ? maxLength : Number.MAX_SAFE_INTEGER };
+  }
+  if (Number.isFinite(minLength) && minLength === maxLength) {return { type: 'CHAR', nullable: optional, length: maxLength };}
+  return { type: 'VARCHAR', nullable: optional, length: Number.isFinite(maxLength) ? maxLength : Number.MAX_SAFE_INTEGER };
+}
+
+function jsonLogicalSchema(schema: ParsedSchema, edition: 'V1' | 'V2'): LogicalSchema {
+  if (!isSchema(schema.value)) {return { root: { type: 'VARIANT', nullable: false } };}
+  const root = schema.value;
+  const resources = referenceSchemaMap(schema.resolvedReferences ?? []);
+  const namedTypes: Record<string, LogicalType> = {};
+  const activeRefs = new Set<string>();
+  function convertReference(node: Record<string, unknown>, reference: string, optional: boolean,
+    scope: JsonSchema, activeNodes: Set<object>): LogicalType {
+    const ref = reference;
+    const hash = ref.indexOf('#');
+    const resourceName = hash < 0 ? ref : ref.slice(0, hash);
+    const fragment = hash < 0 ? '' : ref.slice(hash + 1);
+    const targetRoot = resourceName ? resources.get(resourceName) : scope;
+    const target = targetRoot === undefined ? undefined : pointerValue(targetRoot, fragment);
+    const key = (resourceName || '$root') + '#' + fragment;
+    if (target !== undefined && isSchema(target)) {
+      if (activeRefs.has(key)) {return { type: 'NAMED_TYPE_REF', nullable: optional, ref: key };}
+      activeRefs.add(key);
+      namedTypes[key] = { type: 'STRUCT', nullable: false, fields: [] };
+      namedTypes[key] = convert(target, false, targetRoot!, activeNodes);
+      activeRefs.delete(key);
+      const siblings = { ...node };
+      delete siblings.$ref;
+      if (Object.keys(siblings).length > 0) {
+        return convert({ allOf: [namedTypes[key], siblings] }, optional, targetRoot!, activeNodes);
+      }
+      return { type: 'NAMED_TYPE_REF', nullable: optional, ref: key };
+    }
+    return { type: 'NAMED_TYPE_REF', nullable: optional, ref: key };
+  }
+  function convertAllOf(node: Record<string, unknown>, optional: boolean, scope: JsonSchema,
+    nextActive: Set<object>): LogicalType | undefined {
+    const parts = (node.allOf as unknown[]).filter(isSchema);
+    if (parts.length === 1) {return convert(parts[0]!, optional, scope, nextActive);}
+    const merged: Record<string, unknown> = { ...node };
+    const properties: Record<string, unknown> = {};
+    const required = new Set<string>(Array.isArray(node.required) ? node.required.filter((value): value is string => typeof value === 'string') : []);
+    for (const part of parts) {
+      if (typeof part !== 'object' || part === null) {continue;}
+      if (typeof part.properties === 'object' && part.properties !== null && !Array.isArray(part.properties)) {
+        Object.assign(properties, part.properties);
+      }
+      if (Array.isArray(part.required)) {
+        for (const name of part.required) {
+          if (typeof name === 'string') {
+            required.add(name);
+          }
+        }
+      }
+    }
+    if (Object.keys(properties).length > 0) {
+      merged.type = 'object';
+      merged.properties = properties;
+      merged.required = [...required];
+      delete merged.allOf;
+      return convert(merged, optional, scope, nextActive);
+    }
+    if (parts[0]) {return convert(parts[0], optional, scope, nextActive);}
+    return undefined;
+  }
+  function convertObject(node: Record<string, unknown>, optional: boolean, scope: JsonSchema,
+    nextActive: Set<object>): LogicalType {
+    const properties = typeof node.properties === 'object' && node.properties !== null && !Array.isArray(node.properties)
+      ? node.properties as Record<string, unknown> : {};
+    const required = new Set(Array.isArray(node.required) ? node.required.filter((value): value is string => typeof value === 'string') : []);
+    const additional = node.additionalProperties;
+    if (Object.keys(properties).length === 0 && isSchema(additional)) {
+      const keyLength = Number(node['logical.key.length'] ?? NaN);
+      return {
+        type: 'MAP', nullable: optional,
+        key: Number.isFinite(keyLength) ? { type: 'VARCHAR', nullable: false, length: keyLength }
+          : { type: 'VARCHAR', nullable: false, length: Number.MAX_SAFE_INTEGER },
+        value: convert(additional, false, scope, nextActive),
+      };
+    }
+    const fields = Object.entries(properties).flatMap(([name, property]): LogicalField[] =>
+      isSchema(property) ? [{
+        name,
+        schema: convert(property, !required.has(name), scope, nextActive),
+        hasDefault: typeof property === 'object' && property !== null && Object.hasOwn(property, 'default'),
+        ...(typeof property === 'object' && property !== null && Object.hasOwn(property, 'default')
+          ? { defaultValue: property.default } : {}),
+        ...(typeof property === 'object' && property !== null && !Array.isArray(property)
+          ? jsonLogicalMetadata(property as Record<string, unknown>) : {}),
+      }] : []);
+    return { type: 'STRUCT', nullable: optional, ...(typeof node.title === 'string' ? { name: node.title } : {}), ...jsonLogicalMetadata(node), fields };
+  }
+  function convertUnion(node: Record<string, unknown>, optional: boolean, scope: JsonSchema,
+    nextActive: Set<object>): LogicalType | undefined {
+  const typeValue = node.type;
+  if (Array.isArray(typeValue)) {
+    const nonNullTypes = typeValue.filter((type): type is string => typeof type === 'string' && type !== 'null');
+    const hasNull = typeValue.includes('null');
+    if (nonNullTypes.length === 1) {
+      const child = convert({ ...node, type: nonNullTypes[0] }, optional || hasNull, scope, nextActive);
+      return { ...child, ...jsonLogicalMetadata(node), nullable: optional || hasNull || child.nullable === true };
+    }
+    const branches = nonNullTypes.map((type, index): LogicalField => ({
+      name: 'connect_union_field_' + index,
+      schema: convert({ type }, false, scope, nextActive),
+    }));
+    return { type: 'UNION', nullable: optional || hasNull, branches };
+  }
+  let unionValue: unknown[] | undefined;
+  if (Array.isArray(node.anyOf)) {
+    unionValue = node.anyOf;
+  } else if (Array.isArray(node.oneOf)) {
+    unionValue = node.oneOf;
+  }
+  if (unionValue) {
+    const branches = unionValue.filter(isSchema).filter((branch) => !(typeof branch === 'object' && branch !== null &&
+      (branch.type === 'null' || branch.const === null || Array.isArray(branch.enum) && branch.enum.length === 1 && branch.enum[0] === null)));
+    const hasNull = branches.length !== unionValue.length;
+    if (edition === 'V2' && branches.length === 1) {
+      const child = convert(branches[0]!, optional || hasNull, scope, nextActive);
+      return { ...child, ...jsonLogicalMetadata(node), nullable: optional || hasNull || child.nullable === true };
+    }
+    return {
+      type: 'UNION', nullable: optional || hasNull, ...jsonLogicalMetadata(node),
+      branches: branches.map((branch, index): LogicalField => {
+        const tag = jsonUnionTag(branch);
+        const tags = edition === 'V2' ? branches.map(jsonUnionTag) : [];
+        const tagged = tags.length === branches.length && tags.every((entry) => entry !== undefined) &&
+          new Set(tags.map((entry) => entry!.key)).size === 1 &&
+          new Set(tags.map((entry) => entry!.value)).size === tags.length;
+        const branchObject = typeof branch === 'object' && branch !== null ? branch : undefined;
+        let name = 'connect_union_field_' + index;
+        if (edition === 'V2' && tagged && tag) {
+          name = tag.value;
+        } else if (edition === 'V2' && branchObject && typeof branchObject.title === 'string') {
+          name = branchObject.title;
+        }
+        return {
+        name,
+        schema: convert(branch, false, scope, nextActive),
+      }; }),
+    };
+  }
+    return undefined;
+  }
   const convert = (input: JsonSchema, optional: boolean, scope: JsonSchema,
     activeNodes: Set<object>): LogicalType => {
     if (typeof input === 'boolean') {return { type: 'VARIANT', nullable: optional };}
     if (activeNodes.has(input)) {return { type: 'NAMED_TYPE_REF', nullable: optional, ref: '$cycle' };}
     const node = input as Record<string, unknown>;
-    if (typeof node.$ref === 'string') {
-      const ref = node.$ref;
-      const hash = ref.indexOf('#');
-      const resourceName = hash < 0 ? ref : ref.slice(0, hash);
-      const fragment = hash < 0 ? '' : ref.slice(hash + 1);
-      const targetRoot = resourceName ? resources.get(resourceName) : scope;
-      const target = targetRoot === undefined ? undefined : pointerValue(targetRoot, fragment);
-      const key = (resourceName || '$root') + '#' + fragment;
-      if (target !== undefined && isSchema(target)) {
-        if (activeRefs.has(key)) {return { type: 'NAMED_TYPE_REF', nullable: optional, ref: key };}
-        activeRefs.add(key);
-        namedTypes[key] = { type: 'STRUCT', nullable: false, fields: [] };
-        namedTypes[key] = convert(target, false, targetRoot!, activeNodes);
-        activeRefs.delete(key);
-        const siblings = { ...node };
-        delete siblings.$ref;
-        if (Object.keys(siblings).length > 0) {
-          return convert({ allOf: [namedTypes[key], siblings] }, optional, targetRoot!, activeNodes);
-        }
-        return { type: 'NAMED_TYPE_REF', nullable: optional, ref: key };
-      }
-      return { type: 'NAMED_TYPE_REF', nullable: optional, ref: key };
-    }
+    if (typeof node.$ref === 'string') {return convertReference(node, node.$ref, optional, scope, activeNodes);}
     const nextActive = new Set(activeNodes).add(input);
+    const union = convertUnion(node, optional, scope, nextActive);
+    if (union) {return union;}
     const typeValue = node.type;
-    if (Array.isArray(typeValue)) {
-      const nonNullTypes = typeValue.filter((type): type is string => typeof type === 'string' && type !== 'null');
-      const hasNull = typeValue.includes('null');
-      if (nonNullTypes.length === 1) {
-        const child = convert({ ...node, type: nonNullTypes[0] }, optional || hasNull, scope, nextActive);
-        return { ...child, ...metadata(node), nullable: optional || hasNull || child.nullable === true };
-      }
-      const branches = nonNullTypes.map((type, index): LogicalField => ({
-        name: 'connect_union_field_' + index,
-        schema: convert({ type }, false, scope, nextActive),
-      }));
-      return { type: 'UNION', nullable: optional || hasNull, branches };
-    }
-    let unionValue: unknown[] | undefined;
-    if (Array.isArray(node.anyOf)) {
-      unionValue = node.anyOf;
-    } else if (Array.isArray(node.oneOf)) {
-      unionValue = node.oneOf;
-    }
-    if (unionValue) {
-      const branches = unionValue.filter(isSchema).filter((branch) => !(typeof branch === 'object' && branch !== null &&
-        (branch.type === 'null' || branch.const === null || Array.isArray(branch.enum) && branch.enum.length === 1 && branch.enum[0] === null)));
-      const hasNull = branches.length !== unionValue.length;
-      if (edition === 'V2' && branches.length === 1) {
-        const child = convert(branches[0]!, optional || hasNull, scope, nextActive);
-        return { ...child, ...metadata(node), nullable: optional || hasNull || child.nullable === true };
-      }
-      return {
-        type: 'UNION', nullable: optional || hasNull, ...metadata(node),
-        branches: branches.map((branch, index): LogicalField => {
-          const tag = unionTag(branch);
-          const tags = edition === 'V2' ? branches.map(unionTag) : [];
-          const tagged = tags.length === branches.length && tags.every((entry) => entry !== undefined) &&
-            new Set(tags.map((entry) => entry!.key)).size === 1 &&
-            new Set(tags.map((entry) => entry!.value)).size === tags.length;
-          const branchObject = typeof branch === 'object' && branch !== null ? branch : undefined;
-          let name = 'connect_union_field_' + index;
-          if (edition === 'V2' && tagged && tag) {
-            name = tag.value;
-          } else if (edition === 'V2' && branchObject && typeof branchObject.title === 'string') {
-            name = branchObject.title;
-          }
-          return {
-          name,
-          schema: convert(branch, false, scope, nextActive),
-        }; }),
-      };
-    }
     if (Array.isArray(node.allOf)) {
-      const parts = node.allOf.filter(isSchema);
-      if (parts.length === 1) {return convert(parts[0]!, optional, scope, nextActive);}
-      const merged: Record<string, unknown> = { ...node };
-      const properties: Record<string, unknown> = {};
-      const required = new Set<string>(Array.isArray(node.required) ? node.required.filter((value): value is string => typeof value === 'string') : []);
-      for (const part of parts) {
-        if (typeof part !== 'object' || part === null) {continue;}
-        if (typeof part.properties === 'object' && part.properties !== null && !Array.isArray(part.properties)) {
-          Object.assign(properties, part.properties);
-        }
-        if (Array.isArray(part.required)) {
-          for (const name of part.required) {
-            if (typeof name === 'string') {
-              required.add(name);
-            }
-          }
-        }
-      }
-      if (Object.keys(properties).length > 0) {
-        merged.type = 'object';
-        merged.properties = properties;
-        merged.required = [...required];
-        delete merged.allOf;
-        return convert(merged, optional, scope, nextActive);
-      }
-      if (parts[0]) {return convert(parts[0], optional, scope, nextActive);}
+      const combined = convertAllOf(node, optional, scope, nextActive);
+      if (combined) {return combined;}
     }
     let schemaType: string | undefined;
     if (typeof typeValue === 'string') {
@@ -549,104 +680,13 @@ function jsonLogicalSchema(schema: ParsedSchema, edition: 'V1' | 'V2'): LogicalS
     } else if (node.enum !== undefined || node.const !== undefined) {
       schemaType = 'enum';
     }
-    if (schemaType === 'null') {return { type: 'VARIANT', nullable: true };}
-    if (schemaType === 'boolean') {return { type: 'BOOLEAN', nullable: optional };}
-    if (schemaType === 'integer' || schemaType === 'number') {
-      const connectType = node['connect.type'];
-      const title = node.title;
-      const parameters = typeof node['connect.parameters'] === 'object' && node['connect.parameters'] !== null
-        ? node['connect.parameters'] as Record<string, unknown> : {};
-      if (connectType === 'bytes' && title === 'org.apache.kafka.connect.data.Decimal') {
-        return {
-          type: 'DECIMAL', nullable: optional,
-          precision: typeof parameters['connect.decimal.precision'] === 'number' ? parameters['connect.decimal.precision'] : 38,
-          scale: typeof parameters.scale === 'number' ? parameters.scale : 18,
-        };
-      }
-      if (connectType === 'int8') {return { type: 'TINYINT', nullable: optional };}
-      if (connectType === 'int16') {return { type: 'SMALLINT', nullable: optional };}
-      if (connectType === 'int32') {
-        if (title === 'org.apache.kafka.connect.data.Date') {return { type: 'DATE', nullable: optional };}
-        if (title === 'org.apache.kafka.connect.data.Time') {return { type: 'TIME', nullable: optional, precision: Number(node['flink.precision'] ?? 3) };}
-        return { type: 'INT', nullable: optional };
-      }
-      if (connectType === 'int64') {
-        let logicalType: LogicalType['type'] = 'BIGINT';
-        if (title === 'org.apache.kafka.connect.data.Timestamp') {
-          logicalType = 'TIMESTAMP_LTZ';
-        } else if (node['flink.type'] === 'timestamp') {
-          logicalType = 'TIMESTAMP';
-        }
-        const timestamp = title === 'org.apache.kafka.connect.data.Timestamp' ||
-          node['flink.type'] === 'timestamp';
-        return {
-          type: logicalType,
-          nullable: optional,
-          ...(timestamp ? { precision: Number(node['flink.precision'] ?? 3) } : {}),
-        };
-      }
-      if (connectType === 'float32') {return { type: 'FLOAT', nullable: optional };}
-      if (connectType === 'float64') {return { type: 'DOUBLE', nullable: optional };}
-      return { type: schemaType === 'integer' ? 'BIGINT' : 'DOUBLE', nullable: optional };
-    }
-    if (schemaType === 'string') {
-      const connectType = node['connect.type'];
-      const minLength = Number(node['flink.minLength'] ?? node.minLength ?? NaN);
-      const maxLength = Number(node['flink.maxLength'] ?? node.maxLength ?? NaN);
-      if (connectType === 'bytes') {
-        if (Number.isFinite(minLength) && minLength === maxLength) {return { type: 'BINARY', nullable: optional, length: maxLength };}
-        return { type: 'VARBINARY', nullable: optional, length: Number.isFinite(maxLength) ? maxLength : Number.MAX_SAFE_INTEGER };
-      }
-      if (Number.isFinite(minLength) && minLength === maxLength) {return { type: 'CHAR', nullable: optional, length: maxLength };}
-      return { type: 'VARCHAR', nullable: optional, length: Number.isFinite(maxLength) ? maxLength : Number.MAX_SAFE_INTEGER };
-    }
-    if (schemaType === 'enum' || node.const !== undefined) {
-      const values = Array.isArray(node.enum) ? node.enum : [node.const];
-      const symbols: string[] = [];
-      const sourceIndexes: number[] = [];
-      const seen = new Set<string>();
-      values.forEach((value, index) => {
-        if (value === null) {return;}
-        const symbol = String(value);
-        if (seen.has(symbol)) {return;}
-        seen.add(symbol);
-        symbols.push(symbol);
-        sourceIndexes.push(index);
-      });
-      const enumValues = logicalEnumValuesFromValue(node['confluent:enum'], symbols, sourceIndexes);
-      return { type: 'ENUM', nullable: optional || values.includes(null), ...metadata(node), symbols,
-        ...(enumValues ? { enumValues } : {}) };
-    }
+    const scalar = jsonLogicalScalar(node, schemaType, optional);
+    if (scalar) {return scalar;}
     if (schemaType === 'array') {
       const item = Array.isArray(node.items) ? node.items[0] : node.items;
       return { type: 'ARRAY', nullable: optional, element: isSchema(item) ? convert(item, false, scope, nextActive) : { type: 'VARIANT', nullable: true } };
     }
-    if (schemaType === 'object') {
-      const properties = typeof node.properties === 'object' && node.properties !== null && !Array.isArray(node.properties)
-        ? node.properties as Record<string, unknown> : {};
-      const required = new Set(Array.isArray(node.required) ? node.required.filter((value): value is string => typeof value === 'string') : []);
-      const additional = node.additionalProperties;
-      if (Object.keys(properties).length === 0 && isSchema(additional)) {
-        const keyLength = Number(node['logical.key.length'] ?? NaN);
-        return {
-          type: 'MAP', nullable: optional,
-          key: Number.isFinite(keyLength) ? { type: 'VARCHAR', nullable: false, length: keyLength }
-            : { type: 'VARCHAR', nullable: false, length: Number.MAX_SAFE_INTEGER },
-          value: convert(additional, false, scope, nextActive),
-        };
-      }
-      const fields = Object.entries(properties).flatMap(([name, property]): LogicalField[] =>
-        isSchema(property) ? [{
-          name,
-          schema: convert(property, !required.has(name), scope, nextActive),
-          hasDefault: typeof property === 'object' && property !== null && Object.hasOwn(property, 'default'),
-          ...(typeof property === 'object' && property !== null && Object.hasOwn(property, 'default')
-            ? { defaultValue: property.default } : {}),
-          ...(typeof property === 'object' && property !== null && !Array.isArray(property)
-            ? metadata(property as Record<string, unknown>) : {}),
-        }] : []);
-      return { type: 'STRUCT', nullable: optional, ...(typeof node.title === 'string' ? { name: node.title } : {}), ...metadata(node), fields };
-    }
+    if (schemaType === 'object') {return convertObject(node, optional, scope, nextActive);}
     return { type: 'VARIANT', nullable: optional };
   };
   const resolvedRoot = resolveExternalReferences(root, schema.resolvedReferences ?? []);
@@ -668,128 +708,153 @@ function sameValue(a: unknown, b: unknown): boolean {
 }
 
 function schemaSubset(
-  writer: JsonSchema,
-  reader: JsonSchema,
+  writerInput: JsonSchema,
+  readerInput: JsonSchema,
   path: string,
   messages: string[],
   seen: Set<string>,
   policy: CompatibilityPolicy,
 ): boolean {
-  if (writer === false || reader === true) {return true;}
-  if (writer === true || reader === false) {
+  if (writerInput === false || readerInput === true) {return true;}
+  if (writerInput === true || readerInput === false) {
     messages.push(`${path}: one schema accepts values the other rejects`);
     return false;
   }
+  const writer = writerInput;
+  const reader = readerInput;
   const pair = `${stableJson(writer)}=>${stableJson(reader)}`;
   if (seen.has(pair)) {return true;}
   const nextSeen = new Set(seen).add(pair);
   let compatible = true;
   const note = (message: string): void => { messages.push(`${path}: ${message}`); compatible = false; };
 
-  const writerType = typeSet(writer.type);
-  const readerType = typeSet(reader.type);
-  if (readerType && (!writerType || [...writerType].some((type) => !readerType.has(type)))) {
-    note('writer permits JSON types excluded by the reader');
-  }
-
-  const readerEnum = Array.isArray(reader.enum) ? reader.enum : undefined;
-  const writerEnum = Array.isArray(writer.enum) ? writer.enum : undefined;
-  if (readerEnum) {
-    if (writer.const !== undefined) {
-      if (!readerEnum.some((value) => sameValue(value, writer.const))) {note('writer const is not allowed by the reader enum');}
-    } else if (writerEnum) {
-      if (writerEnum.some((value) => !readerEnum.some((accepted) => sameValue(value, accepted)))) {
-        note('writer enum contains values excluded by the reader');
-      }
-    } else if (!sameValue(writer.enum, reader.enum)) {
-      note('writer may produce values outside the reader enum');
-    }
-  }
-  if (reader.const !== undefined && writer.const !== undefined && !sameValue(writer.const, reader.const)) {
-    note('writer const differs from the reader const');
-  } else if (reader.const !== undefined && writer.const === undefined &&
-    !(writerEnum && writerEnum.length === 1 && sameValue(writerEnum[0], reader.const))) {
-    note('writer permits values other than the reader const');
-  }
-
-  for (const key of ['minimum', 'exclusiveMinimum', 'minLength', 'minItems', 'minProperties'] as const) {
-    const readerValue = reader[key];
-    const writerValue = writer[key];
-    if (typeof readerValue === 'number' && (typeof writerValue !== 'number' || writerValue < readerValue)) {
-      note(`writer does not guarantee ${key} ${readerValue}`);
-    }
-  }
-  for (const key of ['maximum', 'exclusiveMaximum', 'maxLength', 'maxItems', 'maxProperties'] as const) {
-    const readerValue = reader[key];
-    const writerValue = writer[key];
-    if (typeof readerValue === 'number' && (typeof writerValue !== 'number' || writerValue > readerValue)) {
-      note(`writer does not guarantee ${key} ${readerValue}`);
-    }
-  }
-  if (typeof reader.multipleOf === 'number' && writer.multipleOf !== reader.multipleOf) {
-    note('multipleOf constraints differ');
-  }
-  if (typeof reader.pattern === 'string' && writer.pattern !== reader.pattern) {note('pattern constraints differ');}
-  if (typeof reader.format === 'string' && writer.format !== reader.format) {note('format constraints differ');}
-
-  const writerProperties = writer.properties && typeof writer.properties === 'object'
-    ? writer.properties as Record<string, unknown>
-    : {};
-  const readerProperties = reader.properties && typeof reader.properties === 'object'
-    ? reader.properties as Record<string, unknown>
-    : {};
-  const writerRequired = new Set(Array.isArray(writer.required) ? writer.required.filter((v): v is string => typeof v === 'string') : []);
-  const readerRequired = Array.isArray(reader.required) ? reader.required.filter((v): v is string => typeof v === 'string') : [];
-  for (const name of readerRequired) {
-    if (writerRequired.has(name)) {continue;}
-    const property = readerProperties[name];
-    const hasDefault = typeof property === 'object' && property !== null && !Array.isArray(property) &&
-      Object.hasOwn(property, 'default');
-    if (!hasDefault) {note(`writer does not require property '${name}'`);}
-  }
-
-  for (const [name, readerProperty] of Object.entries(readerProperties)) {
-    if (!isSchema(readerProperty)) {continue;}
-    const writerProperty = writerProperties[name];
-    if (writerProperty !== undefined && isSchema(writerProperty)) {
-      if (!schemaSubset(writerProperty, readerProperty, `${path}.properties.${name}`, messages, nextSeen, policy)) {compatible = false;}
-    } else if (readerProperty === false && writer.additionalProperties !== false) {
-      note(`writer may produce property '${name}' that the reader rejects`);
-    }
-  }
-  if (reader.additionalProperties === false) {
-    const writerAllowsExtras = writer.additionalProperties !== false && policy !== 'LENIENT';
-    if (writerAllowsExtras) {note('writer may produce additional properties that the reader rejects');}
-  } else if (isSchema(reader.additionalProperties) && isSchema(writer.additionalProperties)) {
-    if (policy !== 'LENIENT' && !schemaSubset(writer.additionalProperties, reader.additionalProperties,
-      `${path}.additionalProperties`, messages, nextSeen, policy)) {compatible = false;}
-  }
-
-  const writerItems = writer.items;
-  const readerItems = reader.items;
-  if (readerItems !== undefined) {
-    if (writerItems === undefined || !isSchema(writerItems) || !isSchema(readerItems)) {
-      if (!sameValue(writerItems, readerItems)) {note('array item constraints differ');}
-    } else if (!schemaSubset(writerItems, readerItems, `${path}.items`, messages, nextSeen, policy)) {
-      compatible = false;
-    }
-  }
-
-  if (reader.uniqueItems === true && writer.uniqueItems !== true) {
-    note('reader requires unique array items');
-  }
-
-  const supported = new Set([
-    '$schema', '$id', '$anchor', '$comment', 'title', 'description', 'default', 'examples',
-    'type', 'enum', 'const', 'minimum', 'exclusiveMinimum', 'maximum', 'exclusiveMaximum', 'multipleOf',
-    'minLength', 'maxLength', 'pattern', 'format', 'minItems', 'maxItems', 'uniqueItems', 'items',
-    'minProperties', 'maxProperties', 'required', 'properties', 'additionalProperties', 'definitions', '$defs', 'confluent:tags',
-  ]);
-  for (const key of new Set([...Object.keys(writer), ...Object.keys(reader)])) {
-    if (supported.has(key)) {continue;}
-    if (!sameValue(writer[key], reader[key])) {note(`unsupported keyword '${key}' differs`);}
-  }
+  checkType();
+  checkValues();
+  checkBounds();
+  checkProperties();
+  checkItems();
+  checkKeywords();
   return compatible;
+
+  function checkType(): void {
+    const writerType = typeSet(writer.type);
+    const readerType = typeSet(reader.type);
+    if (readerType && (!writerType || [...writerType].some((type) => !readerType.has(type)))) {
+      note('writer permits JSON types excluded by the reader');
+    }
+  }
+
+  function checkValues(): void {
+    const readerEnum = Array.isArray(reader.enum) ? reader.enum : undefined;
+    const writerEnum = Array.isArray(writer.enum) ? writer.enum : undefined;
+    if (readerEnum) {
+      if (writer.const !== undefined) {
+        if (!readerEnum.some((value) => sameValue(value, writer.const))) {note('writer const is not allowed by the reader enum');}
+      } else if (writerEnum) {
+        if (writerEnum.some((value) => !readerEnum.some((accepted) => sameValue(value, accepted)))) {
+          note('writer enum contains values excluded by the reader');
+        }
+      } else if (!sameValue(writer.enum, reader.enum)) {
+        note('writer may produce values outside the reader enum');
+      }
+    }
+    if (reader.const !== undefined && writer.const !== undefined && !sameValue(writer.const, reader.const)) {
+      note('writer const differs from the reader const');
+    } else if (reader.const !== undefined && writer.const === undefined &&
+      !(writerEnum && writerEnum.length === 1 && sameValue(writerEnum[0], reader.const))) {
+      note('writer permits values other than the reader const');
+    }
+  }
+
+  function checkBounds(): void {
+    for (const key of ['minimum', 'exclusiveMinimum', 'minLength', 'minItems', 'minProperties'] as const) {
+      const readerValue = reader[key];
+      const writerValue = writer[key];
+      if (typeof readerValue === 'number' && (typeof writerValue !== 'number' || writerValue < readerValue)) {
+        note(`writer does not guarantee ${key} ${readerValue}`);
+      }
+    }
+    for (const key of ['maximum', 'exclusiveMaximum', 'maxLength', 'maxItems', 'maxProperties'] as const) {
+      const readerValue = reader[key];
+      const writerValue = writer[key];
+      if (typeof readerValue === 'number' && (typeof writerValue !== 'number' || writerValue > readerValue)) {
+        note(`writer does not guarantee ${key} ${readerValue}`);
+      }
+    }
+    if (typeof reader.multipleOf === 'number' && writer.multipleOf !== reader.multipleOf) {
+      note('multipleOf constraints differ');
+    }
+    if (typeof reader.pattern === 'string' && writer.pattern !== reader.pattern) {note('pattern constraints differ');}
+    if (typeof reader.format === 'string' && writer.format !== reader.format) {note('format constraints differ');}
+  }
+
+  function checkProperties(): void {
+    const writerProperties = writer.properties && typeof writer.properties === 'object'
+      ? writer.properties as Record<string, unknown>
+      : {};
+    const readerProperties = reader.properties && typeof reader.properties === 'object'
+      ? reader.properties as Record<string, unknown>
+      : {};
+    const writerRequired = new Set(Array.isArray(writer.required) ? writer.required.filter((v): v is string => typeof v === 'string') : []);
+    const readerRequired = Array.isArray(reader.required) ? reader.required.filter((v): v is string => typeof v === 'string') : [];
+    for (const name of readerRequired) {
+      if (writerRequired.has(name)) {continue;}
+      const property = readerProperties[name];
+      const hasDefault = typeof property === 'object' && property !== null && !Array.isArray(property) &&
+        Object.hasOwn(property, 'default');
+      if (!hasDefault) {note(`writer does not require property '${name}'`);}
+    }
+
+    for (const [name, readerProperty] of Object.entries(readerProperties)) {
+      if (!isSchema(readerProperty)) {continue;}
+      const writerProperty = writerProperties[name];
+      if (writerProperty !== undefined && isSchema(writerProperty)) {
+        if (!schemaSubset(writerProperty, readerProperty, `${path}.properties.${name}`, messages, nextSeen, policy)) {compatible = false;}
+      } else if (readerProperty === false && writer.additionalProperties !== false) {
+        note(`writer may produce property '${name}' that the reader rejects`);
+      }
+    }
+    checkAdditionalProperties();
+  }
+
+  function checkAdditionalProperties(): void {
+    if (reader.additionalProperties === false) {
+      const writerAllowsExtras = writer.additionalProperties !== false && policy !== 'LENIENT';
+      if (writerAllowsExtras) {note('writer may produce additional properties that the reader rejects');}
+    } else if (isSchema(reader.additionalProperties) && isSchema(writer.additionalProperties)) {
+      if (policy !== 'LENIENT' && !schemaSubset(writer.additionalProperties, reader.additionalProperties,
+        `${path}.additionalProperties`, messages, nextSeen, policy)) {compatible = false;}
+    }
+  }
+
+  function checkItems(): void {
+    const writerItems = writer.items;
+    const readerItems = reader.items;
+    if (readerItems !== undefined) {
+      if (writerItems === undefined || !isSchema(writerItems) || !isSchema(readerItems)) {
+        if (!sameValue(writerItems, readerItems)) {note('array item constraints differ');}
+      } else if (!schemaSubset(writerItems, readerItems, `${path}.items`, messages, nextSeen, policy)) {
+        compatible = false;
+      }
+    }
+
+    if (reader.uniqueItems === true && writer.uniqueItems !== true) {
+      note('reader requires unique array items');
+    }
+  }
+
+  function checkKeywords(): void {
+    const supported = new Set([
+      '$schema', '$id', '$anchor', '$comment', 'title', 'description', 'default', 'examples',
+      'type', 'enum', 'const', 'minimum', 'exclusiveMinimum', 'maximum', 'exclusiveMaximum', 'multipleOf',
+      'minLength', 'maxLength', 'pattern', 'format', 'minItems', 'maxItems', 'uniqueItems', 'items',
+      'minProperties', 'maxProperties', 'required', 'properties', 'additionalProperties', 'definitions', '$defs', 'confluent:tags',
+    ]);
+    for (const key of new Set([...Object.keys(writer), ...Object.keys(reader)])) {
+      if (supported.has(key)) {continue;}
+      if (!sameValue(writer[key], reader[key])) {note(`unsupported keyword '${key}' differs`);}
+    }
+  }
 }
 
 export class JsonSchemaProvider implements SchemaProvider {

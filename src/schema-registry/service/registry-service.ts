@@ -7,37 +7,31 @@ import {
   invalidVersion,
   modeNotFound,
   schemaNotFound,
+  SchemaRegistryError,
   subjectNotFound,
   versionNotFound,
-  SchemaRegistryError,
 } from '../domain/errors.js';
 import {
-  compatibilityLevels,
   compatibilityPolicies,
-  registryModes,
-  schemaTypes,
   type Association,
   type AssociationBatchGetRequest,
+  type AssociationGetRequest,
   type AssociationBatchResponse,
-  type AssociationCreateOrUpdateInfo,
   type AssociationCreateOrUpdateRequest,
-  type AssociationInfo,
   type AssociationKind,
   type AssociationLifecycle,
   type AssociationResponse,
   type CompatibilityLevel,
   type CompatibilityPolicy,
   type CompatibilityResult,
-  type ProvenanceVersion,
   type RegisterSchemaRequest,
   type RegisterSchemaResult,
-  type RegistryConfig,
   type RegistryAssociation,
+  type RegistryConfig,
   type RegistryMode,
   type RegistrySchema,
   type RegistryState,
   type SchemaMetadata,
-  type SchemaRuleSet,
   type SchemaProvenance,
   type SchemaProvenanceRequest,
   type SchemaReference,
@@ -48,25 +42,28 @@ import {
   type TagSchemaRequest,
 } from '../domain/types.js';
 import { AvroSchemaProvider } from '../schema/avro.js';
-import { JsonSchemaProvider } from '../schema/json-schema.js';
-import { ProtobufSchemaProvider } from '../schema/protobuf.js';
-import { logicalDdlToNative } from '../schema/logical-ddl.js';
 import { schemaGuid } from '../schema/identity.js';
+import { JsonSchemaProvider } from '../schema/json-schema.js';
+import { parseLogicalChecks } from '../schema/logical.js';
 import { mergeMetadata, normalizeMetadata } from '../schema/metadata.js';
-import { computeSchemaProvenance } from '../schema/provenance.js';
-import { mergeRuleSets, normalizeRuleSet, validateRuleSet } from '../schema/rules.js';
+import { ProtobufSchemaProvider } from '../schema/protobuf.js';
 import type { ParsedSchema, ResolvedSchemaReference, SchemaProvider } from '../schema/provider.js';
-import {
-  assertLogicalSchemaDepth,
-  compareLogicalSchemas,
-  LogicalSchemaTooDeepError,
-  maxLogicalTypeDepth,
-  logicalSchemaWithProvenance,
-  parseLogicalChecks,
-  validateLogicalSchema,
-} from '../schema/logical.js';
-import type { LogicalFinding, LogicalSchema } from '../schema/logical.js';
+import { mergeRuleSets, normalizeRuleSet, validateRuleSet } from '../schema/rules.js';
 import type { RegistryStore } from '../storage/store.js';
+import {
+  assertStrongAssociationReferences,
+  assertUniqueAssociationSubjects,
+  normalizeAssociations,
+  validateAssociationQuery,
+} from './registry-service-associations.js';
+import { checkRegistryCompatibility } from './registry-service-compatibility.js';
+import { matchingSchemaAssociations } from './registry-service-listing.js';
+import { getRegistryProvenance } from './registry-service-provenance.js';
+import {
+  existingRegistration,
+  storeRegistration,
+  validateRegistrationMode,
+} from './registry-service-registration.js';
 
 export interface RegistryServiceOptions {
   store: RegistryStore;
@@ -120,291 +117,37 @@ export interface GetConfigOptions {
   defaultToGlobal?: boolean;
 }
 
-function asSchemaType(value: unknown): SchemaType {
-  if (value === undefined || value === null || value === '') {return 'AVRO';}
-  if (typeof value === 'string' && schemaTypes.includes(value as SchemaType)) {return value as SchemaType;}
-  throw invalidSchema(`Unsupported schema type '${String(value)}'`);
-}
-
-function asCompatibility(value: unknown): CompatibilityLevel {
-  if (typeof value === 'string' && compatibilityLevels.includes(value as CompatibilityLevel)) {
-    return value as CompatibilityLevel;
-  }
-  throw new SchemaRegistryError(422, 42206, `Invalid compatibility level '${String(value)}'`);
-}
-
-function asMode(value: unknown): RegistryMode {
-  if (typeof value === 'string') {
-    const normalized = value.toUpperCase();
-    if (registryModes.includes(normalized as RegistryMode)) {return normalized as RegistryMode;}
-  }
-  throw new SchemaRegistryError(422, 42204, `Invalid mode '${String(value)}'`);
-}
-
-function versionNumber(value: number | string): number | undefined {
-  if (value === 'latest' || value === '-1' || value === -1) {return undefined;}
-  const parsed = typeof value === 'number' ? value : Number(value);
-  if (!Number.isSafeInteger(parsed) || parsed < 1) {throw invalidVersion(`Invalid version '${value}'`);}
-  return parsed;
-}
-
-function currentVersions(state: RegistryState, subject: string): SubjectVersion[] {
-  return state.subjects[subject] ?? [];
-}
-
-function reservedSchemaFields(metadata: SchemaMetadata | undefined): Set<string> {
-  const value = metadata?.properties?.['confluent:reserved'];
-  return new Set(typeof value === 'string'
-    ? value.split(',').map((field) => field.trim()).filter(Boolean)
-    : []);
-}
-
-function hasRuleType(ruleSet: SchemaRuleSet | undefined, type: string): boolean {
-  return [ruleSet?.domainRules, ruleSet?.migrationRules, ruleSet?.encodingRules]
-    .some((rules) => rules?.some((rule) => rule.type === type) ?? false);
-}
-
-function qualifyAliasWithParent(parent: string, alias: string): string {
-  if (contextForSubject(alias) !== '.') {return alias;}
-  const context = contextForSubject(parent);
-  return context === '.' ? alias : `${context}${alias}`;
-}
-
-function formatLogicalFinding(finding: LogicalFinding): string {
-  const modes = finding.modes.map((mode) => JSON.stringify(mode)).join(', ');
-  return `{errorType:${JSON.stringify(finding.rule)}, category:[${modes}], description:${JSON.stringify(finding.message)}, additionalInfo:${JSON.stringify(finding.path)}}`;
-}
-
-function formatLogicalConversionFailure(cause: unknown): string {
-  const message = cause instanceof Error ? cause.message : String(cause);
-  const modes = ['FLINK', 'ICEBERG_V2'].map((mode) => JSON.stringify(mode)).join(', ');
-  const description = cause instanceof LogicalSchemaTooDeepError
-    ? `The schema nesting exceeds '${maxLogicalTypeDepth}' levels. Flatten it to '${maxLogicalTypeDepth}' levels or fewer.`
-    : "This schema can't be converted to a table. " + message;
-  return `{errorType:"UNREPRESENTABLE_TYPE", category:[${modes}], description:${JSON.stringify(description)}, additionalInfo:""}`;
-}
-
-function parseSchemaSource(provider: SchemaProvider, source: string, normalize: boolean,
-  references: readonly ResolvedSchemaReference[], validateAsNew: boolean, subject: string): ParsedSchema {
-  try {
-    return provider.parse(source, normalize, references, validateAsNew);
-  } catch (nativeError) {
-    const nativeSource = logicalDdlToNative(source, provider.schemaType, subject, references);
-    if (nativeSource === undefined) {throw nativeError;}
-    try {
-      return provider.parse(nativeSource, normalize, references, validateAsNew);
-    } catch (cause) {
-      if (cause instanceof SchemaRegistryError) {throw cause;}
-      throw invalidSchema(`Logical type schema cannot be represented as ${provider.schemaType}: ${cause instanceof Error ? cause.message : String(cause)}`);
-    }
-  }
-}
-
-function parseSchemaWithTags(provider: SchemaProvider, source: string, normalize: boolean,
-  references: readonly ResolvedSchemaReference[], validateAsNew: boolean, subject: string,
-  tagUpdates: readonly { additions: readonly SchemaTags[]; removals: readonly SchemaTags[]; ignoreMissing?: boolean }[]): ParsedSchema {
-  let parsed = parseSchemaSource(provider, source, normalize, references, validateAsNew, subject);
-  for (const update of tagUpdates) {
-    if (update.additions.length === 0 && update.removals.length === 0) {continue;}
-    const updated = provider.updateSchemaTags(parsed.canonical, update.additions, update.removals,
-      update.ignoreMissing ? { ignoreMissing: true } : undefined);
-    parsed = provider.parse(updated, normalize, references, validateAsNew);
-  }
-  return parsed;
-}
-
-function isContextName(value: string): boolean {
-  return value === '.' || value === ':.:' || (value.startsWith(':') && value.endsWith(':') && value.length > 2);
-}
-
-function contextForSubject(subject: string): string {
-  if (subject === '.' || subject === ':.:') {return '.';}
-  const match = /^:([^:]*):/u.exec(subject);
-  if (!match) {return '.';}
-  const context = match[1] ?? '';
-  return context === '' || context === '.' ? '.' : `:${context}:`;
-}
-
-const globalContextScope = ':.__GLOBAL:';
-const defaultCompatibilityLevel: RegistryConfig['compatibilityLevel'] = 'BACKWARD';
-
-function normalizeConfigScopeSubject(subject: string | undefined): string | undefined {
-  if (subject === undefined || subject === '.' || subject === ':.:') {return undefined;}
-  return subject.startsWith(':.:') ? subject.slice(3) : subject;
-}
-
-function effectiveConfigInScope(state: RegistryState, subject?: string): RegistryConfig {
-  let config: Partial<RegistryConfig> = {
-    compatibilityLevel: defaultCompatibilityLevel,
-    ...state.subjectConfigs[globalContextScope],
-  };
-  const globalConfig = state.globalConfigExplicit ? state.globalConfig : {};
-  const scopeSubject = normalizeConfigScopeSubject(subject);
-  if (scopeSubject === undefined) {
-    return { ...config, ...globalConfig } as RegistryConfig;
-  }
-
-  const context = contextForSubject(scopeSubject);
-  if (context === '.') {
-    config = { ...config, ...globalConfig };
-  } else if (context !== globalContextScope) {
-    config = { ...config, ...state.subjectConfigs[context] };
-  }
-  return { ...config, ...state.subjectConfigs[scopeSubject] } as RegistryConfig;
-}
-
-function exactConfigInScope(state: RegistryState, subject?: string): RegistryConfig {
-  const scopeSubject = normalizeConfigScopeSubject(subject);
-  if (scopeSubject === undefined) {return state.globalConfig;}
-  const exact = state.subjectConfigs[scopeSubject];
-  if (exact === undefined) {
-    if (scopeSubject === globalContextScope) {
-      return { compatibilityLevel: defaultCompatibilityLevel };
-    }
-    throw configNotFound(subject);
-  }
-  return { compatibilityLevel: defaultCompatibilityLevel, ...exact } as RegistryConfig;
-}
-
-function qualifySubjectWithContext(parentContext: string, subject: string): string {
-  const explicitContext = /^:([^:]*):/u.exec(subject);
-  if (explicitContext && explicitContext[1] !== '' && explicitContext[1] !== '.') {return subject;}
-  const unqualifiedSubject = explicitContext?.[1] === '.' ? subject.slice(explicitContext[0].length) : subject;
-  return parentContext === '.' ? unqualifiedSubject : `${parentContext}${unqualifiedSubject}`;
-}
-
-function normalizeContextName(context: string): string {
-  if (context === '.' || context === ':.:') {return '.';}
-  if (!context.startsWith(':')) {return `:${context.replaceAll(':', '')}:`;}
-  const value = context.slice(1, context.endsWith(':') ? -1 : undefined);
-  return value === '' || value === '.' ? '.' : `:${value}:`;
-}
-
-function displayContextName(context: string): string {
-  if (context === '.') {return '.';}
-  return context.startsWith(':') && context.endsWith(':')
-    ? context.slice(1, -1)
-    : context;
-}
-
-function schemaStoreKey(context: string, id: number): string {
-  return JSON.stringify([context, id]);
-}
-
-function fingerprintStoreKey(context: string, fingerprint: string): string {
-  return JSON.stringify([context, fingerprint]);
-}
-
-function liveVersions(state: RegistryState, subject: string): SubjectVersion[] {
-  return currentVersions(state, subject).filter((version) => !version.deleted);
-}
-
-function toResponse(state: RegistryState, version: SubjectVersion, includeDeleted = false): SchemaVersionResponse {
-  const schema = state.schemas[schemaStoreKey(version.context, version.id)];
-  if (!schema || (version.deleted && !includeDeleted)) {throw versionNotFound(version.subject, version.version);}
-  const metadata = mergeMetadata(schema.metadata, version.metadata);
-  const ruleSet = mergeRuleSets(schema.ruleSet, version.ruleSet);
-  const timestamp = Date.parse(version.createdAt);
-  const createTimestamp = Date.parse(schema.createdAt);
-  return {
-    subject: version.subject,
-    version: version.version,
-    id: schema.id,
-    guid: schema.guid,
-    ...(Number.isFinite(timestamp) ? { ts: timestamp } : {}),
-    ...(Number.isFinite(createTimestamp) ? { createTs: createTimestamp } : {}),
-    schemaType: schema.schemaType,
-    references: schema.references,
-    schema: schema.schema,
-    ...(metadata ? { metadata } : {}),
-    ...(ruleSet ? { ruleSet } : {}),
-    ...(schema.schemaTags?.length ? { schemaTags: schema.schemaTags } : {}),
-    ...(includeDeleted ? { deleted: version.deleted } : {}),
-  };
-}
-
-function versionsToCheck(level: CompatibilityLevel, versions: readonly SubjectVersion[]): SubjectVersion[] {
-  const transitive = level.endsWith('_TRANSITIVE');
-  const visible = versions.filter((version) => !version.deleted);
-  return transitive ? visible : visible.slice(-1);
-}
-
-function removeRules(ruleSet: RegisterSchemaRequest['ruleSet'], names: readonly string[]): RegisterSchemaRequest['ruleSet'] {
-  if (!ruleSet || names.length === 0) {return ruleSet;}
-  const removed = new Set(names);
-  const migrationRules = ruleSet.migrationRules?.filter((rule) => !removed.has(rule.name));
-  const domainRules = ruleSet.domainRules?.filter((rule) => !removed.has(rule.name));
-  const encodingRules = ruleSet.encodingRules?.filter((rule) => !removed.has(rule.name));
-  return {
-    ...(migrationRules ? { migrationRules } : {}),
-    ...(domainRules ? { domainRules } : {}),
-    ...(encodingRules ? { encodingRules } : {}),
-    ...(ruleSet.enableAt ? { enableAt: ruleSet.enableAt } : {}),
-  };
-}
-
-function associationError(property: string, detail: string): SchemaRegistryError {
-  return new SchemaRegistryError(422, 42212, `Invalid association ${property}: ${detail}`);
-}
-
-function toAssociation(record: RegistryAssociation): Association {
-  const { frozen, ...rest } = record;
-  return frozen === (record.lifecycle === 'STRONG') ? rest : { ...rest, frozen };
-}
-
-function toAssociationInfo(record: RegistryAssociation, schema?: SchemaVersionResponse): AssociationInfo {
-  return {
-    subject: record.subject,
-    associationType: record.associationType,
-    lifecycle: record.lifecycle,
-    ...(record.frozen === (record.lifecycle === 'STRONG') ? {} : { frozen: record.frozen }),
-    ...(schema ? { schema } : {}),
-  };
-}
-
-function associationResponse(records: readonly RegistryAssociation[], resource: {
-  resourceName?: string;
-  resourceNamespace?: string;
-  resourceId?: string;
-  resourceType?: string;
-} = {}, schemas: ReadonlyMap<string, SchemaVersionResponse> = new Map()): AssociationResponse {
-  const first = records[0];
-  return {
-    resourceName: first?.resourceName ?? resource.resourceName ?? '',
-    resourceNamespace: first?.resourceNamespace ?? resource.resourceNamespace ?? '',
-    ...((first?.resourceId || resource.resourceId) ? { resourceId: first?.resourceId ?? resource.resourceId } : {}),
-    resourceType: first?.resourceType ?? resource.resourceType ?? 'topic',
-    associations: records.map((record) => toAssociationInfo(record, schemas.get(record.associationType))),
-  };
-}
-
-function associationSubject(resourceNamespace: string, resourceName: string, associationType: string): string {
-  return `:.${resourceNamespace}:${resourceName}-${associationType}`;
-}
-
-function qualifyAssociationSubject(subject: string, context?: string): string {
-  if (subject.startsWith(':.')) {return subject;}
-  const contextName = context === undefined ? '.' : contextForSubject(context);
-  return contextName === '.' ? subject : `${contextName}${subject}`;
-}
-
-function compareAssociations(left: RegistryAssociation, right: RegistryAssociation): number {
-  return left.resourceName.localeCompare(right.resourceName) ||
-    left.resourceNamespace.localeCompare(right.resourceNamespace) ||
-    left.resourceType.localeCompare(right.resourceType) ||
-    left.associationType.localeCompare(right.associationType) ||
-    left.subject.localeCompare(right.subject);
-}
-
-function hasSubjectControlCharacter(subject: string): boolean {
-  for (let index = 0; index < subject.length; index += 1) {
-    const code = subject.charCodeAt(index);
-    if (code <= 0x1f || code === 0x7f) {
-      return true;
-    }
-  }
-  return false;
-}
+import {
+  asCompatibility,
+  asMode,
+  asSchemaType,
+  associationError,
+  associationResponse,
+  compareAssociations,
+  contextForSubject,
+  currentVersions,
+  defaultCompatibilityLevel,
+  displayContextName,
+  effectiveConfigInScope,
+  exactConfigInScope,
+  fingerprintStoreKey,
+  hasRuleType,
+  hasSubjectControlCharacter,
+  isContextName,
+  liveVersions,
+  normalizeConfigScopeSubject,
+  normalizeContextName,
+  parseSchemaSource,
+  parseSchemaWithTags,
+  qualifyAliasWithParent,
+  qualifySubjectWithContext,
+  removeRules,
+  schemaStoreKey,
+  toAssociation,
+  toResponse,
+  versionNumber,
+  versionsToCheck,
+} from './registry-service-utils.js';
 
 export class SchemaRegistryService {
   readonly store: RegistryStore;
@@ -451,18 +194,7 @@ export class SchemaRegistryService {
       const context = contextForSubject(subject);
       state.contexts[context] = true;
       const mode = this.modeForSubject(state, subject);
-      if (mode === 'READONLY' || mode === 'READONLY_OVERRIDE') {
-        throw new SchemaRegistryError(422, 42205, `Subject '${subject}' is in ${mode} mode`);
-      }
-      if ((mode === 'IMPORT' || mode === 'FORWARD') && request.id === undefined) {
-        throw new SchemaRegistryError(422, 42205, `Subject '${subject}' requires an explicit schema id in ${mode} mode`);
-      }
-      if (request.id !== undefined && (!Number.isSafeInteger(request.id) || request.id < 1 || request.id > 0x7fff_ffff)) {
-        throw new SchemaRegistryError(422, 42202, `Invalid schema id '${request.id}'`);
-      }
-      if (request.version !== undefined && (!Number.isSafeInteger(request.version) || request.version < 1 || request.version > 0x7fff_ffff)) {
-        throw invalidVersion(`Invalid version '${request.version}'`);
-      }
+      validateRegistrationMode(mode, subject, request);
       const subjectConfig = effectiveConfigInScope(state, subject);
       const normalize = options.normalize ?? subjectConfig.normalize ?? false;
       const schemaMetadata = mergeMetadata(
@@ -476,32 +208,10 @@ export class SchemaRegistryService {
       validateRuleSet(combinedRuleSet);
       const schemaRuleSet = normalizeRuleSet(combinedRuleSet);
       const resolvedReferences = this.resolveReferences(state, references, context);
-      for (const reference of references) {
-        const referencedSubject = qualifySubjectWithContext(context, reference.subject);
-        if (state.associations.some((association) => association.subject === referencedSubject &&
-          association.lifecycle === 'STRONG')) {
-          throw new SchemaRegistryError(422, 42205,
-            `Subject '${reference.subject}' has a strong association and cannot be referenced`);
-        }
-      }
+      this.assertReferenceAssociations(state, references, context);
       const history = currentVersions(state, subject);
       const schemaSource = request.schema;
-      let propagatedTags: readonly SchemaTags[] = [];
-      if (request.propagateSchemaTags) {
-        const previousVersion = liveVersions(state, subject).at(-1);
-        if (previousVersion) {
-          const previousSchema = state.schemas[schemaStoreKey(previousVersion.context, previousVersion.id)];
-          if (previousSchema?.schemaType === schemaType) {
-            const previousTags = previousSchema.schemaTags ?? provider.parse(
-              previousSchema.schema,
-              normalize,
-              this.resolveReferences(state, previousSchema.references, previousSchema.context),
-              false,
-            ).schemaTags ?? [];
-            propagatedTags = previousTags;
-          }
-        }
-      }
+      const propagatedTags = this.propagatedTags(state, subject, schemaType, provider, normalize, request);
       const parsed = parseSchemaWithTags(provider, schemaSource, normalize, resolvedReferences,
         subjectConfig.validateNewSchemas ?? true, subject, [
           { additions: propagatedTags, removals: [], ignoreMissing: true },
@@ -511,18 +221,8 @@ export class SchemaRegistryService {
         provider.validate?.(parsed, subjectConfig.validateFields ?? false);
       }
       const fingerprint = schemaGuid(parsed.canonical, references, schemaMetadata, schemaRuleSet);
-      const existingVersion = history.find((version) => {
-        const existingSchema = state.schemas[schemaStoreKey(version.context, version.id)];
-        return !version.deleted && existingSchema?.fingerprint === fingerprint;
-      });
-      if (existingVersion) {
-        if ((request.id !== undefined && request.id !== existingVersion.id) ||
-          (request.version !== undefined && request.version !== existingVersion.version)) {
-          throw new SchemaRegistryError(409, 409, 'Imported schema id or version does not match the existing version');
-        }
-        return { id: existingVersion.id, version: existingVersion.version,
-          guid: state.schemas[schemaStoreKey(existingVersion.context, existingVersion.id)]?.guid ?? '' };
-      }
+      const existing = existingRegistration(state, history, fingerprint, request);
+      if (existing) {return existing;}
 
       const importOrForward = mode === 'IMPORT' || mode === 'FORWARD';
       if (!importOrForward && !options.force) {
@@ -532,74 +232,10 @@ export class SchemaRegistryService {
         if (!compatibility.isCompatible) {throw incompatibleSchema(compatibility.messages);}
       }
 
-      const fingerprintKey = fingerprintStoreKey(context, fingerprint);
-      let id = state.fingerprints[fingerprintKey];
-      let schemaRecord = id === undefined ? undefined : state.schemas[schemaStoreKey(context, id)];
-      if (request.id !== undefined) {
-        if (schemaRecord && schemaRecord.id !== request.id) {
-          throw new SchemaRegistryError(409, 409, `Schema id ${request.id} does not match the existing schema id ${schemaRecord.id}`);
-        }
-        const requestedIdSchema = state.schemas[schemaStoreKey(context, request.id)];
-        if (requestedIdSchema && requestedIdSchema.fingerprint !== fingerprint) {
-          throw new SchemaRegistryError(409, 409, `Schema id ${request.id} is already assigned to a different schema`);
-        }
-        id = request.id;
-        schemaRecord = requestedIdSchema;
-      }
-      if (!schemaRecord) {
-        const nextId = id ?? state.nextSchemaIds[context] ?? 1;
-        id = nextId;
-        state.nextSchemaIds[context] = Math.max(state.nextSchemaIds[context] ?? 1, nextId + 1);
-        state.nextSchemaId = Math.max(state.nextSchemaId, nextId + 1);
-        const now = new Date().toISOString();
-        schemaRecord = {
-          id,
-          context,
-          guid: fingerprint,
-          schema: parsed.canonical,
-          schemaType,
-          references,
-          ...(parsed.schemaTags?.length ? { schemaTags: parsed.schemaTags } : {}),
-          fingerprint,
-          canonicalSchema: parsed.canonical,
-          createdAt: now,
-          ...(schemaMetadata ? { metadata: schemaMetadata } : {}),
-          ...(schemaRuleSet ? { ruleSet: schemaRuleSet } : {}),
-        };
-        state.schemas[schemaStoreKey(context, id)] = schemaRecord;
-        state.fingerprints[fingerprintKey] = id;
-      }
-      if (id === undefined || !schemaRecord) {throw new Error('Schema registry failed to allocate a schema record');}
-      const nextVersion = Math.max(0, ...history.map((entry) => entry.version)) + 1;
-      const version = request.version ?? nextVersion;
-      if (!importOrForward && version !== nextVersion) {
-        throw invalidVersion(`Version is not one more than previous version (${nextVersion})`);
-      }
-      if (history.some((entry) => entry.version === version)) {
-        const existingAtVersion = history.find((entry) => entry.version === version);
-        if (existingAtVersion && existingAtVersion.id === id && existingAtVersion.deleted) {
-          existingAtVersion.deleted = false;
-          state.deletedSubjects[subject] = false;
-          return { id, version, guid: schemaRecord.guid };
-        }
-        throw new SchemaRegistryError(409, 409, `Version ${version} already exists for subject '${subject}'`);
-      }
-      const now = new Date().toISOString();
-      const versionMetadata = mergeMetadata(request.metadata, { properties: { 'confluent:version': String(version) } });
-      const subjectVersion: SubjectVersion = {
-        subject,
-        context,
-        version,
-        id,
-        deleted: false,
-        createdAt: now,
-        ...(versionMetadata ? { metadata: versionMetadata } : {}),
-        ...(requestRuleSet ? { ruleSet: requestRuleSet } : {}),
-      };
-      history.push(subjectVersion);
-      state.subjects[subject] = history;
-      state.deletedSubjects[subject] = false;
-      return { id, version, guid: schemaRecord.guid };
+      return storeRegistration(state, {
+        context, subject, request, fingerprint, parsed, schemaType, references, schemaMetadata,
+        schemaRuleSet, requestRuleSet, history, importOrForward,
+      });
     });
   }
 
@@ -747,82 +383,57 @@ export class SchemaRegistryService {
     const results: Array<{ result?: AssociationResponse; error?: { error_code: number; message: string } }> = [];
     for (const query of request.requests) {
       try {
-        if (!query || typeof query !== 'object' || Array.isArray(query)) {
-          throw associationError('request', 'must be an object');
-        }
-        const resourceId = typeof query.resourceId === 'string' && query.resourceId !== ''
-          ? query.resourceId
-          : undefined;
-        const resourceName = typeof query.resourceName === 'string' && query.resourceName !== ''
-          ? query.resourceName
-          : undefined;
-        const resourceNamespace = typeof query.resourceNamespace === 'string' && query.resourceNamespace !== ''
-          ? query.resourceNamespace
-          : undefined;
-        if (!resourceId && !resourceName) {
-          throw associationError('resourceId', 'either resourceId or resourceName must be specified');
-        }
-        if (resourceName && !resourceNamespace) {
-          throw associationError('resourceNamespace', 'resourceNamespace is required when resourceName is specified');
-        }
-        if (query.lifecycle !== undefined && query.lifecycle !== 'STRONG' && query.lifecycle !== 'WEAK') {
-          throw associationError('lifecycle', 'must be STRONG or WEAK');
-        }
-        if (query.associationTypes !== undefined && (!Array.isArray(query.associationTypes) ||
-          query.associationTypes.some((type: unknown) => typeof type !== 'string'))) {
-          throw associationError('associationTypes', 'must be an array of strings');
-        }
-        const resourceType = query.resourceType || 'topic';
-        const filters = {
-          resourceType,
-          ...(query.associationTypes === undefined ? {} : { associationTypes: query.associationTypes }),
-          ...(query.lifecycle === undefined ? {} : { lifecycle: query.lifecycle }),
-        };
-        const associations = resourceId
-          ? await this.getAssociationsByResourceId(resourceId, filters)
-          : await this.getAssociationsByResourceName(resourceName!, resourceNamespace!, filters);
-        const first = associations[0];
-        const schemas = new Map<string, SchemaVersionResponse>();
-        if (includeSchemas) {
-          for (const association of associations) {
-            if (!latestBySubject.has(association.subject)) {
-              try {
-                latestBySubject.set(association.subject, await this.getVersion(association.subject, 'latest'));
-              } catch (error) {
-                if (error instanceof SchemaRegistryError && error.status === 404) {
-                  latestBySubject.set(association.subject, undefined);
-                } else {
-                  throw error;
-                }
-              }
-            }
-            const schema = latestBySubject.get(association.subject);
-            if (schema) {schemas.set(association.associationType, schema);}
-          }
-        }
-        results.push({ result: {
-          ...(resourceName ?? first?.resourceName
-            ? { resourceName: resourceName ?? first?.resourceName }
-            : {}),
-          ...(resourceNamespace ?? first?.resourceNamespace
-            ? { resourceNamespace: resourceNamespace ?? first?.resourceNamespace }
-            : {}),
-          ...(resourceId ?? first?.resourceId ? { resourceId: resourceId ?? first?.resourceId } : {}),
-          resourceType,
-          associations: associations.map((association) => ({
-            subject: association.subject,
-            associationType: association.associationType,
-            lifecycle: association.lifecycle,
-            ...(association.frozen === undefined ? {} : { frozen: association.frozen }),
-            ...(schemas.has(association.associationType) ? { schema: schemas.get(association.associationType)! } : {}),
-          })),
-        } });
+        results.push({ result: await this.batchAssociationResult(query, includeSchemas, latestBySubject) });
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         results.push({ error: { error_code: 500, message: `Error while getting associations: ${message}` } });
       }
     }
     return { results };
+  }
+
+  private async batchAssociationResult(query: AssociationGetRequest, includeSchemas: boolean,
+    latestBySubject: Map<string, SchemaVersionResponse | undefined>): Promise<AssociationResponse> {
+    const { resourceId, resourceName, resourceNamespace, resourceType, filters } = validateAssociationQuery(query);
+    const associations = resourceId
+      ? await this.getAssociationsByResourceId(resourceId, filters)
+      : await this.getAssociationsByResourceName(resourceName!, resourceNamespace!, filters);
+    const first = associations[0];
+    const schemas = includeSchemas ? await this.associationSchemas(associations, latestBySubject) : new Map<string, SchemaVersionResponse>();
+    const name = resourceName ?? first?.resourceName;
+    const namespace = resourceNamespace ?? first?.resourceNamespace;
+    const id = resourceId ?? first?.resourceId;
+    return {
+      ...(name ? { resourceName: name } : {}),
+      ...(namespace ? { resourceNamespace: namespace } : {}),
+      ...(id ? { resourceId: id } : {}),
+      resourceType,
+      associations: associations.map((association) => ({
+        subject: association.subject,
+        associationType: association.associationType,
+        lifecycle: association.lifecycle,
+        ...(association.frozen === undefined ? {} : { frozen: association.frozen }),
+        ...(schemas.has(association.associationType) ? { schema: schemas.get(association.associationType)! } : {}),
+      })),
+    };
+  }
+
+  private async associationSchemas(associations: readonly Association[],
+    latestBySubject: Map<string, SchemaVersionResponse | undefined>): Promise<Map<string, SchemaVersionResponse>> {
+    const schemas = new Map<string, SchemaVersionResponse>();
+    for (const association of associations) {
+      if (!latestBySubject.has(association.subject)) {
+        try {
+          latestBySubject.set(association.subject, await this.getVersion(association.subject, 'latest'));
+        } catch (error) {
+          if (!(error instanceof SchemaRegistryError) || error.status !== 404) {throw error;}
+          latestBySubject.set(association.subject, undefined);
+        }
+      }
+      const schema = latestBySubject.get(association.subject);
+      if (schema) {schemas.set(association.associationType, schema);}
+    }
+    return schemas;
   }
 
   async deleteAssociations(resourceId: string, options: {
@@ -895,76 +506,13 @@ export class SchemaRegistryService {
     const allAssociations = await this.store.read((state) => state.associations);
     const existing = allAssociations.filter((association) =>
       association.resourceId === resourceId && association.resourceType === resourceType);
-    const seenTypes = new Set<string>();
-    const normalized = request.associations.map((info: AssociationCreateOrUpdateInfo) => {
-      const associationType = info.associationType || 'value';
-      if (associationType !== 'key' && associationType !== 'value') {
-        throw associationError('associationType', "must be either 'key' or 'value'");
-      }
-      if (seenTypes.has(associationType)) {throw associationError('associations', `repeats associationType '${associationType}'`);}
-      seenTypes.add(associationType);
-      const current = existing.find((association) => association.associationType === associationType);
-      if (!update && current) {
-        throw new SchemaRegistryError(409, 40903, `An association of type '${associationType}' already exists for resource '${resourceId}'`);
-      }
-      if (update && info.schema) {
-        throw associationError('schema', 'cannot be provided when adding an association to an existing resource');
-      }
-      const lifecycle = info.lifecycle ?? (info.schema ? 'STRONG' : current?.lifecycle ?? 'WEAK');
-      if (lifecycle !== 'STRONG' && lifecycle !== 'WEAK') {throw associationError('lifecycle', 'must be STRONG or WEAK');}
-      if (info.schema && lifecycle !== 'STRONG') {throw associationError('lifecycle', 'cannot be WEAK when schema is provided');}
-      const frozen = info.frozen ?? current?.frozen ?? lifecycle === 'STRONG';
-      if (frozen !== (lifecycle === 'STRONG')) {
-        throw associationError('frozen', `association with lifecycle ${lifecycle} cannot be frozen=${frozen}`);
-      }
-      const defaultSubject = associationSubject(resourceNamespace, resourceName, associationType);
-      const subject = info.subject == null
-        ? current?.subject ?? (lifecycle === 'STRONG' ? defaultSubject : undefined)
-        : qualifyAssociationSubject(info.subject, context);
-      if (!subject) {throw associationError('subject', 'must be provided for WEAK associations');}
-      this.validateSubject(subject);
-      if (lifecycle === 'STRONG' && subject !== defaultSubject) {
-        throw associationError('subject', `STRONG associations must use subject '${defaultSubject}'`);
-      }
-      if (lifecycle === 'WEAK' && subject === defaultSubject) {
-        throw associationError('subject', `WEAK associations cannot use subject '${defaultSubject}'`);
-      }
-      if (current?.frozen && (subject !== current.subject || lifecycle !== current.lifecycle || frozen !== current.frozen)) {
-        throw new SchemaRegistryError(409, 40908, `The association of type '${associationType}' is frozen for subject '${current.subject}'`);
-      }
-      return { info, associationType, lifecycle, frozen, subject, current };
+    const normalized = normalizeAssociations(request.associations, {
+      existing, update, resourceId, resourceName, resourceNamespace, context,
+      validateSubject: (subject) => this.validateSubject(subject),
     });
 
-    for (const entry of normalized) {
-      const duplicate = allAssociations.find((association) => association.subject === entry.subject &&
-        (association.resourceId !== resourceId || association.associationType !== entry.associationType));
-      if (!duplicate) {continue;}
-      const isStrongConflict = entry.lifecycle === 'STRONG' && duplicate.lifecycle === 'STRONG';
-      throw new SchemaRegistryError(409, isStrongConflict ? 40905 : 40904,
-        `${isStrongConflict ? 'A strong association already exists' : 'An association already exists'} for subject '${entry.subject}'`);
-    }
-
-    const referencedStrongSubject = await this.store.read((state) => {
-      for (const strong of normalized) {
-        if (strong.lifecycle !== 'STRONG') {continue;}
-        const referencedInState = Object.values(state.schemas).some((schema) =>
-          schema.references.some((reference) =>
-            qualifySubjectWithContext(schema.context, reference.subject) === strong.subject));
-        const referencedInRequest = normalized.some((referrer) => {
-          const references = referrer.info.schema?.references;
-          return referrer.subject !== undefined && Array.isArray(references) && references.some((reference) =>
-            reference && typeof reference.subject === 'string' &&
-            qualifySubjectWithContext(contextForSubject(referrer.subject!), reference.subject) === strong.subject);
-        });
-        if (referencedInState || referencedInRequest) {return strong.subject;}
-      }
-      return undefined;
-    });
-    if (referencedStrongSubject !== undefined) {
-      const unqualifiedSubject = /^:[^:]*:(.*)$/u.exec(referencedStrongSubject)?.[1] ?? referencedStrongSubject;
-      throw new SchemaRegistryError(422, 42206,
-        `One or more references exist to the schema ${unqualifiedSubject}.`);
-    }
+    assertUniqueAssociationSubjects(normalized, allAssociations, resourceId);
+    await this.store.read((state) => assertStrongAssociationReferences(state, normalized));
 
     const registeredSchemas = new Map<string, SchemaVersionResponse>();
     for (const entry of normalized) {
@@ -1110,169 +658,13 @@ export class SchemaRegistryService {
   }
 
   async getProvenance(subject: string, request: SchemaProvenanceRequest): Promise<SchemaProvenance> {
-    const fromByVersion = request.fromVersion !== undefined;
-    const fromById = request.fromId !== undefined;
-    const toByVersion = request.toVersion !== undefined;
-    const toById = request.toId !== undefined;
-    if (fromByVersion === fromById || toByVersion === toById) {
-      throw new SchemaRegistryError(422, 42215,
-        'Name each end of the range once: by version (fromVersion, toVersion) or by schema id (fromId, toId).');
-    }
-    const compatibilityPolicy = request.compatibilityPolicy?.trim().toUpperCase();
-    if (compatibilityPolicy && compatibilityPolicy.toUpperCase() !== 'LOGICAL') {
-      throw new SchemaRegistryError(422, 42215,
-        `compatibilityPolicy may only be LOGICAL, not ${compatibilityPolicy}.`);
-    }
-
-    return this.store.read((state) => {
-      const history = [...(state.subjects[subject] ?? [])].sort((left, right) => left.version - right.version);
-      if (history.length === 0) {throw subjectNotFound(subject);}
-
-      const versionFor = (version: string): SubjectVersion => {
-        if (version === 'latest' || version === '-1') {
-          const latest = history.filter((entry) => !entry.deleted).at(-1);
-          if (!latest) {throw versionNotFound(subject, 'latest');}
-          return latest;
-        }
-        const number = versionNumber(version);
-        const selected = history.find((entry) => entry.version === number);
-        if (!selected) {throw versionNotFound(subject, version);}
-        return selected;
-      };
-      const versionForId = (id: number): SubjectVersion => {
-        if (!Number.isSafeInteger(id)) {throw new SchemaRegistryError(422, 42202, `Invalid schema id '${id}'`);}
-        const selected = [...history].reverse().find((entry) => entry.id === id);
-        if (!selected) {
-          throw new SchemaRegistryError(404, 40411, `Schema id ${id} not found in subject '${subject}'`);
-        }
-        return selected;
-      };
-
-      const from = request.fromVersion !== undefined
-        ? versionFor(request.fromVersion)
-        : versionForId(request.fromId!);
-      const to = request.toVersion !== undefined
-        ? versionFor(request.toVersion)
-        : versionForId(request.toId!);
-      const low = Math.min(from.version, to.version);
-      const high = Math.max(from.version, to.version);
-      const range = history.filter((entry) => entry.version >= low && entry.version <= high);
-      if (request.includeInterior && range.length > this.provenanceInteriorMaxVersions) {
-        throw new SchemaRegistryError(422, 42219,
-          `The range from version ${low} to ${high} of subject ${subject} covers ${range.length} versions, more than ${this.provenanceInteriorMaxVersions} with includeInterior`);
-      }
-
-      const parsedByVersion = new Map<number, { parsed: ParsedSchema; schemaType: SchemaType }>();
-      const parseVersion = (version: SubjectVersion): { parsed: ParsedSchema; schemaType: SchemaType } => {
-        const cached = parsedByVersion.get(version.version);
-        if (cached) {return cached;}
-        const schema = state.schemas[schemaStoreKey(version.context, version.id)];
-        if (!schema) {throw new SchemaRegistryError(500, 50001, `Schema id ${version.id} is missing from the registry store`);}
-        const provider = this.provider(schema.schemaType);
-        const parsed = provider.parse(schema.schema, false,
-          this.resolveReferences(state as RegistryState, schema.references, schema.context), false);
-        const result = { parsed, schemaType: schema.schemaType };
-        parsedByVersion.set(version.version, result);
-        return result;
-      };
-
-      const provenanceHistory = range.map((version) => {
-        const { parsed, schemaType } = parseVersion(version);
-        return {
-          version: version.version,
-          id: version.id,
-          schemaType,
-          location: this.provider(schemaType).locationTree(parsed),
-        };
-      });
-      const provenance = computeSchemaProvenance(subject, provenanceHistory, {
-        includeInterior: request.includeInterior ?? false,
-        fromVersion: from.version,
-        toVersion: to.version,
-      });
-
-      if (!compatibilityPolicy) {return provenance;}
-      const policyProvenanceByVersion = new Map<number, ProvenanceVersion>();
-      if (compatibilityPolicy === 'LOGICAL' && history.length > 0) {
-        const allHistory = history.map((entry) => {
-          const { parsed, schemaType } = parseVersion(entry);
-          return {
-            version: entry.version,
-            id: entry.id,
-            schemaType,
-            location: this.provider(schemaType).locationTree(parsed),
-          };
-        });
-        const allProvenance = computeSchemaProvenance(subject, allHistory, {
-          includeInterior: true,
-          fromVersion: history[0]!.version,
-          toVersion: history.at(-1)!.version,
-        });
-        for (const entry of allProvenance.versions) {policyProvenanceByVersion.set(entry.version, entry);}
-      }
-      const versions = provenance.versions.map((version): ProvenanceVersion => {
-        const current = history.find((entry) => entry.version === version.version)!;
-        const earlier = history.filter((entry) => entry.version < current.version);
-        const firstWithId = earlier.find((entry) => entry.id === current.id);
-        let messages: string[] = [];
-        if (firstWithId) {
-          messages = [`Version ${current.version} reuses schema id ${current.id} from version ${firstWithId.version}`];
-        } else {
-          const currentParsed = parseVersion(current);
-          let currentLogical: LogicalSchema | undefined;
-          if (compatibilityPolicy === 'LOGICAL') {
-            try {
-              const logical = this.provider(currentParsed.schemaType).toLogicalSchema(currentParsed.parsed, 'V1');
-              assertLogicalSchemaDepth(logical);
-              currentLogical = logicalSchemaWithProvenance(logical,
-                policyProvenanceByVersion.get(current.version)?.fields ?? []);
-              messages.push(...validateLogicalSchema(currentLogical).map(formatLogicalFinding));
-            } catch (cause) {
-              currentLogical = undefined;
-              messages.push(formatLogicalConversionFailure(cause));
-            }
-          }
-          const previous = earlier.at(-1);
-          if (previous) {
-            const previousParsed = parseVersion(previous);
-            if (previousParsed.schemaType !== currentParsed.schemaType) {
-              messages = [`Schema type changed from ${previousParsed.schemaType} to ${currentParsed.schemaType}`];
-            } else {
-              const result = this.provider(currentParsed.schemaType)
-                .checkCompatibility(previousParsed.parsed, currentParsed.parsed, 'LENIENT');
-              if (result.messages.length > 0) {
-                messages.push(...result.messages);
-              } else if (!result.isCompatible) {
-                messages.push('Schema is not compatible with the previous version');
-              }
-              if (compatibilityPolicy === 'LOGICAL' && currentLogical) {
-                try {
-                  const previousLogical = logicalSchemaWithProvenance(
-                    this.provider(previousParsed.schemaType).toLogicalSchema(previousParsed.parsed, 'V1'),
-                    policyProvenanceByVersion.get(previous.version)?.fields ?? [],
-                  );
-                  messages.push(...compareLogicalSchemas(previousLogical, currentLogical, undefined,
-                    ['FLINK', 'ICEBERG_V2'], true, this.logicalChecks).map(formatLogicalFinding));
-                } catch {
-                  // An older schema that cannot be converted is skipped for this comparison.
-                }
-              }
-            }
-          }
-        }
-        if (messages.length > 100) {
-          const kept = messages.slice(0, 99);
-          kept.push(`${messages.length - kept.length} more messages not listed`);
-          messages = kept;
-        }
-        return {
-          ...version,
-          compatible: messages.length === 0,
-          ...(messages.length > 0 ? { messages } : {}),
-        };
-      });
-      return { ...provenance, versions };
-    });
+    return getRegistryProvenance({
+      store: this.store,
+      provider: (type) => this.provider(type),
+      resolveReferences: (state, references, context) => this.resolveReferences(state, references, context),
+      provenanceInteriorMaxVersions: this.provenanceInteriorMaxVersions,
+      logicalChecks: this.logicalChecks,
+    }, subject, request);
   }
 
   async getLatestWithMetadata(subject: string, metadata: Readonly<Record<string, string>> = {},
@@ -1663,11 +1055,6 @@ export class SchemaRegistryService {
           options.subjectPrefix === undefined || subject.startsWith(options.subjectPrefix)),
         ...aliasesBySubject.keys(),
       ])];
-      const lifecycleFilters = options.lifecycles ?? [];
-      const requestedLifecycles = new Set(lifecycleFilters.filter((lifecycle): lifecycle is AssociationLifecycle =>
-        lifecycle === 'STRONG' || lifecycle === 'WEAK'));
-      const filterByAssociation = (options.associationTypes?.length ?? 0) > 0 ||
-        options.resourceType !== undefined || lifecycleFilters.length > 0;
       const result: SchemaVersionResponse[] = [];
       for (const subject of subjects.sort()) {
         const versions = state.subjects[subject] ?? [];
@@ -1679,22 +1066,8 @@ export class SchemaRegistryService {
           const schema = state.schemas[schemaStoreKey(version.context, version.id)];
           if (options.ruleType && !hasRuleType(
             mergeRuleSets(schema?.ruleSet, version.ruleSet), options.ruleType)) {continue;}
-          let associations: RegistryAssociation[] | undefined;
-          if (filterByAssociation) {
-            const matchingAssociations = state.associations.filter((association) =>
-              association.subject === subject &&
-              (options.resourceType === undefined || association.resourceType === options.resourceType) &&
-              (!options.associationTypes?.length || options.associationTypes.includes(association.associationType)));
-            if (matchingAssociations.length === 0) {
-              if (!lifecycleFilters.includes('NONE')) {continue;}
-            } else if (requestedLifecycles.size === 0) {
-              if (lifecycleFilters.length > 0) {continue;}
-              associations = matchingAssociations;
-            } else {
-              associations = matchingAssociations.filter((association) => requestedLifecycles.has(association.lifecycle));
-              if (associations.length === 0) {continue;}
-            }
-          }
+          const associations = matchingSchemaAssociations(state, subject, options);
+          if (associations === null) {continue;}
           const response = this.versionResponse(state as RegistryState, version, options.includeDeleted);
           const aliases = aliasesBySubject.get(subject);
           result.push({
@@ -1747,6 +1120,38 @@ export class SchemaRegistryService {
 
   async close(): Promise<void> {
     await this.store.close();
+  }
+
+  private assertReferenceAssociations(state: RegistryState, references: readonly SchemaReference[], context: string): void {
+  for (const reference of references) {
+    const referencedSubject = qualifySubjectWithContext(context, reference.subject);
+    if (state.associations.some((association) => association.subject === referencedSubject &&
+      association.lifecycle === 'STRONG')) {
+      throw new SchemaRegistryError(422, 42205,
+        `Subject '${reference.subject}' has a strong association and cannot be referenced`);
+    }
+  }
+  }
+
+  private propagatedTags(state: RegistryState, subject: string, schemaType: SchemaType, provider: SchemaProvider,
+    normalize: boolean, request: RegisterSchemaRequest): readonly SchemaTags[] {
+  let propagatedTags: readonly SchemaTags[] = [];
+  if (request.propagateSchemaTags) {
+    const previousVersion = liveVersions(state, subject).at(-1);
+    if (previousVersion) {
+      const previousSchema = state.schemas[schemaStoreKey(previousVersion.context, previousVersion.id)];
+      if (previousSchema?.schemaType === schemaType) {
+        const previousTags = previousSchema.schemaTags ?? provider.parse(
+          previousSchema.schema,
+          normalize,
+          this.resolveReferences(state, previousSchema.references, previousSchema.context),
+          false,
+        ).schemaTags ?? [];
+        propagatedTags = previousTags;
+      }
+    }
+  }
+    return propagatedTags;
   }
 
   private provider(schemaType: SchemaType): SchemaProvider {
@@ -1895,83 +1300,11 @@ export class SchemaRegistryService {
     compatibilityPolicy: CompatibilityPolicy = 'STRICT',
     validateFields = false,
   ): CompatibilityResult {
-    const messages: string[] = [];
-    if (validateFields) {
-      const previousVersion = versions.at(-1);
-      const previousSchema = previousVersion && state.schemas[schemaStoreKey(previousVersion.context, previousVersion.id)];
-      const previousReserved = reservedSchemaFields(previousSchema?.metadata);
-      const currentReserved = reservedSchemaFields(candidateMetadata);
-      for (const reserved of previousReserved) {
-        if (!currentReserved.has(reserved)) {
-          messages.push(`The new schema has reserved field ${reserved} removed from its metadata which is present in the old schema's metadata.`);
-        }
-      }
-      for (const reserved of currentReserved) {
-        if (candidate.topLevelFields?.includes(reserved)) {
-          messages.push(`The new schema has field that conflicts with the reserved field ${reserved}.`);
-        }
-      }
-    }
-    if (compatibilityPolicy === 'LOGICAL' &&
-      !(level.startsWith('BACKWARD') || level.startsWith('FULL'))) {
-      messages.push(`compatibilityLevel='${level}' doesn't work with compatibilityPolicy='LOGICAL'. Use BACKWARD or FULL.`);
-      return { isCompatible: false, messages };
-    }
-    let candidateLogical: LogicalSchema | undefined;
-    if (compatibilityPolicy === 'LOGICAL') {
-      try {
-        candidateLogical = provider.toLogicalSchema(candidate, 'V1');
-        assertLogicalSchemaDepth(candidateLogical);
-        messages.push(...validateLogicalSchema(candidateLogical).map(formatLogicalFinding));
-      } catch (cause) {
-        candidateLogical = undefined;
-        messages.push(formatLogicalConversionFailure(cause));
-      }
-    }
-    for (const version of versions) {
-      const previous = state.schemas[schemaStoreKey(version.context, version.id)];
-      if (!previous) {continue;}
-      if (compatibilityGroup) {
-        const previousGroup = previous.metadata?.properties?.[compatibilityGroup];
-        const candidateGroup = candidateMetadata?.properties?.[compatibilityGroup];
-        if (previousGroup !== candidateGroup) {continue;}
-      }
-      if (previous.schemaType !== schemaType) {
-        messages.push(`Version ${version.version}: schema type differs (${previous.schemaType} and ${schemaType})`);
-        continue;
-      }
-      const existing = provider.parse(previous.schema, true,
-        this.resolveReferences(state, previous.references, previous.context), false);
-      const nativePolicy = compatibilityPolicy === 'LOGICAL' ? 'LENIENT' : compatibilityPolicy;
-      const backward = provider.checkCompatibility(existing, candidate, nativePolicy);
-      const forward = provider.checkCompatibility(candidate, existing, nativePolicy);
-      const needsBackward = level.startsWith('BACKWARD') || level.startsWith('FULL');
-      const needsForward = level.startsWith('FORWARD') || level.startsWith('FULL');
-      if (needsBackward && !backward.isCompatible) {
-        messages.push(...backward.messages.map((message) => `Version ${version.version} backward: ${message}`));
-      }
-      if (needsForward && !forward.isCompatible) {
-        messages.push(...forward.messages.map((message) => `Version ${version.version} forward: ${message}`));
-      }
-      if (compatibilityPolicy === 'LOGICAL' && candidateLogical) {
-        try {
-          const previousLogical = provider.toLogicalSchema(existing, 'V1');
-          if (needsBackward) {
-            messages.push(...compareLogicalSchemas(previousLogical, candidateLogical, schemaType,
-              ['FLINK', 'ICEBERG_V2'], false, this.logicalChecks)
-              .map(formatLogicalFinding));
-          }
-          if (needsForward) {
-            messages.push(...compareLogicalSchemas(candidateLogical, previousLogical, schemaType,
-              ['FLINK', 'ICEBERG_V2'], false, this.logicalChecks)
-              .map(formatLogicalFinding));
-          }
-        } catch {
-          // A historical schema that no longer converts must not block a new registration.
-        }
-      }
-    }
-    return { isCompatible: messages.length === 0, messages };
+    return checkRegistryCompatibility({
+      resolveReferences: (current, references, context) => this.resolveReferences(current, references, context),
+      logicalChecks: this.logicalChecks,
+    }, state, candidate, schemaType, level, versions, provider, compatibilityGroup,
+    candidateMetadata, compatibilityPolicy, validateFields);
   }
 
   private removeOrphanSchemas(state: RegistryState): void {

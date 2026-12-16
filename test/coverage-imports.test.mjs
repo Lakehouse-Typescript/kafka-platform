@@ -9,7 +9,7 @@ async function sourceModules(directory = distributionRoot, relativeDirectory = '
   const modules = [];
   for (const entry of entries) {
     if (entry.isDirectory()) {
-      if (relativeDirectory === '' && entry.name === 'bin') {continue;}
+      if (entry.name === 'bin') {continue;}
       modules.push(...await sourceModules(new URL(`${entry.name}/`, directory), `${relativeDirectory}${entry.name}/`));
     } else if (entry.isFile() && entry.name.endsWith('.js')) {
       modules.push(new URL(entry.name, directory).href);
