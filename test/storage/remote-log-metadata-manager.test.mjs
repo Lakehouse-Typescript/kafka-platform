@@ -3,6 +3,9 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { setImmediate as nextTurn } from 'node:timers/promises';
+import { KafkaBrokerError } from '../../dist/errors.js';
+import { notController } from '../../dist/protocol/error-codes.js';
 import { KafkaLogManager } from '../../dist/storage/log-manager.js';
 import { remoteLogSegmentMetadataRecord } from '../../dist/storage/log-manager-application-utils.js';
 import { formatKafkaStorage, generateKafkaUuid } from '../../dist/storage/storage-format.js';
@@ -166,4 +169,31 @@ test('remote metadata forwards from the partition leader and waits for the commi
     eventTimestampMs: 21n, brokerId: 1, state: 'COPY_SEGMENT_FINISHED' });
   assert.equal(requests[1].record.type, 'remote-log-segment-update');
   assert.equal((await manager.getRemoteLogSegmentMetadata(scope, epoch, 5n)).state, 'COPY_SEGMENT_FINISHED');
+});
+
+test('remote metadata mutations stop when leadership changes while queued', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'kafka-remote-leadership-'));
+  const logDirectory = join(root, 'broker');
+  const clusterId = generateKafkaUuid();
+  await formatKafkaStorage({ logDirectory, clusterId, nodeId: 1 });
+  let leader = true;
+  const manager = await KafkaLogManager.open({ logDirectory, nodeId: 1, maxBatchBytes: 1_000_000, defaultPartitions: 1,
+    logRetentionCheckIntervalMs: 60_000, isMetadataLeader: () => leader });
+  t.after(async () => {await manager.close(); await rm(root, { recursive: true, force: true });});
+  await manager.createTopicIfAbsent('orders', 1, 1000);
+  const topicId = manager.getTopicId('orders');
+  const epoch = manager.getPartitionRecord(topicId, 0).leaderEpoch;
+  manager.controllerVotersValue = [];
+  let release;
+  manager.topicCreationTail = new Promise((resolve) => {release = resolve;});
+  const metadata = { clusterId, topicId, partition: 0, segmentId: generateKafkaUuid(), startOffset: 0n,
+    endOffset: 9n, maxTimestampMs: 10n, eventTimestampMs: 20n, brokerId: 1, segmentSizeBytes: 100,
+    segmentLeaderEpochs: [{ epoch, startOffset: 0n }], transactionIndexEmpty: true, state: 'COPY_SEGMENT_STARTED' };
+  const pending = manager.addRemoteLogSegmentMetadata(metadata);
+  const rejected = assert.rejects(pending, (error) => error instanceof KafkaBrokerError && error.errorCode === notController);
+  await nextTurn();
+  leader = false;
+  release();
+  await rejected;
+  assert.equal(await manager.getRemoteLogSegmentMetadataById(metadata), undefined);
 });
