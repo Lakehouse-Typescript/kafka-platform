@@ -54,3 +54,16 @@ test('Avro checks named references expressed as schema objects', () => {
   const infinite = parse(record('Loop', [{ name: 'next', type: { type: 'Loop' } }]));
   assert.throws(() => provider.validate(infinite), /no finite value/u);
 });
+
+test('Avro permits collection and scalar definitions in records named after complex types', () => {
+  const nested = {
+    array: { type: 'array', items: 'array' },
+    map: { type: 'map', values: 'map' },
+    enum: { type: 'enum', name: 'Status', symbols: ['OPEN'] },
+    fixed: { type: 'fixed', name: 'Digest', size: 4 },
+  };
+  for (const [name, type] of Object.entries(nested)) {
+    const schema = parse(record(name, [{ name: 'value', type }]));
+    assert.doesNotThrow(() => provider.validate(schema));
+  }
+});

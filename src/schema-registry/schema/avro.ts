@@ -465,12 +465,8 @@ function validateFiniteAvroValue(schema: AvroSchema): void {
         const name = definitionName(node, namespace);
         return name ? [name] : undefined;
       }
-      if (Array.isArray(type) || isAvroSchema(type)) {return requiredRecords(type, namespace);}
-      if (typeof type === 'string' && !primitives.has(type)) {
-        const name = fullName(type, namespace);
-        const named = names.get(name);
-        return named?.type === 'record' || named?.type === 'error' ? [name] : undefined;
-      }
+      if (type === 'array' || type === 'map' || type === 'enum' || type === 'fixed') {return undefined;}
+      if (isAvroSchema(type)) {return requiredRecords(type, namespace);}
       return undefined;
     };
     for (const branch of branches) {
