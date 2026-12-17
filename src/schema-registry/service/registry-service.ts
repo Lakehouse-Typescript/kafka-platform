@@ -58,6 +58,7 @@ import {
 } from './registry-service-associations.js';
 import { checkRegistryCompatibility } from './registry-service-compatibility.js';
 import { matchingSchemaAssociations } from './registry-service-listing.js';
+import { findRegisteredVersion, inheritLookupSettings, type ResolvedSchemaMatcher } from './registry-service-lookup.js';
 import { getRegistryProvenance } from './registry-service-provenance.js';
 import {
   existingRegistration,
@@ -188,7 +189,7 @@ export class SchemaRegistryService {
     const requestRuleSet = normalizeRuleSet(request.ruleSet);
     const schemaType = asSchemaType(request.schemaType);
     const provider = this.provider(schemaType);
-    const references = this.validateReferences(request.references ?? []);
+    const requestedReferences = this.validateReferences(request.references ?? []);
 
     return this.store.transact((state) => {
       const context = contextForSubject(subject);
@@ -197,7 +198,7 @@ export class SchemaRegistryService {
       validateRegistrationMode(mode, subject, request);
       const subjectConfig = effectiveConfigInScope(state, subject);
       const normalize = options.normalize ?? subjectConfig.normalize ?? false;
-      const schemaMetadata = mergeMetadata(
+      let schemaMetadata = mergeMetadata(
         mergeMetadata(subjectConfig.defaultMetadata, request.metadata),
         subjectConfig.overrideMetadata,
       );
@@ -206,8 +207,9 @@ export class SchemaRegistryService {
         subjectConfig.overrideRuleSet,
       );
       validateRuleSet(combinedRuleSet);
-      const schemaRuleSet = normalizeRuleSet(combinedRuleSet);
-      const resolvedReferences = this.resolveReferences(state, references, context);
+      let schemaRuleSet = normalizeRuleSet(combinedRuleSet);
+      const resolvedReferences = this.resolveReferences(state, requestedReferences, context, new Set(), false);
+      const references = resolvedReferences.map(({ name, subject: refSubject, version }) => ({ name, subject: refSubject, version }));
       this.assertReferenceAssociations(state, references, context);
       const history = currentVersions(state, subject);
       const schemaSource = request.schema;
@@ -220,11 +222,28 @@ export class SchemaRegistryService {
       if (mode !== 'IMPORT' && mode !== 'FORWARD') {
         provider.validate?.(parsed, subjectConfig.validateFields ?? false);
       }
-      const fingerprint = schemaGuid(parsed.canonical, references, schemaMetadata, schemaRuleSet);
-      const existing = existingRegistration(state, history, fingerprint, request);
-      if (existing) {return existing;}
-
       const importOrForward = mode === 'IMPORT' || mode === 'FORWARD';
+      const candidate = { canonical: parsed.canonical, schemaType, references, metadata: schemaMetadata, ruleSet: schemaRuleSet };
+      const resolvedMatches = this.resolvedAvroMatcher(state, parsed, provider, references);
+      let existing = existingRegistration(state, history, candidate, request, resolvedMatches);
+      if (existing) {return existing;}
+      if (!importOrForward) {
+        const latest = history.filter((version) => !version.deleted).at(-1);
+        const latestSchema = latest && state.schemas[schemaStoreKey(latest.context, latest.id)];
+        if (latest && latestSchema) {
+          const inherited = inheritLookupSettings(candidate, request, subjectConfig, latestSchema, latest);
+          existing = existingRegistration(state, history, inherited, request, resolvedMatches);
+          if (existing) {return existing;}
+          schemaMetadata = inherited.metadata;
+          schemaRuleSet = inherited.ruleSet;
+        }
+        if (request.version !== undefined || schemaMetadata?.properties?.['confluent:version'] !== undefined) {
+          const nextVersion = Math.max(0, ...history.map((version) => version.version)) + 1;
+          schemaMetadata = mergeMetadata(schemaMetadata, { properties: { 'confluent:version': String(nextVersion) } });
+        }
+      }
+      validateRuleSet(schemaRuleSet);
+      const fingerprint = schemaGuid(parsed.canonical, references, schemaMetadata, schemaRuleSet);
       if (!importOrForward && !options.force) {
         const compatibility = this.checkAgainstVersions(state, subject, parsed, schemaType, subjectConfig.compatibilityLevel,
           versionsToCheck(subjectConfig.compatibilityLevel, history), provider, subjectConfig.compatibilityGroup, schemaMetadata,
@@ -234,7 +253,7 @@ export class SchemaRegistryService {
 
       return storeRegistration(state, {
         context, subject, request, fingerprint, parsed, schemaType, references, schemaMetadata,
-        schemaRuleSet, requestRuleSet, history, importOrForward,
+        schemaRuleSet, history, importOrForward,
       });
     });
   }
@@ -249,9 +268,11 @@ export class SchemaRegistryService {
     const requestRuleSet = normalizeRuleSet(request.ruleSet);
     const schemaType = asSchemaType(request.schemaType);
     const provider = this.provider(schemaType);
-    const references = this.validateReferences(request.references ?? []);
+    const requestedReferences = this.validateReferences(request.references ?? []);
     return this.store.read((state) => {
       const config = effectiveConfigInScope(state, subject);
+      const resolvedReferences = this.resolveReferences(state as RegistryState, requestedReferences, contextForSubject(subject));
+      const references = resolvedReferences.map(({ name, subject: refSubject, version }) => ({ name, subject: refSubject, version }));
       const normalize = options.normalize ?? config.normalize ?? false;
       const schemaSource = request.schema;
       let propagatedTags: readonly SchemaTags[] = [];
@@ -269,7 +290,7 @@ export class SchemaRegistryService {
         }
       }
       const parsed = parseSchemaWithTags(provider, schemaSource, normalize,
-        this.resolveReferences(state as RegistryState, references, contextForSubject(subject)), false, subject, [
+        resolvedReferences, false, subject, [
           { additions: propagatedTags, removals: [], ignoreMissing: true },
           { additions: request.schemaTagsToAdd ?? [], removals: request.schemaTagsToRemove ?? [] },
         ]);
@@ -284,12 +305,21 @@ export class SchemaRegistryService {
       );
       validateRuleSet(combinedRuleSet);
       const ruleSet = normalizeRuleSet(combinedRuleSet);
-      const fingerprint = schemaGuid(parsed.canonical, references, metadata, ruleSet);
       const history = state.subjects[subject] ?? [];
       const versions = options.includeDeleted ? history : liveVersions(state, subject);
       if (versions.length === 0) {throw subjectNotFound(subject);}
-      const match = versions.find((version) =>
-        state.schemas[schemaStoreKey(version.context, version.id)]?.fingerprint === fingerprint);
+      const candidate = { canonical: parsed.canonical, schemaType, references, metadata, ruleSet };
+      const resolvedMatches = this.resolvedAvroMatcher(state, parsed, provider, references);
+      let match = findRegisteredVersion(state, versions, candidate, resolvedMatches);
+      if (!match) {
+        // A lookup without metadata or rules inherits the latest subject settings.
+        const latest = liveVersions(state, subject).at(-1);
+        const latestSchema = latest && state.schemas[schemaStoreKey(latest.context, latest.id)];
+        if (latest && latestSchema) {
+          match = findRegisteredVersion(state, versions, inheritLookupSettings(candidate, request, config, latestSchema, latest),
+            resolvedMatches);
+        }
+      }
       if (!match) {throw schemaNotFound();}
       return this.versionResponse(state as RegistryState, match, options.includeDeleted, options);
     });
@@ -779,6 +809,7 @@ export class SchemaRegistryService {
       if (frozenAssociation && !options.cascadeLifecycle) {
         throw new SchemaRegistryError(409, 40908, `The association of type '${frozenAssociation.associationType}' is frozen for subject '${subject}'`);
       }
+      this.assertNoReferences(state, subject, options.permanent ? history : history.filter((version) => !version.deleted));
       if (!options.permanent) {
         const removed = history.filter((version) => !version.deleted).map((version) => version.version);
         for (const version of history) {version.deleted = true;}
@@ -791,7 +822,6 @@ export class SchemaRegistryService {
       if (history.some((version) => !version.deleted)) {
         throw new SchemaRegistryError(422, 42207, `Subject '${subject}' must be soft-deleted before permanent deletion`);
       }
-      this.assertNoReferences(state, subject, history);
       const removed = history.map((version) => version.version);
       delete state.subjects[subject];
       delete state.deletedSubjects[subject];
@@ -815,11 +845,11 @@ export class SchemaRegistryService {
         ? history.filter((entry) => !entry.deleted).at(-1)
         : history.find((entry) => entry.version === number && (options.permanent ? entry.deleted : !entry.deleted));
       if (!selected) {throw versionNotFound(subject, version);}
+      this.assertNoReferences(state, subject, [selected]);
       if (options.permanent) {
         if (!selected.deleted) {
           throw new SchemaRegistryError(422, 42207, `Version ${selected.version} must be soft-deleted before permanent deletion`);
         }
-        this.assertNoReferences(state, subject, [selected]);
       } else {
         selected.deleted = true;
         if (!history.some((entry) => !entry.deleted)) {state.deletedSubjects[subject] = true;}
@@ -1242,7 +1272,7 @@ export class SchemaRegistryService {
     return references.map((reference) => {
       if (!reference || typeof reference.name !== 'string' || !reference.name ||
         typeof reference.subject !== 'string' || !reference.subject ||
-        !Number.isSafeInteger(reference.version) || reference.version < 1 || reference.version > 0x7fff_ffff) {
+        !Number.isSafeInteger(reference.version) || reference.version < -1 || reference.version === 0 || reference.version > 0x7fff_ffff) {
         throw new SchemaRegistryError(422, 42206, 'Invalid schema reference');
       }
       if (seen.has(reference.name)) {throw new SchemaRegistryError(422, 42206, `Duplicate reference '${reference.name}'`);}
@@ -1251,12 +1281,28 @@ export class SchemaRegistryService {
     });
   }
 
+  private resolvedAvroMatcher(state: Readonly<RegistryState>, parsed: ParsedSchema, provider: SchemaProvider,
+    references: readonly SchemaReference[]): ResolvedSchemaMatcher | undefined {
+    const format = provider.formatSchema?.bind(provider);
+    if (parsed.schemaType !== 'AVRO' || references.length || !format) {return undefined;}
+    let candidateCanonical: string | undefined;
+    return (schema) => {
+      candidateCanonical ??= provider.parse(format(parsed, 'RESOLVED'), true, [], false).canonical;
+      const previous = provider.parse(schema.canonicalSchema, false,
+        this.resolveReferences(state as RegistryState, schema.references, schema.context), false);
+      const previousCanonical = provider.parse(format(previous, 'RESOLVED'), true, [], false).canonical;
+      return candidateCanonical === previousCanonical;
+    };
+  }
+
   private resolveReferences(state: RegistryState, references: readonly SchemaReference[], parentContext = '.',
-    ancestors = new Set<string>()): ResolvedSchemaReference[] {
+    ancestors = new Set<string>(), includeDeleted = true): ResolvedSchemaReference[] {
     return references.map((reference) => {
       const referencedSubject = qualifySubjectWithContext(parentContext, reference.subject);
-      const target = state.subjects[referencedSubject]?.find((version) =>
-        version.version === reference.version && !version.deleted);
+      const versions = state.subjects[referencedSubject] ?? [];
+      const target = reference.version === -1
+        ? versions.filter((version) => !version.deleted).at(-1)
+        : versions.find((version) => version.version === reference.version && (includeDeleted || !version.deleted));
       if (!target) {throw new SchemaRegistryError(422, 42206,
         `Reference '${reference.name}' points to missing subject '${reference.subject}' version ${reference.version}`);}
       const schema = state.schemas[schemaStoreKey(target.context, target.id)];
@@ -1267,9 +1313,10 @@ export class SchemaRegistryService {
       const nextAncestors = new Set(ancestors).add(key);
       return {
         ...reference,
+        version: target.version,
         schemaType: schema.schemaType,
         schema: schema.schema,
-        references: this.resolveReferences(state, schema.references, schema.context, nextAncestors),
+        references: this.resolveReferences(state, schema.references, schema.context, nextAncestors, includeDeleted),
       };
     });
   }
@@ -1277,7 +1324,10 @@ export class SchemaRegistryService {
   private assertNoReferences(state: RegistryState, subject: string, versions: readonly SubjectVersion[]): void {
     const versionNumbers = new Set(versions.map((version) => version.version));
     if (versionNumbers.size === 0) {return;}
-    for (const schema of Object.values(state.schemas)) {
+    const activeSchemas = new Set(Object.values(state.subjects).flatMap((history) =>
+      history.filter((version) => !version.deleted).map((version) => schemaStoreKey(version.context, version.id))));
+    for (const [key, schema] of Object.entries(state.schemas)) {
+      if (!activeSchemas.has(key)) {continue;}
       const reference = schema.references.find((entry) =>
         qualifySubjectWithContext(schema.context, entry.subject) === subject && versionNumbers.has(entry.version));
       if (reference) {

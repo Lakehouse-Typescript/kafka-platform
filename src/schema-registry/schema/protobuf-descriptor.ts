@@ -98,7 +98,7 @@ type DescriptorTypeMaps = {
 };
 
 function optionName(name: string): string {
-  const unwrapped = name.startsWith('(') && name.endsWith(')') ? name.slice(1, -1) : name;
+  const unwrapped = name.replace(/^\(([^)]+)\)/u, '$1');
   return unwrapped.startsWith('.') ? unwrapped.slice(1) : unwrapped;
 }
 
@@ -184,23 +184,29 @@ function optionMessage(type: string, options: readonly ProtoOption[], metaName?:
 }
 
 function metaValue(options: readonly ProtoOption[], name: string): MessageValue | undefined {
-  const option = options.find((candidate) => optionName(candidate.name) === `confluent.${name}`);
-  const entries = aggregateEntries(option?.value);
-  if (!entries) {return undefined;}
+  const prefix = `confluent.${name}`;
   const meta: MessageValue = {};
   const params: Record<string, string> = {};
+  const entries = options.flatMap((option) => {
+    const optionPath = optionName(option.name);
+    if (optionPath === prefix) {return aggregateEntries(option.value) ?? [];}
+    if (optionPath.startsWith(`${prefix}.`)) {
+      return [{ name: optionPath.slice(prefix.length + 1), value: option.value }];
+    }
+    return [];
+  });
   for (const entry of entries) {
     if (entry.name === 'doc') {
       const doc = scalarText(entry.value);
       if (doc) {meta.doc = doc;}
     } else if (entry.name === 'tags') {
       const tags = asValues(entry.value).map(scalarText).filter((tag): tag is string => !!tag);
-      if (tags.length > 0) {meta.tags = tags;}
+      if (tags.length > 0) {meta.tags = [...(Array.isArray(meta.tags) ? meta.tags : []), ...tags];}
     } else if (entry.name === 'params') {
       addParams(params, entry.value);
     } else if (entry.name === 'rules') {
       const rules = asValues(entry.value).map(ruleValue).filter((rule): rule is MessageValue => !!rule);
-      if (rules.length > 0) {meta.rules = rules;}
+      if (rules.length > 0) {meta.rules = [...(Array.isArray(meta.rules) ? meta.rules : []), ...rules];}
     }
   }
   if (Object.keys(params).length > 0) {meta.params = params;}

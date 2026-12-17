@@ -1,0 +1,136 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { logicalCheckRule } from '../dist/schema-registry/schema/logical-check.js';
+import { intervalSeconds, likeRegex, normalizeSqlTimestamp, validateVariantPath }
+  from '../dist/schema-registry/schema/logical-check-expressions.js';
+
+const columns = new Map(Object.entries({
+  age: { type: 'INT', nullable: true }, name: { type: 'VARCHAR', nullable: true },
+  flag: { type: 'BOOLEAN', nullable: false }, amount: { type: 'DECIMAL', nullable: false },
+  scores: { type: 'ARRAY', nullable: false, element: { type: 'INT', nullable: true } },
+  labels: { type: 'MAP', nullable: true, key: { type: 'VARCHAR', nullable: false }, value: { type: 'VARCHAR', nullable: true } },
+  tags: { type: 'MULTISET', nullable: true, element: { type: 'VARCHAR', nullable: false } },
+  profile: { type: 'STRUCT', nullable: true, fields: [{ name: 'city', schema: { type: 'VARCHAR', nullable: true } }] },
+  created: { type: 'TIMESTAMP', nullable: true }, payload: { type: 'VARIANT', nullable: true },
+}));
+
+const check = (sql) => logicalCheckRule(sql, 'rule', 'description', 'table', columns);
+
+test('CHECK expressions translate predicates and preserve SQL null handling', () => {
+  const cases = [
+    ['NOT flag OR age BETWEEN 1 AND 10', 'this.age >= 1'],
+    ['age BETWEEN SYMMETRIC 10 AND 1', 'this.age <= 10'],
+    ['age IN (1, 2, NULL)', 'this.age in [1, 2, null]'],
+    ['age IN scores', 'this.scores'], ["name IN labels", 'this.labels'], ['name IN tags', 'this.tags'],
+    ['scores[1] > 0', 'this.scores[(1 - 1)]'], ["labels['city'] = 'Paris'", 'this.labels["city"]'],
+    ['profile.city IS NOT NULL', 'this.profile.city'], ["(profile).city LIKE 'P%'", '.matches('],
+    ["name NOT LIKE 'A!_%' ESCAPE '!'", '^A_.*$'], ["name || 'x' = 'ax'", 'this.name + "x"'],
+    ['(-age + 2 * 3 / 4 % 2) >= -5', 'this.age'], ['flag = TRUE', 'this.flag == true'],
+    ['CASE WHEN age > 0 THEN 1 ELSE 0 END > 0', '? 1 : 0'],
+    ['CASE age WHEN 1 THEN TRUE WHEN 2 THEN FALSE ELSE NULL END', 'this.age == 1'],
+    ['COALESCE(age, 0) >= 0', 'this.age != null'], ['NULLIF(age, 0) IS NULL', 'this.age == 0'],
+    ['GREATEST(age, 1, 2) >= LEAST(age, 3)', 'this.age'],
+    ['this.age > 0', 'this.age'], ['`age` > 0', 'this.age'],
+  ];
+  for (const [sql, fragment] of cases) {
+    const rule = check(sql);
+    assert.equal(rule.sql, sql);
+    assert.equal(rule.name, 'rule');
+    assert.equal(rule.doc, 'description');
+    assert.ok(rule.expr.includes(fragment), `${sql}: ${rule.expr}`);
+  }
+});
+
+test('CHECK expressions translate text, collections, temporal and variant operations', () => {
+  const cases = [
+    ["TRIM(name) = 'Ada'", 'trim('], ["POSITION('a' IN name) > 0", '.indexOf('],
+    ["SUBSTRING(name FROM 1 FOR 2) = 'Ad'", '.substring('], ["SUBSTRING(name, 1) = 'A'", '.substring('],
+    ['UPPER(name) = LOWER(name)', '.upperAscii()'], ["REPLACE(name, 'a', 'b') = 'b'", '.replace('],
+    ["STARTS_WITH(name, 'A') AND IS_EMAIL(name)", '.startsWith('], ['LENGTH(scores) > 0', 'size('],
+    ['EVERY(scores, x, x > 0)', '.all(x,'], ['ANY(scores, x, x IS NULL)', '.exists(x,'],
+    ['ONE(scores, x, x > 1)', '.exists_one(x,'], ['EXTRACT(YEAR FROM created) > 2000', '.getFullYear()'],
+    ["created >= TIMESTAMP '2020-01-01 00:00:00'", 'timestamp('],
+    ["created + INTERVAL '2' DAY > CURRENT_TIMESTAMP", 'duration("172800s")'],
+    ['CAST(age AS DECIMAL(10, 2)) > 0', 'decimals.round('],
+    ["CAST(name AS CHARACTER VARYING(20)) = 'Ada'", 'string(this.name)'],
+    ["X'00ff' = X'00ff'", 'b"\\x00\\xFF"'],
+    ["VARIANT_GET(payload, '$.foo[0]') IS NULL", 'variants.path('],
+    ["TRY_VARIANT_GET(payload, '$.foo' RETURNING INT) > 0", 'variants.tryAs('],
+    ["TYPE_OF_VARIANT(payload) = 'STRING'", 'variants.type('], ['ABS(age) + SIGN(age) > 0', 'math.abs('],
+    ['ROUND(amount) >= FLOOR(amount)', 'math.round('], ['SQRT(age) > 0', 'math.sqrt('],
+  ];
+  for (const [sql, fragment] of cases) {assert.ok(check(sql).expr.includes(fragment), sql);}
+});
+
+test('negated predicates preserve SQL null handling and precedence', () => {
+  for (const [negated, equivalent] of [
+    ['age NOT IN (1, 2, NULL)', 'NOT (age IN (1, 2, NULL))'],
+    ['age NOT IN scores', 'NOT (age IN scores)'],
+  ]) {
+    assert.equal(check(negated).expr, check(equivalent).expr, negated);
+    assert.ok(check(`${negated} AND flag`).expr.includes('this.flag'), negated);
+  }
+  for (const [sql, fragment] of [
+    ['age NOT BETWEEN 1 AND 10', '!((this.age >= 1) && (this.age <= 10))'],
+    ['age NOT BETWEEN SYMMETRIC 10 AND 1', '!(((this.age >= 10)'],
+    ["name NOT LIKE 'A%'", '!(this.name.matches("^A.*$"))'],
+  ]) {
+    const expression = check(`${sql} AND flag`).expr;
+    assert.ok(expression.includes(fragment), expression);
+    assert.ok(expression.includes('dyn(this.'), expression);
+  }
+  assert.equal(check('age not /* comment */ in (1, 2)').expr, check('age NOT IN (1, 2)').expr);
+  for (const sql of ['age NOT', 'age NOT UNKNOWN', 'age NOT IN ()', 'age NOT BETWEEN 1', "name NOT LIKE"]) {
+    assert.throws(() => check(sql), undefined, sql);
+  }
+});
+
+test('variant CHECK conversions accept scalar type families and validate quoted paths', () => {
+  for (const [type, label] of [
+    ['INT', 'int'], ['BIGINT', 'int'], ['FLOAT', 'double'], ['DOUBLE PRECISION', 'double'],
+    ['DECIMAL', 'decimal'], ['STRING', 'string'], ['BOOLEAN', 'boolean'], ['BYTES', 'bytes'],
+    ['TIMESTAMP', 'timestamp'], ['TIMESTAMP_LTZ', 'timestamp'],
+  ]) {
+    const rule = check(`TRY_VARIANT_GET(payload, '$.value' RETURNING ${type}) IS NULL`);
+    assert.ok(rule.expr.includes(`"${label}"`), `${type}: ${rule.expr}`);
+  }
+  for (const path of ['$["a\\"b"]', "$['a\\\\b']", '$.éclair[12]']) {
+    assert.doesNotThrow(() => validateVariantPath(path));
+  }
+  for (const path of ['$["a\\', '$["a\\nb"]', '$.name!', '$[99999999999999999999]']) {
+    assert.throws(() => validateVariantPath(path), undefined, path);
+  }
+});
+
+test('CHECK rejects invalid types, functions, literals and paths', () => {
+  for (const sql of [
+    'missing > 0', 'profile.missing = 1', 'scores[0] > 1', "scores['x'] > 1",
+    "labels[1] = 'x'", "tags[1] = 'x'", 'age AND flag', 'NOT age', 'flag > FALSE',
+    "age BETWEEN 'a' AND 'z'", "age IN ('x')", 'age IN name', 'name LIKE 2',
+    "age LIKE 'a%'", "name LIKE 'a' ESCAPE 'xx'", 'age + name > 0',
+    'CASE WHEN age THEN TRUE END', "CASE age WHEN 'x' THEN TRUE END", "CASE WHEN flag THEN 1 ELSE 'x' END = 1",
+    'COALESCE(age, name) > 0', 'NULLIF(age, name) IS NULL', 'GREATEST(age, name) > 0',
+    'LENGTH(age) > 0', 'EVERY(age, x, TRUE)', 'ANY(scores, x, x)', 'ABS(name) > 0', 'REPLACE(name)',
+    "SUBSTRING(name FROM 0 FOR 1) = 'x'", "SUBSTRING(name FROM 1 FOR -1) = 'x'",
+    'EXTRACT(YEAR FROM age) > 0', "POSITION(1 IN name) > 0", "TRY_VARIANT_GET(payload, '$.x') IS NULL",
+    "VARIANT_GET(payload, '$[-1]') IS NULL", "TIMESTAMP 'not-a-date' IS NULL", "INTERVAL '1' MONTH IS NULL",
+    "X'abc' = X'00'", "X'gg' = X'00'", 'UNKNOWN(age) = 0', 'age IN ()', 'age >',
+  ]) {assert.throws(() => check(sql), undefined, sql);}
+  assert.throws(() => logicalCheckRule('name IS NULL', undefined, undefined, 'column', columns, 'age'),
+    /cannot reference field/u);
+});
+
+test('SQL literal helpers handle time zones, intervals, escapes and variant paths', () => {
+  assert.equal(normalizeSqlTimestamp('2024-01-02'), '2024-01-02T00:00:00Z');
+  assert.equal(normalizeSqlTimestamp('2024-01-02 03:04:05+02:00'), '2024-01-02T03:04:05+02:00');
+  assert.equal(intervalSeconds('-2', 'HOURS'), '-7200');
+  assert.equal(intervalSeconds('+3', 'MINUTES'), '180');
+  assert.throws(() => intervalSeconds('1.5', 'DAY'), /integer/u);
+  assert.throws(() => intervalSeconds('1', 'WEEK'), /Unsupported/u);
+  assert.throws(() => intervalSeconds('9223372036854775808', 'SECOND'), /overflows/u);
+  assert.equal(likeRegex('a!_%', '!'), '^a_.*$');
+  for (const path of ['$', '$.name[0]', '$["a.b"]', "$['x']"]) {assert.doesNotThrow(() => validateVariantPath(path));}
+  for (const path of ['name', '$.', '$[', '$[-1]', '$[x]', '$[2147483648]', '$[1', '$["unterminated']) {
+    assert.throws(() => validateVariantPath(path), undefined, path);
+  }
+});

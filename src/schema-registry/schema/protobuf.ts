@@ -47,7 +47,7 @@ const logicalProtoSources = new Map<string, string>([
   ['google/type/timeofday.proto', 'syntax = "proto3"; package google.type; message TimeOfDay { int32 hours = 1; int32 minutes = 2; int32 seconds = 3; int32 nanos = 4; }'],
   ['confluent/type/decimal.proto', 'syntax = "proto3"; package confluent.type; message Decimal { bytes value = 1; uint32 precision = 2; int32 scale = 3; }'],
   ['confluent/type/variant.proto', 'syntax = "proto3"; package confluent.type; message Variant { bytes metadata = 1; bytes value = 2; }'],
-  ['confluent/meta.proto', 'syntax = "proto3"; package confluent; import "google/protobuf/descriptor.proto"; message Meta { string doc = 1; map<string, string> params = 2; repeated string tags = 3; repeated Rule rules = 4; } message Rule { string name = 1; string doc = 2; string expr = 3; string sql = 4; } extend google.protobuf.FileOptions { Meta file_meta = 1088; } extend google.protobuf.MessageOptions { Meta message_meta = 1088; } extend google.protobuf.FieldOptions { Meta field_meta = 1088; } extend google.protobuf.EnumOptions { Meta enum_meta = 1088; } extend google.protobuf.EnumValueOptions { Meta enum_value_meta = 1088; }'],
+  ['confluent/meta.proto', 'syntax = "proto2"; package confluent; import "google/protobuf/descriptor.proto"; message Meta { optional string doc = 1; map<string, string> params = 2; repeated string tags = 3; repeated Rule rules = 4; } message Rule { optional string name = 1; optional string doc = 2; optional string expr = 3; optional string sql = 4; } extend google.protobuf.FileOptions { optional Meta file_meta = 1088; } extend google.protobuf.MessageOptions { optional Meta message_meta = 1088; } extend google.protobuf.FieldOptions { optional Meta field_meta = 1088; } extend google.protobuf.EnumOptions { optional Meta enum_meta = 1088; } extend google.protobuf.EnumValueOptions { optional Meta enum_value_meta = 1088; }'],
 ]);
 
 function includeLogicalProtoImports(files: readonly ProtoFile[]): ProtoFile[] {
@@ -75,17 +75,33 @@ function protoRecord(value: unknown): Record<string, unknown> {
     .map((entry) => [entry.name, entry.value]));
 }
 
-function protoFieldMetadata(field: ProtoField): Record<string, unknown> {
-  const option = field.options.find((entry) => entry.name.replace(/[().]/g, '').toLowerCase().endsWith('field_meta'));
-  return protoRecord(option?.value);
+function protoOptionValues(value: unknown, name: string): unknown[] {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {return [];}
+  const record = value as Record<string, unknown>;
+  if (Array.isArray(record.entries)) {
+    return (record.entries as Array<{ name: string; value: unknown }>)
+      .filter((entry) => entry.name === name)
+      .flatMap((entry) => Array.isArray(entry.value) ? entry.value : [entry.value]);
+  }
+  const entry = record[name];
+  if (entry === undefined) {return [];}
+  return Array.isArray(entry) ? entry : [entry];
+}
+
+function protoParameters(value: unknown): Record<string, unknown> {
+  return Object.fromEntries(protoOptionValues(value, 'params').flatMap((entry) => {
+    const parameter = protoRecord(entry);
+    const key = protoText(parameter.key);
+    return key === undefined ? Object.entries(parameter) : [[key, parameter.value ?? '']];
+  }));
 }
 
 function protoMetadata(options: readonly ProtoOption[], kind: 'field' | 'message' | 'enum' | 'enum_value'): Pick<LogicalType, 'comment' | 'tags' | 'params' | 'rules'> {
   const suffix = `${kind}_meta`;
   const option = options.find((entry) => entry.name.replace(/[().]/g, '').toLowerCase().endsWith(suffix));
   const metadata = protoRecord(option?.value);
-  const params = protoRecord(metadata.params);
-  const rules = Array.isArray(metadata.rules) ? metadata.rules.flatMap((entry) => {
+  const params = protoParameters(option?.value);
+  const rules = protoOptionValues(option?.value, 'rules').flatMap((entry) => {
     const rule = protoRecord(entry);
     const expr = protoText(rule.expr);
     const sql = protoText(rule.sql);
@@ -93,10 +109,13 @@ function protoMetadata(options: readonly ProtoOption[], kind: 'field' | 'message
     const name = protoText(rule.name);
     const doc = protoText(rule.doc);
     return [{ ...(name ? { name } : {}), ...(doc ? { doc } : {}), expr, sql }];
-  }) : [];
+  });
   const tagOption = `(confluent.${kind}_meta).tags`;
-  const tags = options.filter((entry) => entry.name === tagOption && typeof entry.value === 'string')
-    .map((entry) => entry.value as string);
+  const tags = [
+    ...protoOptionValues(option?.value, 'tags').flatMap((entry) => typeof entry === 'string' ? [entry] : []),
+    ...options.filter((entry) => entry.name === tagOption && typeof entry.value === 'string')
+      .map((entry) => entry.value as string),
+  ];
   return {
     ...(typeof metadata.doc === 'string' ? { comment: metadata.doc } : {}),
     ...(tags.length ? { tags } : {}),
@@ -106,7 +125,8 @@ function protoMetadata(options: readonly ProtoOption[], kind: 'field' | 'message
 }
 
 function protoFieldParams(field: ProtoField): Record<string, unknown> {
-  return protoRecord(protoFieldMetadata(field).params);
+  const option = field.options.find((entry) => entry.name.replace(/[().]/g, '').toLowerCase().endsWith('field_meta'));
+  return protoParameters(option?.value);
 }
 
 function protoNumber(value: unknown): number | undefined {
@@ -329,7 +349,7 @@ function protobufLogicalSchema(schema: ParsedSchema): LogicalSchema {
   };
   const namedTypes: Record<string, LogicalType> = {};
   for (const [name, enumeration] of enums) {namedTypes[name] = enumNode(enumeration, name);}
-  for (const [name, message] of messages) {namedTypes[name] = messageNode(message, name, new Set([name]));}
+  for (const [name, message] of messages) {namedTypes[name] = messageNode(message, name, new Set());}
   const rootFile = protoRootFile(parsed);
   const topMessages = rootFile.declarations.filter((declaration): declaration is ProtoMessage => declaration.kind === 'message');
   if (topMessages.length === 0) {
@@ -739,15 +759,18 @@ function fieldTagEdit(source: string, field: ProtoField, tags: readonly string[]
   const start = sourceOffset(field.span.start.offset);
   const end = sourceOffset(field.span.end.offset);
   if (start === undefined || end === undefined) {return undefined;}
-  const semicolon = source.indexOf(';', start);
-  if (semicolon < 0 || semicolon >= end) {return undefined;}
+  const semicolon = source[end] === ';' ? end : source.lastIndexOf(';', end);
+  if (semicolon < start || semicolon > end) {return undefined;}
   const open = source.indexOf('[', start);
   const close = open >= 0 && open < semicolon ? source.lastIndexOf(']', semicolon) : -1;
-  const retained = field.options.filter((option) => !isSchemaTagOption(option)).map((option) => {
+  const retained = field.options.flatMap((option, index) => {
+    if (isSchemaTagOption(option)) {return [];}
     const optionStart = sourceOffset(option.span.start.offset);
-    const optionEnd = sourceOffset(option.span.end.offset);
-    return optionStart === undefined || optionEnd === undefined ? '' : source.slice(optionStart, optionEnd);
-  }).filter(Boolean);
+    const next = field.options[index + 1];
+    const optionEnd = next ? sourceOffset(next.span.start.offset) : close;
+    if (optionStart === undefined || optionEnd === undefined || optionEnd < optionStart) {return [];}
+    return [source.slice(optionStart, optionEnd).trim().replace(/,$/u, '').trimEnd()];
+  });
   const newOptions = [
     ...retained,
     ...tags.map((tag) => `(confluent.field_meta).tags = ${JSON.stringify(tag)}`),
@@ -791,13 +814,13 @@ function messageTagEdits(source: string, message: ProtoMessage, tags: readonly s
 function ensureProtobufMetaImport(source: string): string {
   if (/\bimport\s+(?:(?:public|weak)\s+)?["']confluent\/meta\.proto["']\s*;/u.test(source)) {return source;}
   const importStatement = `import "${protobufMetaImport}";`;
-  const imports = [...source.matchAll(/^\s*import\s+(?:(?:public|weak)\s+)?["'][^"']+["']\s*;[^\r\n]*/gmu)];
+  const imports = [...source.matchAll(/^[ \t]*import[ \t]+(?:(?:public|weak)[ \t]+)?["'][^"']+["'][ \t]*;[ \t]*(?:\/\/[^\r\n]*)?/gmu)];
   if (imports.length > 0) {
     const last = imports.at(-1)!;
     const index = last.index + last[0].length;
     return `${source.slice(0, index)}\n${importStatement}${source.slice(index)}`;
   }
-  const syntax = /^\s*syntax\s*=\s*["'][^"']+["']\s*;[^\r\n]*/mu.exec(source);
+  const syntax = /^[ \t]*(?:syntax|edition)[ \t]*=[ \t]*["'][^"']+["'][ \t]*;[ \t]*(?:\/\/[^\r\n]*)?/mu.exec(source);
   if (syntax && syntax.index !== undefined) {
     const index = syntax.index + syntax[0].length;
     return `${source.slice(0, index)}\n${importStatement}${source.slice(index)}`;
@@ -1004,16 +1027,11 @@ export class ProtobufSchemaProvider implements SchemaProvider {
     const parsed = schema.value as ParsedProto;
     const scalarTypes = new Set(['double', 'float', 'int32', 'int64', 'uint32', 'uint64', 'sint32',
       'sint64', 'fixed32', 'fixed64', 'sfixed32', 'sfixed64', 'bool', 'string', 'bytes']);
-    const namespaceFor = (name: string): string => {
-      const index = name.lastIndexOf('.');
-      return index < 0 ? '' : name.slice(0, index);
-    };
     const resolveType = (type: string, namespace: string): { name: string; kind: 'message' | 'enum' } | undefined => {
-      const candidates = type.startsWith('.') ? [type.slice(1)] : [
-        namespace ? `${namespace}.${type}` : type,
-        ...(parsed.file.packageName ? [`${parsed.file.packageName}.${type}`] : []),
-        type,
-      ];
+      const scope = namespace ? namespace.split('.') : [];
+      const candidates = type.startsWith('.') ? [type.slice(1)] :
+        Array.from({ length: scope.length + 1 }, (_, index) =>
+          [...scope.slice(0, scope.length - index), type].join('.'));
       for (const candidate of candidates) {
         if (parsed.messages.has(candidate)) {return { name: candidate, kind: 'message' };}
         if (parsed.enums.has(candidate)) {return { name: candidate, kind: 'enum' };}
@@ -1028,7 +1046,7 @@ export class ProtobufSchemaProvider implements SchemaProvider {
         if (field.group) {fieldShape = messageLocation(field.group, `${name}.${field.group.name}`, next);}
         else if (scalarTypes.has(field.type)) {fieldShape = { name: null, kind: 'SCALAR' };}
         else {
-          const resolved = resolveType(field.type, namespaceFor(name));
+          const resolved = resolveType(field.type, name);
           if (!resolved) {fieldShape = { name: null, kind: 'SCALAR' };}
           else if (resolved.kind === 'enum') {
             fieldShape = {

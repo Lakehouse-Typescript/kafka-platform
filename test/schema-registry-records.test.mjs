@@ -58,3 +58,26 @@ test('registry Kafka records replay and remove resource associations', async (t)
   }
   assert.deepEqual(replayed.associations, []);
 });
+
+test('versioned metadata and inherited rules survive Kafka record replay', async (t) => {
+  const store = new InMemoryRegistryStore();
+  const service = new SchemaRegistryService({ store });
+  t.after(() => service.close());
+  const original = { schemaType: 'PROTOBUF', schema: 'syntax = "proto3"; message Order { string id = 1; }' };
+  const next = { schemaType: 'PROTOBUF', schema: 'syntax = "proto3"; message Order { string id = 1; int32 count = 2; }' };
+  await service.register('orders', {
+    ...original, metadata: { properties: { team: 'orders', 'confluent:version': '1' } },
+    ruleSet: { domainRules: [{ name: 'checkOrder', type: 'CEL', expr: 'true' }] },
+  });
+  const registered = await service.register('orders', next);
+  const replayed = createRegistryState();
+  for (const { key, value } of recordsForRegistryState(await store.read((state) => state))) {
+    applyRegistryRecord(replayed, key, value ?? undefined, undefined);
+  }
+  const restored = new SchemaRegistryService({ store: new InMemoryRegistryStore(replayed) });
+  t.after(() => restored.close());
+  assert.deepEqual((await restored.getVersion('orders', 2)).metadata.properties, { 'confluent:version': '2', team: 'orders' });
+  assert.equal((await restored.lookup('orders', next)).id, registered.id);
+  assert.equal((await restored.register('orders', next)).id, registered.id);
+  assert.equal((await restored.getVersion('orders', 2)).ruleSet.domainRules[0].name, 'checkOrder');
+});

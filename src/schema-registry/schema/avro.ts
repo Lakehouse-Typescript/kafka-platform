@@ -4,14 +4,15 @@ import type { CompatibilityResult, SchemaEntity, SchemaTags, SchemaType } from '
 import type { ParsedSchema, ResolvedSchemaReference, SchemaLocation, SchemaProvider } from './provider.js';
 import { assertLogicalSchemaDepth, logicalEnumValuesFromValue, logicalRulesFromValue, logicalSchemaToDdl } from './logical.js';
 import type { LogicalField, LogicalSchema, LogicalType } from './logical.js';
+import { isSchemaJsonInteger, parseSchemaJson, stringifySchemaJson } from './schema-json.js';
 import { entityKey, normalizedEntityPath, tagsForEntity, tagsFromValue, toSchemaTags, validateSchemaTags } from './tag-utils.js';
 
 type AvroSchema = string | AvroSchema[] | { [key: string]: unknown };
 type AvroObject = { [key: string]: unknown };
 
 const primitives = new Set(['null', 'boolean', 'int', 'long', 'float', 'double', 'bytes', 'string']);
-const minAvroLongDefault = Number(-(1n << 63n));
-const maxAvroLongDefault = Number((1n << 63n) - 1n);
+const minAvroLongDefault = -(1n << 63n);
+const maxAvroLongDefault = (1n << 63n) - 1n;
 const promotable: Readonly<Record<string, readonly string[]>> = {
   int: ['long', 'float', 'double'],
   long: ['float', 'double'],
@@ -79,17 +80,17 @@ function resolveAvroReferences(
   schema: AvroSchema,
   namespace: string,
   names: Map<string, AvroObject>,
-  active: Set<string>,
+  emitted: Set<string>,
 ): AvroSchema {
   if (typeof schema === 'string') {
     if (primitives.has(schema)) {return schema;}
     const name = fullName(schema, namespace);
+    if (emitted.has(name)) {return name;}
     const target = names.get(name);
-    if (!target || active.has(name)) {return schema;}
-    return resolveAvroReferences(target, namespaceOf(name), names, new Set(active).add(name));
+    return target ? resolveAvroReferences({ ...target, name }, namespaceOf(name), names, emitted) : schema;
   }
   if (Array.isArray(schema)) {
-    return schema.map((branch) => resolveAvroReferences(branch, namespace, names, active));
+    return schema.map((branch) => resolveAvroReferences(branch, namespace, names, emitted));
   }
 
   const type = schema.type;
@@ -97,24 +98,34 @@ function resolveAvroReferences(
     !['record', 'error', 'enum', 'fixed', 'array', 'map'].includes(type)) {
     const name = fullName(type, namespace);
     const target = names.get(name);
-    if (target && !active.has(name)) {
-      return resolveAvroReferences(target, namespaceOf(name), names, new Set(active).add(name));
-    }
+    if (emitted.has(name)) {return name;}
+    if (target) {return resolveAvroReferences({ ...target, name }, namespaceOf(name), names, emitted);}
   }
 
   let childNamespace = namespace;
-  let childActive = active;
   if (typeof type === 'string' && ['record', 'error', 'enum', 'fixed'].includes(type)) {
     const name = definitionName(schema, namespace);
     if (name) {
+      if (emitted.has(name)) {return name;}
+      emitted.add(name);
       childNamespace = namespaceOf(name);
-      childActive = new Set(active).add(name);
     }
   }
-  return Object.fromEntries(Object.entries(schema).map(([key, value]) => [key,
-    isAvroSchema(value)
-      ? resolveAvroReferences(value, childNamespace, names, childActive)
-      : value])) as AvroObject;
+  const resolved = { ...schema };
+  if ((type === 'record' || type === 'error') && Array.isArray(schema.fields)) {
+    resolved.fields = schema.fields.map((field) => {
+      const node = object(field);
+      return node && isAvroSchema(node.type)
+        ? { ...node, type: resolveAvroReferences(node.type, childNamespace, names, emitted) } : field;
+    });
+  } else if (type === 'array' && isAvroSchema(schema.items)) {
+    resolved.items = resolveAvroReferences(schema.items, childNamespace, names, emitted);
+  } else if (type === 'map' && isAvroSchema(schema.values)) {
+    resolved.values = resolveAvroReferences(schema.values, childNamespace, names, emitted);
+  } else if (typeof type !== 'string' && isAvroSchema(type)) {
+    resolved.type = resolveAvroReferences(type, childNamespace, names, emitted);
+  }
+  return resolved;
 }
 
 function isAvroSchema(value: unknown): value is AvroSchema {
@@ -257,7 +268,7 @@ function collectReferencedNames(references: readonly ResolvedSchemaReference[], 
     seen.add(key);
     let value: unknown;
     try {
-      value = JSON.parse(reference.schema) as unknown;
+      value = parseSchemaJson(reference.schema);
     } catch (cause) {
       throw invalidSchema(`Invalid Avro reference '${reference.name}': ${cause instanceof Error ? cause.message : String(cause)}`);
     }
@@ -282,6 +293,13 @@ function validateAvroName(name: string, validateNamespace: boolean, label: strin
   }
 }
 
+function validateAvroAliases(node: AvroObject): void {
+  if (Object.hasOwn(node, 'aliases') && (!Array.isArray(node.aliases) ||
+    node.aliases.some((alias) => typeof alias !== 'string'))) {
+    throw invalidSchema('Avro aliases must be an array of strings');
+  }
+}
+
 function avroNamedLocationShape(schema: string, namespace: string, names: Map<string, AvroObject>,
   active: Set<string>): AvroLocationShape {
   if (primitives.has(schema)) {return { kind: 'SCALAR', name: null };}
@@ -289,9 +307,8 @@ function avroNamedLocationShape(schema: string, namespace: string, names: Map<st
   const target = names.get(name);
   if (!target) {throw invalidSchema(`Unknown Avro name '${schema}'`);}
   if (active.has(name)) {throw new SchemaRegistryError(422, 42220, `Recursive schema at '${name}'`);}
-  const next = new Set(active).add(name);
   const resolvedNamespace = name.includes('.') ? name.slice(0, name.lastIndexOf('.')) : '';
-  const shape = avroLocationShape(target, resolvedNamespace, names, next);
+  const shape = avroLocationShape(target, resolvedNamespace, names, active);
   return {
     ...shape,
     typeUse: {
@@ -304,33 +321,38 @@ function avroNamedLocationShape(schema: string, namespace: string, names: Map<st
 }
 
 function validateAvroDefault(schema: AvroSchema, value: unknown, namespace: string,
-  names: Map<string, AvroObject>, path: string, active = new Set<string>()): void {
+  names: Map<string, AvroObject>, path: string, active = new Set<object>(), integerLiteral = true): void {
   if (Array.isArray(schema)) {
-    if (schema.length === 0) {throw invalidSchema(`Invalid default for Avro field '${path}'`);}
-    validateAvroDefault(schema[0]!, value, namespace, names, path, active);
-    return;
+    for (const branch of schema) {
+      try {
+        validateAvroDefault(branch, value, namespace, names, path, active, integerLiteral);
+        return;
+      } catch (cause) {
+        if (!(cause instanceof SchemaRegistryError)) {throw cause;}
+      }
+    }
+    throw invalidSchema(`Invalid default for Avro field '${path}'`);
   }
   if (typeof schema === 'string') {
     if (primitives.has(schema)) {
-      if (!validAvroPrimitiveDefault(schema, value)) {throw invalidSchema(`Invalid default for Avro field '${path}'`);}
+      if (!validAvroPrimitiveDefault(schema, value, integerLiteral)) {throw invalidSchema(`Invalid default for Avro field '${path}'`);}
       return;
     }
     const name = fullName(schema, namespace);
     const target = names.get(name);
     if (!target) {throw invalidSchema(`Unknown Avro name '${schema}'`);}
-    if (active.has(name)) {throw invalidSchema(`Invalid recursive default for Avro field '${path}'`);}
-    validateAvroDefault(target, value, namespaceOf(name), names, path, new Set(active).add(name));
+    validateAvroDefault(target, value, namespaceOf(name), names, path, active, integerLiteral);
     return;
   }
 
   const type = schema.type;
   if (typeof type !== 'string') {
-    if (isAvroSchema(type)) {validateAvroDefault(type, value, namespace, names, path, active);}
+    if (isAvroSchema(type)) {validateAvroDefault(type, value, namespace, names, path, active, integerLiteral);}
     else {throw invalidSchema(`Invalid default for Avro field '${path}'`);}
     return;
   }
   if (primitives.has(type)) {
-    if (!validAvroPrimitiveDefault(type, value)) {throw invalidSchema(`Invalid default for Avro field '${path}'`);}
+    if (!validAvroPrimitiveDefault(type, value, integerLiteral)) {throw invalidSchema(`Invalid default for Avro field '${path}'`);}
     return;
   }
   if (type === 'record' || type === 'error') {
@@ -343,15 +365,15 @@ function validateAvroDefault(schema: AvroSchema, value: unknown, namespace: stri
   }
   const name = fullName(type, namespace);
   const target = names.get(name);
-  if (target && !active.has(name)) {
-    validateAvroDefault(target, value, namespaceOf(name), names, path, new Set(active).add(name));
+  if (target) {
+    validateAvroDefault(target, value, namespaceOf(name), names, path, active, integerLiteral);
     return;
   }
   throw invalidSchema(`Invalid default for Avro field '${path}'`);
 }
 
 function validateAvroContainerDefault(schema: AvroObject, type: string, value: unknown, namespace: string,
-  names: Map<string, AvroObject>, path: string, active: Set<string>): void {
+  names: Map<string, AvroObject>, path: string, active: Set<object>): void {
   if (type === 'enum') {
     if (typeof value !== 'string' || !Array.isArray(schema.symbols) || !schema.symbols.includes(value)) {
       throw invalidSchema(`Invalid enum default for Avro field '${path}'`);
@@ -367,7 +389,7 @@ function validateAvroContainerDefault(schema: AvroObject, type: string, value: u
   if (type === 'array') {
     if (!Array.isArray(value) || !isAvroSchema(schema.items)) {throw invalidSchema(`Invalid array default for Avro field '${path}'`);}
     value.forEach((entry, index) => validateAvroDefault(schema.items as AvroSchema, entry, namespace, names,
-      `${path}[${index}]`, active));
+      `${path}[${index}]`, active, isSchemaJsonInteger(value, String(index))));
     return;
   }
   if (type === 'map') {
@@ -375,41 +397,47 @@ function validateAvroContainerDefault(schema: AvroObject, type: string, value: u
       throw invalidSchema(`Invalid map default for Avro field '${path}'`);
     }
     for (const [key, entry] of Object.entries(value)) {
-      validateAvroDefault(schema.values as AvroSchema, entry, namespace, names, `${path}.${key}`, active);
+      validateAvroDefault(schema.values as AvroSchema, entry, namespace, names, `${path}.${key}`, active,
+        isSchemaJsonInteger(value, key));
     }
     return;
   }
 }
 
 function validateAvroRecordDefault(schema: AvroObject, value: unknown, namespace: string,
-  names: Map<string, AvroObject>, path: string, active: Set<string>): void {
+  names: Map<string, AvroObject>, path: string, active: Set<object>): void {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) {
     throw invalidSchema(`Invalid record default for Avro field '${path}'`);
   }
   const name = definitionName(schema, namespace) ?? String(schema.name);
-  if (active.has(name)) {throw invalidSchema(`Invalid recursive default for Avro field '${path}'`);}
+  if (active.has(value)) {throw invalidSchema(`Invalid recursive default for Avro field '${path}'`);}
   const recordNamespace = namespaceOf(name);
   const fields = Array.isArray(schema.fields) ? schema.fields : [];
   for (const rawField of fields) {
     const field = object(rawField);
-    if (!field || typeof field.name !== 'string' || !isAvroSchema(field.type) || !Object.hasOwn(value, field.name)) {
+    if (!field || typeof field.name !== 'string' || !isAvroSchema(field.type)) {
       throw invalidSchema(`Invalid record default for Avro field '${path}'`);
     }
-    validateAvroDefault(field.type, (value as AvroObject)[field.name], recordNamespace, names,
-      `${path}.${field.name}`, new Set(active).add(name));
+    const hasValue = Object.hasOwn(value, field.name);
+    if (!hasValue && !Object.hasOwn(field, 'default')) {throw invalidSchema(`Invalid record default for Avro field '${path}'`);}
+    const parent = hasValue ? value : field;
+    const key = hasValue ? field.name : 'default';
+    validateAvroDefault(field.type, (parent as AvroObject)[key], recordNamespace, names,
+      `${path}.${field.name}`, new Set(active).add(value), isSchemaJsonInteger(parent, key));
   }
   return;
 }
 
-function validAvroPrimitiveDefault(type: string, value: unknown): boolean {
+function validAvroPrimitiveDefault(type: string, value: unknown, integerLiteral: boolean): boolean {
   switch (type) {
     case 'null': return value === null;
     case 'boolean': return typeof value === 'boolean';
-    case 'int': return typeof value === 'number' && Number.isInteger(value) && value >= -0x8000_0000 && value <= 0x7fff_ffff;
-    case 'long': return typeof value === 'number' && Number.isInteger(value) &&
-      value >= minAvroLongDefault && value <= maxAvroLongDefault;
+    case 'int': return integerLiteral && typeof value === 'number' && Number.isInteger(value) &&
+      value >= -0x8000_0000 && value <= 0x7fff_ffff;
+    case 'long': return integerLiteral && (typeof value === 'bigint'
+      ? value >= minAvroLongDefault && value <= maxAvroLongDefault : Number.isSafeInteger(value));
     case 'float':
-    case 'double': return typeof value === 'number' && Number.isFinite(value);
+    case 'double': return (typeof value === 'number' || typeof value === 'bigint') && Number.isFinite(Number(value));
     case 'bytes':
     case 'string': return typeof value === 'string';
     default: return false;
@@ -557,6 +585,7 @@ function validateAvro(schema: AvroSchema, names = new Map<string, AvroObject>(),
     const name = definitionName(value, namespace);
     if (!name) {throw invalidSchema('Avro records require a name');}
     validateAvroName(name, validateAsNew, 'record');
+    validateAvroAliases(value);
     if (!Array.isArray(value.fields)) {throw invalidSchema(`Avro record '${name}' requires fields`);}
     const childNamespace = name.includes('.') ? name.slice(0, name.lastIndexOf('.')) : '';
     const seenFields = new Set<string>();
@@ -566,12 +595,17 @@ function validateAvro(schema: AvroSchema, names = new Map<string, AvroObject>(),
         throw invalidSchema(`Avro record '${name}' has an invalid field`);
       }
       validateAvroName(fieldObject.name, false, 'field');
+      validateAvroAliases(fieldObject);
+      if (Object.hasOwn(fieldObject, 'order') && (typeof fieldObject.order !== 'string' ||
+        !['ascending', 'descending', 'ignore'].includes(fieldObject.order.toLowerCase()))) {
+        throw invalidSchema(`Invalid order for Avro field '${name}.${fieldObject.name}'`);
+      }
       if (seenFields.has(fieldObject.name)) {throw invalidSchema(`Duplicate Avro field '${fieldObject.name}'`);}
       seenFields.add(fieldObject.name);
       visit(fieldObject.type, childNamespace);
       if (validateAsNew && Object.hasOwn(fieldObject, 'default')) {
         validateAvroDefault(fieldObject.type, fieldObject.default, childNamespace, names,
-          `${name}.${fieldObject.name}`);
+          `${name}.${fieldObject.name}`, new Set(), isSchemaJsonInteger(fieldObject, 'default'));
       }
     }
     return;
@@ -580,6 +614,7 @@ function validateAvro(schema: AvroSchema, names = new Map<string, AvroObject>(),
 }
 
 function validateNamedAvroType(value: AvroObject, namespace: string, type: string, validateAsNew: boolean): void {
+  validateAvroAliases(value);
   if (type === 'enum') {
     if (!definitionName(value, namespace) || !Array.isArray(value.symbols) || value.symbols.length === 0 ||
       value.symbols.some((symbol) => typeof symbol !== 'string')) {
@@ -588,10 +623,14 @@ function validateNamedAvroType(value: AvroObject, namespace: string, type: strin
     validateAvroName(definitionName(value, namespace)!, validateAsNew, 'enum');
     for (const symbol of value.symbols as string[]) {validateAvroName(symbol, false, 'enum symbol');}
     if (new Set(value.symbols).size !== value.symbols.length) {throw invalidSchema('Avro enum symbols must be unique');}
+    if (Object.hasOwn(value, 'default') && (typeof value.default !== 'string' || !value.symbols.includes(value.default))) {
+      throw invalidSchema('Avro enum default must be one of its symbols');
+    }
     return;
   }
   if (type === 'fixed') {
-    if (!definitionName(value, namespace) || !Number.isSafeInteger(value.size) || Number(value.size) <= 0) {
+    if (!definitionName(value, namespace) || !isSchemaJsonInteger(value, 'size') ||
+      !Number.isSafeInteger(value.size) || Number(value.size) <= 0) {
       throw invalidSchema('Avro fixed types require a name and positive size');
     }
     validateAvroName(definitionName(value, namespace)!, validateAsNew, 'fixed');
@@ -608,34 +647,85 @@ function branchKey(schema: AvroSchema, namespace: string): string {
     : type;
 }
 
-function parsingCanonicalForm(schema: AvroSchema, namespace = ''): unknown {
-  if (typeof schema === 'string') {
-    return primitives.has(schema) ? schema : fullName(schema, namespace);
+const schemaReserved = new Set(['doc', 'fields', 'items', 'name', 'namespace', 'size', 'symbols', 'values', 'type', 'aliases']);
+const fieldReserved = new Set(['default', 'doc', 'name', 'order', 'type', 'aliases']);
+
+function sortedJson(value: unknown): unknown {
+  if (Array.isArray(value)) {return value.map(sortedJson);}
+  const node = object(value);
+  return node ? Object.fromEntries(Object.keys(node).sort().map((key) => [key, sortedJson(node[key])])) : value;
+}
+
+function appendAvroProperties(entries: [string, unknown][], node: AvroObject, reserved: ReadonlySet<string>): void {
+  for (const key of Object.keys(node).sort()) {
+    if (!reserved.has(key)) {entries.push([key, sortedJson(node[key])]);}
   }
-  if (Array.isArray(schema)) {return schema.map((branch) => parsingCanonicalForm(branch, namespace));}
+}
+
+function normalizeAvroField(field: AvroObject, namespace: string, names: Set<string>): unknown {
+  const entries: [string, unknown][] = [
+    ['name', field.name],
+    ['type', normalizeAvroSchema(field.type as AvroSchema, namespace, names)],
+    ['order', typeof field.order === 'string' ? field.order.toUpperCase() : 'ASCENDING'],
+  ];
+  if (typeof field.doc === 'string') {entries.push(['doc', field.doc]);}
+  const fieldAliases = aliases(field);
+  if (fieldAliases.length) {entries.push(['aliases', [...new Set(fieldAliases)].sort()]);}
+  if (Object.hasOwn(field, 'default')) {entries.push(['default', sortedJson(field.default)]);}
+  appendAvroProperties(entries, field, fieldReserved);
+  return Object.fromEntries(entries);
+}
+
+function normalizeAvroSchema(schema: AvroSchema, namespace = '', names = new Set<string>()): unknown {
+  if (typeof schema === 'string') {return primitives.has(schema) ? schema : fullName(schema, namespace);}
+  if (Array.isArray(schema)) {return schema.map((branch) => normalizeAvroSchema(branch, namespace, names));}
   const type = schema.type;
-  if (typeof type !== 'string') {return parsingCanonicalForm(type as AvroSchema, namespace);}
+  if (typeof type !== 'string') {return normalizeAvroSchema(type as AvroSchema, namespace, names);}
+  const named = ['record', 'error', 'enum', 'fixed'].includes(type);
+  const name = named ? definitionName(schema, namespace) : undefined;
+  if (name && names.has(name)) {return name;}
+  if (name) {names.add(name);}
+  if (!named && !primitives.has(type) && type !== 'array' && type !== 'map') {return fullName(type, namespace);}
+
+  const entries: [string, unknown][] = [];
+  if (name) {entries.push(['name', name]);}
+  entries.push(['type', type === 'error' ? 'record' : type]);
   if (type === 'record' || type === 'error') {
-    const name = definitionName(schema, namespace) ?? String(schema.name);
-    const childNamespace = name.includes('.') ? name.slice(0, name.lastIndexOf('.')) : '';
-    return {
-      name,
-      type: 'record',
-      fields: (Array.isArray(schema.fields) ? schema.fields : []).map((field) => {
-        const fieldObject = object(field) ?? {};
-        return { name: fieldObject.name, type: parsingCanonicalForm(fieldObject.type as AvroSchema, childNamespace) };
-      }),
-    };
+    const childNamespace = name ? namespaceOf(name) : namespace;
+    entries.push(['fields', (schema.fields as unknown[]).map((field) =>
+      normalizeAvroField(field as AvroObject, childNamespace, names))]);
+  } else if (type === 'enum') {
+    entries.push(['symbols', schema.symbols]);
+  } else if (type === 'fixed') {
+    entries.push(['size', schema.size]);
+  } else if (type === 'array') {
+    entries.push(['items', normalizeAvroSchema(schema.items as AvroSchema, namespace, names)]);
+  } else if (type === 'map') {
+    entries.push(['values', normalizeAvroSchema(schema.values as AvroSchema, namespace, names)]);
   }
-  if (type === 'enum') {
-    return { name: definitionName(schema, namespace), type, symbols: schema.symbols };
+  appendAvroSchemaProperties(entries, schema, type, named, name, namespace);
+  return entries.length === 1 ? type : Object.fromEntries(entries);
+}
+
+function appendAvroSchemaProperties(entries: [string, unknown][], schema: AvroObject, type: string,
+  named: boolean, name: string | undefined, namespace: string): void {
+  const reserved = new Set(schemaReserved);
+  if (typeof schema.logicalType === 'string') {
+    entries.push(['logicalType', schema.logicalType]);
+    reserved.add('logicalType');
   }
-  if (type === 'fixed') {
-    return { name: definitionName(schema, namespace), type, size: schema.size };
+  if (named) {
+    if (typeof schema.doc === 'string' && schema.doc.length) {entries.push(['doc', schema.doc]);}
+    const typeAliases = aliases(schema);
+    if (typeAliases.length) {
+      entries.push(['aliases', [...new Set(typeAliases.map((alias) => fullName(alias, name ? namespaceOf(name) : namespace)))].sort()]);
+    }
+    if (type === 'enum') {
+      reserved.add('default');
+      if (Object.hasOwn(schema, 'default')) {entries.push(['default', schema.default]);}
+    }
   }
-  if (type === 'array') {return { type, items: parsingCanonicalForm(schema.items as AvroSchema, namespace) };}
-  if (type === 'map') {return { type, values: parsingCanonicalForm(schema.values as AvroSchema, namespace) };}
-  return primitives.has(type) ? type : fullName(type, namespace);
+  appendAvroProperties(entries, schema, reserved);
 }
 
 function resolveNamed(schema: AvroSchema, names: Map<string, AvroObject>, namespace: string): AvroSchema {
@@ -669,14 +759,14 @@ function avroLogicalPrimitive(type: string, node: AvroObject): LogicalType {
   if (logicalType === 'time-millis') {return { type: 'TIME', nullable: false, precision: 3 };}
   if (logicalType === 'time-micros') {return { type: 'TIME', nullable: false, precision: 6 };}
   if (logicalType === 'time-nanos') {return { type: 'TIME', nullable: false, precision: 9 };}
-  if (logicalType.startsWith('timestamp-')) {
+  if (logicalType.startsWith('timestamp-') || logicalType.startsWith('local-timestamp-')) {
     let precision = 9;
     if (logicalType.endsWith('millis')) {
       precision = 3;
     } else if (logicalType.endsWith('micros')) {
       precision = 6;
     }
-    return { type: logicalType.includes('local-timestamp') ? 'TIMESTAMP' : 'TIMESTAMP_LTZ', nullable: false, precision };
+    return { type: logicalType.startsWith('local-timestamp-') ? 'TIMESTAMP' : 'TIMESTAMP_LTZ', nullable: false, precision };
   }
   if (logicalType === 'uuid') {return { type: 'VARCHAR', nullable: false, length: Number.MAX_SAFE_INTEGER };}
   if (type === 'boolean') {return { type: 'BOOLEAN', nullable: false };}
@@ -902,14 +992,14 @@ export class AvroSchemaProvider implements SchemaProvider {
     const value = schema.value as AvroSchema;
     const names = collectReferencedNames(schema.resolvedReferences ?? []);
     collectNames(value, '', names);
-    return JSON.stringify(resolveAvroReferences(value, '', names, new Set()));
+    return stringifySchemaJson(resolveAvroReferences(value, '', names, new Set()));
   }
 
   parse(source: string, normalize = false, references: readonly ResolvedSchemaReference[] = [],
     validateAsNew = true): ParsedSchema {
     let value: unknown;
     try {
-      value = JSON.parse(source) as unknown;
+      value = parseSchemaJson(source);
     } catch (cause) {
       throw invalidSchema(`Invalid Avro schema JSON: ${cause instanceof Error ? cause.message : String(cause)}`);
     }
@@ -924,8 +1014,8 @@ export class AvroSchemaProvider implements SchemaProvider {
       })
       : [];
     const canonical = normalize
-      ? JSON.stringify(parsingCanonicalForm(value))
-      : JSON.stringify(value);
+      ? stringifySchemaJson(normalizeAvroSchema(value))
+      : stringifySchemaJson(value);
     return {
       schemaType: this.schemaType,
       source,
@@ -948,7 +1038,7 @@ export class AvroSchemaProvider implements SchemaProvider {
     if (additions.length === 0 && removals.length === 0) {return source;}
     let value: unknown;
     try {
-      value = JSON.parse(source) as unknown;
+      value = parseSchemaJson(source);
     } catch (cause) {
       throw invalidSchema(`Invalid Avro schema JSON: ${cause instanceof Error ? cause.message : String(cause)}`);
     }
@@ -979,7 +1069,7 @@ export class AvroSchemaProvider implements SchemaProvider {
       if (tags.length > 0) {target.node['confluent:tags'] = tags;}
       else {delete target.node['confluent:tags'];}
     }
-    return JSON.stringify(value);
+    return stringifySchemaJson(value);
   }
 
   locationTree(schema: ParsedSchema): SchemaLocation {

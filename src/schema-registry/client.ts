@@ -316,7 +316,7 @@ export class SchemaRegistryClient {
 
   private async request<T>(method: string, path: string, body?: unknown,
     query?: object): Promise<T> {
-    const url = new URL(path.replace(/^\//u, ''), this.baseUrl);
+    const url = new URL(`./${path.replace(/^\/+/, '')}`, this.baseUrl);
     for (const [key, value] of Object.entries(query ?? {})) {
       if (value === undefined || value === null) {continue;}
       if (Array.isArray(value)) {

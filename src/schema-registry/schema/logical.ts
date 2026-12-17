@@ -1,4 +1,5 @@
 import type { ProvenanceField, SchemaType } from '../domain/types.js';
+import { stringifySchemaJson } from './schema-json.js';
 
 export type LogicalTypeName =
   | 'STRUCT' | 'ENUM' | 'UNION' | 'MAP' | 'ARRAY' | 'MULTISET'
@@ -157,7 +158,7 @@ function logicalDefault(value: unknown): string {
   if (typeof value === 'boolean' || typeof value === 'number' || typeof value === 'bigint') {return String(value);}
   if (value instanceof Uint8Array) {return "X'" + Buffer.from(value).toString('hex') + "'";}
   if (typeof value === 'string') {return logicalString(value);}
-  return logicalString(JSON.stringify(value));
+  return logicalString(stringifySchemaJson(value));
 }
 
 function logicalMetadata(value: { comment?: string; tags?: readonly string[]; params?: Readonly<Record<string, string>>; fieldNumber?: number }): string {

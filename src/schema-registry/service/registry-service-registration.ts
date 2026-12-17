@@ -10,8 +10,8 @@ import type {
   SchemaType,
   SubjectVersion,
 } from '../domain/types.js';
-import { mergeMetadata } from '../schema/metadata.js';
 import type { ParsedSchema } from '../schema/provider.js';
+import { findRegisteredVersion, type LookupSchema, type ResolvedSchemaMatcher } from './registry-service-lookup.js';
 import { fingerprintStoreKey, schemaStoreKey } from './registry-service-utils.js';
 
 interface RegistrationRecord {
@@ -24,7 +24,6 @@ interface RegistrationRecord {
   references: SchemaReference[];
   schemaMetadata: SchemaMetadata | undefined;
   schemaRuleSet: SchemaRuleSet | undefined;
-  requestRuleSet: SchemaRuleSet | undefined;
   history: SubjectVersion[];
   importOrForward: boolean;
 }
@@ -74,7 +73,7 @@ export function storeRegistration(state: RegistryState, registration: Registrati
 }
 
 function storeSubjectVersion(state: RegistryState, registration: RegistrationRecord, id: number, guid: string): RegisterSchemaResult {
-  const { context, subject, request, history, importOrForward, requestRuleSet } = registration;
+  const { context, subject, request, history, importOrForward } = registration;
   const nextVersion = Math.max(0, ...history.map((entry) => entry.version)) + 1;
   const version = request.version ?? nextVersion;
   if (!importOrForward && version !== nextVersion) {
@@ -90,7 +89,6 @@ function storeSubjectVersion(state: RegistryState, registration: RegistrationRec
     throw new SchemaRegistryError(409, 409, `Version ${version} already exists for subject '${subject}'`);
   }
   const now = new Date().toISOString();
-  const versionMetadata = mergeMetadata(request.metadata, { properties: { 'confluent:version': String(version) } });
   const subjectVersion: SubjectVersion = {
     subject,
     context,
@@ -98,10 +96,9 @@ function storeSubjectVersion(state: RegistryState, registration: RegistrationRec
     id,
     deleted: false,
     createdAt: now,
-    ...(versionMetadata ? { metadata: versionMetadata } : {}),
-    ...(requestRuleSet ? { ruleSet: requestRuleSet } : {}),
   };
   history.push(subjectVersion);
+  history.sort((left, right) => left.version - right.version);
   state.subjects[subject] = history;
   state.deletedSubjects[subject] = false;
   return { id, version, guid };
@@ -122,10 +119,9 @@ export function validateRegistrationMode(mode: RegistryMode, subject: string, re
   }
 }
 
-export function existingRegistration(state: RegistryState, history: readonly SubjectVersion[], fingerprint: string,
-  request: RegisterSchemaRequest): RegisterSchemaResult | undefined {
-  const existingVersion = history.find((version) =>
-    !version.deleted && state.schemas[schemaStoreKey(version.context, version.id)]?.fingerprint === fingerprint);
+export function existingRegistration(state: RegistryState, history: readonly SubjectVersion[], candidate: LookupSchema,
+  request: RegisterSchemaRequest, resolvedMatches?: ResolvedSchemaMatcher): RegisterSchemaResult | undefined {
+  const existingVersion = findRegisteredVersion(state, history.filter((version) => !version.deleted), candidate, resolvedMatches);
   if (!existingVersion) {return undefined;}
   if ((request.id !== undefined && request.id !== existingVersion.id) ||
     (request.version !== undefined && request.version !== existingVersion.version)) {

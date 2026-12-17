@@ -145,6 +145,7 @@ class CheckLexer {
 export class CheckParser {
   private readonly lexer: CheckLexer;
   private token: Token;
+  private nextToken: Token | undefined;
 
   constructor(private readonly source: string) {
     this.lexer = new CheckLexer(source);
@@ -203,7 +204,7 @@ export class CheckParser {
 
   private parseBetween(): Expr {
     const value = this.parseIn();
-    const negate = this.takeWord('NOT');
+    const negate = this.takeNotBefore('BETWEEN');
     if (this.takeWord('BETWEEN')) {
       const symmetric = this.takeWord('SYMMETRIC');
       const low = this.parseIn();
@@ -213,13 +214,12 @@ export class CheckParser {
       this.requireComparable(value, high);
       return { kind: 'between', value, low, high, negate, symmetric, valueKind: 'boolean' };
     }
-    if (negate) {this.fail('NOT must be followed by BETWEEN');}
     return value;
   }
 
   private parseIn(): Expr {
     const value = this.parseLike();
-    const negate = this.takeWord('NOT');
+    const negate = this.takeNotBefore('IN');
     if (this.takeWord('IN')) {
       const values: Expr[] = [];
       let list: Expr | undefined;
@@ -238,13 +238,12 @@ export class CheckParser {
       }
       return { kind: 'in', value, values, ...(list ? { list } : {}), negate, valueKind: 'boolean' };
     }
-    if (negate) {this.fail('NOT must be followed by IN');}
     return value;
   }
 
   private parseLike(): Expr {
     const value = this.parseAdditive();
-    const negate = this.takeWord('NOT');
+    const negate = this.takeNotBefore('LIKE');
     if (this.takeWord('LIKE')) {
       const pattern = this.requireString();
       const escape = this.takeWord('ESCAPE') ? this.requireString() : '\\';
@@ -252,7 +251,6 @@ export class CheckParser {
       this.requireKind(value.valueKind, 'string', 'LIKE requires a string expression');
       return { kind: 'like', value, pattern, escape, negate, valueKind: 'boolean' };
     }
-    if (negate) {this.fail('NOT must be followed by LIKE');}
     return value;
   }
 
@@ -606,6 +604,14 @@ export class CheckParser {
     return true;
   }
 
+  private takeNotBefore(word: string): boolean {
+    if (this.token.kind !== 'word' || this.token.text.toUpperCase() !== 'NOT') {return false;}
+    this.nextToken ??= this.lexer.next();
+    if (this.nextToken.kind !== 'word' || this.nextToken.text.toUpperCase() !== word) {return false;}
+    this.advance();
+    return true;
+  }
+
   private hasStringToken(adjacentTo?: number): boolean {
     return this.token.kind === 'string' && (adjacentTo === undefined || this.token.start === adjacentTo);
   }
@@ -621,7 +627,8 @@ export class CheckParser {
   }
 
   private advance(): void {
-    this.token = this.lexer.next();
+    this.token = this.nextToken ?? this.lexer.next();
+    this.nextToken = undefined;
   }
 
   private fail(message: string): never {

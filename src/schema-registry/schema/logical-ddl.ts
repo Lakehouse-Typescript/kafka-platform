@@ -4,6 +4,7 @@ import { parseProto } from 'buffers-protocol/compiler';
 import type { ProtoDeclaration } from 'buffers-protocol';
 import type { ResolvedSchemaReference } from './provider.js';
 import { logicalCheckRule } from './logical-check.js';
+import { parseSchemaJson, stringifySchemaJson } from './schema-json.js';
 import type { LogicalEnumValue, LogicalRule } from './logical.js';
 
 type LogicalName = 'STRUCT' | 'ENUM' | 'UNION' | 'MAP' | 'ARRAY' | 'MULTISET' |
@@ -252,6 +253,12 @@ class Parser {
     if (this.takeWord('DEFAULT')) {
       field.hasDefault = true;
       field.defaultValue = this.literal();
+      if (typeof field.defaultValue === 'string' && ['STRUCT', 'ARRAY', 'MAP', 'MULTISET'].includes(schema.type)) {
+        try {
+          const value = parseSchemaJson(field.defaultValue);
+          if (typeof value === 'object' && value !== null) {field.defaultValue = value;}
+        } catch { /* Leave the literal for schema validation. */ }
+      }
     }
     const checks: PendingCheck[] = [];
     while (this.is('CHECK') || this.is('CONSTRAINT')) {checks.push(this.checkClause());}
@@ -420,7 +427,11 @@ class Parser {
     else {this.take('+');}
     if (this.token.kind === 'string') {return this.stringValue();}
     if (this.token.kind === 'number') {
-      const value = sign * Number(this.token.text); this.advance(); return value;
+      const literal = this.token.text;
+      const value = sign * Number(literal);
+      const result = /^\d+$/u.test(literal) && !Number.isSafeInteger(value)
+        ? BigInt(sign) * BigInt(literal) : value;
+      this.advance(); return result;
     }
     if (this.takeWord('TRUE')) {return true;}
     if (this.takeWord('FALSE')) {return false;}
@@ -942,6 +953,20 @@ function protobufSchema(root: LogicalType, named: Map<string, LogicalType>, refe
     const inner: string[] = [];
     let number = 1;
     const usedNumbers = new Set<number>();
+    const usedNames = new Set<string>();
+    const usedJsonNames = new Set<string>();
+    const declareName = (fieldName: string, isField: boolean): void => {
+      if (usedNames.has(fieldName)) {
+        throw invalidSchema(`Duplicate Protocol Buffers name '${fieldName}' in message '${name}'`);
+      }
+      usedNames.add(fieldName);
+      if (!isField) {return;}
+      const jsonName = protoJsonName(fieldName);
+      if (usedJsonNames.has(jsonName)) {
+        throw invalidSchema(`Duplicate Protocol Buffers JSON field name '${jsonName}' in message '${name}'`);
+      }
+      usedJsonNames.add(jsonName);
+    };
     const fieldNumber = (field: LogicalField): number => {
       const raw = field.params?.['protobuf.field.number'] ?? field.schema.params?.['protobuf.field.number'];
       let selected: number;
@@ -963,6 +988,7 @@ function protobufSchema(root: LogicalType, named: Map<string, LogicalType>, refe
     function writeField(field: LogicalField): void {
       const fieldType = field.schema;
       const fname = protoName(field.name);
+      declareName(fname, fieldType.type !== 'UNION');
       const number = fieldType.type === 'UNION' ? undefined : fieldNumber(field);
       if (fieldType.type === 'ARRAY') {
         const item = fieldType.element ?? { type: 'VARIANT', nullable: true } as LogicalType;
@@ -1010,6 +1036,7 @@ function protobufSchema(root: LogicalType, named: Map<string, LogicalType>, refe
       } else if (fieldType.type === 'UNION') {
         const unionFields: string[] = [];
         for (const branch of fieldType.branches ?? []) {
+          declareName(protoName(branch.name), true);
           const branchType = typeName(branch.schema, `${name}_${fname}_${branch.name}`, inner);
           unionFields.push(`    ${branchType} ${protoName(branch.name)} = ${fieldNumber(branch)}${protoFieldOptions(branch, named, imports)};`);
         }
@@ -1022,7 +1049,7 @@ function protobufSchema(root: LogicalType, named: Map<string, LogicalType>, refe
     }
     const metadata: string[] = [];
     if (type.comment) {metadata.push(`doc: ${JSON.stringify(type.comment)}`);}
-    if (type.params && Object.keys(type.params).length) {metadata.push(`params: { ${Object.entries(type.params).map(([key, value]) => `${JSON.stringify(key)}: ${JSON.stringify(value)}`).join(', ')} }`);}
+    if (type.params && Object.keys(type.params).length) {metadata.push(protoParameterEntries(type.params));}
     if (type.rules?.length) {metadata.push(protoRuleEntries(type.rules));}
     const messageOptions = metadata.length ? [`  option (confluent.message_meta) = { ${metadata.join(', ')} };`] : [];
     if (type.tags?.length) {messageOptions.push(...type.tags.map((tag) => `  option (confluent.message_meta).tags = ${JSON.stringify(tag)};`));}
@@ -1078,13 +1105,22 @@ export function logicalDdlToNative(source: string, schemaType: SchemaType, subje
     if ([...named.values()].some((type) => type.params && Object.keys(type.params).length > 0)) {
       // Parameter metadata is carried on fields and types as Avro properties where supported.
     }
-    return JSON.stringify(avroSchema(root, named, namespace));
+    return stringifySchemaJson(avroSchema(root, named, namespace));
   }
-  if (schemaType === 'JSON') {return JSON.stringify(jsonSchema(root, named, references, namespace));}
+  if (schemaType === 'JSON') {return stringifySchemaJson(jsonSchema(root, named, references, namespace));}
   return protobufSchema(root, named, references, namespace, subject);
 }
 
 function protoTopName(name: string): string { return protoName(simpleName(name)); }
+
+function protoJsonName(name: string): string {
+  return name.replace(/_+([a-z]?)/gu, (_, next: string) => next.toUpperCase());
+}
+
+function protoParameterEntries(params: Readonly<Record<string, string>>): string {
+  return Object.entries(params).map(([key, value]) =>
+    `params: { key: ${JSON.stringify(key)} value: ${JSON.stringify(value)} }`).join(', ');
+}
 
 function protoEnumDeclaration(type: LogicalType, name: string, imports: Set<string>): string {
   const enumName = protoTopName(type.name ?? name);
@@ -1111,7 +1147,7 @@ function protoEnumDeclaration(type: LogicalType, name: string, imports: Set<stri
       .filter(([key]) => !key.startsWith('avro.') && !key.startsWith('protobuf.')));
     const parts = [
       ...(metadata?.comment !== undefined ? [`doc: ${JSON.stringify(metadata.comment)}`] : []),
-      ...(Object.keys(params).length ? [`params: { ${Object.entries(params).map(([key, value]) => `${JSON.stringify(key)}: ${JSON.stringify(value)}`).join(', ')} }`] : []),
+      ...(Object.keys(params).length ? [protoParameterEntries(params)] : []),
     ];
     if (parts.length) {imports.add('confluent/meta.proto');}
     const options = parts.length ? ` [(confluent.enum_value_meta) = { ${parts.join(', ')} }]` : '';
@@ -1122,8 +1158,8 @@ function protoEnumDeclaration(type: LogicalType, name: string, imports: Set<stri
   const params = Object.fromEntries(Object.entries(type.params ?? {})
     .filter(([key]) => !key.startsWith('avro.') && !key.startsWith('protobuf.')));
   if (type.comment) {metadata.push(`option (confluent.enum_meta) = { doc: ${JSON.stringify(type.comment)}${Object.keys(params).length
-      ? `, params: { ${Object.entries(params).map(([key, value]) => `${JSON.stringify(key)}: ${JSON.stringify(value)}`).join(', ')} }` : ''} };`);}
-  else if (Object.keys(params).length) {metadata.push(`option (confluent.enum_meta) = { params: { ${Object.entries(params).map(([key, value]) => `${JSON.stringify(key)}: ${JSON.stringify(value)}`).join(', ')} } };`);}
+      ? `, ${protoParameterEntries(params)}` : ''} };`);}
+  else if (Object.keys(params).length) {metadata.push(`option (confluent.enum_meta) = { ${protoParameterEntries(params)} };`);}
   if (type.tags?.length) {metadata.push(...type.tags.map((tag) => `option (confluent.enum_meta).tags = ${JSON.stringify(tag)};`));}
   if (metadata.length > 0) {imports.add('confluent/meta.proto');}
   if (hasAliases) {metadata.unshift('option allow_alias = true;');}
@@ -1137,7 +1173,7 @@ function protoFieldOptions(field: LogicalField, named: ReadonlyMap<string, Logic
   if (Object.keys(params).length || field.comment) {
     const parts: string[] = [];
     if (field.comment) {parts.push(`doc: ${JSON.stringify(field.comment)}`);}
-    if (Object.keys(params).length) {parts.push(`params: { ${Object.entries(params).map(([key, value]) => `${JSON.stringify(key)}: ${JSON.stringify(value)}`).join(', ')} }`);}
+    if (Object.keys(params).length) {parts.push(protoParameterEntries(params));}
     if (field.rules?.length) {parts.push(protoRuleEntries(field.rules));}
     clauses.push(`(confluent.field_meta) = { ${parts.join(', ')} }`);
     imports.add('confluent/meta.proto');
@@ -1178,7 +1214,7 @@ function protoFieldParams(field: LogicalField, named: ReadonlyMap<string, Logica
   if (isMessage && !type.nullable) {params['flink.notNull'] = 'true';}
   if (field.hasDefault && field.defaultValue !== null && field.defaultValue !== undefined) {
     params['connect.default'] = typeof field.defaultValue === 'string'
-      ? field.defaultValue : JSON.stringify(field.defaultValue);
+      ? field.defaultValue : stringifySchemaJson(field.defaultValue);
   }
   return params;
 }
