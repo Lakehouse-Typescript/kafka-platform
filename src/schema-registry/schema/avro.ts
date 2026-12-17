@@ -451,23 +451,32 @@ function validateFiniteAvroValue(schema: AvroSchema): void {
   const requiredRecords = (value: AvroSchema, namespace: string): string[] | undefined => {
     const branches = Array.isArray(value) ? value : [value];
     const required: string[] = [];
-    for (const branch of branches) {
+    const requiredRecord = (branch: AvroSchema): string[] | undefined => {
       if (typeof branch === 'string') {
         if (primitives.has(branch)) {return undefined;}
         const name = fullName(branch, namespace);
         const named = names.get(name);
-        if (named?.type === 'record' || named?.type === 'error') {required.push(name);}
-        else {return undefined;}
-      } else {
-        const node = object(branch);
-        const type = node?.type;
-        if (type === 'record' || type === 'error') {
-          const name = definitionName(node!, namespace);
-          if (name) {required.push(name);}
-        } else {
-          return undefined;
-        }
+        return named?.type === 'record' || named?.type === 'error' ? [name] : undefined;
       }
+      const node = object(branch);
+      if (!node) {return undefined;}
+      const type = node.type;
+      if (type === 'record' || type === 'error') {
+        const name = definitionName(node, namespace);
+        return name ? [name] : undefined;
+      }
+      if (Array.isArray(type) || isAvroSchema(type)) {return requiredRecords(type, namespace);}
+      if (typeof type === 'string' && !primitives.has(type)) {
+        const name = fullName(type, namespace);
+        const named = names.get(name);
+        return named?.type === 'record' || named?.type === 'error' ? [name] : undefined;
+      }
+      return undefined;
+    };
+    for (const branch of branches) {
+      const records = requiredRecord(branch);
+      if (!records) {return undefined;}
+      required.push(...records);
     }
     return required;
   };

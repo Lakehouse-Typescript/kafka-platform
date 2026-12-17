@@ -39,3 +39,18 @@ test('Avro compatibility checks union branches, aliases and named values', () =>
   assert.equal(compatible(writer, reader), true);
   assert.equal(compatible(reader, writer), false);
 });
+
+test('Avro checks named references expressed as schema objects', () => {
+  const finite = parse(record('Envelope', [
+    { name: 'value', type: { type: 'long' } },
+    { name: 'next', type: ['null', { type: 'Envelope' }], default: null },
+  ]));
+  provider.validate(finite);
+  const logical = provider.toLogicalSchema(finite);
+  assert.deepEqual(logical.root.fields.map(({ schema }) => [schema.type, schema.nullable]), [
+    ['BIGINT', false], ['NAMED_TYPE_REF', true],
+  ]);
+  assert.equal(JSON.parse(provider.formatSchema(finite, 'RESOLVED')).name, 'Envelope');
+  const infinite = parse(record('Loop', [{ name: 'next', type: { type: 'Loop' } }]));
+  assert.throws(() => provider.validate(infinite), /no finite value/u);
+});
