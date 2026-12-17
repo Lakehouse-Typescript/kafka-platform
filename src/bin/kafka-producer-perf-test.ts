@@ -327,7 +327,7 @@ class ProducerPerfStats {
       sorted[Math.min(sorted.length - 1, Math.floor(fraction * sorted.length))] ?? 0;
     const prefix = label.length > 0 ? label + ' ' : '';
     process.stdout.write(
-      this.count + prefix + 'records sent, ' +
+      this.count + ' ' + prefix + 'records sent, ' +
       (1_000 * this.count / elapsedMs).toFixed(6) + ' records/sec (' +
       (1_000 * this.byteCount / elapsedMs / (1024 * 1024)).toFixed(2) + ' MB/sec), ' +
       (this.totalLatencyMs / Math.max(1, this.count)).toFixed(2) + ' ms avg latency, ' +
