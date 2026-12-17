@@ -135,3 +135,80 @@ test('offset queries reject duplicate partitions and aborted operations', async 
   await assert.rejects(consumer.beginningOffsets([partition(0)], { signal: controller.signal }), /stop offset query/u);
   await assert.rejects(consumer.committed([], { signal: controller.signal }), /stop offset query/u);
 });
+
+test('offset queries report missing and unavailable metadata before contacting brokers', async () => {
+  const topic = {
+    name: 'orders', errorCode: 0,
+    partitions: [{ partitionIndex: 0, leaderId: 1, leaderEpoch: 4, errorCode: 0 }],
+  };
+  const cases = [
+    [{ brokers: [broker], topics: [] }, 3],
+    [{ brokers: [broker], topics: [{ ...topic, errorCode: 29 }] }, 29],
+    [{ brokers: [broker], topics: [{ ...topic, partitions: [] }] }, 3],
+    [{ brokers: [broker], topics: [{ ...topic, partitions: [{ ...topic.partitions[0], errorCode: 6 }] }] }, 6],
+    [{ brokers: [broker], topics: [{ ...topic, partitions: [{ ...topic.partitions[0], leaderId: -1 }] }] }, 5],
+    [{ brokers: [], topics: [topic] }, null],
+  ];
+  for (const [metadata, code] of cases) {
+    const consumer = new KafkaConsumer({
+      registerBuiltinTelemetryMetric: () => () => {},
+      getMetadataRefreshIntervalMs: () => 0,
+      fetchMetadata: async () => metadata,
+      requestBrokerWithVersion: async () => assert.fail('unexpected broker request'),
+    }, {});
+    try {
+      await assert.rejects(consumer.endOffsets([partition(0)]), (error) => code === null
+        ? error instanceof KafkaProtocolError && /no address for leader/u.test(error.message)
+        : error instanceof KafkaBrokerError && error.errorCode === code);
+    } finally {
+      await consumer.close();
+    }
+  }
+});
+
+test('offset queries refresh once after a leader or transport failure', async () => {
+  const metadata = {
+    brokers: [broker], topics: [{ name: 'orders', errorCode: 0,
+      partitions: [{ partitionIndex: 0, leaderId: 1, leaderEpoch: 4, errorCode: 0 }] }],
+  };
+  for (const failure of ['leader', 'transport', 'persistent', 'authorization']) {
+    let metadataRequests = 0;
+    let brokerRequests = 0;
+    const consumer = new KafkaConsumer({
+      registerBuiltinTelemetryMetric: () => () => {},
+      getMetadataRefreshIntervalMs: () => 0,
+      fetchMetadata: async () => { metadataRequests += 1; return metadata; },
+      requestBrokerWithVersion: async (_broker, _key, _versions, encode) => {
+        brokerRequests += 1;
+        const apiVersion = 4;
+        const request = decodeListOffsetsRequest(apiVersion, encode(apiVersion));
+        if (failure === 'transport' && brokerRequests === 1) {
+          throw new KafkaTransportError('connection lost');
+        }
+        let errorCode = 0;
+        if (failure === 'authorization') {errorCode = 29;}
+        else if (failure === 'persistent' || (failure === 'leader' && brokerRequests === 1)) {errorCode = 6;}
+        const topics = request.topics.map(({ name, partitions }) => ({
+          name, partitions: partitions.map(({ partitionIndex }) => ({
+            partitionIndex, errorCode, leaderEpoch: 4, timestamp: -1n, offset: 12n,
+          })),
+        }));
+        return { apiVersion, response: { body: encodeListOffsetsResponse(apiVersion, { throttleTimeMs: 0, topics }) } };
+      },
+    }, {});
+    try {
+      const result = consumer.endOffsets([partition(0)]);
+      if (failure === 'persistent' || failure === 'authorization') {
+        await assert.rejects(result, (error) => error instanceof KafkaBrokerError &&
+          error.errorCode === (failure === 'persistent' ? 6 : 29));
+      } else {
+        assert.deepEqual(await result, [{ ...partition(0), offset: 12n }]);
+      }
+      const attempts = failure === 'authorization' ? 1 : 2;
+      assert.equal(brokerRequests, attempts);
+      assert.equal(metadataRequests, attempts === 1 ? 1 : 3);
+    } finally {
+      await consumer.close();
+    }
+  }
+});
