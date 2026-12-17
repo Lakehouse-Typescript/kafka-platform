@@ -240,6 +240,22 @@ test('config, group and transaction commands cover administrative workflows', { 
   const producers = await client.admin.topics.describeProducers({topics: [{name: 'admin-cli', partitionIndexes: [1]}]});
   const active = producers.topics[0].partitions[0].activeProducers.find(({currentTxnStartOffset}) => currentTxnStartOffset >= 0n);
   assert.ok(active);
+  assert.match(await transactions('list', '--producer-id-filter', String(active.producerId), '--duration-filter', '0'), /cli-explicit/u);
+  assert.match(await transactions('find-hanging', '--topic', 'admin-cli', '--partition', '1',
+    '--broker-id', '1', '--max-transaction-timeout', '0'), /StartOffset/u);
+  const unknownState = await run('kafka-transactions', ['--bootstrap-server', address, 'list', '--state-filter', 'Unknown']);
+  assert.equal(unknownState.code, 1);
+  assert.match(unknownState.stderr, /does not recognize transaction states: Unknown/u);
+  const missingTransaction = await run('kafka-transactions', ['--bootstrap-server', address, 'describe', '--transactional-id', 'missing']);
+  assert.equal(missingTransaction.code, 1);
+  assert.match(missingTransaction.stderr, /DescribeTransactions failed/u);
+  const missingOffset = await run('kafka-transactions', ['--bootstrap-server', address, 'abort', '--topic', 'admin-cli',
+    '--partition', '1', '--start-offset', '999']);
+  assert.equal(missingOffset.code, 1);
+  assert.match(missingOffset.stderr, /No open transaction starts at offset 999/u);
+  const missingTopic = await run('kafka-transactions', ['--bootstrap-server', address, 'find-hanging', '--topic', 'missing']);
+  assert.equal(missingTopic.code, 1);
+  assert.match(missingTopic.stderr, /could not describe topic missing/u);
   assert.match(await transactions('abort', '--topic', 'admin-cli', '--partition', '1', '--producer-id',
     String(active.producerId), '--producer-epoch', String(active.producerEpoch),
     `--coordinator-epoch=${active.coordinatorEpoch}`), /Aborted transaction/u);
