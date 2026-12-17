@@ -98,3 +98,52 @@ test('regex subscriptions, static members and UUID ordering are deterministic', 
   assert.ok(compareKafkaUuids(topicId(1), topicId(2)) < 0);
   assert.ok(compareKafkaUuids('not-a-uuid', 'other') < 0);
 });
+
+test('range and uniform assignments favor local replicas across matching topics', () => {
+  const { topics, members, manager, group } = fixture([6, 6], [[0, 1], [0, 1]], ['a', 'b']);
+  for (const topic of topics) {
+    for (const partition of topic.partitions) {partition.replicas = [partition.partition < 3 ? 2 : 1];}
+  }
+  for (const assignor of ['range', 'uniform']) {
+    const result = computeConsumerGroupTargetAssignments(group, manager, assignor, undefined, true);
+    verifyAssignments(result, topics, members);
+    for (const [memberId, assignments] of result) {
+      const rack = members.get(memberId).metadata.rackId;
+      let count = 0;
+      for (const { topicId: id, partitions } of assignments) {
+        const topic = topics.find((entry) => entry.id === id);
+        for (const partition of partitions) {
+          count += 1;
+          assert.equal(manager.getBrokerRegistration(topic.partitions[partition].replicas[0]).rack, rack);
+        }
+      }
+      assert.equal(count, 6);
+    }
+  }
+});
+
+test('assignments remain complete through changing subscriptions and partition counts', () => {
+  let seed = 17;
+  const next = (limit) => {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    return seed % limit;
+  };
+  for (let round = 0; round < 40; round += 1) {
+    const counts = Array.from({ length: 4 }, () => 1 + next(6));
+    const subscriptions = Array.from({ length: 2 + next(4) }, () =>
+      counts.flatMap((_, topic) => next(3) === 0 ? [] : [topic]));
+    const { topics, members, manager, group } = fixture(counts, subscriptions);
+    for (const assignor of ['range', 'uniform']) {
+      group.targetAssignments = new Map();
+      const initial = computeConsumerGroupTargetAssignments(group, manager, assignor, undefined, true);
+      verifyAssignments(initial, topics, members);
+      group.targetAssignments = initial;
+      for (const member of members.values()) {
+        member.metadata.subscribedTopicNames = member.metadata.subscribedTopicNames.filter(() => next(3) !== 0);
+      }
+      topics[0].partitions.push({ partition: topics[0].partitions.length, replicas: [1] });
+      const changed = computeConsumerGroupTargetAssignments(group, manager, assignor, undefined, true);
+      verifyAssignments(changed, topics, members);
+    }
+  }
+});
