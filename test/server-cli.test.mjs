@@ -94,6 +94,14 @@ test('server CLI starts from properties and honors an explicit node ID', { timeo
     'log.remote.copy.lag.bytes=0', 'log.message.timestamp.type=CreateTime',
     'log.message.timestamp.before.max.ms=9223372036854775807', 'log.message.timestamp.after.max.ms=9223372036854775807',
     'group.consumer.rack.aware.assignment.enable=true', 'group.consumer.migration.policy=bidirectional',
+    'group.consumer.heartbeat.interval.ms=4000', 'group.consumer.session.timeout.ms=45000',
+    'group.consumer.max.size=100', 'group.max.size=200',
+    'group.share.heartbeat.interval.ms=4000', 'group.share.session.timeout.ms=45000',
+    'group.share.max.size=100', 'group.share.delivery.count.limit=7',
+    'group.share.record.lock.duration.ms=40000', 'group.share.partition.max.record.locks=3000',
+    'group.share.max.share.sessions=3000', 'group.streams.heartbeat.interval.ms=4000',
+    'group.streams.session.timeout.ms=45000', 'group.streams.max.size=100',
+    'group.streams.internal.topic.creation.timeout.ms=30000',
     'group.streams.num.standby.replicas=0', 'group.streams.max.standby.replicas=1',
     'group.streams.rack.aware.assignment.tags=zone,rack', '',
   ].join('\n'));
@@ -127,6 +135,13 @@ test('server CLI starts from properties and honors an explicit node ID', { timeo
   assert.match(stdout, /Kafka controller listening on 127\.0\.0\.1:/u);
   client = new KafkaClient({ brokers: [`127.0.0.1:${port}`], connectionTimeoutMs: 5_000 });
   await client.connect();
+  const configs = await client.describeConfigs({ resources: [{ resourceType: 4, resourceName: '1' }] });
+  assert.equal(configs.results[0].errorCode, 0);
+  const values = new Map(configs.results[0].configs.map(({ name, value }) => [name, value]));
+  assert.equal(values.get('group.share.delivery.count.limit'), '7');
+  assert.equal(values.get('group.share.record.lock.duration.ms'), '40000');
+  assert.equal(values.get('group.share.partition.max.record.locks'), '3000');
+  assert.equal(values.get('group.share.max.share.sessions'), '3000');
   client.disconnect();
   child.kill('SIGTERM');
   assert.deepEqual(await exited, { code: 0, signal: null });
