@@ -281,7 +281,6 @@ function protobufLogicalSchema(schema: ParsedSchema): LogicalSchema {
   }
   const messageNode = (message: ProtoMessage, fullName: string, active: Set<string>): LogicalType => {
     if (active.has(fullName)) {return { type: 'NAMED_TYPE_REF', nullable: false, ref: fullName };}
-    const namespace = fullName.slice(0, Math.max(0, fullName.lastIndexOf('.')));
     const realOneofs = new Map(message.oneofs.filter((oneof) => !oneof.synthetic).map((oneof) => [oneof.name, oneof]));
     const emitted = new Set<string>();
     const fields: LogicalField[] = [];
@@ -297,14 +296,14 @@ function protobufLogicalSchema(schema: ParsedSchema): LogicalSchema {
             branches: oneof.fields.map((member): LogicalField => ({
               name: member.name,
               fieldNumber: member.number,
-              schema: fieldNode(member, namespace, true),
+              schema: fieldNode(member, fullName, true),
               ...protoMetadata(member.options, 'field'),
             })),
           },
         });
         continue;
       }
-      const typeName = qualify(field.type, namespace);
+      const typeName = qualify(field.type, fullName);
       const typeMessage = messages.has(typeName);
       const explicitlyOptional = field.label === 'optional' && field.labelSpecified;
       const params = protoFieldParams(field);
@@ -315,18 +314,18 @@ function protobufLogicalSchema(schema: ParsedSchema): LogicalSchema {
       let hasDefault = false;
       if (field.mapKeyType) {
         const key = protoScalarNode(field.mapKeyType, {}, false);
-        const value = fieldNode(field, namespace, false);
+        const value = fieldNode(field, fullName, false);
         fieldSchema = params['flink.type'] === 'multiset'
           ? { type: 'MULTISET', nullable: false, element: key }
           : { type: 'MAP', nullable: false, key, value };
         defaultValue = {};
         hasDefault = true;
       } else if (field.label === 'repeated') {
-        fieldSchema = { type: 'ARRAY', nullable: false, element: fieldNode(field, namespace, false) };
+        fieldSchema = { type: 'ARRAY', nullable: false, element: fieldNode(field, fullName, false) };
         defaultValue = [];
         hasDefault = true;
       } else {
-        fieldSchema = fieldNode(field, namespace, fieldNullable);
+        fieldSchema = fieldNode(field, fullName, fieldNullable);
         const defaultOption = field.options.find((entry) => entry.name === 'default');
         if (defaultOption) {
           defaultValue = defaultOption.value;

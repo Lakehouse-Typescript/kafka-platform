@@ -68,3 +68,29 @@ test('Protobuf DDL validates field numbers, enum values and collection keys', ()
     ["USING TYPE Remote FOR REF 'https://example.test/remote'; STRUCT R (item Remote); TYPE R;", /URI imports are supported only/u],
   ]) {assert.throws(() => compile(ddl), message, ddl);}
 });
+
+test('Protobuf restores nullable collection wrappers in logical schemas', () => {
+  const native = compile('STRUCT Order (tags ARRAY<STRING NOT NULL>, labels MAP<STRING NOT NULL, STRING NOT NULL>, ' +
+    'flags MULTISET<STRING NOT NULL>); TYPE Order;');
+  const fields = provider.toLogicalSchema(provider.parse(native)).root.fields;
+  assert.deepEqual(fields.map(({name, schema}) => [name, schema.type, schema.nullable]), [
+    ['tags', 'ARRAY', true], ['labels', 'MAP', true], ['flags', 'MULTISET', true],
+  ]);
+  assert.equal(fields[0].schema.element.type, 'VARCHAR');
+  assert.equal(fields[1].schema.key.type, 'VARCHAR');
+  assert.equal(fields[1].schema.value.type, 'VARCHAR');
+  assert.equal(fields[2].schema.element.type, 'VARCHAR');
+});
+
+test('Protobuf resolves nested names from the enclosing message scope', () => {
+  const native = 'syntax = "proto3"; package shop; message Order { ' +
+    'message Detail { message Item { string id = 1; } Item current = 1; } ' +
+    'Detail detail = 1; map<string, Detail> history = 2; ' +
+    'oneof choice { Detail.Item item = 3; string note = 4; } }';
+  const logical = provider.toLogicalSchema(provider.parse(native));
+  const [detail, history, choice] = logical.root.fields;
+  assert.equal(detail.schema.ref, 'shop.Order.Detail');
+  assert.equal(history.schema.value.ref, 'shop.Order.Detail');
+  assert.equal(choice.schema.branches[0].schema.ref, 'shop.Order.Detail.Item');
+  assert.equal(logical.namedTypes['shop.Order.Detail'].fields[0].schema.ref, 'shop.Order.Detail.Item');
+});
