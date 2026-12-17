@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { appendFile, mkdir, mkdtemp, readFile, readdir, rename, rm, unlink, writeFile } from 'node:fs/promises';
+import fsPromises, { appendFile, mkdir, mkdtemp, readFile, readdir, rename, rm, unlink, writeFile } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { KafkaProtocolError } from '../../dist/errors.js';
@@ -2384,6 +2385,66 @@ test('partition log removes temporary index files after a failed replacement', a
   await log.persistSegmentIndexes(segment);
   const fetched = await log.fetch(0n, 1_000_000);
   assert.equal(decodeRecordSetWithPosition(fetched.records).records.length, 1);
+});
+
+test('partition log restores or closes safely when a delayed compaction replacement fails', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'kafka-delayed-compaction-'));
+  const openLogs = [];
+  t.after(async () => {
+    await Promise.all(openLogs.map((log) => log.close()));
+    await rm(root, { recursive: true, force: true });
+  });
+  for (const failure of ['rename', 'directory-sync']) {
+    const path = join(root, `${failure}.log`);
+    const settings = options(path, { fileDeleteDelayMs: 60_000n });
+    const log = await KafkaPartitionLog.open(settings);
+    openLogs.push(log);
+    await log.append(batch('key', 'value', 100));
+    await log.advanceHighWatermark(1n);
+    const segment = log.segments[0];
+    const contents = await readFile(segment.path);
+    const originalRename = fsPromises.rename;
+    const originalOpen = fsPromises.open;
+    let renamed = false;
+    let injected = false;
+    fsPromises.rename = async (from, to) => {
+      if (String(from).includes('.cleaning.')) {
+        if (failure === 'rename') {injected = true; throw new Error('rename failed');}
+        await originalRename(from, to);
+        renamed = true;
+        return;
+      }
+      return originalRename(from, to);
+    };
+    fsPromises.open = async (file, flags, ...args) => {
+      if (failure === 'directory-sync' && renamed && file === root && flags === 'r') {
+        injected = true;
+        throw new Error('directory unavailable');
+      }
+      return originalOpen(file, flags, ...args);
+    };
+    syncBuiltinESMExports();
+    try {
+      await assert.rejects(log.replaceCompactedSegmentFile(segment, contents), /could not be compacted/u);
+    } finally {
+      fsPromises.rename = originalRename;
+      fsPromises.open = originalOpen;
+      syncBuiltinESMExports();
+    }
+    assert.equal(injected, true);
+    assert.equal(log.closed, failure === 'directory-sync');
+    assert.deepEqual(await readFile(segment.path), contents);
+    assert.equal((await readdir(root)).some((entry) => entry.includes('.cleaning.')), false);
+    if (failure === 'directory-sync') {
+      const reopened = await KafkaPartitionLog.open(settings);
+      openLogs.push(reopened);
+      const fetched = await reopened.fetch(0n, 1_000_000);
+      assert.equal(Buffer.from(decodeRecordSetWithPosition(fetched.records).records[0].value).toString(), 'value');
+    } else {
+      const fetched = await log.fetch(0n, 1_000_000);
+      assert.equal(Buffer.from(decodeRecordSetWithPosition(fetched.records).records[0].value).toString(), 'value');
+    }
+  }
 });
 
 test('partition log validates producer snapshots and persisted time indexes', async (t) => {
