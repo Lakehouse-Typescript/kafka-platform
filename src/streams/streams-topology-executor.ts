@@ -1,4 +1,5 @@
 import { KafkaProtocolError } from '../errors.js';
+import { appendArray } from '../utils/array.js';
 import type { KafkaConsumerPartition, KafkaConsumerRecord } from '../client/kafka-consumer.js';
 import type {
   KafkaStreamsRepartitionTopic,
@@ -69,8 +70,8 @@ export class KafkaStreamsTopologyExecutor {
     threadIndex: number,
   ): Promise<readonly KafkaStreamsWindowJoinBatch[]> {
     const messages: KafkaStreamsRecord<unknown, unknown>[] = [{
-      key: branch.sourceKeySerde.deserialize(source.key),
-      value: branch.sourceValueSerde.deserialize(source.value),
+      key: branch.sourceKeySerde.deserialize(source.key, source.headers),
+      value: branch.sourceValueSerde.deserialize(source.value, source.headers),
       timestamp: source.timestamp,
       headers: source.headers,
       recordContext: context,
@@ -119,7 +120,7 @@ export class KafkaStreamsTopologyExecutor {
         ));
         for (const output of outputs) {
           const batch = outputBatches.get(output.topic) ?? { topic: output.topic, messages: [] };
-          batch.messages.push(...output.messages);
+          appendArray(batch.messages, output.messages);
           outputBatches.set(output.topic, batch);
         }
       }
@@ -168,7 +169,7 @@ export class KafkaStreamsTopologyExecutor {
       );
       for (const output of outputs) {
         const batch = outputBatches.get(output.topic) ?? { topic: output.topic, messages: [] };
-        batch.messages.push(...output.messages);
+        appendArray(batch.messages, output.messages);
         outputBatches.set(output.topic, batch);
       }
     }
@@ -196,7 +197,7 @@ export class KafkaStreamsTopologyExecutor {
       if (operation.kind === 'processor') {
         const processorMessages: KafkaStreamsRecord<unknown, unknown>[] = [];
         for (const message of messages) {
-          processorMessages.push(...await this.options.processorRuntime.process(
+          appendArray(processorMessages, await this.options.processorRuntime.process(
             operation,
             [message],
             source,

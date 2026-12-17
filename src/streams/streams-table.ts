@@ -451,6 +451,7 @@ export class KafkaKTable<Key, Value> {
     if (!this.stream.belongsToSameBuilder(other.stream)) {
       throw new KafkaProtocolError('Kafka Streams table joins require tables from the same builder');
     }
+    this.stream.registerCoPartitionWith(other.stream);
     const leftStateStore = this.stateStoreForJoin();
     const rightStateStore = other.stateStoreForJoin();
     const keySerde = options.keySerde ?? leftStateStore.keySerde as KafkaStreamsSerde<Key>;
@@ -464,7 +465,7 @@ export class KafkaKTable<Key, Value> {
     );
     this.attachState();
     other.attachState();
-    const leftOperation: KafkaStreamsOperation = {
+    const leftOperation: Extract<KafkaStreamsOperation, { readonly kind: 'table-table-join' }> = {
       kind: 'table-table-join',
       leftStateStore,
       rightStateStore,

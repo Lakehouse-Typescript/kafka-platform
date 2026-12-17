@@ -9,6 +9,11 @@ import { KafkaProtocolError } from '../errors.js';
 import { compileKafkaStreamsTopicPattern } from './streams-pattern.js';
 import type { KafkaRecordHeader } from '../protocol/produce.js';
 
+export function isKafkaStreamsStateStoreSource(topic: string, store: KafkaStreamsStateStore,
+  sourceTopics: readonly string[] | undefined, physicalTopicName: (topic: string) => string): boolean {
+  return (sourceTopics ?? [store.sourceTopic]).some((source) => physicalTopicName(source) === topic);
+}
+
 export function validateKafkaStreamsInternalTopicName(topicName: string, topicKind: string): void {
   if (topicName.length > 249 || !/^[a-zA-Z0-9._-]+$/.test(topicName) ||
     topicName === '.' || topicName === '..') {

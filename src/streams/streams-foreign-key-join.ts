@@ -1,5 +1,5 @@
 import { KafkaProtocolError } from '../errors.js';
-import type { KafkaStreamsSerde } from './serde.js';
+import { kafkaStreamsLongSerde, type KafkaStreamsSerde } from './serde.js';
 
 export type KafkaStreamsTaggedForeignKey<Key> =
   | { readonly kind: 'null' }
@@ -8,6 +8,41 @@ export type KafkaStreamsTaggedForeignKey<Key> =
 export interface KafkaStreamsForeignKeyJoinRow<Key, Value> {
   readonly key: Key;
   readonly value: Value;
+}
+
+export interface KafkaStreamsForeignKeyRevision<Value> {
+  readonly revision: bigint;
+  readonly value: Value | null;
+}
+
+export function kafkaStreamsForeignKeyRevisionSerde<Value>(
+  valueSerde: KafkaStreamsSerde<Value>,
+): KafkaStreamsSerde<KafkaStreamsForeignKeyRevision<Value>> {
+  return {
+    serialize(revised) {
+      if (revised === null) {
+        return null;
+      }
+      if (revised.revision <= 0n) {
+        throw new KafkaProtocolError('Kafka Streams foreign-key join revision must be positive');
+      }
+      const revision = serializeRequired(kafkaStreamsLongSerde, revised.revision, 'revision');
+      const value = revised.value === null ? null : serializeRequired(valueSerde, revised.value, 'revision value');
+      return serializePair(revision, value);
+    },
+    deserialize(bytes) {
+      if (bytes === null) {
+        return null;
+      }
+      const [revisionBytes, valueBytes] = deserializePair(bytes);
+      const revision = kafkaStreamsLongSerde.deserialize(revisionBytes);
+      const value = valueBytes === null ? null : valueSerde.deserialize(valueBytes);
+      if (revision === null || revision <= 0n || (valueBytes !== null && value === null)) {
+        throw new KafkaProtocolError('Kafka Streams foreign-key join revision is invalid');
+      }
+      return { revision, value };
+    },
+  };
 }
 
 export function kafkaStreamsForeignKeyJoinRowSerde<Key, Value>(

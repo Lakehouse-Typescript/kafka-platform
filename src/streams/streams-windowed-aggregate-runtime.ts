@@ -1,4 +1,5 @@
 import { KafkaProtocolError } from '../errors.js';
+import { appendArray } from '../utils/array.js';
 import type { KafkaConsumerRecord } from '../client/kafka-consumer.js';
 import type {
   KafkaStreamsRecord,
@@ -11,6 +12,7 @@ import type {
 import type { KafkaStreamsWindowJoinBatch, KafkaStreamsWindowJoinStoredValue } from './streams-window-join-runtime.js';
 import {
   cloneStateStoreValue,
+  isKafkaStreamsStateStoreSource,
   stateKeyFromId,
   stateKeyId,
   stateStoreTopicName,
@@ -121,7 +123,7 @@ export class KafkaStreamsWindowedAggregateProcessor {
     applicationId: string,
     physicalTopicName: (topicName: string) => string,
   ): Promise<KafkaStreamsRecord<unknown, unknown>[]> {
-    if (source.topic !== physicalTopicName(operation.stateStore.sourceTopic)) {
+    if (!isKafkaStreamsStateStoreSource(source.topic, operation.stateStore, operation.sourceTopics, physicalTopicName)) {
       throw new KafkaProtocolError(
         `Kafka Streams windowed aggregate received a record from unexpected source ${source.topic}`,
       );
@@ -233,7 +235,7 @@ export class KafkaStreamsWindowedAggregateProcessor {
     applicationId: string,
     physicalTopicName: (topicName: string) => string,
   ): Promise<KafkaStreamsRecord<unknown, unknown>[]> {
-    if (source.topic !== physicalTopicName(operation.stateStore.sourceTopic)) {
+    if (!isKafkaStreamsStateStoreSource(source.topic, operation.stateStore, operation.sourceTopics, physicalTopicName)) {
       throw new KafkaProtocolError(
         `Kafka Streams sliding aggregate received a record from unexpected source ${source.topic}`,
       );
@@ -337,7 +339,7 @@ export class KafkaStreamsWindowedAggregateProcessor {
           changelogTopic,
           outputBatches,
         );
-      outputs.push(...outputsForMessage);
+      appendArray(outputs, outputsForMessage);
     }
     return outputs;
   }
@@ -757,7 +759,7 @@ export class KafkaStreamsWindowedAggregateProcessor {
     applicationId: string,
     physicalTopicName: (topicName: string) => string,
   ): Promise<KafkaStreamsRecord<unknown, unknown>[]> {
-    if (source.topic !== physicalTopicName(operation.stateStore.sourceTopic)) {
+    if (!isKafkaStreamsStateStoreSource(source.topic, operation.stateStore, operation.sourceTopics, physicalTopicName)) {
       throw new KafkaProtocolError(
         `Kafka Streams session aggregate received a record from unexpected source ${source.topic}`,
       );

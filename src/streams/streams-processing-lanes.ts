@@ -1,4 +1,5 @@
 import type { KafkaConsumerRecord } from '../client/kafka-consumer.js';
+import { appendArray } from '../utils/array.js';
 import { KafkaStreamsTaskId } from './streams-task-id.js';
 import type { KafkaStreamsWindowJoinBatch } from './streams-window-join-runtime.js';
 
@@ -81,7 +82,7 @@ export function mergeKafkaStreamsOutputBatches(
   for (const source of sources) {
     for (const [topic, batch] of source) {
       const combinedBatch = target.get(topic) ?? { topic, messages: [] };
-      combinedBatch.messages.push(...batch.messages);
+      appendArray(combinedBatch.messages, batch.messages);
       target.set(topic, combinedBatch);
     }
   }

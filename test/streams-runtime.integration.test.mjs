@@ -5,10 +5,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { KafkaClient } from '../dist/client/kafka-client.js';
+import { positiveMurmur2 } from '../dist/client/kafka-client-shared.js';
 import { KafkaConsumer } from '../dist/client/kafka-consumer.js';
 import { KafkaBrokerError } from '../dist/errors.js';
 import { illegalGeneration, staleMemberEpoch } from '../dist/protocol/error-codes.js';
-import { KafkaStreams, KafkaStreamsBuilder, kafkaStreamsLongSerde, kafkaStreamsStringSerde } from '../dist/streams/index.js';
+import {
+  KafkaStreams, KafkaStreamsBuilder, KeyQuery, StateQueryRequest,
+  kafkaStreamsJsonSerde, kafkaStreamsLongSerde, kafkaStreamsStringSerde,
+} from '../dist/streams/index.js';
 import { formatKafkaStorage } from '../dist/storage/storage-format.js';
 import { createTestBrokerServer } from './fixtures/broker-test-harness.mjs';
 import { controllerTestTls } from './fixtures/controller-tls.mjs';
@@ -135,6 +139,17 @@ test('Streams restores state across both processing guarantees and group protoco
         }
         assert.deepEqual(aggregated.map(({ key, value }) => [Buffer.from(key).toString(), Buffer.from(value).readBigInt64BE()]),
           [['a', 1n], ['c', 1n], ['a', 2n]]);
+        if (guarantee === 'at_least_once' && groupProtocol === 'classic') {
+          assert.equal(streams.store('counts').get('a').value, 2n);
+          const request = StateQueryRequest.inStore('counts').withQuery(KeyQuery.withKey('a'))
+            .withPartitions([0]).requireActive().enableExecutionInfo();
+          const result = streams.query(request).getOnlyPartitionResult();
+          assert.equal(result.isSuccess(), true);
+          assert.equal(result.getResult(), 2n);
+          const lag = (await streams.allLocalStorePartitionLags()).get('counts')?.get(0);
+          assert.ok(lag);
+          assert.equal(lag.offsetLag, 0n);
+        }
         await countConsumer.commit();
       } finally {
         await consumer.close();
@@ -176,6 +191,413 @@ test('Streams restores state across both processing guarantees and group protoco
     client?.disconnect();
     await broker?.close();
     await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('Streams co-group shares and restores state across source topics', { timeout: 120_000 }, async () => {
+  const root = await mkdtemp(join(tmpdir(), 'kafka-streams-cogroup-'));
+  const instances = [];
+  let broker;
+  let client;
+  let reader;
+  try {
+    const started = await startBroker(root);
+    broker = started.broker;
+    client = new KafkaClient({ brokers: started.brokers });
+    const created = await client.createTopics({ topics: ['left', 'right', 'out'].map((name) => ({
+      name, numPartitions: 1, replicationFactor: 1,
+    })) });
+    assert.deepEqual(created.topics.map(({ errorCode }) => errorCode), [0, 0, 0]);
+    const builder = new KafkaStreamsBuilder();
+    const serdes = { keySerde: kafkaStreamsStringSerde, valueSerde: kafkaStreamsStringSerde };
+    const left = builder.stream('left', serdes).groupByKey();
+    const right = builder.stream('right', serdes).groupByKey();
+    left.cogroup((_key, _value, current) => (current ?? 0n) + 1n)
+      .cogroup(right, (_key, _value, current) => (current ?? 0n) + 10n)
+      .aggregate(() => 0n, { storeName: 'sum', valueSerde: kafkaStreamsLongSerde })
+      .toStream().to('out');
+    const topology = builder.build();
+    const start = async (directory) => {
+      const streams = new KafkaStreams(topology, {
+        applicationId: 'cogroup-app', brokers: started.brokers, stateDir: join(root, directory),
+        processingGuarantee: 'exactly_once_v2', groupProtocol: 'classic',
+      });
+      const run = streams.run();
+      void run.catch(() => undefined);
+      instances.push({ streams, run });
+      await withTimeout(Promise.race([
+        streams.waitUntilReady(),
+        run.then(() => { throw new Error('Streams stopped before becoming ready'); }),
+      ]), 30_000, 'co-group readiness');
+      return { streams, run };
+    };
+    const receive = async (expected) => {
+      const signal = AbortSignal.timeout(30_000);
+      let records = [];
+      while (records.length === 0) {records = await reader.poll({ signal });}
+      assert.deepEqual(records.map(({ key, value }) =>
+        [Buffer.from(key).toString(), Buffer.from(value).readBigInt64BE()]), [['key', expected]]);
+    };
+    const first = await start('first');
+    reader = client.consumer({ groupId: 'cogroup-reader', autoOffsetReset: 'earliest', fetchMaxWaitMs: 100 });
+    await reader.subscribe(['out']);
+    await client.send({ topic: 'left', messages: [{ key: 'key', value: 'left' }] });
+    await receive(1n);
+    await client.send({ topic: 'right', messages: [{ key: 'key', value: 'right' }] });
+    await receive(11n);
+    assert.equal(await first.streams.close({ timeoutMs: 20_000, groupMembershipOperation: 'LEAVE_GROUP' }), true);
+    await first.run;
+    const restored = await start('restored');
+    await client.send({ topic: 'right', messages: [{ key: 'key', value: 'again' }] });
+    await receive(21n);
+    assert.equal(await restored.streams.close({ timeoutMs: 20_000, groupMembershipOperation: 'LEAVE_GROUP' }), true);
+    await restored.run;
+  } finally {
+    await reader?.close();
+    for (const { streams, run } of instances) {
+      await streams.close({ timeoutMs: 20_000, groupMembershipOperation: 'LEAVE_GROUP' }).catch(() => undefined);
+      await run.catch(() => undefined);
+    }
+    client?.disconnect();
+    await broker?.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+for (const groupProtocol of ['classic', 'streams']) {
+  test(`Streams assigns shared co-group state as one task with the ${groupProtocol} protocol`, { timeout: 180_000 }, async () => {
+    const root = await mkdtemp(join(tmpdir(), 'kafka-streams-shared-task-'));
+    const instances = [];
+    const failures = [];
+    let broker;
+    let client;
+    let reader;
+    try {
+      const started = await startBroker(root);
+      broker = started.broker;
+      client = new KafkaClient({ brokers: started.brokers });
+      const created = await client.createTopics({ topics: ['left', 'right', 'out'].map((name) => ({
+        name, numPartitions: 2, replicationFactor: 1,
+      })) });
+      assert.deepEqual(created.topics.map(({ errorCode }) => errorCode), [0, 0, 0]);
+      const builder = new KafkaStreamsBuilder();
+      const serdes = { keySerde: kafkaStreamsStringSerde, valueSerde: kafkaStreamsStringSerde };
+      builder.stream('left', serdes).groupByKey().cogroup((_key, _value, sum) => (sum ?? 0n) + 1n)
+        .cogroup(builder.stream('right', serdes).groupByKey(), (_key, _value, sum) => (sum ?? 0n) + 10n)
+        .aggregate(() => 0n, { storeName: 'sum', valueSerde: kafkaStreamsLongSerde }).toStream().to('out');
+      const topology = builder.build();
+      const start = async (name) => {
+        const streams = new KafkaStreams(topology, {
+          applicationId: 'shared-task-app', brokers: started.brokers, stateDir: join(root, name),
+          processingGuarantee: 'exactly_once_v2', groupProtocol,
+        });
+        const run = streams.run();
+        void run.catch((cause) => failures.push(cause));
+        const instance = { streams, run };
+        instances.push(instance);
+        await withTimeout(Promise.race([
+          streams.waitUntilReady(),
+          run.then(() => { throw new Error('Streams stopped before becoming ready'); }),
+        ]), 30_000, 'shared task readiness');
+        return instance;
+      };
+      const tasks = ({ streams }) => {
+        if (failures.length > 0) {
+          throw failures[0];
+        }
+        return streams.state === 'running'
+          ? streams.metadataForLocalThreads().flatMap(({ activeTasks }) => activeTasks.map(String))
+          : [];
+      };
+      const first = await start('first');
+      const second = await start('second');
+      await waitForCondition(() => {
+        const left = tasks(first);
+        const right = tasks(second);
+        return left.length === 1 && right.length === 1 && left[0] !== right[0];
+      }, 'shared tasks to be distributed', 60_000);
+      reader = client.consumer({ groupId: 'shared-task-reader', autoOffsetReset: 'earliest', isolationLevel: 'read_committed', fetchMaxWaitMs: 100 });
+      await reader.subscribe(['out']);
+      const receive = async (expected) => {
+        const signal = AbortSignal.timeout(30_000);
+        let records = [];
+        while (records.length === 0) {records = await reader.poll({ signal });}
+        assert.deepEqual(records.map(({ value }) => Buffer.from(value).readBigInt64BE()), [expected]);
+      };
+      await client.send({ topic: 'left', messages: [{ partition: 0, key: 'key', value: 'left' }] });
+      await receive(1n);
+      await client.send({ topic: 'right', messages: [{ partition: 0, key: 'key', value: 'right' }] });
+      await receive(11n);
+      const owner = tasks(first).includes('0_0') ? first : second;
+      const remaining = owner === first ? second : first;
+      assert.equal(await owner.streams.close({ timeoutMs: 20_000, groupMembershipOperation: 'LEAVE_GROUP' }), true);
+      await owner.run;
+      await waitForCondition(() => tasks(remaining).length === 2, 'the remaining instance to restore both tasks', 60_000);
+      await client.send({ topic: 'right', messages: [{ partition: 0, key: 'key', value: 'again' }] });
+      await receive(21n);
+    } finally {
+      await reader?.close();
+      for (const { streams, run } of instances) {
+        await streams.close({ timeoutMs: 20_000, groupMembershipOperation: 'LEAVE_GROUP' }).catch(() => undefined);
+        await run.catch(() => undefined);
+      }
+      client?.disconnect();
+      await broker?.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+}
+
+test('Streams chained table joins process each source', { timeout: 120_000 }, async () => {
+  const root = await mkdtemp(join(tmpdir(), 'kafka-streams-table-join-'));
+  let broker;
+  let client;
+  let reader;
+  let streams;
+  let run;
+  try {
+    const started = await startBroker(root);
+    broker = started.broker;
+    client = new KafkaClient({ brokers: started.brokers });
+    const created = await client.createTopics({ topics: ['a', 'b', 'c', 'out'].map((name) => ({
+      name, numPartitions: 1, replicationFactor: 1,
+    })) });
+    assert.deepEqual(created.topics.map(({ errorCode }) => errorCode), [0, 0, 0, 0]);
+    const builder = new KafkaStreamsBuilder();
+    const serdes = { keySerde: kafkaStreamsStringSerde, valueSerde: kafkaStreamsStringSerde };
+    const a = builder.table('a', serdes);
+    const b = builder.table('b', serdes);
+    const c = builder.table('c', serdes);
+    a.outerJoin(b, (_key, left, right) => `${left ?? '-'}+${right ?? '-'}`, { storeName: 'ab' })
+      .outerJoin(c, (_key, left, right) => `${left ?? '-'}/${right ?? '-'}`, { storeName: 'abc' })
+      .toStream().to('out');
+    streams = new KafkaStreams(builder.build(), {
+      applicationId: 'table-join-app', brokers: started.brokers, stateDir: join(root, 'state'),
+      processingGuarantee: 'exactly_once_v2', groupProtocol: 'classic',
+    });
+    run = streams.run();
+    void run.catch(() => undefined);
+    await withTimeout(Promise.race([
+      streams.waitUntilReady(),
+      run.then(() => { throw new Error('Streams stopped before becoming ready'); }),
+    ]), 30_000, 'table join readiness');
+    reader = client.consumer({ groupId: 'table-join-reader', autoOffsetReset: 'earliest', fetchMaxWaitMs: 100 });
+    await reader.subscribe(['out']);
+    for (const [topic, value, expected] of [
+      ['a', 'a', 'a+-/-'], ['c', 'c', 'a+-/c'], ['b', 'b', 'a+b/c'], ['b', null, 'a+-/c'],
+    ]) {
+      await client.send({ topic, messages: [{ key: 'key', value }] });
+      const signal = AbortSignal.timeout(30_000);
+      let records = [];
+      while (records.length === 0) {records = await reader.poll({ signal });}
+      assert.deepEqual(records.map(({ value: result }) => Buffer.from(result).toString()), [expected]);
+    }
+  } finally {
+    await reader?.close();
+    if (streams) {
+      await streams.close({ timeoutMs: 20_000, groupMembershipOperation: 'LEAVE_GROUP' });
+      await run?.catch(() => undefined);
+    }
+    client?.disconnect();
+    await broker?.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('Streams foreign-key joins materialize and restore their output for downstream tables', { timeout: 180_000 }, async () => {
+  const root = await mkdtemp(join(tmpdir(), 'kafka-streams-foreign-join-'));
+  const instances = [];
+  let broker;
+  let client;
+  let reader;
+  try {
+    const started = await startBroker(root);
+    broker = started.broker;
+    client = new KafkaClient({ brokers: started.brokers });
+    const created = await client.createTopics({ topics: ['orders', 'customers', 'events', 'joined', 'out'].map((name) => ({
+      name, numPartitions: name === 'customers' ? 3 : 2, replicationFactor: 1,
+    })) });
+    assert.deepEqual(created.topics.map(({ errorCode }) => errorCode), [0, 0, 0, 0, 0]);
+    const builder = new KafkaStreamsBuilder();
+    const strings = { keySerde: kafkaStreamsStringSerde, valueSerde: kafkaStreamsStringSerde };
+    const orders = builder.table('orders', { keySerde: kafkaStreamsStringSerde, valueSerde: kafkaStreamsJsonSerde() });
+    const customers = builder.table('customers', strings);
+    const joined = orders.leftJoin(customers, (_key, order) => order.customer,
+      (_key, order, customer) => `${order.amount}:${customer ?? '-'}`,
+      { storeName: 'order-customers', valueSerde: kafkaStreamsStringSerde });
+    joined.toStream().to('joined');
+    builder.stream('events', strings)
+      .leftJoin(joined, (_key, event, order) => `${event}:${order ?? '-'}`, { valueSerde: kafkaStreamsStringSerde })
+      .to('out');
+    const topology = builder.build();
+    const start = async (directory) => {
+      const streams = new KafkaStreams(topology, {
+        applicationId: 'foreign-join-app', brokers: started.brokers, stateDir: join(root, directory),
+        processingGuarantee: 'exactly_once_v2', groupProtocol: 'classic',
+      });
+      const run = streams.run();
+      const stopped = run.then(() => { throw new Error('Streams stopped during the join'); });
+      void stopped.catch(() => undefined);
+      const instance = { streams, run, stopped };
+      instances.push(instance);
+      await withTimeout(Promise.race([streams.waitUntilReady(), stopped]), 30_000, 'foreign-key join readiness');
+      return instance;
+    };
+    const receive = async (instance, topic, key, value) => {
+      const signal = AbortSignal.timeout(30_000);
+      while (true) {
+        const records = await Promise.race([reader.poll({ signal }), instance.stopped]);
+        if (records.some((record) => record.topic === topic && record.key !== null &&
+          Buffer.from(record.key).toString() === key &&
+          (record.value === null ? null : Buffer.from(record.value).toString()) === value)) {
+          return;
+        }
+      }
+    };
+    const first = await start('first');
+    reader = client.consumer({ groupId: 'foreign-join-reader', autoOffsetReset: 'earliest', isolationLevel: 'read_committed', fetchMaxWaitMs: 100 });
+    await reader.subscribe(['joined', 'out']);
+    await client.send({ topic: 'customers', messages: [{ key: 'c1', value: 'Alice' }] });
+    await client.send({ topic: 'orders', messages: [{ key: 'o1', value: JSON.stringify({ customer: 'c1', amount: 42 }) }] });
+    await receive(first, 'joined', 'o1', '42:Alice');
+    await client.send({ topic: 'events', messages: [{ key: 'o1', value: 'first' }] });
+    await receive(first, 'out', 'o1', 'first:42:Alice');
+    assert.equal(await first.streams.close({ timeoutMs: 20_000, groupMembershipOperation: 'LEAVE_GROUP' }), true);
+    await first.run;
+    const restored = await start('restored');
+    await client.send({ topic: 'customers', messages: [{ key: 'c1', value: 'Bob' }] });
+    await receive(restored, 'joined', 'o1', '42:Bob');
+    await client.send({ topic: 'events', messages: [{ key: 'o1', value: 'second' }] });
+    await receive(restored, 'out', 'o1', 'second:42:Bob');
+    const index = topology.repartitionTopics.find(({ sourceTopics }) => sourceTopics.includes('orders'));
+    assert.ok(index);
+    const foreignPartition = (key) => positiveMurmur2(Buffer.concat([Buffer.from([1]), Buffer.from(key)])) % 3;
+    const nextCustomer = ['c2', 'c3', 'c4'].find((key) => foreignPartition(key) !== foreignPartition('c1'));
+    assert.ok(nextCustomer);
+    const paused = [{ topic: `foreign-join-app-${index.name}`, partition: foreignPartition('c1') }];
+    const worker = restored.streams.consumers[0];
+    worker.pause(paused);
+    try {
+      await client.send({ topic: 'customers', messages: [{ key: nextCustomer, value: 'Carol' }] });
+      await client.send({ topic: 'orders', messages: [{ key: 'o1', value: JSON.stringify({ customer: nextCustomer, amount: 43 }) }] });
+      await receive(restored, 'joined', 'o1', '43:Carol');
+    } finally {
+      worker.resume(paused);
+    }
+    const marker = ['marker1', 'marker2', 'marker3', 'marker4'].find((key) =>
+      positiveMurmur2(Buffer.from(key)) % 2 === positiveMurmur2(Buffer.from('o1')) % 2);
+    assert.ok(marker);
+    await client.send({ topic: 'orders', messages: [{ key: marker, value: JSON.stringify({ customer: 'c1', amount: 9 }) }] });
+    await receive(restored, 'joined', marker, '9:Bob');
+    assert.equal(restored.streams.store('order-customers').get('o1')?.value, '43:Carol');
+    await client.send({ topic: 'events', messages: [{ key: 'o1', value: 'third' }] });
+    await receive(restored, 'out', 'o1', 'third:43:Carol');
+    await client.send({ topic: 'customers', messages: [{ key: nextCustomer, value: 'Dana' }] });
+    await receive(restored, 'joined', 'o1', '43:Dana');
+    await client.send({ topic: 'orders', messages: [{ key: 'o1', value: null }] });
+    await receive(restored, 'joined', 'o1', null);
+    await client.send({ topic: 'events', messages: [{ key: 'o1', value: 'deleted' }] });
+    await receive(restored, 'out', 'o1', 'deleted:-');
+  } finally {
+    await reader?.close();
+    for (const { streams, run } of instances) {
+      await streams.close({ timeoutMs: 20_000, groupMembershipOperation: 'LEAVE_GROUP' }).catch(() => undefined);
+      await run.catch(() => undefined);
+    }
+    client?.disconnect();
+    await broker?.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('Streams passes record headers and refreshes sink partition counts', { timeout: 90_000 }, async () => {
+  const root = await mkdtemp(join(tmpdir(), 'kafka-streams-serdes-'));
+  let broker;
+  let client;
+  let streams;
+  let consumer;
+  let run;
+  const headerVersion = (headers) => {
+    const value = headers?.find(({ key }) => key === 'format')?.value;
+    assert.ok(value !== undefined && value !== null, 'record format header is required');
+    return typeof value === 'string' ? value : Buffer.from(value).toString();
+  };
+  const serde = {
+    serialize(value, headers) {
+      return value === null ? null : Buffer.from(`${headerVersion(headers)}|${value}`);
+    },
+    deserialize(value, headers) {
+      if (value === null) {
+        return null;
+      }
+      const prefix = `${headerVersion(headers)}|`;
+      const text = Buffer.from(value).toString();
+      assert.ok(text.startsWith(prefix));
+      return text.slice(prefix.length);
+    },
+  };
+  try {
+    const started = await startBroker(root);
+    broker = started.broker;
+    client = new KafkaClient({ brokers: started.brokers });
+    const created = await client.createTopics({ topics: ['input', 'output'].map((name) => ({
+      name, numPartitions: 1, replicationFactor: 1,
+    })) });
+    assert.deepEqual(created.topics.map(({ errorCode }) => errorCode), [0, 0]);
+    const builder = new KafkaStreamsBuilder();
+    builder.stream('input', { keySerde: serde, valueSerde: serde })
+      .map(({ key, value }) => ({ key, value: value.toUpperCase(), headers: [{ key: 'format', value: 'v2' }] }))
+      .to('output', { partitioner: (_topic, _key, _value, _headers, count) => [count - 1] });
+    streams = new KafkaStreams(builder.build(), {
+      applicationId: 'header-serdes', brokers: started.brokers, stateDir: join(root, 'state'),
+      metadataRefreshIntervalMs: 100,
+    });
+    run = streams.run();
+    void run.catch(() => undefined);
+    await withTimeout(Promise.race([
+      streams.waitUntilReady(),
+      run.then(() => { throw new Error('Streams stopped before becoming ready'); }),
+    ]), 30_000, 'Streams readiness');
+    consumer = client.consumer({ autoOffsetReset: 'earliest', fetchMaxWaitMs: 100 });
+    await consumer.assign([{ topic: 'output', partition: 0 }]);
+    await client.send({ topic: 'input', messages: [{
+      key: 'v1|key', value: 'v1|value', headers: [{ key: 'format', value: 'v1' }],
+    }] });
+    let records = [];
+    const signal = AbortSignal.timeout(30_000);
+    while (records.length === 0) {
+      records = await consumer.poll({ signal });
+    }
+    assert.equal(Buffer.from(records[0].key).toString(), 'v2|key');
+    assert.equal(Buffer.from(records[0].value).toString(), 'v2|VALUE');
+    assert.equal(headerVersion(records[0].headers), 'v2');
+
+    const expanded = await client.createPartitions({ topics: [{ name: 'output', count: 2 }] });
+    assert.equal(expanded.topics[0]?.errorCode, 0);
+    await waitForCondition(() => streams.client.metadataSnapshot?.topics
+      .find(({ name }) => name === 'output')?.partitions.length === 2, 'refreshed sink metadata', 15_000);
+    await consumer.assign([{ topic: 'output', partition: 1 }]);
+    await client.send({ topic: 'input', messages: [{
+      key: 'v1|key2', value: 'v1|next', headers: [{ key: 'format', value: 'v1' }],
+    }] });
+    records = [];
+    while (records.length === 0) {
+      records = await consumer.poll({ signal });
+    }
+    assert.equal(records[0].partition, 1);
+    assert.equal(Buffer.from(records[0].value).toString(), 'v2|NEXT');
+  } finally {
+    try {
+      await consumer?.close();
+      if (streams !== undefined) {
+        await streams.close({ timeoutMs: 10_000, groupMembershipOperation: 'LEAVE_GROUP' });
+        await run;
+      }
+    } finally {
+      client?.disconnect();
+      await broker?.close();
+      await rm(root, { recursive: true, force: true });
+    }
   }
 });
 

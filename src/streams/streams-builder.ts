@@ -17,6 +17,7 @@ import { createKafkaKGroupedTable, type KafkaKGroupedTable } from './streams-gro
 import { KafkaKGroupedStream } from './streams-grouped-stream.js';
 import {
   appendOperationToPaths,
+  requiresWindowJoinRepartition,
   sourceTopicPatternsForPaths,
   sourceTopicsForPaths,
 } from './streams-topology-utils.js';
@@ -133,17 +134,6 @@ export type { KafkaStreamsPrintOptions } from './streams-print-runtime.js';
 
 type UntypedRecord = KafkaStreamsRecord<unknown, unknown>;
 type MaybePromise<Value> = Value | Promise<Value>;
-
-function requiresWindowJoinRepartition(
-  paths: readonly KafkaStreamsPath[],
-  sourceTopics: readonly string[],
-  sourceTopicPatterns: readonly string[],
-  keySerdeChanged: boolean,
-  hasExplicitPartitionCount: boolean,
-): boolean {
-  return sourceTopicPatterns.length > 0 || paths.length !== 1 || sourceTopics.length !== 1 ||
-    paths.some((path) => !path.keyPartitioned) || keySerdeChanged || hasExplicitPartitionCount;
-}
 
 /** @internal */
 export interface KafkaStreamsPath {
@@ -517,10 +507,18 @@ export class KafkaKStream<Key, Value> {
 
   /** @internal */
   appendTableTableJoin<OutputValue>(
-    operation: KafkaStreamsOperation,
+    operation: Extract<KafkaStreamsOperation, { readonly kind: 'table-table-join' }>,
     valueSerde: KafkaStreamsSerde<OutputValue>,
   ): KafkaKStream<Key, OutputValue> {
-    return this.append(operation, this.keySerde, valueSerde, true);
+    return this.append({ ...operation, sourceTopics: sourceTopicsForPaths(this.paths) }, this.keySerde, valueSerde, true);
+  }
+
+  /** @internal */
+  registerCoPartitionWith<OtherKey, OtherValue>(other: KafkaKStream<OtherKey, OtherValue>): void {
+    if (other.builder !== this.builder) {
+      throw new KafkaProtocolError('Kafka Streams co-partitioning requires streams from the same builder');
+    }
+    this.builder.registerCoPartitionGroup([...this.sourceTopics, ...other.sourceTopics]);
   }
 
   /** @internal */
@@ -579,6 +577,8 @@ export class KafkaKStream<Key, Value> {
       keySerde,
       valueSerde,
       options,
+      undefined,
+      options.partitionCountSourceTopic,
     );
     return new KafkaKStream(
       this.builder,

@@ -15,44 +15,67 @@ interface KafkaStreamsSinkRuntimeContext {
   readonly isInternalTopic: (topicName: string) => boolean;
 }
 
+interface KafkaStreamsPreparedSink {
+  readonly topic: string;
+  readonly partitioner: KafkaStreamsTopologyBranch['sinkPartitioner'];
+  readonly partitionCount: number;
+  readonly kind: 'repartition' | 'sink';
+}
+
+function requireSinkTopic(topic: unknown): asserts topic is string {
+  if (typeof topic !== 'string' || topic.trim().length === 0) {
+    throw new KafkaProtocolError('Kafka Streams topic extractor must return a non-empty topic name');
+  }
+}
+
 export async function serializeKafkaStreamsBranchSink(
   branch: KafkaStreamsTopologyBranch,
   messages: readonly KafkaStreamsRecord<unknown, unknown>[],
   context: KafkaStreamsRecordContext | null,
   runtime: KafkaStreamsSinkRuntimeContext,
 ): Promise<KafkaStreamsSinkBatch[]> {
-  if (branch.sinkTopicExtractor === undefined && branch.sinkTopic === null) {
-    return [];
+  const extractTopic = branch.sinkTopicExtractor;
+  if (extractTopic === undefined) {
+    const topic = branch.sinkTopic;
+    if (topic === null || messages.length === 0) {
+      return [];
+    }
+    requireSinkTopic(topic);
+    const sink = await prepareKafkaStreamsSink(branch, topic, runtime);
+    const output: KafkaStreamsSinkBatch['messages'] = [];
+    for (const message of messages) {
+      serializeKafkaStreamsMessage(branch, message, sink, output);
+    }
+    return output.length === 0 ? [] : [{ topic: sink.topic, messages: output }];
   }
   const batches = new Map<string, KafkaStreamsSinkBatch>();
+  const sinks = new Map<string, KafkaStreamsPreparedSink>();
   for (const message of messages) {
-    const topic = branch.sinkTopicExtractor === undefined
-      ? branch.sinkTopic!
-      : await branch.sinkTopicExtractor(message, context);
-    if (typeof topic !== 'string' || topic.trim().length === 0) {
-      throw new KafkaProtocolError('Kafka Streams topic extractor must return a non-empty topic name');
+    const extracted = extractTopic(message, context);
+    const topic = typeof extracted === 'string' ? extracted : await extracted;
+    requireSinkTopic(topic);
+    let sink = sinks.get(topic);
+    if (sink === undefined) {
+      if (runtime.isInternalTopic(topic)) {
+        throw new KafkaProtocolError(`Kafka Streams dynamic sink cannot write to internal topic ${topic}`);
+      }
+      sink = await prepareKafkaStreamsSink(branch, topic, runtime);
+      sinks.set(topic, sink);
     }
-    if (branch.sinkTopicExtractor !== undefined && runtime.isInternalTopic(topic)) {
-      throw new KafkaProtocolError(`Kafka Streams dynamic sink cannot write to internal topic ${topic}`);
+    const batch = batches.get(sink.topic) ?? { topic: sink.topic, messages: [] };
+    serializeKafkaStreamsMessage(branch, message, sink, batch.messages);
+    if (batch.messages.length > 0) {
+      batches.set(sink.topic, batch);
     }
-    const serializedMessages = await serializeKafkaStreamsMessages(branch, [message], topic, runtime);
-    if (serializedMessages.length === 0) {
-      continue;
-    }
-    const sinkTopic = branch.internalSink ? runtime.physicalTopicName(topic) : topic;
-    const batch = batches.get(sinkTopic) ?? { topic: sinkTopic, messages: [] };
-    batch.messages.push(...serializedMessages);
-    batches.set(sinkTopic, batch);
   }
   return [...batches.values()];
 }
 
-async function serializeKafkaStreamsMessages(
+async function prepareKafkaStreamsSink(
   branch: KafkaStreamsTopologyBranch,
-  messages: readonly KafkaStreamsRecord<unknown, unknown>[],
   topic: string,
   runtime: KafkaStreamsSinkRuntimeContext,
-): Promise<KafkaStreamsSinkBatch['messages']> {
+): Promise<KafkaStreamsPreparedSink> {
   const repartitionTopic = branch.internalSink
     ? runtime.repartitionTopics.find(({ name }) => name === branch.sinkTopic)
     : undefined;
@@ -64,39 +87,39 @@ async function serializeKafkaStreamsMessages(
   } else if (partitioner !== undefined) {
     partitionCount = await runtime.partitionCountForTopic(sinkTopic);
   }
-  const partitionerKind = branch.internalSink ? 'repartition' : 'sink';
-  const output: KafkaStreamsSinkBatch['messages'] = [];
-  for (const message of messages) {
-    const selectedPartitions = partitioner === undefined
-      ? null
-      : partitioner(
-        sinkTopic,
-        message.key,
-        message.value,
-        message.headers,
-        partitionCount,
-      );
-    if (selectedPartitions !== null && !Array.isArray(selectedPartitions)) {
-      throw new KafkaProtocolError(
-        `Kafka Streams ${partitionerKind} partitioner must return an array or null`,
-      );
-    }
-    const partitions = selectedPartitions === null ? [undefined] : [...new Set(selectedPartitions)];
-    for (const partition of partitions) {
-      if (partition !== undefined && (!Number.isSafeInteger(partition) || partition < 0 ||
-        partition >= partitionCount)) {
-        throw new KafkaProtocolError(
-          `Kafka Streams ${partitionerKind} partitioner returned invalid partition ${partition}`,
-        );
-      }
-      output.push({
-        key: branch.sinkKeySerde.serialize(message.key),
-        value: branch.sinkValueSerde.serialize(message.value),
-        timestamp: message.timestamp,
-        headers: message.headers,
-        ...(partition === undefined ? {} : { partition }),
-      });
-    }
+  return { topic: sinkTopic, partitioner, partitionCount, kind: branch.internalSink ? 'repartition' : 'sink' };
+}
+
+function serializeKafkaStreamsMessage(
+  branch: KafkaStreamsTopologyBranch,
+  message: KafkaStreamsRecord<unknown, unknown>,
+  sink: KafkaStreamsPreparedSink,
+  output: KafkaStreamsSinkBatch['messages'],
+): void {
+  const partitioner = sink.partitioner;
+  const selectedPartitions = partitioner === undefined
+    ? null
+    : partitioner(sink.topic, message.key, message.value, message.headers, sink.partitionCount);
+  if (selectedPartitions !== null && !Array.isArray(selectedPartitions)) {
+    throw new KafkaProtocolError(
+      `Kafka Streams ${sink.kind} partitioner must return an array or null`,
+    );
   }
-  return output;
+  const partitions: readonly (number | undefined)[] = selectedPartitions === null ? [undefined] : selectedPartitions;
+  const uniquePartitions = partitions.length > 1 ? new Set(partitions) : partitions;
+  for (const partition of uniquePartitions) {
+    if (partition !== undefined && (!Number.isSafeInteger(partition) || partition < 0 ||
+      partition >= sink.partitionCount)) {
+      throw new KafkaProtocolError(
+        `Kafka Streams ${sink.kind} partitioner returned invalid partition ${partition}`,
+      );
+    }
+    output.push({
+      key: branch.sinkKeySerde.serialize(message.key, message.headers),
+      value: branch.sinkValueSerde.serialize(message.value, message.headers),
+      timestamp: message.timestamp,
+      headers: message.headers,
+      ...(partition === undefined ? {} : { partition }),
+    });
+  }
 }

@@ -1,0 +1,305 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { KafkaBrokerError } from '../dist/errors.js';
+import { KafkaStreamsBuilder, kafkaStreamsStringSerde } from '../dist/streams/index.js';
+import {
+  createKafkaStreamsGroupTopology,
+  createKafkaStreamsSubtopologyMapping,
+  KafkaStreamsGroupMembership,
+  topologyEpochForExistingGroup,
+} from '../dist/streams/streams-group-runtime.js';
+
+function topologyWithStore() {
+  const builder = new KafkaStreamsBuilder();
+  builder.stream('orders', { keySerde: kafkaStreamsStringSerde, valueSerde: kafkaStreamsStringSerde })
+    .groupByKey().count({ storeName: 'counts' }).toStream().to('output');
+  const topology = builder.build();
+  return { topology, mapping: createKafkaStreamsSubtopologyMapping(topology) };
+}
+
+test('Streams group declares changelog partitions as undefined', () => {
+  const { topology, mapping } = topologyWithStore();
+  const metadata = new Map([['app-counts-changelog', {
+    name: 'app-counts-changelog', partitions: 3, replicationFactor: 2, topicConfigs: [],
+  }]]);
+  const groupTopology = createKafkaStreamsGroupTopology(topology, mapping, 'app', 0, (name) => name, metadata);
+  assert.deepEqual(groupTopology.subtopologies[0].stateChangelogTopics.map(({ name, partitions, replicationFactor }) =>
+    ({ name, partitions, replicationFactor })), [{ name: 'app-counts-changelog', partitions: 0, replicationFactor: 2 }]);
+});
+
+test('Streams group reuses the described epoch for configured changelog partitions and copartitioning', () => {
+  const topic = { name: 'app-counts-changelog', partitions: 0, replicationFactor: 1, topicConfigs: [] };
+  const subtopology = {
+    subtopologyId: '0', sourceTopics: ['left', 'right'], sourceTopicRegex: [],
+    stateChangelogTopics: [topic], repartitionSinkTopics: [], repartitionSourceTopics: [],
+    copartitionGroups: [{ sourceTopics: [0, 1], sourceTopicRegex: [], repartitionSourceTopics: [] }],
+  };
+  const description = { epoch: 7, subtopologies: [{
+    ...subtopology, stateChangelogTopics: [{ ...topic, partitions: 3 }],
+  }] };
+  assert.equal(topologyEpochForExistingGroup(description, { epoch: 0, subtopologies: [subtopology] }), 7);
+  assert.equal(topologyEpochForExistingGroup(description, {
+    epoch: 0, subtopologies: [{ ...subtopology, sourceTopics: ['different'] }],
+  }), 8);
+});
+
+function membership(describeStreamsGroups) {
+  return new KafkaStreamsGroupMembership({
+    client: { admin: { groups: { describeStreamsGroups } } },
+    applicationId: 'app', topology: { branches: [] }, mapping: { branchIds: [], groups: [] },
+    internalPhysicalTopicNames: new Set(), stateChangelogReplicationFactor: 1,
+    physicalTopicName: (name) => name, rebalanceTimeoutMs: 1, topologyDescriptionPushEnabled: false,
+  });
+}
+
+test('Streams group preparation retries coordinator lookup and description', async () => {
+  let calls = 0;
+  const group = membership(async () => {
+    calls += 1;
+    if (calls === 1) { throw new KafkaBrokerError(15, 'Coordinator is starting'); }
+    if (calls === 2) { return [{ errorCode: 14, errorMessage: null }]; }
+    return [{ errorCode: 69, topology: null }];
+  });
+  await group.prepare(new AbortController().signal);
+  assert.equal(calls, 3);
+});
+
+test('Streams group preparation stops retrying on cancellation or a permanent error', async () => {
+  const controller = new AbortController();
+  const reason = new Error('Stopped');
+  const cancelled = membership(async () => {
+    controller.abort(reason);
+    throw new KafkaBrokerError(16, 'Coordinator moved');
+  });
+  await assert.rejects(cancelled.prepare(controller.signal), (cause) => cause === reason);
+  const denied = membership(async () => [{ errorCode: 30, errorMessage: 'Access denied' }]);
+  await assert.rejects(denied.prepare(new AbortController().signal),
+    (cause) => cause instanceof KafkaBrokerError && cause.errorCode === 30);
+});
+
+function patternMembership(supportsPatterns, existingTopology = null, publishDescription = false) {
+  const builder = new KafkaStreamsBuilder();
+  builder.stream(/^orders-.+$/, { keySerde: kafkaStreamsStringSerde, valueSerde: kafkaStreamsStringSerde }).to('output');
+  const topology = builder.build();
+  const requests = [];
+  const descriptions = [];
+  const topics = [{ name: 'orders-b' }, { name: 'orders-a' }, { name: 'other' }, { name: 'orders-internal' }];
+  const consumer = { assignment: [], listTopics: async () => topics };
+  const group = new KafkaStreamsGroupMembership({
+    client: { fetchMetadata: async (names) => ({ topics: names.map((name) => ({
+      name, errorCode: 0, partitions: [{ replicas: [1] }],
+    })) }), admin: { groups: {
+      describeStreamsGroups: async () => [{ errorCode: existingTopology === null ? 69 : 0, topology: existingTopology }],
+      streamsGroupTopologyDescriptionUpdate: async (request) => { descriptions.push(request); return { errorCode: 0 }; },
+      streamsGroupHeartbeat: async (request) => {
+        requests.push(request);
+        if (!supportsPatterns && requests.length === 1) {
+          return { errorCode: 42, errorMessage: 'Regular expressions for source topics are not supported yet.' };
+        }
+        return {
+          errorCode: 0, memberId: request.memberId, memberEpoch: 1, heartbeatIntervalMs: 1_000,
+          endpointInformationEpoch: 0, activeTasks: null, standbyTasks: null, warmupTasks: null,
+          status: null, partitionsByUserEndpoint: null, topologyDescriptionRequired: publishDescription,
+        };
+      },
+    } } },
+    consumer, applicationId: 'app', topology, mapping: createKafkaStreamsSubtopologyMapping(topology),
+    topicPatternBranches: [{ branch: topology.branches[0] }], internalPhysicalTopicNames: new Set(['orders-internal']),
+    stateChangelogReplicationFactor: 1, physicalTopicName: (name) => name, rebalanceTimeoutMs: 1_000,
+    groupInstanceId: null, rackId: null, applicationServer: null, applicationConfig: {},
+    topologyDescriptionPushEnabled: publishDescription, readTaskOffsets: async () => ({ taskOffsets: [], taskEndOffsets: [] }),
+    setConsumerGroupMetadata: () => {}, clearConsumerGroupMetadata: () => {},
+  });
+  return { group, requests, topics, descriptions };
+}
+
+test('Streams groups preserve patterns when the coordinator supports them', async () => {
+  const { group, requests } = patternMembership(true);
+  const signal = new AbortController().signal;
+  await group.prepare(signal);
+  await group.join(signal);
+  assert.equal(requests.length, 1);
+  assert.deepEqual(requests[0].topology.subtopologies[0].sourceTopicRegex, ['^orders-.+$']);
+});
+
+test('Streams groups resolve unsupported patterns and report subsequent changes', async (t) => {
+  const { group, requests, topics } = patternMembership(false);
+  const signal = new AbortController().signal;
+  await group.prepare(signal);
+  await group.join(signal);
+  assert.equal(requests.length, 2);
+  assert.deepEqual(requests[1].topology.subtopologies[0].sourceTopics, ['orders-a', 'orders-b']);
+  assert.deepEqual(requests[1].topology.subtopologies[0].sourceTopicRegex, []);
+  let now = Date.now() + 300_001;
+  t.mock.method(Date, 'now', () => now);
+  await group.applyAssignment(signal);
+  topics.push({ name: 'orders-c' });
+  now += 300_001;
+  await assert.rejects(group.applyAssignment(signal), /source pattern matches changed/u);
+});
+
+test('Streams groups require matching startup snapshots when joining an existing group', async () => {
+  const existing = { epoch: 3, subtopologies: [{
+    subtopologyId: '0', sourceTopics: ['orders-a'], stateChangelogTopics: [],
+    repartitionSinkTopics: [], repartitionSourceTopics: [],
+  }] };
+  const { group, requests } = patternMembership(false, existing);
+  const signal = new AbortController().signal;
+  await group.prepare(signal);
+  await assert.rejects(group.join(signal), /source patterns differ from the existing group/u);
+  assert.equal(requests.length, 1);
+});
+
+test('Streams groups explain an empty startup pattern snapshot', async () => {
+  const { group, topics } = patternMembership(false);
+  topics.splice(0, topics.length, { name: 'other' });
+  const signal = new AbortController().signal;
+  await group.prepare(signal);
+  await assert.rejects(group.join(signal), /source patterns matched no topics/u);
+});
+
+test('Streams groups publish resolved sources in topology descriptions', async () => {
+  const { group, descriptions } = patternMembership(false, null, true);
+  const signal = new AbortController().signal;
+  await group.prepare(signal);
+  await group.join(signal);
+  assert.deepEqual(descriptions[0].topologyDescription.subtopologies[0].nodes[0].sourceTopics, ['orders-a', 'orders-b']);
+});
+
+function runtimeMembership(overrides = {}) {
+  const builder = new KafkaStreamsBuilder();
+  builder.stream('orders', { keySerde: kafkaStreamsStringSerde, valueSerde: kafkaStreamsStringSerde }).to('output');
+  const topology = builder.build();
+  const requests = [];
+  const updates = [];
+  const assignments = [];
+  const metadata = [];
+  const logs = [];
+  const consumer = {
+    assignment: [],
+    async partitionsFor() { return [{ partition: 0 }, { partition: 1 }]; },
+    async assign(partitions) { this.assignment = partitions; assignments.push(partitions); },
+    setStreamsGroupMetadata(id, epoch) { metadata.push([id, epoch]); },
+    clearStreamsGroupMetadata() { metadata.push(null); },
+  };
+  const groups = {
+    async describeStreamsGroups() { return [{ errorCode: 69, topology: null }]; },
+    async streamsGroupHeartbeat(request) {
+      requests.push(request);
+      return {
+        errorCode: 0, memberId: request.memberId, memberEpoch: 1, heartbeatIntervalMs: 1,
+        endpointInformationEpoch: 0, activeTasks: null, standbyTasks: null, warmupTasks: null,
+        status: null, partitionsByUserEndpoint: null, taskOffsetIntervalMs: 1,
+      };
+    },
+    async streamsGroupTopologyDescriptionUpdate(request) { updates.push(request); return { errorCode: 0 }; },
+    ...overrides.groups,
+  };
+  const group = new KafkaStreamsGroupMembership({
+    client: { admin: { groups } }, consumer, applicationId: 'app', topology,
+    mapping: createKafkaStreamsSubtopologyMapping(topology), topicPatternBranches: [],
+    internalPhysicalTopicNames: new Set(), stateChangelogReplicationFactor: 1,
+    physicalTopicName: (name) => name, rebalanceTimeoutMs: 1_000,
+    groupInstanceId: null, rackId: 'rack-a', applicationServer: null,
+    applicationConfig: { 'client.tag.zone': 'west', 'client.tag.a': 1, ignored: true },
+    topologyDescriptionPushEnabled: false,
+    readTaskOffsets: async () => ({ taskOffsets: [], taskEndOffsets: [] }),
+    onLog: (event) => logs.push(event), ...overrides.options,
+  });
+  return { group, groups, topology, consumer, requests, updates, assignments, metadata, logs };
+}
+
+test('Streams membership applies task assignments, refreshes them, and leaves', async () => {
+  const fixture = runtimeMembership();
+  const heartbeat = fixture.groups.streamsGroupHeartbeat;
+  fixture.groups.streamsGroupHeartbeat = async (request) => ({
+    ...await heartbeat(request),
+    activeTasks: [{ subtopologyId: '0', partitions: [1, 0, 3] }],
+    standbyTasks: [{ subtopologyId: '0', partitions: [2] }],
+    warmupTasks: [{ subtopologyId: '0', partitions: [4] }],
+    partitionsByUserEndpoint: [{ userEndpoint: { host: 'host', port: 8080 },
+      activePartitions: [{ topic: 'orders', partitions: [0] }], standbyPartitions: [] }],
+  });
+  const signal = new AbortController().signal;
+  await fixture.group.prepare(signal);
+  await fixture.group.join(signal);
+  assert.equal(fixture.group.isJoined, true);
+  assert.deepEqual(fixture.requests[0].clientTags, [{ key: 'a', value: '1' }, { key: 'zone', value: 'west' }]);
+  assert.equal(await fixture.group.applyAssignment(signal), true);
+  assert.deepEqual(fixture.consumer.assignment, [{ topic: 'orders', partition: 1 }, { topic: 'orders', partition: 0 }]);
+  assert.equal(fixture.group.isBranchTaskActive(fixture.topology.branches[0], 1), true);
+  assert.equal(fixture.group.isBranchTaskAssigned(fixture.topology.branches[0], 2), true);
+  assert.deepEqual([...fixture.group.assignedTaskIds].sort(), ['0_0', '0_1', '0_2', '0_3', '0_4']);
+  assert.deepEqual(fixture.group.partitionsByUserEndpoint[0].activePartitions[0].partitions, [0]);
+  fixture.group.requestAssignmentRefresh();
+  assert.equal(await fixture.group.applyAssignment(signal), true);
+  assert.equal(fixture.assignments.length, 2);
+  await fixture.group.leave();
+  assert.equal(fixture.requests.at(-1).memberEpoch, -1);
+  assert.equal(fixture.group.isJoined, false);
+  assert.equal(fixture.group.assignedTaskIds.size, 0);
+  assert.equal(fixture.metadata.at(-1), null);
+});
+
+test('Streams membership fences, retries and recovers a heartbeat loop', async () => {
+  const fixture = runtimeMembership();
+  const controller = new AbortController();
+  const heartbeat = fixture.groups.streamsGroupHeartbeat;
+  let calls = 0;
+  fixture.groups.streamsGroupHeartbeat = async (request) => {
+    calls += 1;
+    if (calls === 2) {return { errorCode: 25 };}
+    if (calls === 3) {
+      assert.equal(request.memberEpoch, 0);
+      throw new Error('connection lost');
+    }
+    if (calls === 4) {return { errorCode: 15 };}
+    if (calls === 5) {controller.abort();}
+    return heartbeat(request);
+  };
+  await fixture.group.prepare(controller.signal);
+  await fixture.group.join(controller.signal);
+  await fixture.group.startHeartbeatLoop(controller.signal);
+  assert.equal(calls, 5);
+  assert.ok(fixture.logs.some(({ message }) => message.includes('retry')));
+  fixture.group.throwHeartbeatError();
+});
+
+test('Streams membership reports invalid heartbeats and propagates permanent loop failures', async () => {
+  const signal = new AbortController().signal;
+  for (const response of [
+    { errorCode: 30, errorMessage: 'denied' },
+    { errorCode: 0, memberId: '', memberEpoch: 1, heartbeatIntervalMs: 1, endpointInformationEpoch: 0 },
+    { errorCode: 0, memberId: 'other', memberEpoch: 1, heartbeatIntervalMs: 1, endpointInformationEpoch: 0 },
+  ]) {
+    const { group } = runtimeMembership({ groups: { async streamsGroupHeartbeat() { return response; } } });
+    await group.prepare(signal);
+    await assert.rejects(group.join(signal), /denied|invalid member metadata|changed the member ID/u);
+  }
+  const fixture = runtimeMembership();
+  await fixture.group.prepare(signal);
+  await fixture.group.join(signal);
+  fixture.groups.streamsGroupHeartbeat = async () => ({ errorCode: 30, errorMessage: 'denied' });
+  await fixture.group.startHeartbeatLoop(signal);
+  assert.throws(() => fixture.group.throwHeartbeatError(), /denied/u);
+  fixture.group.throwHeartbeatError();
+});
+
+test('Streams membership handles topology publication failures and static leave', async () => {
+  const fixture = runtimeMembership({ options: { groupInstanceId: 'instance-a', topologyDescriptionPushEnabled: true } });
+  const heartbeat = fixture.groups.streamsGroupHeartbeat;
+  fixture.groups.streamsGroupHeartbeat = async (request) => ({ ...await heartbeat(request), topologyDescriptionRequired: true });
+  fixture.groups.streamsGroupTopologyDescriptionUpdate = async () => { throw new Error('unavailable'); };
+  const signal = new AbortController().signal;
+  await fixture.group.prepare(signal);
+  await fixture.group.join(signal);
+  assert.ok(fixture.logs.some(({ message }) => message.includes('topology description')));
+  fixture.groups.streamsGroupHeartbeat = async () => ({ errorCode: 30, errorMessage: 'leave denied' });
+  await assert.rejects(fixture.group.leave(), /leave denied/u);
+  assert.equal(fixture.group.isJoined, true);
+  fixture.groups.streamsGroupHeartbeat = async (request) => { fixture.requests.push(request); return { errorCode: 25 }; };
+  await fixture.group.leave();
+  assert.equal(fixture.requests.at(-1).memberEpoch, -2);
+  assert.equal(fixture.group.isJoined, false);
+  await fixture.group.leave('REMAIN_IN_GROUP');
+});

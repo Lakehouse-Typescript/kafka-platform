@@ -22,6 +22,10 @@ export function validateRepartitionOptions<Key, Value>(
       options.numberOfPartitions > 0x7fff_ffff)) {
     throw new KafkaProtocolError('Kafka Streams repartition numberOfPartitions must be a positive INT32');
   }
+  if (options.partitionCountSourceTopic !== undefined &&
+    (typeof options.partitionCountSourceTopic !== 'string' || options.partitionCountSourceTopic.trim().length === 0)) {
+    throw new KafkaProtocolError('Kafka Streams repartition partition-count source must be a non-empty topic name');
+  }
   if (options.partitioner !== undefined && typeof options.partitioner !== 'function') {
     throw new KafkaProtocolError('Kafka Streams repartition partitioner must be a function');
   }

@@ -229,6 +229,7 @@ export type KafkaStreamsOperation =
   | {
     readonly kind: 'aggregate';
     readonly stateStore: KafkaStreamsStateStore;
+    readonly sourceTopics?: readonly string[];
     readonly initialize: () => MaybePromise<unknown>;
     readonly aggregate: (
       key: unknown,
@@ -241,6 +242,7 @@ export type KafkaStreamsOperation =
     readonly kind: 'windowed-aggregate';
     readonly windowType: 'time';
     readonly stateStore: KafkaStreamsStateStore;
+    readonly sourceTopics?: readonly string[];
     readonly streamTimeStore: KafkaStreamsStateStore;
     readonly windows: KafkaStreamsTimeWindows;
     readonly initialize: () => MaybePromise<unknown>;
@@ -255,6 +257,7 @@ export type KafkaStreamsOperation =
     readonly kind: 'windowed-aggregate';
     readonly windowType: 'session';
     readonly stateStore: KafkaStreamsStateStore;
+    readonly sourceTopics?: readonly string[];
     readonly streamTimeStore: KafkaStreamsStateStore;
     readonly windows: KafkaStreamsSessionWindows;
     readonly initialize: () => MaybePromise<unknown>;
@@ -275,6 +278,7 @@ export type KafkaStreamsOperation =
     readonly kind: 'windowed-aggregate';
     readonly windowType: 'sliding';
     readonly stateStore: KafkaStreamsStateStore;
+    readonly sourceTopics?: readonly string[];
     readonly streamTimeStore: KafkaStreamsStateStore;
     readonly windows: KafkaStreamsSlidingWindows;
     readonly initialize: () => MaybePromise<unknown>;
@@ -359,6 +363,7 @@ export type KafkaStreamsOperation =
     readonly leftStateStore: KafkaStreamsStateStore;
     readonly rightStateStore: KafkaStreamsStateStore;
     readonly resultStateStore: KafkaStreamsStateStore;
+    readonly sourceTopics?: readonly string[];
     readonly joinType: KafkaStreamsTableJoinType;
     readonly side: 'left' | 'right';
     readonly joiner: (
@@ -512,6 +517,7 @@ export interface KafkaStreamsTableGroupedOptions<Key, Value> extends KafkaStream
 export interface KafkaStreamsRepartitionOptions<Key, Value> {
   readonly name?: string;
   readonly numberOfPartitions?: number;
+  readonly partitionCountSourceTopic?: string;
   readonly keySerde?: KafkaStreamsSerde<Key>;
   readonly valueSerde?: KafkaStreamsSerde<Value>;
   readonly partitioner?: KafkaStreamsPartitioner<Key, Value>;

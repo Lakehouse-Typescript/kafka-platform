@@ -2,6 +2,7 @@ import { mkdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { KafkaProtocolError } from '../errors.js';
+import { appendArray } from '../utils/array.js';
 import type { KafkaConsumerRecord } from '../client/kafka-consumer.js';
 import type { KafkaRecordHeader } from '../protocol/produce.js';
 import type {
@@ -345,7 +346,7 @@ export class KafkaStreamsProcessorRuntime {
         instance.active.outputs = undefined;
         instance.active.outputBatches = undefined;
       }
-      outputs.push(...forwarded);
+      appendArray(outputs, forwarded);
       const punctuated = await this.punctuateDue(
         instance,
         'stream_time',
@@ -838,7 +839,7 @@ export class KafkaStreamsProcessorRuntime {
           Number(process.hrtime.bigint() - startedAt),
         );
       }
-      records.push(...forwarded);
+      appendArray(records, forwarded);
     }
     instance.punctuations.splice(0, instance.punctuations.length,
       ...instance.punctuations.filter((punctuation) => !punctuation.cancelled));

@@ -112,6 +112,7 @@ function createWindowedCoGroupTable<Key, AggregateValue>(
       windows,
       initializer,
       input.aggregate,
+      sourceTopicsForPaths(paths),
       sessionMerger,
     );
     aggregatePaths.push(...appendWindowedAggregateToPaths(paths, operation));
@@ -139,11 +140,13 @@ function createWindowedAggregateOperation<Key, AggregateValue>(
   windows: CogroupedWindows,
   initializer: () => MaybePromise<AggregateValue | null>,
   aggregator: KafkaStreamsCogroupInput<Key, AggregateValue>['aggregate'],
+  sourceTopics: readonly string[],
   sessionMerger: KafkaStreamsSessionMerger<Key, AggregateValue> | undefined,
 ): KafkaStreamsOperation {
   const common = {
     kind: 'windowed-aggregate' as const,
     stateStore,
+    sourceTopics,
     streamTimeStore,
     initialize: initializer,
     aggregate: (key: unknown, value: unknown, current: unknown, context: KafkaStreamsRecordContext | null) =>

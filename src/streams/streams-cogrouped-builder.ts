@@ -152,6 +152,7 @@ export class KafkaKCoGroupedStream<Key, AggregateValue> {
       const operation: KafkaStreamsOperation = {
         kind: 'aggregate',
         stateStore,
+        sourceTopics: sourceTopicsForPaths(paths),
         initialize: initializer,
         aggregate: (key, value, current, context) => input.aggregate(
           key,

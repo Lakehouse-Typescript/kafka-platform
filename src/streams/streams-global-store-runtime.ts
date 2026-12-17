@@ -432,7 +432,7 @@ export class KafkaStreamsGlobalStoreRuntime {
         if (record.key === null) {
           continue;
         }
-        const key = stateStore.keySerde.deserialize(record.key);
+        const key = stateStore.keySerde.deserialize(record.key, record.headers);
         if (key === null) {
           continue;
         }
@@ -451,7 +451,7 @@ export class KafkaStreamsGlobalStoreRuntime {
           values.delete(keyId);
           continue;
         }
-        const value = stateStore.valueSerde.deserialize(record.value);
+        const value = stateStore.valueSerde.deserialize(record.value, record.headers);
         if (value === null) {
           values.delete(keyId);
         } else {

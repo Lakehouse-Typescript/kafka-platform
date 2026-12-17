@@ -1,4 +1,5 @@
 import { KafkaProtocolError } from '../errors.js';
+import { appendArray } from '../utils/array.js';
 import type { KafkaConsumerRecord } from '../client/kafka-consumer.js';
 import type { KafkaRecordHeader } from '../protocol/produce.js';
 import { kafkaStreamsStringSerde } from './serde.js';
@@ -212,7 +213,7 @@ export class KafkaStreamsWindowJoinProcessor {
     };
     const outputs: KafkaStreamsRecord<unknown, unknown>[] = [];
     for (let messageIndex = 0; messageIndex < messages.length; messageIndex += 1) {
-      outputs.push(...await this.processMessage(execution, messages[messageIndex]!, messageIndex));
+      appendArray(outputs, await this.processMessage(execution, messages[messageIndex]!, messageIndex));
     }
     return outputs;
   }
@@ -246,7 +247,7 @@ export class KafkaStreamsWindowJoinProcessor {
 
     const outputs: KafkaStreamsRecord<unknown, unknown>[] = [];
     if (message.timestamp === streamTime) {
-      outputs.push(...await this.expireEntries(
+      appendArray(outputs, await this.expireEntries(
         operation,
         operation.leftStateStore,
         'left',
@@ -258,7 +259,7 @@ export class KafkaStreamsWindowJoinProcessor {
         outputBatches,
         environment,
       ));
-      outputs.push(...await this.expireEntries(
+      appendArray(outputs, await this.expireEntries(
         operation,
         operation.rightStateStore,
         'right',
@@ -274,7 +275,7 @@ export class KafkaStreamsWindowJoinProcessor {
     if (message.timestamp + execution.retentionMs < streamTime) {
       return outputs;
     }
-    outputs.push(...await this.processKeyedMessage(execution, message, messageIndex, streamTime));
+    appendArray(outputs, await this.processKeyedMessage(execution, message, messageIndex, streamTime));
     return outputs;
   }
 

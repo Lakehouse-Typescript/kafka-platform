@@ -20,6 +20,7 @@ import {
 import { emitKafkaLog } from '../observability.js';
 import { KafkaStreamsGlobalStoreRuntime } from './streams-global-store-runtime.js';
 import { KafkaStreamsRepartitionManager } from './streams-repartition-manager.js';
+import { KafkaStreamsSinkPartitionCounts } from './streams-sink-metadata.js';
 import { createKafkaStreamsLocalReadOnlyStore } from './streams-local-store-runtime.js';
 import {
   createKafkaStreamsProcessorBindings, KafkaStreamsProcessorRuntime,
@@ -239,7 +240,10 @@ export class KafkaStreams {
   private readonly stateStoreSnapshotOffsets = new Map<string, Map<number, bigint>>();
   private readonly stateStorePositionTracker = new KafkaStreamsStateStorePositionTracker();
   private readonly repartitionPartitionCounts = new Map<string, number>();
-  private readonly sinkPartitionCounts = new Map<string, number>();
+  private readonly sinkPartitionCounts = new KafkaStreamsSinkPartitionCounts(
+    () => this.client.metadataSnapshot,
+    (topic) => this.consumer.partitionsFor(topic),
+  );
   private readonly transactionClients = new Map<number, {
     readonly client: KafkaClient;
     readonly id: string;
@@ -571,7 +575,7 @@ export class KafkaStreams {
       repartitionTopics: this.repartitionTopics,
       repartitionPartitionCounts: this.repartitionPartitionCounts,
       physicalTopicName: (topicName) => this.physicalTopicName(topicName),
-      sinkPartitionCount: (topicName) => this.sinkPartitionCount(topicName),
+      sinkPartitionCount: (topicName) => this.sinkPartitionCounts.forTopic(topicName),
       isInternalTopic: (topicName) => this.isInternalTopic(topicName),
     });
   }
@@ -888,19 +892,6 @@ export class KafkaStreams {
       left.topic.localeCompare(right.topic) || left.partition - right.partition);
   }
 
-  private async sinkPartitionCount(topicName: string): Promise<number> {
-    const cached = this.sinkPartitionCounts.get(topicName);
-    if (cached !== undefined) {
-      return cached;
-    }
-    const partitionCount = (await this.consumer.partitionsFor(topicName)).length;
-    if (partitionCount === 0) {
-      throw new KafkaProtocolError(`Kafka Streams sink topic ${topicName} has no partitions`);
-    }
-    this.sinkPartitionCounts.set(topicName, partitionCount);
-    return partitionCount;
-  }
-
   private isInternalTopic(topicName: string): boolean {
     return this.repartitionTopics.some(({ name }) => this.physicalTopicName(name) === topicName) ||
       this.stateStores.some((store) =>
@@ -1108,7 +1099,7 @@ export class KafkaStreams {
     this.globalStoreRuntime.start(controller);
     const membership = this.streamsGroupMembership;
     if (membership !== undefined) {
-      await membership.prepare();
+      await membership.prepare(signal);
       await membership.join(signal);
       await this.applyStreamsGroupAssignment(signal);
       this.streamsGroupHeartbeatTask = membership.startHeartbeatLoop(signal);

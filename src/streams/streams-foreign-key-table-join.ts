@@ -14,13 +14,16 @@ import {
   kafkaStreamsForeignKeyJoinIndexSerde,
   kafkaStreamsForeignKeyJoinRowSerde,
   kafkaStreamsForeignKeyJoinValueSerde,
+  kafkaStreamsForeignKeyRevisionSerde,
   kafkaStreamsSerializedValuesEqual,
   kafkaStreamsTaggedForeignKey,
   kafkaStreamsTaggedForeignKeySerde,
   type KafkaStreamsForeignKeyJoinIndex,
   type KafkaStreamsForeignKeyJoinValue,
+  type KafkaStreamsForeignKeyRevision,
   type KafkaStreamsTaggedForeignKey,
 } from './streams-foreign-key-join.js';
+import { createOrderedForeignKeyResult, createVersionedForeignKeyTable } from './streams-foreign-key-revision.js';
 
 type MaybePromise<Value> = Value | Promise<Value>;
 type JoinType = 'inner' | 'left';
@@ -60,11 +63,18 @@ export function createKafkaStreamsForeignKeyTableJoin<
   const leftKeySerde = leftStateStore.keySerde as KafkaStreamsSerde<Key>;
   const leftValueSerde = leftStateStore.valueSerde as KafkaStreamsSerde<LeftValue>;
   const rightValueSerde = rightStateStore.valueSerde as KafkaStreamsSerde<RightValue>;
-  const indexSerde = kafkaStreamsForeignKeyJoinIndexSerde(leftKeySerde, leftValueSerde);
-  const rowSerde = kafkaStreamsForeignKeyJoinRowSerde(leftKeySerde, leftValueSerde);
+  const versionedLeft = createVersionedForeignKeyTable(leftTable, leftStateStore, leftKeySerde, leftValueSerde);
+  const leftRevisionSerde = versionedLeft.table.stateStoreForJoin().valueSerde as KafkaStreamsSerde<
+    KafkaStreamsForeignKeyRevision<LeftValue>
+  >;
+  const indexSerde = kafkaStreamsForeignKeyJoinIndexSerde(leftKeySerde, leftRevisionSerde);
+  const rowSerde = kafkaStreamsForeignKeyJoinRowSerde(leftKeySerde, leftRevisionSerde);
 
-  const leftIndexTable = leftTable.groupBy(async (key, value, context) => {
-    const foreignKey = await foreignKeyExtractor(key, value, context);
+  const leftIndexTable = versionedLeft.table.groupBy(async (key, value, context) => {
+    if (value.value === null) {
+      throw new KafkaProtocolError('Kafka Streams foreign-key join left revision has no value');
+    }
+    const foreignKey = await foreignKeyExtractor(key, value.value, context);
     if (foreignKey === undefined) {
       throw new KafkaProtocolError('Kafka Streams foreign-key extractor must return a key or null');
     }
@@ -77,7 +87,7 @@ export function createKafkaStreamsForeignKeyTableJoin<
     valueSerde: rowSerde,
     partitionCountSourceTopic: rightStateStore.sourceTopic,
   }).aggregate(
-    () => new Map<string, { readonly key: Key; readonly value: LeftValue }>(),
+    () => new Map<string, { readonly key: Key; readonly value: KafkaStreamsForeignKeyRevision<LeftValue> }>(),
     (_foreignKey, row, aggregate) => {
       const keyBytes = leftKeySerde.serialize(row.key);
       if (keyBytes === null) {
@@ -113,9 +123,9 @@ export function createKafkaStreamsForeignKeyTableJoin<
   const joinValueSerde = kafkaStreamsForeignKeyJoinValueSerde(indexSerde, rightValueSerde);
   const joinerForIndex = (
     _foreignKey: KafkaStreamsTaggedForeignKey<ForeignKey>,
-    rows: KafkaStreamsForeignKeyJoinIndex<Key, LeftValue>,
+    rows: KafkaStreamsForeignKeyJoinIndex<Key, KafkaStreamsForeignKeyRevision<LeftValue>>,
     rightValue: RightValue | null,
-  ): KafkaStreamsForeignKeyJoinValue<Key, LeftValue, RightValue> | null =>
+  ): KafkaStreamsForeignKeyJoinValue<Key, KafkaStreamsForeignKeyRevision<LeftValue>, RightValue> | null =>
     rows === null ? null : { rows, rightValue };
   const joinedTable = joinType === 'inner'
     ? leftIndexTable.join(rightIndexedTable, joinerForIndex, {
@@ -130,11 +140,11 @@ export function createKafkaStreamsForeignKeyTableJoin<
   const processStoreName = `FKJOIN-${createHash('sha256').update(leftIndexTable.queryableStoreName()).digest('hex').slice(0, 24)}`;
   const outputKeySerde = options.keySerde ?? leftKeySerde;
   const outputValueSerde = options.valueSerde ?? leftValueSerde as unknown as KafkaStreamsSerde<OutputValue>;
-  const joinedStream = joinedTable.toStream().process<Key, OutputValue>(() => {
-    let context: KafkaStreamsProcessorContext<Key, OutputValue> | undefined;
+  const joinedStream = joinedTable.toStream().process<Key, KafkaStreamsForeignKeyRevision<OutputValue>>(() => {
+    let context: KafkaStreamsProcessorContext<Key, KafkaStreamsForeignKeyRevision<OutputValue>> | undefined;
     let state: KafkaStreamsProcessorStateStore<
       KafkaStreamsTaggedForeignKey<ForeignKey>,
-      KafkaStreamsForeignKeyJoinValue<Key, LeftValue, RightValue>
+      KafkaStreamsForeignKeyJoinValue<Key, KafkaStreamsForeignKeyRevision<LeftValue>, RightValue>
     > | undefined;
     return {
       init(processorContext) {
@@ -143,7 +153,7 @@ export function createKafkaStreamsForeignKeyTableJoin<
       },
       async process(record: KafkaStreamsRecord<
         KafkaStreamsTaggedForeignKey<ForeignKey>,
-        KafkaStreamsForeignKeyJoinValue<Key, LeftValue, RightValue>
+        KafkaStreamsForeignKeyJoinValue<Key, KafkaStreamsForeignKeyRevision<LeftValue>, RightValue>
       >) {
         if (record.key === null) {
           return;
@@ -155,7 +165,7 @@ export function createKafkaStreamsForeignKeyTableJoin<
         if (record.value === null) {
           if (previous !== null) {
             for (const row of previous.rows.values()) {
-              context.forward({ ...record, key: row.key, value: null });
+              context.forward({ ...record, key: row.key, value: { revision: row.value.revision, value: null } });
             }
             state.delete(record.key);
           }
@@ -170,19 +180,26 @@ export function createKafkaStreamsForeignKeyTableJoin<
         if (previous !== null) {
           for (const [rowId, previousRow] of previous.rows) {
             if (!nextRows.has(rowId)) {
-              context.forward({ ...record, key: previousRow.key, value: null });
+              context.forward({
+                ...record,
+                key: previousRow.key,
+                value: { revision: previousRow.value.revision, value: null },
+              });
             }
           }
         }
         for (const [rowId, row] of nextRows) {
           const previousRow = previous?.rows.get(rowId);
           const rowChanged = previousRow === undefined || !kafkaStreamsSerializedValuesEqual(
-            serializedValue(leftValueSerde, previousRow.value),
-            serializedValue(leftValueSerde, row.value),
+            serializedValue(leftRevisionSerde, previousRow.value),
+            serializedValue(leftRevisionSerde, row.value),
           );
           if (rightChanged || rowChanged) {
-            const value = await joiner(row.key, row.value, record.value.rightValue, context.recordMetadata());
-            context.forward({ ...record, key: row.key, value });
+            if (row.value.value === null) {
+              throw new KafkaProtocolError('Kafka Streams foreign-key join left revision has no value');
+            }
+            const value = await joiner(row.key, row.value.value, record.value.rightValue, context.recordMetadata());
+            context.forward({ ...record, key: row.key, value: { revision: row.value.revision, value } });
           }
         }
         state.put(record.key, record.value);
@@ -190,7 +207,7 @@ export function createKafkaStreamsForeignKeyTableJoin<
     };
   }, {
     keySerde: outputKeySerde,
-    valueSerde: outputValueSerde,
+    valueSerde: kafkaStreamsForeignKeyRevisionSerde(outputValueSerde),
     stateStores: [{
       name: processStoreName,
       keySerde: taggedKeySerde,
@@ -198,13 +215,15 @@ export function createKafkaStreamsForeignKeyTableJoin<
     }],
   });
 
-  const resultTable = joinedStream.toTable({
-    ...(options.storeName === undefined ? {} : { storeName: options.storeName }),
+  const resultTable = createOrderedForeignKeyResult({
+    stream: joinedStream,
+    sequenceStoreName: versionedLeft.sequenceStoreName,
     keySerde: outputKeySerde,
     valueSerde: outputValueSerde,
     partitionCountSourceTopic: leftStateStore.sourceTopic,
+    options,
   });
-  return { stateStore: resultTable.stateStoreForJoin(), stream: joinedStream };
+  return { stateStore: resultTable.stateStoreForJoin(), stream: resultTable.toStream() };
 }
 
 function bytesToHex(bytes: Uint8Array): string {

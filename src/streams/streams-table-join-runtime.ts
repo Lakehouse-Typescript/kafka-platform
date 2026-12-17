@@ -9,7 +9,7 @@ import type {
   KafkaStreamsWindowJoinBatch as KafkaStreamsSinkBatch,
   KafkaStreamsWindowJoinStoredValue as KafkaStreamsStoredValue,
 } from './streams-window-join-runtime.js';
-import { stateKeyId, stateStoreTopicName, timestampedValue } from './streams-runtime-utils.js';
+import { isKafkaStreamsStateStoreSource, stateKeyId, stateStoreTopicName, timestampedValue } from './streams-runtime-utils.js';
 import type { KafkaStreamsGlobalStoreRuntime } from './streams-global-store-runtime.js';
 
 type KafkaStreamsTableJoinOperation = Extract<
@@ -120,10 +120,8 @@ export class KafkaStreamsTableJoinRuntime {
     context: KafkaStreamsRecordContext | null,
     outputBatches: Map<string, KafkaStreamsSinkBatch>,
   ): Promise<KafkaStreamsRecord<unknown, unknown>[]> {
-    const expectedSourceTopic = operation.side === 'left'
-      ? operation.leftStateStore.sourceTopic
-      : operation.rightStateStore.sourceTopic;
-    if (source.topic !== this.options.physicalTopicName(expectedSourceTopic)) {
+    const sourceStore = operation.side === 'left' ? operation.leftStateStore : operation.rightStateStore;
+    if (!isKafkaStreamsStateStoreSource(source.topic, sourceStore, operation.sourceTopics, this.options.physicalTopicName)) {
       throw new KafkaProtocolError(
         `Kafka Streams table join received a record from unexpected source ${source.topic}`,
       );

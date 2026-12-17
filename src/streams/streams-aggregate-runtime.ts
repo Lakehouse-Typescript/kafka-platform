@@ -5,7 +5,7 @@ import type {
   KafkaStreamsWindowJoinBatch,
   KafkaStreamsWindowJoinStoredValue,
 } from './streams-window-join-runtime.js';
-import { cloneStateStoreValue, stateKeyId, stateStoreTopicName, timestampedValue } from './streams-runtime-utils.js';
+import { cloneStateStoreValue, isKafkaStreamsStateStoreSource, stateKeyId, stateStoreTopicName, timestampedValue } from './streams-runtime-utils.js';
 
 type KafkaStreamsAggregateOperation = Extract<KafkaStreamsOperation, { readonly kind: 'aggregate' }>;
 
@@ -21,7 +21,7 @@ export async function processKafkaStreamsAggregate(options: {
 }): Promise<KafkaStreamsRecord<unknown, unknown>[]> {
   const { operation, messages, source, context, outputBatches } = options;
   const stateStore = operation.stateStore;
-  if (source.topic !== options.physicalTopicName(stateStore.sourceTopic)) {
+  if (!isKafkaStreamsStateStoreSource(source.topic, stateStore, operation.sourceTopics, options.physicalTopicName)) {
     throw new KafkaProtocolError(
       `Kafka Streams state store ${stateStore.name} received a record from ${source.topic}`,
     );

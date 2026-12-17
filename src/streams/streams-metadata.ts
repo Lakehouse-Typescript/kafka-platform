@@ -66,7 +66,7 @@ export function parseKafkaStreamsApplicationServer(value: unknown): KafkaStreams
   }
 
   const port = Number(portValue);
-  if (!Number.isSafeInteger(port) || port < 1 || port > 65_535) {
+  if (!/^\d+$/u.test(portValue) || !Number.isSafeInteger(port) || port < 1 || port > 65_535) {
     throw new KafkaProtocolError('Kafka Streams application.server port must be between 1 and 65535');
   }
   return Object.freeze({ host, port });

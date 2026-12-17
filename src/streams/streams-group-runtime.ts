@@ -5,6 +5,7 @@ import {
   coordinatorNotAvailable,
   fencedMemberEpoch,
   groupIdNotFound,
+  invalidRequest,
   notCoordinator,
   unknownMemberId,
 } from '../protocol/error-codes.js';
@@ -35,7 +36,7 @@ import type {
 } from '../client/kafka-consumer.js';
 import type { KafkaLogHandler } from '../observability.js';
 import { emitKafkaLog } from '../observability.js';
-import type { KafkaStreamsPatternBranch } from './streams-pattern.js';
+import { compileKafkaStreamsTopicPattern, type KafkaStreamsPatternBranch } from './streams-pattern.js';
 
 export interface KafkaStreamsSubtopologyGroup {
   readonly id: number;
@@ -108,6 +109,8 @@ export class KafkaStreamsGroupMembership implements KafkaStreamsTaskAssignmentMe
   private memberEpoch = 0;
   private heartbeatIntervalMs = 1_000;
   private topology: KafkaStreamsGroupTopology | undefined;
+  private describedTopology: KafkaStreamsGroupDescribeTopology | null = null;
+  private patternTopology: KafkaStreamsGroupTopology | undefined;
   private topologyDescription: KafkaStreamsGroupTopologyDescription | undefined;
   private pendingTaskIds: Set<string> | undefined;
   private pendingStandbyTaskIds: Set<string> | undefined;
@@ -183,7 +186,7 @@ export class KafkaStreamsGroupMembership implements KafkaStreamsTaskAssignmentMe
     return this.endpointPartitions;
   }
 
-  async prepare(): Promise<void> {
+  async prepare(signal: AbortSignal): Promise<void> {
     const {
       client,
       applicationId,
@@ -220,10 +223,31 @@ export class KafkaStreamsGroupMembership implements KafkaStreamsTaskAssignmentMe
       physicalTopicName,
       topicInfoByName,
     );
-    const [existingGroup] = await client.admin.groups.describeStreamsGroups({
-      groupIds: [applicationId],
-      includeAuthorizedOperations: false,
-    });
+    const deadline = Date.now() + Math.max(30_000, this.options.rebalanceTimeoutMs);
+    let retryDelayMs = 100;
+    let existingGroup: Awaited<ReturnType<typeof client.admin.groups.describeStreamsGroups>>[number] | undefined;
+    for (;;) {
+      signal.throwIfAborted();
+      try {
+        [existingGroup] = await client.admin.groups.describeStreamsGroups({
+          groupIds: [applicationId],
+          includeAuthorizedOperations: false,
+        });
+        if (existingGroup === undefined ||
+          ![coordinatorLoadInProgress, coordinatorNotAvailable, notCoordinator].includes(existingGroup.errorCode)) {
+          break;
+        }
+        throw new KafkaBrokerError(existingGroup.errorCode, existingGroup.errorMessage ?? 'Kafka Streams group description failed');
+      } catch (cause) {
+        if (!(cause instanceof KafkaBrokerError) ||
+          ![coordinatorLoadInProgress, coordinatorNotAvailable, notCoordinator].includes(cause.errorCode) ||
+          Date.now() >= deadline) {
+          throw cause;
+        }
+      }
+      await waitForKafkaStreamsGroupInterval(retryDelayMs, signal);
+      retryDelayMs = Math.min(retryDelayMs * 2, 1_000);
+    }
     if (existingGroup === undefined) {
       throw new KafkaProtocolError('Kafka Streams group description omitted the application group');
     }
@@ -234,6 +258,7 @@ export class KafkaStreamsGroupMembership implements KafkaStreamsTaskAssignmentMe
       );
     }
     const epoch = topologyEpochForExistingGroup(existingGroup.topology, candidateTopology);
+    this.describedTopology = existingGroup.topology;
     this.topology = { ...candidateTopology, epoch };
     if (this.options.topologyDescriptionPushEnabled) {
       this.topologyDescription = createKafkaStreamsGroupTopologyDescription(
@@ -280,6 +305,9 @@ export class KafkaStreamsGroupMembership implements KafkaStreamsTaskAssignmentMe
     const assignmentRefreshRequested = this.assignmentRefreshRequested;
     const refreshPatternAssignment = this.options.topicPatternBranches.length > 0 &&
       Date.now() - this.lastPatternAssignmentRefreshMs >= 300_000;
+    if (refreshPatternAssignment) {
+      await this.verifyResolvedPatternTopics(signal);
+    }
     let assignmentChanged = activeTasksChanged || standbyTasksChanged || warmupTasksChanged;
     if (activeTasksChanged || refreshPatternAssignment || assignmentRefreshRequested) {
       const targetTasks = pendingActive ?? this.activeTaskIds;
@@ -411,6 +439,22 @@ export class KafkaStreamsGroupMembership implements KafkaStreamsTaskAssignmentMe
       return;
     }
     const response = await this.options.client.admin.groups.streamsGroupHeartbeat(sendState.request);
+    if (response.errorCode === invalidRequest &&
+      response.errorMessage?.includes('Regular expressions for source topics are not supported') &&
+      sendState.request.topology?.subtopologies.some(({ sourceTopicRegex }) => sourceTopicRegex.length > 0)) {
+      const resolved = await this.resolvePatternTopics(sendState.request.topology, signal);
+      const epoch = topologyEpochForExistingGroup(this.describedTopology, resolved);
+      if (this.describedTopology !== null && epoch !== this.describedTopology.epoch) {
+        throw new KafkaProtocolError(
+          'Kafka Streams source patterns differ from the existing group. Coordinate a restart with a new application ID or use classic groups for dynamic discovery.',
+        );
+      }
+      this.topology = { ...resolved, epoch };
+      this.patternTopology = sendState.request.topology;
+      this.lastPatternAssignmentRefreshMs = Date.now();
+      this.updateResolvedTopologyDescription(resolved);
+      return this.sendHeartbeat(signal);
+    }
     if (this.handleHeartbeatError(response)) {
       return;
     }
@@ -664,7 +708,7 @@ export class KafkaStreamsGroupMembership implements KafkaStreamsTaskAssignmentMe
     const { consumer, topology, mapping, topicPatternBranches, internalPhysicalTopicNames, physicalTopicName } =
       this.options;
     const topicsByTask = new Map<string, Set<string>>();
-    const requiresTopicList = [...taskKeys].some((taskKey) => {
+    const requiresTopicList = this.patternTopology === undefined && [...taskKeys].some((taskKey) => {
       const subtopologyId = Number(taskKey.slice(0, taskKey.lastIndexOf('_')));
       const group = mapping.groups[subtopologyId];
       return group?.branchIndices.some((index) =>
@@ -681,13 +725,19 @@ export class KafkaStreamsGroupMembership implements KafkaStreamsTaskAssignmentMe
         throw new KafkaProtocolError(`Kafka Streams group assigned invalid task ${taskKey}`);
       }
       const taskTopics = topicsByTask.get(taskKey) ?? new Set<string>();
+      if (this.patternTopology !== undefined) {
+        for (const topic of this.topology?.subtopologies.find((entry) => entry.subtopologyId === String(subtopologyId))
+          ?.sourceTopics ?? []) {
+          taskTopics.add(topic);
+        }
+      }
       for (const branchIndex of group.branchIndices) {
         const branch = topology.branches[branchIndex]!;
         for (const topic of branch.sourceTopics) {
           taskTopics.add(physicalTopicName(topic));
         }
         const patternBranch = topicPatternBranches.find(({ branch: candidate }) => candidate === branch);
-        if ((branch.sourceTopicPatterns?.length ?? 0) > 0 && patternBranch !== undefined) {
+        if (this.patternTopology === undefined && (branch.sourceTopicPatterns?.length ?? 0) > 0 && patternBranch !== undefined) {
           addPatternTopics(taskTopics, listedTopics, internalPhysicalTopicNames, patternBranch);
         }
       }
@@ -712,6 +762,80 @@ export class KafkaStreamsGroupMembership implements KafkaStreamsTaskAssignmentMe
       }
     }
     return [...assignments.values()];
+  }
+
+  private async verifyResolvedPatternTopics(signal: AbortSignal): Promise<void> {
+    if (this.patternTopology === undefined || this.topology === undefined) {
+      return;
+    }
+    const refreshed = await this.resolvePatternTopics(this.patternTopology, signal);
+    if (refreshed.subtopologies.some((subtopology, index) =>
+      !sameStringSet(new Set(subtopology.sourceTopics), new Set(this.topology!.subtopologies[index]!.sourceTopics)))) {
+      throw new KafkaProtocolError(
+        'Kafka Streams source pattern matches changed. Coordinate a restart with a new application ID or use classic groups for dynamic discovery.',
+      );
+    }
+  }
+
+  private updateResolvedTopologyDescription(topology: KafkaStreamsGroupTopology): void {
+    const description = this.topologyDescription;
+    if (description === undefined) {
+      return;
+    }
+    const sources = new Map(topology.subtopologies.map(({ subtopologyId, sourceTopics }) => [subtopologyId, sourceTopics]));
+    this.topologyDescription = {
+      ...description,
+      subtopologies: description.subtopologies.map((subtopology) => ({
+        ...subtopology,
+        nodes: subtopology.nodes.map((node) => node.nodeType === 1 ? {
+          ...node,
+          sourceTopics: unique([...node.sourceTopics, ...(sources.get(subtopology.subtopologyId) ?? [])]),
+        } : node),
+      })),
+    };
+  }
+
+  private async resolvePatternTopics(topology: KafkaStreamsGroupTopology, signal: AbortSignal): Promise<KafkaStreamsGroupTopology> {
+    const listedTopics = await this.currentConsumer().listTopics({ signal });
+    const names = listedTopics.flatMap(({ name }) => name === null || this.options.internalPhysicalTopicNames.has(name)
+      ? [] : [name]).sort();
+    return {
+      ...topology,
+      subtopologies: topology.subtopologies.map((subtopology) => {
+        if (subtopology.sourceTopicRegex.length === 0) {
+          return subtopology;
+        }
+        const sourceTopics = [...subtopology.sourceTopics];
+        const indexes = new Map(sourceTopics.map((topic, index) => [topic, index]));
+        const patternIndexes = subtopology.sourceTopicRegex.map((pattern) => {
+          const matcher = compileKafkaStreamsTopicPattern(pattern);
+          return names.filter((name) => matcher.matches(name)).map((name) => {
+            let index = indexes.get(name);
+            if (index === undefined) {
+              index = sourceTopics.length;
+              sourceTopics.push(name);
+              indexes.set(name, index);
+            }
+            return index;
+          });
+        });
+        if (sourceTopics.length === 0 && subtopology.repartitionSourceTopics.length === 0) {
+          throw new KafkaProtocolError(
+            'Kafka Streams source patterns matched no topics. Create a matching topic or use classic groups for dynamic discovery.',
+          );
+        }
+        return {
+          ...subtopology,
+          sourceTopics,
+          sourceTopicRegex: [],
+          copartitionGroups: subtopology.copartitionGroups.map((group) => ({
+            ...group,
+            sourceTopics: [...new Set([...group.sourceTopics, ...group.sourceTopicRegex.flatMap((index) => patternIndexes[index] ?? [])])],
+            sourceTopicRegex: [],
+          })),
+        };
+      }),
+    };
   }
 
   private logTopologyUpdateFailure(cause: unknown): void {
@@ -766,14 +890,61 @@ function taskOffsetsSignature(offsets: readonly KafkaStreamsGroupTaskOffset[]): 
 export function createKafkaStreamsSubtopologyMapping(
   topology: KafkaStreamsTopology,
 ): KafkaStreamsSubtopologyMapping {
-  const groupIndices = new Map<string, number>();
+  const parents = topology.branches.map((_, index) => index);
+  const connections = new Map<string, number>();
+  const internalTopics = new Set((topology.repartitionTopics ?? []).map(({ name }) => name));
+  const externalTopics = new Set(topology.branches.flatMap(({ sourceTopics }) => sourceTopics)
+    .filter((topic) => !internalTopics.has(topic)));
+  const findRoot = (index: number): number => {
+    let root = index;
+    while (parents[root] !== root) {
+      root = parents[root]!;
+    }
+    while (parents[index] !== index) {
+      const parent = parents[index]!;
+      parents[index] = root;
+      index = parent;
+    }
+    return root;
+  };
+  const connect = (key: string, index: number): void => {
+    const previous = connections.get(key);
+    if (previous === undefined) {
+      connections.set(key, index);
+      return;
+    }
+    const left = findRoot(previous);
+    const right = findRoot(index);
+    if (left !== right) {
+      parents[Math.max(left, right)] = Math.min(left, right);
+    }
+  };
+  topology.branches.forEach((branch, index) => {
+    if (branch.sourceGroupId !== undefined) {
+      connect(`source:${branch.sourceGroupId}`, index);
+    }
+    for (const topic of branch.sourceTopics) {
+      connect(`topic:${topic}`, index);
+    }
+    for (const pattern of branch.sourceTopicPatterns ?? []) {
+      connect(`pattern:${pattern}`, index);
+      const matcher = compileKafkaStreamsTopicPattern(pattern);
+      for (const topic of externalTopics) {
+        if (matcher.matches(topic)) {
+          connect(`topic:${topic}`, index);
+        }
+      }
+    }
+    for (const operation of branch.operations) {
+      for (const store of stateStoresForOperation(operation)) {
+        connect(`store:${store.name}`, index);
+      }
+    }
+  });
+  const groupIndices = new Map<number, number>();
   const branchesByGroup = new Map<number, number[]>();
-  const branchIds = topology.branches.map((branch, branchIndex) => {
-    const sourceTopics = [...branch.sourceTopics].sort();
-    const sourcePatterns = [...(branch.sourceTopicPatterns ?? [])].sort();
-    const key = branch.sourceGroupId === undefined
-      ? `topics:${JSON.stringify(sourceTopics)}:${JSON.stringify(sourcePatterns)}`
-      : `source:${branch.sourceGroupId}`;
+  const branchIds = topology.branches.map((_, branchIndex) => {
+    const key = findRoot(branchIndex);
     let id = groupIndices.get(key);
     if (id === undefined) {
       id = groupIndices.size;
@@ -821,6 +992,7 @@ export function createKafkaStreamsGroupTopology(
       const topicInfo = requireTopicInfo(topicInfoByName, name);
       return {
         ...topicInfo,
+        partitions: 0,
         topicConfigs: keyValues(stateStore.logConfig),
       };
     });
@@ -972,10 +1144,7 @@ export function topologyEpochForExistingGroup(
   if (existingTopology === null) {
     return 0;
   }
-  if (existingTopology.subtopologies !== null &&
-    !nextTopology.subtopologies.some(({ sourceTopicRegex, copartitionGroups }) =>
-      sourceTopicRegex.length > 0 || copartitionGroups.length > 0) &&
-    sameDescribedTopology(existingTopology, nextTopology)) {
+  if (existingTopology.subtopologies !== null && sameDescribedTopology(existingTopology, nextTopology)) {
     return existingTopology.epoch;
   }
   return existingTopology.epoch + 1;
@@ -1034,7 +1203,8 @@ function sameDescribedTopology(
     subtopologyId: subtopology.subtopologyId,
     sourceTopics: [...subtopology.sourceTopics].sort(),
     repartitionSinkTopics: [...subtopology.repartitionSinkTopics].sort(),
-    stateChangelogTopics: sortTopicInfo(subtopology.stateChangelogTopics),
+    stateChangelogTopics: sortTopicInfo(subtopology.stateChangelogTopics)
+      .map((topic) => ({ ...topic, partitions: 0 })),
     repartitionSourceTopics: sortTopicInfo(subtopology.repartitionSourceTopics),
   })).sort((a, b) => a.subtopologyId.localeCompare(b.subtopologyId)));
   return normalize(existingSubtopologies) === normalize(right.subtopologies);

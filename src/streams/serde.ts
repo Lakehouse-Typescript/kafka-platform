@@ -3,7 +3,7 @@ import type { KafkaRecordHeader } from '../protocol/produce.js';
 
 export interface KafkaStreamsSerde<Value> {
   serialize(value: Value | null, headers?: readonly KafkaRecordHeader[]): Uint8Array | null;
-  deserialize(value: Uint8Array | null): Value | null;
+  deserialize(value: Uint8Array | null, headers?: readonly KafkaRecordHeader[]): Value | null;
 }
 
 const textEncoder = new TextEncoder();
