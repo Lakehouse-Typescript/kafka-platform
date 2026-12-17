@@ -8,7 +8,7 @@ import { decodeConsumerAssignment, encodeConsumerSubscriptionV0 } from '../dist/
 import { KafkaLogManager } from '../dist/storage/log-manager.js';
 import { formatKafkaStorage } from '../dist/storage/storage-format.js';
 
-async function fixture(t) {
+async function fixture(t, options = {}) {
   const root = await mkdtemp(join(tmpdir(), 'kafka-mixed-group-'));
   const logDirectory = join(root, 'store');
   await formatKafkaStorage({ logDirectory, clusterId: 'AQEBAQEBAQEBAQEBAQEBAQ', nodeId: 1 });
@@ -17,7 +17,7 @@ async function fixture(t) {
   });
   await logs.createTopicIfAbsent('orders', 2, 100);
   const coordinator = await KafkaGroupCoordinator.open(logs, { nodeId: 1, host: 'localhost', port: 9092 }, true,
-    { initialRebalanceDelayMs: 0 });
+    { initialRebalanceDelayMs: 0, ...options });
   t.after(async () => {
     await coordinator.close();
     await logs.close();
@@ -126,4 +126,61 @@ test('pending consumer assignments retry and commit after a refresh failure', as
   assert.equal(group.pendingAssignments.has(groupId), false);
   const committed = coordinator.consumerGroups.get(groupId);
   assert.equal(committed.assignmentEpoch, committed.groupEpoch);
+});
+
+test('empty modern groups convert to classic groups after a failed metadata write', async (t) => {
+  const coordinator = await fixture(t, {consumerGroupMigrationPolicy: 'upgrade'});
+  const groupId = 'empty-consumer';
+  const heartbeat = {groupId, memberId: 'modern', memberEpoch: 0, instanceId: null, rackId: null,
+    rebalanceTimeoutMs: 30_000, subscribedTopicNames: ['orders'], subscribedTopicRegex: null,
+    serverAssignor: 'range', topicPartitions: []};
+  assert.equal((await coordinator.consumerGroupHeartbeat(1, heartbeat, 'client', 'host')).errorCode, 0);
+  assert.equal((await coordinator.consumerGroupHeartbeat(1,
+    {...heartbeat, memberEpoch: -1, topicPartitions: null}, 'client', 'host')).errorCode, 0);
+  assert.equal(coordinator.consumerGroups.get(groupId).members.size, 0);
+  const request = {groupId, apiVersion: 1, memberId: '', sessionTimeoutMs: 10_000, rebalanceTimeoutMs: 10_000,
+    protocolType: 'consumer', protocols: [{name: 'range', metadata: encodeConsumerSubscriptionV0(['orders'])}]};
+  const failure = t.mock.method(coordinator, 'appendOffsetLogBatch', async () => {throw new Error('write unavailable');});
+  assert.equal((await coordinator.joinGroup(request)).errorCode, 15);
+  assert.equal(coordinator.consumerGroups.has(groupId), true);
+  failure.mock.restore();
+  assert.equal((await coordinator.joinGroup(request)).errorCode, 0);
+  assert.equal(coordinator.consumerGroups.has(groupId), false);
+  assert.equal(coordinator.groups.has(groupId), true);
+});
+
+test('empty Streams groups retry topology cleanup before converting to classic groups', async (t) => {
+  let failDelete = true;
+  const calls = [];
+  const plugin = {
+    async setTopology(groupId) {calls.push(['set', groupId]);},
+    async getTopology() {return null;},
+    async deleteTopology(groupId) {
+      calls.push(['delete', groupId]);
+      if (failDelete) {throw new Error('cleanup unavailable');}
+    },
+  };
+  const coordinator = await fixture(t, {streamsGroupTopologyDescriptionPlugin: plugin});
+  const groupId = 'empty-streams';
+  const heartbeat = {groupId, memberId: 'streams', memberEpoch: 0, endpointInformationEpoch: -1,
+    instanceId: null, rackId: null, rebalanceTimeoutMs: 10_000,
+    topology: {epoch: 1, subtopologies: [{subtopologyId: 'source', sourceTopics: ['orders'], sourceTopicRegex: [],
+      stateChangelogTopics: [], repartitionSinkTopics: [], repartitionSourceTopics: [], copartitionGroups: []}]},
+    activeTasks: null, standbyTasks: null, warmupTasks: null, processId: null, userEndpoint: null,
+    clientTags: null, taskOffsets: null, taskEndOffsets: null, shutdownApplication: false};
+  assert.equal((await coordinator.streamsGroupHeartbeat(1, heartbeat, 'client', 'host')).errorCode, 0);
+  assert.equal((await coordinator.streamsGroupTopologyDescriptionUpdate({groupId, memberId: 'streams', topologyEpoch: 1,
+    topologyDescription: {subtopologies: [], globalStores: []}})).errorCode, 0);
+  assert.equal((await coordinator.streamsGroupHeartbeat(1,
+    {...heartbeat, memberEpoch: -1, topology: null}, 'client', 'host')).errorCode, 0);
+  assert.equal(coordinator.streamsGroups.get(groupId).members.size, 0);
+  const request = {groupId, apiVersion: 1, memberId: '', sessionTimeoutMs: 10_000, rebalanceTimeoutMs: 10_000,
+    protocolType: 'consumer', protocols: [{name: 'range', metadata: encodeConsumerSubscriptionV0(['orders'])}]};
+  assert.equal((await coordinator.joinGroup(request)).errorCode, 15);
+  assert.equal(coordinator.streamsGroups.get(groupId).storedDescriptionTopologyEpoch, -2);
+  failDelete = false;
+  assert.equal((await coordinator.joinGroup(request)).errorCode, 0);
+  assert.equal(coordinator.streamsGroups.has(groupId), false);
+  assert.equal(coordinator.groups.has(groupId), true);
+  assert.deepEqual(calls, [['set', groupId], ['delete', groupId], ['delete', groupId]]);
 });
