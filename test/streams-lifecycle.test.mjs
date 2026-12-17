@@ -10,6 +10,8 @@ import {
 import {
   disconnectKafkaStreamsClients, readKafkaStreamsClientInstanceIds,
 } from '../dist/streams/streams-client-runtime.js';
+import { KafkaStreamsApplicationShutdownError } from '../dist/streams/streams-errors.js';
+import { claimKafkaStreamsStateDirectory, releaseKafkaStreamsStateDirectory } from '../dist/streams/streams-state-directory-runtime.js';
 
 test('Streams validates store access and closes an unstarted application', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'streams-lifecycle-'));
@@ -96,4 +98,50 @@ test('Streams disconnects each client once and reports individual failures', asy
   await disconnectKafkaStreamsClients([first, second, first], (error) => failures.push(error.message));
   assert.deepEqual(closed, ['first', 'second']);
   assert.deepEqual(failures, ['close failed']);
+});
+
+test('Streams preserves the first run or shutdown failure and releases its state directory', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'streams-run-close-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  for (const stage of ['normal', 'abort', 'global', 'application', 'run', 'heartbeat', 'transaction', 'standby', 'close']) {
+    const builder = new KafkaStreamsBuilder();
+    builder.stream('input', { keySerde: kafkaStreamsStringSerde, valueSerde: kafkaStreamsStringSerde }).to('output');
+    const app = `app-${stage}`;
+    const streams = new KafkaStreams(builder.build(), { applicationId: app, brokers: ['127.0.0.1:1'], stateDir: root });
+    const failure = stage === 'application' ? new KafkaStreamsApplicationShutdownError() : new Error(stage);
+    const transitions = [];
+    streams.setStateListener((state) => transitions.push(state));
+    streams.initializeRun = async () => streams.stateRuntime.transition('running');
+    streams.threadRuntime.run = async (controller) => {
+      if (stage === 'run') {throw failure;}
+      if (stage === 'heartbeat') {streams.streamsGroupHeartbeatTask = Promise.reject(failure);}
+      if (stage === 'global') {streams.globalStoreRuntime.failure = failure;}
+      if (stage === 'abort' || stage === 'global' || stage === 'application') {
+        const reason = stage === 'global' ? new Error('global stopped') : failure;
+        controller.abort(reason);
+        if (stage !== 'application') {throw reason;}
+      }
+    };
+    if (stage === 'transaction') {
+      streams.transactionClients.set(0, { active: true, client: {
+        async abortTransaction() {throw failure;}, async disconnectAsync() {},
+      } });
+    }
+    if (stage === 'standby' || stage === 'run') {
+      streams.restoreListenerRuntime.suspendAllStandbyUpdates = () => {throw stage === 'run' ? new Error('later') : failure;};
+    }
+    if (stage === 'close') {
+      const close = streams.closeResources.bind(streams);
+      streams.closeResources = async () => {await close(); throw failure;};
+    }
+    const running = streams.run();
+    if (stage === 'normal' || stage === 'abort') {await running;}
+    else {await assert.rejects(running, (cause) => cause === failure);}
+    const finalState = stage === 'normal' || stage === 'abort' ? 'stopped' : 'failed';
+    assert.equal(streams.state, finalState);
+    assert.deepEqual(transitions, ['rebalancing', 'running', finalState]);
+    const token = Symbol();
+    claimKafkaStreamsStateDirectory(root, app, token);
+    releaseKafkaStreamsStateDirectory(root, app, token);
+  }
 });
