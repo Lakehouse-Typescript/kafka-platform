@@ -134,6 +134,16 @@ test('response decoding validates correlation IDs and flexible headers', () => {
     Uint8Array.of(9));
 });
 
+test('response bodies copy by default and can use a scoped view', () => {
+  const frame = new KafkaEncoder().writeInt32(42).writeInt8(9).toUint8Array();
+  const copied = decodeResponseBody(frame, 42, 0);
+  const viewed = decodeResponseBody(frame, 42, 0, { borrowBody: true });
+  assert.notEqual(copied.buffer, frame.buffer);
+  assert.equal(viewed.buffer, frame.buffer);
+  viewed[0] = 7;
+  assert.deepEqual(copied, Uint8Array.of(9));
+});
+
 test('request header version zero omits the client ID field and rejects unknown versions', () => {
   const frame = encodeRequestFrame({
     apiKey: 3,

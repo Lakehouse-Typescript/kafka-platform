@@ -2684,6 +2684,54 @@ test('single-node broker serves metadata, produce, and consumer group polling ov
   assert.equal((await client.deleteGroups({ groupIds: ['orders-reader'] }))[0]?.errorCode, 0);
 });
 
+test('small polls commit and resume buffered records across consumer restarts', async (t) => {
+  const { client, createConsumer } = await startBroker(t);
+  const topic = 'buffered-orders';
+  const created = await client.createTopics({ topics: [{ name: topic, numPartitions: 2, replicationFactor: 1 }] });
+  assert.equal(created.topics[0]?.errorCode, 0);
+  const messages = Array.from({ length: 8 }, (_, index) => ({
+    value: `order-${index}`, partition: Math.floor(index / 4),
+  }));
+  await client.send({ topic, messages });
+
+  const options = {
+    groupId: 'buffered-orders-reader', groupProtocol: 'consumer', autoOffsetReset: 'earliest',
+    enableAutoCommit: false, maxPollRecords: 1, fetchMaxWaitMs: 50,
+  };
+  const first = createConsumer(options);
+  const second = client.consumer(options);
+  const received = [];
+  const pollUntil = async (consumer, count) => {
+    const deadline = Date.now() + 15_000;
+    while (received.length < count && Date.now() < deadline) {
+      const records = await consumer.poll();
+      assert.ok(records.length <= 1);
+      for (const record of records) {
+        received.push(record);
+      }
+    }
+    assert.equal(received.length, count);
+  };
+  try {
+    first.subscribe([topic]);
+    await pollUntil(first, 3);
+    await first.commit();
+    await first.close();
+
+    second.subscribe([topic]);
+    await pollUntil(second, messages.length);
+    assert.deepEqual(received.map(({ value }) => Buffer.from(value).toString()).sort(),
+      messages.map(({ value }) => value).sort());
+    for (const partition of [0, 1]) {
+      assert.deepEqual(received.filter((record) => record.partition === partition).map(({ offset }) => offset),
+        [0n, 1n, 2n, 3n]);
+    }
+    await second.commit();
+  } finally {
+    await Promise.all([first.close(), second.close()]);
+  }
+});
+
 test('classic consumers sharing one KafkaClient join over isolated broker connections', async (t) => {
   const { client, createClient } = await startBroker(t);
   const groupClient = createClient({ requestTimeoutMs: 5_000 });

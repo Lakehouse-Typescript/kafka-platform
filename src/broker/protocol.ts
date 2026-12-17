@@ -284,7 +284,10 @@ export interface BrokerTopicMetadata {
   readonly topicId?: string;
   readonly isInternal?: boolean;
   readonly topicAuthorizedOperations?: number;
-  readonly partitions: readonly (KafkaTopicPartitionMetadata & { readonly errorCode?: number })[];
+  readonly partitions: readonly (KafkaTopicPartitionMetadata & {
+    readonly errorCode?: number;
+    readonly offlineReplicas?: readonly number[];
+  })[];
 }
 
 export interface KafkaMetadataRequest {
@@ -302,7 +305,13 @@ export interface ApiVersionsClientIdentity {
   readonly clientSoftwareVersion: string | null;
 }
 
-export function decodeBrokerRequest(frame: Uint8Array): KafkaBrokerRequest {
+export function decodeBrokerRequest(
+  frame: Uint8Array,
+  options: {
+    /** Return the body as a view of the input frame. */
+    readonly borrowBody?: boolean;
+  } = {},
+): KafkaBrokerRequest {
   const decoder = new KafkaDecoder(frame);
   const apiKey = decoder.readInt16();
   const apiVersion = decoder.readInt16();
@@ -317,7 +326,9 @@ export function decodeBrokerRequest(frame: Uint8Array): KafkaBrokerRequest {
     apiVersion,
     correlationId,
     clientId,
-    body: decoder.readRawBytes(decoder.remaining),
+    body: options.borrowBody
+      ? decoder.readRawBytesView(decoder.remaining)
+      : decoder.readRawBytes(decoder.remaining),
   };
 }
 
@@ -383,6 +394,7 @@ export function encodeApiVersionsResponse(
     readonly maxVersion: number;
   }[] = brokerApiVersions,
   featureState: KafkaApiVersionsFeatureState = kafka44ApiVersionsFeatureState,
+  throttleTimeMs = 0,
 ): Uint8Array {
   if (!Number.isInteger(apiVersion) || apiVersion < 0 || apiVersion > 5) {
     throw new KafkaProtocolError(`ApiVersions response version ${apiVersion} is not supported`);
@@ -408,7 +420,7 @@ export function encodeApiVersionsResponse(
         .writeInt16(version.minVersion)
         .writeInt16(version.maxVersion)
         .writeTaggedFields();
-    }).writeInt32(0).writeTaggedFields(new Map([
+    }).writeInt32(throttleTimeMs).writeTaggedFields(new Map([
       [0, featureData],
       [1, new KafkaEncoder().writeInt64(featureState.finalizedFeaturesEpoch).toUint8Array()],
       [2, finalizedFeatures],
@@ -421,7 +433,7 @@ export function encodeApiVersionsResponse(
         .writeInt16(version.maxVersion);
     });
     if (apiVersion >= 1) {
-      encoder.writeInt32(0);
+      encoder.writeInt32(throttleTimeMs);
     }
   }
   return encoder.toUint8Array();
@@ -491,9 +503,10 @@ export function encodeMetadataResponse(
   }[],
   topics: readonly BrokerTopicMetadata[],
   controllerId: number,
-  clusterId: string,
+  clusterId: string | null,
   clusterAuthorizedOperations = -0x8000_0000,
   throttleTimeMs = 0,
+  errorCode = 0,
 ): Uint8Array {
   if (!Number.isInteger(apiVersion) || apiVersion < 0 || apiVersion > 13) {
     throw new KafkaProtocolError(`Metadata response version ${apiVersion} is not supported`);
@@ -567,7 +580,7 @@ export function encodeMetadataResponse(
       writeArray(partition.replicas, (replica, replicaOutput) => replicaOutput.writeInt32(replica));
       writeArray(partition.isr, (replica, replicaOutput) => replicaOutput.writeInt32(replica));
       if (apiVersion >= 5) {
-        writeArray([], (_replica, replicaOutput) => replicaOutput.writeInt32(0));
+        writeArray(partition.offlineReplicas ?? [], (replica, replicaOutput) => replicaOutput.writeInt32(replica));
       }
       if (flexible) {
         partitionOutput.writeTaggedFields();
@@ -584,7 +597,7 @@ export function encodeMetadataResponse(
     encoder.writeInt32(clusterAuthorizedOperations);
   }
   if (apiVersion >= 13) {
-    encoder.writeInt16(0);
+    encoder.writeInt16(errorCode);
   }
   if (flexible) {
     encoder.writeTaggedFields();
@@ -630,6 +643,13 @@ export interface KafkaCreateTopicsResult {
   readonly topicConfigErrorCode?: number;
   readonly numPartitions: number;
   readonly replicationFactor: number;
+  readonly configs?: readonly {
+    readonly name: string;
+    readonly value: string | null;
+    readonly readOnly: boolean;
+    readonly configSource: number;
+    readonly isSensitive: boolean;
+  }[] | null;
 }
 
 export function decodeCreateTopicsRequest(apiVersion: number, body: Uint8Array): KafkaCreateTopicsRequest {
@@ -702,7 +722,14 @@ export function encodeCreateTopicsResponse(
       if (apiVersion >= 5) {
         output.writeInt32(topic.errorCode === 0 ? topic.numPartitions : -1)
           .writeInt16(topic.errorCode === 0 ? topic.replicationFactor : -1)
-          .writeCompactArray([], () => undefined);
+          .writeCompactNullableArray(topic.configs === undefined ? [] : topic.configs, (config, configOutput) => {
+            configOutput.writeCompactString(config.name)
+              .writeCompactNullableString(config.value)
+              .writeBoolean(config.readOnly)
+              .writeInt8(config.configSource)
+              .writeBoolean(config.isSensitive)
+              .writeTaggedFields();
+          });
         const taggedFields = new Map<number, Uint8Array>();
         if (topic.topicConfigErrorCode !== undefined && topic.topicConfigErrorCode !== 0) {
           taggedFields.set(0, new KafkaEncoder().writeInt16(topic.topicConfigErrorCode).toUint8Array());
@@ -962,12 +989,13 @@ export function decodeDeleteRecordsRequest(apiVersion: number, body: Uint8Array)
 export function encodeDeleteRecordsResponse(
   apiVersion: number,
   topics: readonly KafkaDeleteRecordsResult[],
+  throttleTimeMs = 0,
 ): Uint8Array {
   if (!Number.isInteger(apiVersion) || apiVersion < 0 || apiVersion > 2) {
     throw new KafkaProtocolError(`DeleteRecords response version ${apiVersion} is not supported`);
   }
   const flexible = apiVersion >= 2;
-  const encoder = new KafkaEncoder().writeInt32(0);
+  const encoder = new KafkaEncoder().writeInt32(throttleTimeMs);
   if (flexible) {
     encoder.writeCompactArray(topics, (topic, output) => {
       output.writeCompactString(topic.name).writeCompactArray(topic.partitions, (partition, partitionOutput) => {

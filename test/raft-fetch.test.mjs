@@ -114,6 +114,7 @@ test('FetchSnapshot rejects invalid versions and malformed directory IDs', () =>
   assert.throws(() => decodeFetchSnapshotRequest(2, new Uint8Array()), /version 2 is not supported/u);
   assert.throws(() => encodeFetchSnapshotResponse(-1, { throttleTimeMs: 0, errorCode: 0, topics: [] }), /version -1 is not supported/u);
   assert.throws(() => decodeFetchSnapshotResponse(2, new Uint8Array()), /version 2 is not supported/u);
+  assert.throws(() => encodeFetchSnapshotRequest(0.5, request), /version 0.5 is not supported/u);
   assert.throws(() => encodeFetchSnapshotRequest(1, request), /16-byte base64url UUID/u);
   assert.throws(() => decodeFetchSnapshotRequest(1, encodeSnapshotRequestWithInvalidDirectoryTag()), /16-byte UUID/u);
 });
@@ -123,7 +124,7 @@ function encodeSnapshotRequestWithInvalidDirectoryTag() {
     .writeCompactArray([{ name: 'orders' }], (topic, output) => output
       .writeCompactString(topic.name)
       .writeCompactArray([{}], (partition, partitionOutput) => partitionOutput
-        .writeInt32(0).writeInt32(0).writeInt64(0n).writeInt32(0).writeInt64(0n)
+        .writeInt32(0).writeInt32(0).writeInt64(0n).writeInt32(0).writeTaggedFields().writeInt64(0n)
         .writeTaggedFields(new Map([[0, Uint8Array.of(1)]])))
       .writeTaggedFields())
     .writeTaggedFields().toUint8Array();
@@ -134,8 +135,8 @@ function encodeSnapshotResponseWithoutLeader() {
     .writeCompactArray([{ name: 'orders' }], (topic, output) => output
       .writeCompactString(topic.name)
       .writeCompactArray([{}], (_partition, partitionOutput) => partitionOutput
-        .writeInt32(2).writeInt16(0).writeInt64(18n).writeInt32(6)
-        .writeInt64(100n).writeInt64(10n).writeNullableBytes(null).writeTaggedFields())
+        .writeInt32(2).writeInt16(0).writeInt64(18n).writeInt32(6).writeTaggedFields()
+        .writeInt64(100n).writeInt64(10n).writeCompactNullableBytes(null).writeTaggedFields())
       .writeTaggedFields())
     .writeTaggedFields().toUint8Array();
 }

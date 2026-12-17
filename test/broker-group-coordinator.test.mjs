@@ -3692,14 +3692,25 @@ test('classic rebalance removes a group when members lose their shared protocol'
   };
   const reservation = await coordinator.joinGroup(request);
   assert.equal(reservation.errorCode, 79);
-  const pendingJoin = coordinator.joinGroup({ ...request, memberId: reservation.memberId });
   const group = coordinator.groups.get(request.groupId);
   assert.ok(group);
-  while (group.members.size === 0) {
-    await new Promise((resolve) => setImmediate(resolve));
+  const { promise: memberAdded, resolve: onMemberAdded } = Promise.withResolvers();
+  const setMember = group.members.set.bind(group.members);
+  t.mock.method(group.members, 'set', (id, member) => {
+    const result = setMember(id, member);
+    if (id === reservation.memberId) {onMemberAdded(member);}
+    return result;
+  });
+  const pendingJoin = coordinator.joinGroup({ ...request, memberId: reservation.memberId });
+  const timeout = setTimeout(() => onMemberAdded(undefined), 10_000);
+  let member;
+  try {
+    member = await Promise.race([memberAdded, pendingJoin.then(() => undefined)]);
+  } finally {
+    clearTimeout(timeout);
   }
-  assert.equal(group.members.size, 1);
-  group.members.values().next().value?.protocols.clear();
+  assert.ok(member, 'Join did not register the member');
+  member.protocols.clear();
   coordinator.completeRebalance(group);
   assert.equal((await pendingJoin).errorCode, 23);
   assert.equal(coordinator.groups.has(request.groupId), false);
@@ -3944,6 +3955,60 @@ test('classic JoinGroup waits for deletion, replaces static members, and rejects
   coordinator.isCoordinatorAvailable = originalAvailability;
   await coordinator.close();
   assert.equal((await coordinator.joinGroup({ ...request, groupId: 'closed-classic-group' })).errorCode, 15);
+});
+
+test('classic static replacement preserves the previous member when persistence fails', async (t) => {
+  const { coordinator } = await createFixture(t, { initialRebalanceDelayMs: 0 });
+  const request = {
+    groupId: 'static-replacement-recovery', apiVersion: 9, memberId: '', groupInstanceId: 'instance-a',
+    sessionTimeoutMs: 60_000, rebalanceTimeoutMs: 10_000, protocolType: 'consumer',
+    protocols: [{ name: 'range', metadata: encodeConsumerSubscriptionV0(['orders']) }],
+  };
+  const joined = await coordinator.joinGroup(request);
+  assert.equal(joined.errorCode, 0);
+  const assignment = encodeConsumerAssignmentV0([{ topic: 'orders', partitions: [1] }]);
+  assert.equal((await coordinator.syncGroup({
+    groupId: request.groupId, generationId: joined.generationId, memberId: joined.memberId,
+    assignments: [{ memberId: joined.memberId, assignment }],
+  })).errorCode, 0);
+  const group = coordinator.groups.get(request.groupId);
+  const previousMember = group.members.get(joined.memberId);
+  const timestamp = group.currentStateTimestamp;
+  const append = coordinator.appendClassicGroupMetadata;
+  try {
+    for (const failure of [async () => false, async () => { throw new Error('storage unavailable'); }]) {
+      coordinator.appendClassicGroupMetadata = failure;
+      const result = await coordinator.joinGroup(request);
+      assert.equal(result.errorCode, 15);
+      assert.equal(group.leaderId, joined.memberId);
+      assert.deepEqual([...group.members.keys()], [joined.memberId]);
+      assert.equal(group.members.get(joined.memberId), previousMember);
+      assert.deepEqual(group.assignments.get(joined.memberId), assignment);
+      assert.equal(group.currentStateTimestamp, timestamp);
+      assert.equal(coordinator.heartbeat({ groupId: request.groupId, generationId: joined.generationId,
+        memberId: joined.memberId, groupInstanceId: 'instance-a' }), 0);
+    }
+  } finally {
+    coordinator.appendClassicGroupMetadata = append;
+  }
+  const replacement = await coordinator.joinGroup(request);
+  assert.equal(replacement.errorCode, 0);
+  assert.equal(replacement.skipAssignment, true);
+  assert.notEqual(replacement.memberId, joined.memberId);
+  assert.equal(group.leaderId, replacement.memberId);
+  assert.deepEqual(group.assignments.get(replacement.memberId), assignment);
+  const synced = await coordinator.syncGroup({
+    groupId: request.groupId, generationId: replacement.generationId, memberId: replacement.memberId,
+    groupInstanceId: request.groupInstanceId, assignments: [],
+  });
+  assert.equal(synced.errorCode, 0);
+  assert.deepEqual(synced.assignment, assignment);
+  assert.equal((await coordinator.joinGroup({ ...request, memberId: joined.memberId })).errorCode, 82);
+  const left = await coordinator.leaveGroup({
+    groupId: request.groupId, members: [{ memberId: replacement.memberId, groupInstanceId: request.groupInstanceId }],
+  });
+  assert.equal(left.members[0].errorCode, 0);
+  assert.equal(group.state, 'empty');
 });
 
 test('share group record appends report missing partitions and storage failures', async (t) => {
@@ -5249,7 +5314,7 @@ test('Streams groups keep assignments empty when internal topics cannot be deriv
       },
       {
         name: 'materialized-state',
-        partitions: 2,
+        partitions: 0,
         replicationFactor: 1,
         topicConfigs: [{ key: 'retention.ms', value: '60000' }],
       },
@@ -5295,6 +5360,16 @@ test('Streams groups keep assignments empty when internal topics cannot be deriv
   assert.equal(invalidRegex.errorCode, 42);
   assert.equal(logManager.getTopic('invalid-regex-state'), undefined);
 
+  const invalidChangelog = await heartbeat('streams-invalid-changelog', {
+    ...subtopology,
+    sourceTopics: ['orders'],
+    stateChangelogTopics: [{
+      name: 'invalid-changelog', partitions: 2, replicationFactor: 1, topicConfigs: [],
+    }],
+  });
+  assert.equal(invalidChangelog.errorCode, 42);
+  assert.equal(logManager.getTopic('invalid-changelog'), undefined);
+
   const originalCreateTopicIfAbsent = logManager.createTopicIfAbsent;
   logManager.createTopicIfAbsent = async () => { throw new Error('internal topic storage failed'); };
   try {
@@ -5334,7 +5409,7 @@ test('Streams groups keep assignments empty when internal topics cannot be deriv
 
 test('Streams group topology rejects excessive internal topic partitions before creation', async (t) => {
   const { coordinator, logManager } = await createFixture(t);
-  const heartbeat = (groupId, stateChangelogTopics) => ({
+  const heartbeat = (groupId, repartitionSourceTopics) => ({
     groupId,
     memberId: `member-${groupId}`,
     memberEpoch: 0,
@@ -5348,9 +5423,9 @@ test('Streams group topology rejects excessive internal topic partitions before 
         subtopologyId: 'oversized',
         sourceTopics: [],
         sourceTopicRegex: [],
-        stateChangelogTopics,
+        stateChangelogTopics: [],
         repartitionSinkTopics: [],
-        repartitionSourceTopics: [],
+        repartitionSourceTopics,
         copartitionGroups: [],
       }],
     },
@@ -5683,4 +5758,154 @@ test('Streams group heartbeat reports a missing member when leaving an existing 
     topology: null,
   }, 'client', '127.0.0.1');
   assert.equal(missingMember.errorCode, 25);
+});
+
+test('classic leader sync restarts the group when assignments cannot be persisted', async (t) => {
+  const { coordinator } = await createFixture(t, { initialRebalanceDelayMs: 0 });
+  const request = {
+    groupId: 'classic-sync-write-failure', apiVersion: 1, memberId: '',
+    sessionTimeoutMs: 10_000, rebalanceTimeoutMs: 10_000, protocolType: 'consumer',
+    protocols: [{ name: 'range', metadata: encodeConsumerSubscriptionV0(['orders']) }],
+  };
+  const joined = await coordinator.joinGroup(request);
+  assert.equal(joined.errorCode, 0);
+  const append = coordinator.appendClassicGroupMetadata;
+  coordinator.appendClassicGroupMetadata = async () => false;
+  try {
+    const result = await coordinator.syncGroup({
+      groupId: request.groupId, generationId: joined.generationId, memberId: joined.memberId,
+      assignments: [{ memberId: joined.memberId, assignment: encodeConsumerAssignmentV0([]) }],
+    });
+    assert.equal(result.errorCode, 15);
+    assert.equal(coordinator.groups.get(request.groupId).state, 'preparing');
+  } finally {
+    coordinator.appendClassicGroupMetadata = append;
+  }
+});
+
+test('classic leave resolves pending member reservations and reports empty-group persistence failures', async (t) => {
+  const { coordinator } = await createFixture(t, { initialRebalanceDelayMs: 0 });
+  const request = {
+    apiVersion: 4, memberId: '', sessionTimeoutMs: 60_000, rebalanceTimeoutMs: 10_000,
+    protocolType: 'consumer', protocols: [{ name: 'range', metadata: encodeConsumerSubscriptionV0(['orders']) }],
+  };
+  for (const persist of [true, false]) {
+    const groupId = `classic-reservation-leave-${persist}`;
+    const staticJoin = await coordinator.joinGroup({ ...request, groupId, groupInstanceId: 'instance-a' });
+    assert.equal(staticJoin.errorCode, 0);
+    assert.equal((await coordinator.syncGroup({
+      groupId, generationId: staticJoin.generationId, memberId: staticJoin.memberId,
+      assignments: [{ memberId: staticJoin.memberId, assignment: encodeConsumerAssignmentV0([]) }],
+    })).errorCode, 0);
+    const reserved = await coordinator.joinGroup({ ...request, groupId });
+    assert.equal(reserved.errorCode, 79);
+    const rejected = await coordinator.leaveGroup({ groupId, members: [
+      { memberId: 'wrong', groupInstanceId: 'instance-a' },
+      { memberId: '', groupInstanceId: 'missing' },
+      { memberId: 'missing' },
+    ] });
+    assert.deepEqual(rejected.members.map(({ errorCode }) => errorCode), [82, 25, 25]);
+    const left = await coordinator.leaveGroup({ groupId, members: [{ memberId: '', groupInstanceId: 'instance-a' }] });
+    assert.equal(left.members[0].errorCode, 0);
+    const group = coordinator.groups.get(groupId);
+    assert.equal(group.state, 'preparing');
+    if (group.rebalanceTimer) {
+      clearTimeout(group.rebalanceTimer);
+      group.rebalanceTimer = undefined;
+    }
+    const append = coordinator.appendClassicGroupMetadata;
+    if (!persist) {coordinator.appendClassicGroupMetadata = async () => false;}
+    try {
+      const released = await coordinator.leaveGroup({ groupId, members: [{ memberId: reserved.memberId }] });
+      assert.equal(released.errorCode, persist ? 0 : 15);
+      assert.equal(released.members[0].errorCode, 0);
+      assert.equal(group.state, 'empty');
+      assert.equal(group.pendingJoinMemberIds.size, 0);
+    } finally {
+      coordinator.appendClassicGroupMetadata = append;
+    }
+  }
+  const reservation = await coordinator.joinGroup({ ...request, groupId: 'classic-orphan-reservation' });
+  assert.equal(reservation.errorCode, 79);
+  coordinator.removeGroup(coordinator.groups.get('classic-orphan-reservation'), false);
+  const left = await coordinator.leaveGroup({ groupId: 'classic-orphan-reservation', members: [
+    { memberId: reservation.memberId }, { memberId: 'missing' },
+  ] });
+  assert.deepEqual(left.members.map(({ errorCode }) => errorCode), [0, 25]);
+});
+
+test('consumer groups downgrade to classic when the last modern member leaves', async (t) => {
+  const { coordinator } = await createFixture(t, { initialRebalanceDelayMs: 0 });
+  for (const leaveApi of ['heartbeat', 'classic']) {
+    const groupId = `downgrade-${leaveApi}`;
+    const request = {
+      groupId, apiVersion: 1, memberId: '', sessionTimeoutMs: 60_000, rebalanceTimeoutMs: 10_000,
+      protocolType: 'consumer', protocols: [{ name: 'range', metadata: encodeConsumerSubscriptionV0(['orders']) }],
+    };
+    const classic = await coordinator.joinGroup(request);
+    assert.equal(classic.errorCode, 0);
+    assert.equal((await coordinator.syncGroup({ groupId, generationId: classic.generationId, memberId: classic.memberId,
+      assignments: [{ memberId: classic.memberId, assignment: encodeConsumerAssignmentV0([{ topic: 'orders', partitions: [0, 1] }]) }],
+    })).errorCode, 0);
+    const modern = await coordinator.consumerGroupHeartbeat(1, consumerHeartbeat(groupId, { memberId: 'modern' }), 'modern', 'host');
+    assert.equal(modern.errorCode, 0);
+    assert.equal(coordinator.consumerGroups.get(groupId).members.size, 2);
+    const leave = () => leaveApi === 'heartbeat'
+      ? coordinator.consumerGroupHeartbeat(1, consumerHeartbeat(groupId, {
+        memberId: modern.memberId, memberEpoch: -1, subscribedTopicNames: null,
+      }), 'modern', 'host')
+      : coordinator.leaveGroup({ groupId, members: [{ memberId: modern.memberId }] });
+    const complete = coordinator.completeConsumerGroupDowngrade;
+    coordinator.completeConsumerGroupDowngrade = async () => false;
+    try {
+      assert.equal((await leave()).errorCode, 15);
+      assert.equal(coordinator.consumerGroups.get(groupId).members.size, 2);
+    } finally {
+      coordinator.completeConsumerGroupDowngrade = complete;
+    }
+    assert.equal((await leave()).errorCode, 0);
+    assert.equal(coordinator.consumerGroups.has(groupId), false);
+    assert.equal(coordinator.groups.get(groupId).members.has(classic.memberId), true);
+  }
+});
+
+test('mixed consumer groups validate classic sync and honor cancellation', async (t) => {
+  const { coordinator } = await createFixture(t, { initialRebalanceDelayMs: 0 });
+  const groupId = 'mixed-classic-sync';
+  const join = await coordinator.joinGroup({
+    groupId, apiVersion: 1, memberId: '', groupInstanceId: 'classic-instance',
+    sessionTimeoutMs: 60_000, rebalanceTimeoutMs: 10_000, protocolType: 'consumer',
+    protocols: [{ name: 'range', metadata: encodeConsumerSubscriptionV0(['orders']) }],
+  });
+  assert.equal(join.errorCode, 0);
+  assert.equal((await coordinator.syncGroup({
+    groupId, generationId: join.generationId, memberId: join.memberId,
+    assignments: [{ memberId: join.memberId, assignment: encodeConsumerAssignmentV0([{ topic: 'orders', partitions: [0, 1] }]) }],
+  })).errorCode, 0);
+  const modern = await coordinator.consumerGroupHeartbeat(1, consumerHeartbeat(groupId, { memberId: 'modern' }), 'modern', 'host');
+  assert.equal(modern.errorCode, 0);
+  const group = coordinator.consumerGroups.get(groupId);
+  const member = group.members.get(join.memberId);
+  assert.ok(member);
+  const request = {
+    groupId, generationId: member.currentAssignment.memberEpoch, memberId: join.memberId,
+    groupInstanceId: 'classic-instance', protocolType: 'consumer', protocolName: 'range', assignments: [],
+  };
+  const sync = async (changes = {}, signal) => (await coordinator.syncGroup({ ...request, ...changes }, signal)).errorCode;
+  assert.equal(await sync({}, AbortSignal.abort()), 15);
+  assert.equal(await sync({ memberId: 'missing' }), 25);
+  assert.equal(await sync({ groupInstanceId: 'other' }), 82);
+  assert.equal(await sync({ generationId: request.generationId + 1 }), 22);
+  assert.equal(await sync({ protocolType: 'other' }), 23);
+  assert.equal(await sync({ protocolName: 'other' }), 23);
+  const heartbeat = (changes = {}) => coordinator.heartbeat({ ...request, ...changes });
+  assert.equal(heartbeat({ memberId: 'missing' }), 25);
+  assert.equal(heartbeat({ memberId: 'wrong' }), 82);
+  assert.equal(heartbeat({ generationId: request.generationId + 1 }), 22);
+  const response = await coordinator.syncGroup(request);
+  assert.ok([0, 27].includes(response.errorCode));
+  if (response.errorCode === 0) {
+    assert.equal(response.protocolName, 'range');
+    assert.ok(response.assignment instanceof Uint8Array);
+  }
 });

@@ -178,7 +178,8 @@ function encodeRecordBody(
     throw new KafkaProtocolError('Kafka record value must be provided; use null for a tombstone');
   }
   const timestamp = kafkaTimestamp(message.timestamp ?? baseTimestamp, 'Kafka record timestamp');
-  const timestampDelta = timestamp - baseTimestamp;
+  // Kafka computes timestamp deltas with signed 64-bit arithmetic.
+  const timestampDelta = BigInt.asIntN(64, timestamp - baseTimestamp);
   const headers = message.headers ?? [];
   const key = toBytes(message.key);
   const value = toBytes(message.value);
@@ -382,7 +383,10 @@ function writeNullableBytes(output: KafkaEncoder, apiVersion: number, value: Uin
   }
 }
 
-function readNullableBytes(input: KafkaDecoder, apiVersion: number): Uint8Array | null {
+function readNullableBytes(input: KafkaDecoder, apiVersion: number, borrow: boolean): Uint8Array | null {
+  if (borrow) {
+    return isFlexible(apiVersion) ? input.readCompactNullableBytesView() : input.readNullableBytesView();
+  }
   return isFlexible(apiVersion) ? input.readCompactNullableBytes() : input.readNullableBytes();
 }
 
@@ -484,7 +488,14 @@ export function encodeProduceRequestV3(
   return encodeProduceRequest(produceApiVersion, request, maxBytes);
 }
 
-export function decodeProduceRequest(apiVersion: number, body: Uint8Array): KafkaProduceRequest {
+export function decodeProduceRequest(
+  apiVersion: number,
+  body: Uint8Array,
+  options: {
+    /** Return record sets as views of the input buffer. */
+    readonly borrowRecordSets?: boolean;
+  } = {},
+): KafkaProduceRequest {
   validateProduceVersion(apiVersion);
   const decoder = new KafkaDecoder(body);
   const transactionalId = isFlexible(apiVersion)
@@ -499,7 +510,7 @@ export function decodeProduceRequest(apiVersion: number, body: Uint8Array): Kafk
     const name = topicId === undefined ? readString(input, apiVersion) : '';
     const partitions = readArray(input, apiVersion, (partition) => {
       const partitionIndex = partition.readInt32();
-      const recordSet = readNullableBytes(partition, apiVersion);
+      const recordSet = readNullableBytes(partition, apiVersion, options.borrowRecordSets === true);
       if (isFlexible(apiVersion)) {
         partition.readTaggedFields();
       }

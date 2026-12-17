@@ -144,6 +144,23 @@ test('streams group heartbeat responses round trip v0 and v1 fields and assignme
     .topologyDescriptionRequired, false);
 });
 
+test('streams group heartbeat responses match Kafka 4.4 wire fixtures', () => {
+  const fixtures = [
+    '00000002000000096d656d6265722d610000000500000bb80000001100000fa000000000000000090000',
+    '00000002000000096d656d6265722d610000000500000bb800000fa000000000000000110000000000000000090000',
+  ];
+  for (const version of [0, 1]) {
+    const response = heartbeatResponse(version, {
+      status: null, activeTasks: null, standbyTasks: null, warmupTasks: null,
+      ...(version === 1 ? { topologyDescriptionRequired: false } : {}),
+      partitionsByUserEndpoint: null,
+    });
+    const fixture = Buffer.from(fixtures[version], 'hex');
+    assert.deepEqual(Buffer.from(encodeStreamsGroupHeartbeatResponse(version, response)), fixture);
+    assert.deepEqual(decodeStreamsGroupHeartbeatResponse(version, fixture), response);
+  }
+});
+
 test('streams group describe requests and responses round trip both schema versions', () => {
   const requests = [
     [0, { groupIds: ['streams-group'], includeAuthorizedOperations: true }],

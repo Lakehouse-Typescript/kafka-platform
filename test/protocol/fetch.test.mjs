@@ -183,6 +183,22 @@ test('Fetch response codecs round trip schema boundaries, tags, and node endpoin
   assert.deepEqual(decodeFetchResponseV5(encodeFetchResponseV5(topics)), decodeFetchResponse(5, encodeFetchResponse(5, topics)));
 });
 
+test('Fetch record sets copy by default and can use scoped views', () => {
+  for (const version of [4, 12, 16, 18]) {
+    const input = responseInput(version);
+    const body = encodeFetchResponse(version, input.topics, input);
+    const copied = decodeFetchResponse(version, body).topics[0]?.partitions[0]?.records;
+    const viewed = decodeFetchResponse(version, body, { borrowRecordSets: true }).topics[0]?.partitions[0]?.records;
+    assert.ok(copied);
+    assert.ok(viewed);
+    assert.notEqual(copied.buffer, body.buffer);
+    assert.equal(viewed.buffer, body.buffer);
+    viewed[0] = 9;
+    assert.equal(copied[0], 1);
+    assert.equal(decodeFetchResponse(version, body).topics[0]?.partitions[0]?.records?.[0], 9);
+  }
+});
+
 test('Fetch codecs reject unsupported versions and invalid names, UUIDs, and numeric fields', () => {
   const input = requestInput(4);
   assert.throws(() => encodeFetchRequest(3, input), /version 3 is not supported/u);

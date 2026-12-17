@@ -185,6 +185,17 @@ function readPrincipal(input: KafkaDecoder, version: number): KafkaDelegationTok
   return { principalType: readString(input, version), principalName: readString(input, version) };
 }
 
+function writePrincipalEntry(output: KafkaEncoder, version: number, value: KafkaDelegationTokenPrincipal): void {
+  writePrincipal(output, version, value);
+  writeTags(output, version);
+}
+
+function readPrincipalEntry(input: KafkaDecoder, version: number): KafkaDelegationTokenPrincipal {
+  const principal = readPrincipal(input, version);
+  readTags(input, version);
+  return principal;
+}
+
 function writeTags(output: KafkaEncoder, version: number): void {
   if (flexible(version)) {
     output.writeTaggedFields();
@@ -213,7 +224,7 @@ export function encodeCreateDelegationTokenRequest(
     writeNullableString(encoder, version, request.ownerPrincipalType ?? null);
     writeNullableString(encoder, version, request.ownerPrincipalName ?? null);
   }
-  writeArray(encoder, version, request.renewers, (renewer, output) => writePrincipal(output, version, renewer));
+  writeArray(encoder, version, request.renewers, (renewer, output) => writePrincipalEntry(output, version, renewer));
   encoder.writeInt64(request.maxLifetimeMs);
   writeTags(encoder, version);
   return encoder.toUint8Array();
@@ -227,7 +238,7 @@ export function decodeCreateDelegationTokenRequest(
   const decoder = new KafkaDecoder(body);
   const ownerPrincipalType = version >= 3 ? readNullableString(decoder, version) : undefined;
   const ownerPrincipalName = version >= 3 ? readNullableString(decoder, version) : undefined;
-  const renewers = readArray(decoder, version, (input) => readPrincipal(input, version));
+  const renewers = readArray(decoder, version, (input) => readPrincipalEntry(input, version));
   const maxLifetimeMs = decoder.readInt64();
   readTags(decoder, version);
   decoder.expectEnd(`CreateDelegationToken v${version} request`);
@@ -404,7 +415,7 @@ export function encodeDescribeDelegationTokenRequest(
     describeDelegationTokenMinVersion, describeDelegationTokenMaxVersion);
   const encoder = new KafkaEncoder();
   writeNullableArray(encoder, version, request.owners,
-    (owner, output) => writePrincipal(output, version, owner));
+    (owner, output) => writePrincipalEntry(output, version, owner));
   writeTags(encoder, version);
   return encoder.toUint8Array();
 }
@@ -416,7 +427,7 @@ export function decodeDescribeDelegationTokenRequest(
   validateVersion('DescribeDelegationToken', version,
     describeDelegationTokenMinVersion, describeDelegationTokenMaxVersion);
   const decoder = new KafkaDecoder(body);
-  const owners = readNullableArray(decoder, version, (input) => readPrincipal(input, version));
+  const owners = readNullableArray(decoder, version, (input) => readPrincipalEntry(input, version));
   readTags(decoder, version);
   decoder.expectEnd(`DescribeDelegationToken v${version} request`);
   return { owners };
@@ -441,7 +452,7 @@ export function encodeDescribeDelegationTokenResponse(
       .writeInt64(token.maxTimestamp);
     writeString(output, version, token.tokenId);
     writeBytes(output, version, token.hmac);
-    writeArray(output, version, token.renewers, (renewer, nested) => writePrincipal(nested, version, renewer));
+    writeArray(output, version, token.renewers, (renewer, nested) => writePrincipalEntry(nested, version, renewer));
     writeTags(output, version);
   });
   encoder.writeInt32(response.throttleTimeMs);
@@ -466,7 +477,7 @@ export function decodeDescribeDelegationTokenResponse(
     const maxTimestamp = input.readInt64();
     const tokenId = readString(input, version);
     const hmac = readBytes(input, version);
-    const renewers = readArray(input, version, (nested) => readPrincipal(nested, version));
+    const renewers = readArray(input, version, (nested) => readPrincipalEntry(nested, version));
     readTags(input, version);
     return {
       ...principal,

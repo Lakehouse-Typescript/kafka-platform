@@ -38,6 +38,7 @@ test('client produces and consumes through Apache Kafka 4.x', { timeout: 90_000 
     autoOffsetReset: 'earliest',
     fetchMaxWaitMs: 250,
     isolationLevel: 'read_committed',
+    enableAutoCommit: false,
   });
   const transactionalClient = new KafkaClient({
     brokers: [brokerAddress],
@@ -72,8 +73,20 @@ test('client produces and consumes through Apache Kafka 4.x', { timeout: 90_000 
     }
     assert.deepEqual(received.map(({ value }) => Buffer.from(value ?? []).toString('utf8')), expectedValues);
     await consumer.commit();
+    await consumer.commit([{ topic, partition: 0, offset: 1n }]);
 
     await waitForBroker(transactionalClient);
+    transactionalClient.beginTransaction();
+    await transactionalClient.sendOffsetsToTransaction(`kafka4-interop-${id}`, [{ topic, partition: 0, offset: 2n }],
+      consumer.groupMetadata());
+    let lookupSettled = false;
+    const stableOffset = consumer.committed([{ topic, partition: 0 }]).finally(() => { lookupSettled = true; });
+    void stableOffset.catch(() => undefined);
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    assert.equal(lookupSettled, false, 'the offset stays unstable until the transaction finishes');
+    await transactionalClient.commitTransaction();
+    assert.equal((await stableOffset)[0]?.offset, 2n);
+
     transactionalClient.beginTransaction();
     const transactionSend = transactionalClient.send({
       topic, messages: [{ key: 'transaction', value: `committed-${id}` }],
@@ -126,6 +139,7 @@ test('two consumers sharing a client split Kafka 4 partitions without duplicate 
     sessionTimeoutMs: 10_000,
     heartbeatIntervalMs: 3_000,
     rebalanceTimeoutMs: 10_000,
+    maxPollRecords: 1,
   };
   const first = client.consumer(options);
   const second = client.consumer(options);
@@ -151,6 +165,7 @@ test('two consumers sharing a client split Kafka 4 partitions without duplicate 
     const deadline = Date.now() + 45_000;
     while (received.length < expectedValues.length && Date.now() < deadline) {
       const batches = await Promise.all([first.poll(), second.poll()]);
+      assert.ok(batches.every((batch) => batch.length <= 1));
       received = [...received, ...batches.flat()];
     }
 

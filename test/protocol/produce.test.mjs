@@ -40,6 +40,21 @@ test('Produce request codecs round trip classic, flexible, and topic ID versions
   assert.deepEqual(decodeProduceRequestV3(encodeProduceRequestV3(requestFor(3))), decodeProduceRequest(3, encodeProduceRequest(3, requestFor(3))));
 });
 
+test('Produce record sets copy by default and can use scoped views', () => {
+  for (const version of [3, 9, 13]) {
+    const body = encodeProduceRequest(version, requestFor(version));
+    const copied = decodeProduceRequest(version, body).topics[0]?.partitions[0]?.recordSet;
+    const viewed = decodeProduceRequest(version, body, { borrowRecordSets: true }).topics[0]?.partitions[0]?.recordSet;
+    assert.ok(copied);
+    assert.ok(viewed);
+    assert.notEqual(copied.buffer, body.buffer);
+    assert.equal(viewed.buffer, body.buffer);
+    viewed[0] = 9;
+    assert.equal(copied[0], 1);
+    assert.equal(decodeProduceRequest(version, body).topics[0]?.partitions[0]?.recordSet?.[0], 9);
+  }
+});
+
 test('Produce request validation covers record batches, producer metadata, and request constraints', () => {
   const encodedBatch = encodeRecordBatch([
     { key: 'key-a', value: 'first', timestamp: 100, headers: [{ key: 'trace', value: 'abc' }, { key: 'nil', value: null }] },

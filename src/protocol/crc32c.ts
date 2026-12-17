@@ -1,7 +1,8 @@
-const tables = createTables();
+const [table0, table1, table2, table3, table4, table5, table6, table7,
+  table8, table9, table10, table11, table12, table13, table14, table15] = createTables();
 
 function createTables(): Uint32Array[] {
-  const values = Array.from({ length: 8 }, () => new Uint32Array(256));
+  const values = Array.from({ length: 16 }, () => new Uint32Array(256));
   for (let value = 0; value < 256; value += 1) {
     let crc = value;
     for (let bit = 0; bit < 8; bit += 1) {
@@ -24,23 +25,32 @@ function createTables(): Uint32Array[] {
 export function crc32c(bytes: Uint8Array, previousChecksum = 0): number {
   let crc = (previousChecksum ^ 0xffff_ffff) >>> 0;
   let offset = 0;
-  const [table0, table1, table2, table3, table4, table5, table6, table7] = tables;
-  while (offset + 8 <= bytes.length) {
-    const firstWord =
-      ((bytes[offset]! | (bytes[offset + 1]! << 8) | (bytes[offset + 2]! << 16) | (bytes[offset + 3]! << 24)) ^
-        crc) >>>
-      0;
-    crc =
-      (table7![firstWord & 0xff]! ^
-        table6![(firstWord >>> 8) & 0xff]! ^
-        table5![(firstWord >>> 16) & 0xff]! ^
-        table4![firstWord >>> 24]! ^
-        table3![bytes[offset + 4]!]! ^
-        table2![bytes[offset + 5]!]! ^
-        table1![bytes[offset + 6]!]! ^
-        table0![bytes[offset + 7]!]!) >>>
-      0;
-    offset += 8;
+  if (bytes.length >= 8) {
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    while (offset + 16 <= bytes.length) {
+      const first = view.getUint32(offset, true) ^ crc;
+      const second = view.getUint32(offset + 4, true);
+      const third = view.getUint32(offset + 8, true);
+      const fourth = view.getUint32(offset + 12, true);
+      crc = (table15![first & 0xff]! ^ table14![(first >>> 8) & 0xff]! ^
+        table13![(first >>> 16) & 0xff]! ^ table12![first >>> 24]! ^
+        table11![second & 0xff]! ^ table10![(second >>> 8) & 0xff]! ^
+        table9![(second >>> 16) & 0xff]! ^ table8![second >>> 24]! ^
+        table7![third & 0xff]! ^ table6![(third >>> 8) & 0xff]! ^
+        table5![(third >>> 16) & 0xff]! ^ table4![third >>> 24]! ^
+        table3![fourth & 0xff]! ^ table2![(fourth >>> 8) & 0xff]! ^
+        table1![(fourth >>> 16) & 0xff]! ^ table0![fourth >>> 24]!) >>> 0;
+      offset += 16;
+    }
+    if (offset + 8 <= bytes.length) {
+      const first = view.getUint32(offset, true) ^ crc;
+      const second = view.getUint32(offset + 4, true);
+      crc = (table7![first & 0xff]! ^ table6![(first >>> 8) & 0xff]! ^
+        table5![(first >>> 16) & 0xff]! ^ table4![first >>> 24]! ^
+        table3![second & 0xff]! ^ table2![(second >>> 8) & 0xff]! ^
+        table1![(second >>> 16) & 0xff]! ^ table0![second >>> 24]!) >>> 0;
+      offset += 8;
+    }
   }
   while (offset < bytes.length) {
     crc = (crc >>> 8) ^ (table0![(crc ^ bytes[offset]!) & 0xff] ?? 0);

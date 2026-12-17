@@ -857,6 +857,7 @@ export function validateStreamsGroupTopology(topology: KafkaStreamsGroupTopology
       subtopology.sourceTopics.some((topic) => !topic) || subtopology.sourceTopicRegex.some((pattern) =>
         !pattern || !compileConsumerGroupRegex(pattern)) ||
       subtopology.repartitionSinkTopics.some((topic) => !topic) ||
+      subtopology.stateChangelogTopics.some((topic) => topic.partitions !== 0) ||
       [...subtopology.stateChangelogTopics, ...subtopology.repartitionSourceTopics].some((topic) =>
         !topic.name || !Number.isInteger(topic.partitions) || topic.partitions < 0 ||
         topic.replicationFactor < 0 || topic.topicConfigs.some(({ key }) => !key)))) {

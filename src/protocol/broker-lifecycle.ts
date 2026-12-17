@@ -126,7 +126,8 @@ export function encodeBrokerRegistrationRequest(
       encoder.writeCompactString(listener.name)
         .writeCompactString(listener.host)
         .writeUInt16(listener.port)
-        .writeInt16(listener.securityProtocol);
+        .writeInt16(listener.securityProtocol)
+        .writeTaggedFields();
     })
     .writeCompactArray(request.features, (feature, encoder) => {
       if (feature.name.length === 0 || !Number.isSafeInteger(feature.minSupportedVersion) ||
@@ -137,7 +138,8 @@ export function encodeBrokerRegistrationRequest(
       }
       encoder.writeCompactString(feature.name)
         .writeInt16(feature.minSupportedVersion)
-        .writeInt16(feature.maxSupportedVersion);
+        .writeInt16(feature.maxSupportedVersion)
+        .writeTaggedFields();
     })
     .writeCompactNullableString(request.rack);
   if (apiVersion >= 1) {
@@ -163,17 +165,25 @@ export function decodeBrokerRegistrationRequest(
   const brokerId = decoder.readInt32();
   const clusterId = decoder.readCompactString();
   const incarnationId = readUuid(decoder);
-  const listeners = decoder.readCompactArray((input) => ({
-    name: input.readCompactString(),
-    host: input.readCompactString(),
-    port: input.readUInt16(),
-    securityProtocol: input.readInt16(),
-  }));
-  const features = decoder.readCompactArray((input) => ({
-    name: input.readCompactString(),
-    minSupportedVersion: input.readInt16(),
-    maxSupportedVersion: input.readInt16(),
-  }));
+  const listeners = decoder.readCompactArray((input) => {
+    const listener = {
+      name: input.readCompactString(),
+      host: input.readCompactString(),
+      port: input.readUInt16(),
+      securityProtocol: input.readInt16(),
+    };
+    input.readTaggedFields();
+    return listener;
+  });
+  const features = decoder.readCompactArray((input) => {
+    const feature = {
+      name: input.readCompactString(),
+      minSupportedVersion: input.readInt16(),
+      maxSupportedVersion: input.readInt16(),
+    };
+    input.readTaggedFields();
+    return feature;
+  });
   const rack = decoder.readCompactNullableString();
   const isMigratingZkBroker = apiVersion >= 1 ? decoder.readBoolean() : false;
   const logDirs = apiVersion >= 2 ? decoder.readCompactArray((input) => readUuid(input)) : [];

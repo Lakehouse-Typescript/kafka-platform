@@ -756,18 +756,19 @@ export function encodeStreamsGroupHeartbeatResponse(
       throw new KafkaProtocolError('StreamsGroupHeartbeat v0 requires acceptableRecoveryLagLegacy');
     }
     encoder.writeInt32(response.acceptableRecoveryLagLegacy);
-  } else {
+  }
+  encoder.writeInt32(response.taskOffsetIntervalMs);
+  if (apiVersion >= 1) {
     if (response.acceptableRecoveryLag === undefined) {
       throw new KafkaProtocolError('StreamsGroupHeartbeat v1 requires acceptableRecoveryLag');
     }
     encoder.writeInt64(response.acceptableRecoveryLag);
   }
-  encoder.writeInt32(response.taskOffsetIntervalMs)
-    .writeCompactNullableArray(response.status, (status, output) => {
-      output.writeInt8(status.statusCode)
-        .writeCompactString(status.statusDetail)
-        .writeTaggedFields();
-    });
+  encoder.writeCompactNullableArray(response.status, (status, output) => {
+    output.writeInt8(status.statusCode)
+      .writeCompactString(status.statusDetail)
+      .writeTaggedFields();
+  });
   writeNullableTaskIds(response.activeTasks, encoder);
   writeNullableTaskIds(response.standbyTasks, encoder);
   writeNullableTaskIds(response.warmupTasks, encoder);
@@ -793,8 +794,8 @@ export function decodeStreamsGroupHeartbeatResponse(
   const memberEpoch = decoder.readInt32();
   const heartbeatIntervalMs = decoder.readInt32();
   const acceptableRecoveryLagLegacy = apiVersion === 0 ? decoder.readInt32() : undefined;
-  const acceptableRecoveryLag = apiVersion >= 1 ? decoder.readInt64() : undefined;
   const taskOffsetIntervalMs = decoder.readInt32();
+  const acceptableRecoveryLag = apiVersion >= 1 ? decoder.readInt64() : undefined;
   const status = decoder.readCompactArray((input) => {
     const value = { statusCode: input.readInt8(), statusDetail: input.readCompactString() };
     input.readTaggedFields();

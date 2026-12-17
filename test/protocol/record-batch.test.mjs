@@ -21,6 +21,16 @@ const messages = [
   { key: 'tombstone', value: null, timestamp: 105 },
 ];
 
+test('decodes large valid batches without exceeding the JavaScript argument limit', () => {
+  const count = 150_000;
+  const encoded = encodeRecordBatch(Array(count).fill({ value: null }), 10_000_000, { baseTimestamp: 1 });
+  const decoded = decodeRecordSetWithPosition(encoded);
+  assert.equal(decoded.records.length, count);
+  assert.equal(decoded.records[0].offset, 0n);
+  assert.equal(decoded.records[count - 1].offset, BigInt(count - 1));
+  assert.equal(decoded.nextOffset, BigInt(count));
+});
+
 function batch(options = {}) {
   return encodeRecordBatch(messages, 1_000_000, {
     baseOffset: 10n,
@@ -179,6 +189,37 @@ test('Record batch encoder writes exact record lengths across varint boundaries'
   assert.equal(records[1]?.timestamp, BigInt(Number.MAX_SAFE_INTEGER));
   assert.equal(records[1]?.key, null);
   assert.equal(records[1]?.value?.byteLength, 128);
+});
+
+test('record timestamps follow Kafka signed-long arithmetic across the INT64 boundary', () => {
+  const minimum = -(1n << 63n);
+  const maximum = (1n << 63n) - 1n;
+  // The second record bytes were produced by Kafka 4.4 DefaultRecord.writeTo.
+  const vectors = [
+    [minimum, maximum, '0e00010201027600'],
+    [maximum, minimum, '0e00020201027600'],
+    [-1n, maximum, '2000ffffffffffffffffff010201027600'],
+    [maximum, -1n, '2000ffffffffffffffffff010201027600'],
+  ];
+  for (const [first, second, secondRecordHex] of vectors) {
+    const encoded = encodeRecordBatch([
+      { value: 'v', timestamp: first },
+      { value: 'v', timestamp: second },
+    ], 10_000, { baseOffset: 10n });
+    const expectedBytes = Buffer.from(secondRecordHex, 'hex');
+    assert.deepEqual(Buffer.from(encoded.subarray(-expectedBytes.length)), expectedBytes);
+    assert.deepEqual(decodeRecordSet(encoded).map(({ timestamp }) => timestamp), [first, second]);
+  }
+
+  const original = encodeRecordBatch([
+    { key: 'a', value: null, timestamp: minimum },
+    { key: 'b', value: 'v', timestamp: maximum },
+    { key: 'c', value: 'v', timestamp: -1n },
+  ], 10_000);
+  const rebased = filterRecordBatchByRemovedOffsets(original, new Set([0n]));
+  assert.deepEqual(decodeRecordSet(rebased).map(({ timestamp }) => timestamp), [maximum, -1n]);
+  const marked = filterRecordBatchByRemovedOffsets(original, new Set(), { deleteHorizonMs: 1n });
+  assert.deepEqual(decodeRecordSet(marked).map(({ timestamp }) => timestamp), [minimum, maximum, -1n]);
 });
 
 test('record payload decoding copies by default and supports scoped internal views', () => {

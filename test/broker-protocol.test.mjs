@@ -191,6 +191,18 @@ test('broker request frames decode classic and flexible headers', () => {
   }
 });
 
+test('broker request bodies copy by default and can use a scoped view', () => {
+  const encoded = encodeRequestFrame({ apiKey: 1, apiVersion: 4, correlationId: 17, clientId: 'client' },
+    Uint8Array.of(1, 2));
+  const frame = new KafkaFrameDecoder().push(encoded)[0];
+  const copied = decodeBrokerRequest(frame).body;
+  const viewed = decodeBrokerRequest(frame, { borrowBody: true }).body;
+  assert.notEqual(copied.buffer, frame.buffer);
+  assert.equal(viewed.buffer, frame.buffer);
+  viewed[0] = 9;
+  assert.deepEqual(copied, Uint8Array.of(1, 2));
+});
+
 test('ApiVersions request schemas validate client identity fields', () => {
   for (const version of [0, 1, 2]) {
     assert.deepEqual(decodeApiVersionsRequest(version, new Uint8Array()), {

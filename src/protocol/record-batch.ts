@@ -154,7 +154,7 @@ function rebaseRecordTimestampDelta(
 
   const rewritten = new KafkaEncoder()
     .writeInt8(attributes)
-    .writeVarLong(originalBaseTimestamp + timestampDelta - newBaseTimestamp)
+    .writeVarLong(BigInt.asIntN(64, originalBaseTimestamp + timestampDelta - newBaseTimestamp))
     .writeVarInt(offsetDelta);
   writeVarBytes(rewritten, key);
   writeVarBytes(rewritten, value);
@@ -206,7 +206,7 @@ function decodeRecord(
   decoder.expectEnd('Kafka record');
   return {
     offset: baseOffset + BigInt(offsetDelta),
-    timestamp: logAppendTime ? maxTimestamp : baseTimestamp + timestampDelta,
+    timestamp: logAppendTime ? maxTimestamp : BigInt.asIntN(64, baseTimestamp + timestampDelta),
     producerId,
     isTransactional,
     key,
@@ -378,7 +378,9 @@ export function decodeRecordSetWithPosition(
       break;
     }
     const result = decodeRecordBatch(envelope, options);
-    records.push(...result.records);
+    for (const record of result.records) {
+      records.push(record);
+    }
     batches.push(result.batch);
     const batchNextOffset = result.batch.baseOffset + BigInt(result.batch.lastOffsetDelta) + 1n;
     if (nextOffset === null || batchNextOffset > nextOffset) {

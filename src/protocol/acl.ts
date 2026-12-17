@@ -156,7 +156,6 @@ function writeFilter(filter: KafkaAclFilter, encoder: KafkaEncoder, apiVersion: 
   writeNullableString(encoder, filter.principal, apiVersion);
   writeNullableString(encoder, filter.host, apiVersion);
   encoder.writeInt8(filter.operation).writeInt8(filter.permissionType);
-  writeTaggedFields(encoder, apiVersion);
 }
 
 function readFilter(decoder: KafkaDecoder, apiVersion: number): KafkaAclFilter {
@@ -167,7 +166,6 @@ function readFilter(decoder: KafkaDecoder, apiVersion: number): KafkaAclFilter {
   const host = readNullableString(decoder, apiVersion);
   const operation = decoder.readInt8();
   const permissionType = decoder.readInt8();
-  readTaggedFields(decoder, apiVersion);
   return { resourceType, resourceName, patternType, principal, host, operation, permissionType };
 }
 
@@ -338,7 +336,10 @@ export function encodeDeleteAclsRequest(
 ): Uint8Array {
   assertVersion(apiVersion, 'DeleteAcls');
   const encoder = new KafkaEncoder();
-  writeArray(encoder, request.filters, apiVersion, (filter, output) => writeFilter(filter, output, apiVersion));
+  writeArray(encoder, request.filters, apiVersion, (filter, output) => {
+    writeFilter(filter, output, apiVersion);
+    writeTaggedFields(output, apiVersion);
+  });
   writeTaggedFields(encoder, apiVersion);
   return encoder.toUint8Array();
 }
@@ -346,7 +347,11 @@ export function encodeDeleteAclsRequest(
 export function decodeDeleteAclsRequest(apiVersion: number, body: Uint8Array): KafkaDeleteAclsRequest {
   assertVersion(apiVersion, 'DeleteAcls');
   const decoder = new KafkaDecoder(body);
-  const filters = readArray(decoder, apiVersion, (input) => readFilter(input, apiVersion));
+  const filters = readArray(decoder, apiVersion, (input) => {
+    const filter = readFilter(input, apiVersion);
+    readTaggedFields(input, apiVersion);
+    return filter;
+  });
   readTaggedFields(decoder, apiVersion);
   decoder.expectEnd(`DeleteAcls v${apiVersion} request`);
   if (filters === null) {

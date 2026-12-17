@@ -43,7 +43,8 @@ import {
 import { decodeAllocateProducerIdsResponse, encodeAllocateProducerIdsRequest } from '../../dist/protocol/producer-id.js';
 import { decodeVoteResponse } from '../../dist/raft/protocol.js';
 import { decodeBeginQuorumEpochResponse, decodeEndQuorumEpochResponse } from '../../dist/raft/epoch-protocol.js';
-import { decodeRaftFetchResponseV12 } from '../../dist/raft/fetch-protocol.js';
+import { decodeRaftFetchResponseV12, metadataTopicId } from '../../dist/raft/fetch-protocol.js';
+import { decodeFetchResponse } from '../../dist/protocol/fetch.js';
 import {
   decodeFetchSnapshotResponse,
   encodeFetchSnapshotRequest,
@@ -3021,6 +3022,121 @@ test('Raft controller handles votes, quorum epochs, and metadata fetch validatio
   assert.equal(await fetch(fetchRequest(), aborted.signal), null);
 });
 
+test('Controller Fetch API handles metadata versions, errors, snapshots and long polling', async (t) => {
+  const { controller, logManager } = await createFixture(t);
+  Object.defineProperty(controller, 'epoch', { configurable: true, value: Math.max(2, controller.epoch) });
+  t.after(() => {delete controller.epoch;});
+  const partition = {
+    partitionIndex: 0,
+    currentLeaderEpoch: controller.epoch,
+    fetchOffset: logManager.metadataLogEndOffset,
+    lastFetchedEpoch: logManager.metadataLogLastFetchedEpoch,
+    logStartOffset: 0n,
+    maxBytes: 1_000_000,
+  };
+  const request = (version = 17, changes = {}, partitionChanges = {}) => ({
+    clusterId,
+    replicaId: -1,
+    maxWaitMs: 0,
+    minBytes: 0,
+    maxBytes: 1_000_000,
+    isolationLevel: 0,
+    sessionId: 0,
+    sessionEpoch: -1,
+    topics: [{
+      name: version >= 13 ? null : '__cluster_metadata',
+      ...(version >= 13 ? { topicId: metadataTopicId } : {}),
+      partitions: [{ ...partition, ...partitionChanges }],
+    }],
+    ...changes,
+  });
+  const fetch = async (version, input, signal = new AbortController().signal, budget) => {
+    const body = await controller.handleFetchApiRequest(version, input, logManager, signal, budget);
+    return body === null ? null : decodeFetchResponse(version, body);
+  };
+  for (const version of [12, 13, 17, 18]) {
+    const response = await fetch(version, request(version));
+    assert.equal(response.topics[0].partitions[0].errorCode, 0);
+    assert.equal(version >= 13 ? response.topics[0].topicId : response.topics[0].name,
+      version >= 13 ? metadataTopicId : '__cluster_metadata');
+    if (version >= 17) {assert.equal(response.nodeEndpoints[0].nodeId, controller.leaderId);}
+  }
+  assert.equal((await fetch(17, request(17, { clusterId: 'other' }))).errorCode, 104);
+  assert.equal((await fetch(17, request(17, { topics: [] }))).errorCode, 42);
+  assert.equal((await fetch(12, request(12, { topics: [{ name: 'other', partitions: [partition] }] }))).errorCode, 42);
+  for (const changes of [{ fetchOffset: -1n }, { lastFetchedEpoch: -1 }, { maxBytes: -1 }]) {
+    const response = await fetch(17, request(17, {}, changes));
+    assert.equal(response.topics[0].partitions[0].errorCode, 42);
+    assert.equal(response.topics[0].partitions[0].highWatermark, -1n);
+  }
+  assert.equal((await fetch(17, request(17, {}, { currentLeaderEpoch: controller.epoch - 1 })))
+    .topics[0].partitions[0].errorCode, 74);
+  assert.equal((await fetch(17, request(17, {}, { currentLeaderEpoch: controller.epoch + 1 })))
+    .topics[0].partitions[0].errorCode, 75);
+  Object.defineProperty(controller, 'isLeader', { configurable: true, value: false });
+  try {
+    assert.equal((await fetch(17, request())).topics[0].partitions[0].errorCode, 6);
+  } finally {
+    delete controller.isLeader;
+  }
+
+  Object.defineProperty(logManager, 'metadataLogStartOffset', { configurable: true, value: 1n });
+  Object.defineProperty(logManager, 'latestMetadataSnapshot', {
+    configurable: true, value: { endOffset: 1n, epoch: controller.epoch },
+  });
+  try {
+    assert.deepEqual((await fetch(17, request(17, {}, { fetchOffset: 0n }))).topics[0].partitions[0].snapshotId,
+      { endOffset: 1n, epoch: controller.epoch });
+    Object.defineProperty(logManager, 'latestMetadataSnapshot', { configurable: true, value: undefined });
+    await assert.rejects(fetch(17, request(17, {}, { fetchOffset: 0n })), /no matching snapshot/u);
+  } finally {
+    delete logManager.metadataLogStartOffset;
+    delete logManager.latestMetadataSnapshot;
+  }
+
+  const validate = logManager.validateMetadataFetchOffsetAndEpoch;
+  const fetchLog = logManager.fetchMetadataLog;
+  const wait = logManager.waitForDataAfter;
+  const reservations = [];
+  const releases = [];
+  const budget = {
+    maxResponseBytes: 4096,
+    reserveBytes: async (bytes) => {reservations.push(bytes);},
+    releaseBytes: (bytes) => {releases.push(bytes);},
+  };
+  try {
+    logManager.validateMetadataFetchOffsetAndEpoch = () => ({ epoch: 0, endOffset: 0n });
+    assert.deepEqual((await fetch(17, request())).topics[0].partitions[0].divergingEpoch,
+      { epoch: 0, endOffset: 0n });
+    logManager.validateMetadataFetchOffsetAndEpoch = () => undefined;
+    logManager.fetchMetadataLog = async () => ({ oversizedBatch: true });
+    assert.equal((await fetch(17, request())).topics[0].partitions[0].errorCode, 10);
+    const offset = logManager.metadataLogStartOffset;
+    assert.ok(offset < logManager.metadataLogEndOffset);
+    let reads = 0;
+    let waits = 0;
+    logManager.fetchMetadataLog = async (_offset, maxBytes, maxDataBytes) => {
+      assert.equal(maxBytes, 3072);
+      assert.equal(maxDataBytes, 3072);
+      return { records: Uint8Array.from(++reads === 1 ? [1] : [1, 2]) };
+    };
+    logManager.waitForDataAfter = async () => {waits += 1;};
+    const response = await fetch(17, request(17, { maxWaitMs: 5000, minBytes: 2 }, { fetchOffset: offset }),
+      undefined, budget);
+    assert.deepEqual([...response.topics[0].partitions[0].records], [1, 2]);
+    assert.equal(waits, 1);
+    assert.deepEqual(reservations, [8192, 8192]);
+    assert.deepEqual(releases, [8192]);
+    const aborted = new AbortController();
+    aborted.abort();
+    assert.equal(await fetch(17, request(), aborted.signal), null);
+  } finally {
+    logManager.validateMetadataFetchOffsetAndEpoch = validate;
+    logManager.fetchMetadataLog = fetchLog;
+    logManager.waitForDataAfter = wait;
+  }
+});
+
 test('Raft follower fetches metadata records, truncates divergence, and installs snapshot chunks', async () => {
   const root = await mkdtemp(join(tmpdir(), 'kafka-raft-controller-follower-fetch-'));
   const logDirectory = join(root, 'store');
@@ -3413,4 +3529,96 @@ test('Raft controller fetches metadata snapshot chunks and reports snapshot erro
   assert.equal(valid.topics[0]?.partitions[0]?.errorCode, 0);
   assert.ok(valid.topics[0]?.partitions[0]?.records?.byteLength);
   assert.equal(valid.nodeEndpoints?.[0]?.nodeId, identity.nodeId);
+});
+
+test('Raft controller reconciles local voter registration and joins through the leader', async (t) => {
+  const { identity, controller } = await createFixture(t);
+  const local = { ...identity.controllerVoters[0], minSupportedKRaftVersion: 0, maxSupportedKRaftVersion: 1 };
+  const remote = {
+    ...local, nodeId: 2, directoryId: incarnationId,
+    endpoints: [{ name: 'CONTROLLER', host: '127.0.0.1', port: 19094 }],
+  };
+  const endpoints = [{ name: 'CONTROLLER', host: '127.0.0.1', port: 19095 }];
+  const saved = {
+    logManager: controller.logManager, quorumState: controller.quorumState,
+    localControllerEndpoints: controller.localControllerEndpoints, autoJoinEnabled: controller.autoJoinEnabled,
+    createPeerClient: controller.createPeerClient, fetchMetadataFromLeader: controller.fetchMetadataFromLeader,
+    voters: Object.getOwnPropertyDescriptor(controller, 'currentVoters'),
+  };
+  let voters = [local];
+  let kraftVersion = 1;
+  let responseCode = 0;
+  let fail = false;
+  const writes = [];
+  const calls = [];
+  let fetched = 0;
+  const log = {
+    voterSetRecordOffset: 1n, metadataLogHighWatermark: 2n,
+    getFinalizedFeatureLevels: () => new Map([['kraft.version', kraftVersion]]),
+    async appendControllerVoterSet(value) {writes.push(value);},
+  };
+  const peer = Object.fromEntries(['updateRaftVoter', 'addRaftVoter', 'removeRaftVoter'].map((method) => [
+    method, async (request) => {
+      calls.push([method, request]);
+      if (fail) {throw new Error('leader unavailable');}
+      return { errorCode: responseCode };
+    },
+  ]));
+  Object.defineProperty(controller, 'currentVoters', { configurable: true, get: () => voters });
+  controller.logManager = log;
+  controller.localControllerEndpoints = endpoints;
+  controller.autoJoinEnabled = true;
+  controller.createPeerClient = () => peer;
+  controller.fetchMetadataFromLeader = async () => {fetched += 1;};
+  try {
+    controller.quorumState = { ...saved.quorumState, leaderId: local.nodeId };
+    await controller.tryAutoJoinController();
+    assert.deepEqual(writes[0][0].endpoints, endpoints);
+    log.voterSetRecordOffset = 2n;
+    await controller.tryAutoJoinController();
+    assert.equal(writes.length, 1);
+    kraftVersion = 0;
+    await controller.tryAutoJoinController();
+    assert.deepEqual(controller.legacyVoterOverrides.get(local.nodeId).endpoints, endpoints);
+    kraftVersion = 1;
+    controller.quorumState = { ...saved.quorumState, leaderId: remote.nodeId };
+    voters = [local, remote];
+    await controller.tryAutoJoinController();
+    assert.equal(calls.at(-1)[0], 'updateRaftVoter');
+    assert.equal(fetched, 1);
+    responseCode = 42;
+    await controller.tryAutoJoinController();
+    fail = true;
+    await controller.tryAutoJoinController();
+    assert.equal(fetched, 1);
+    fail = false;
+    responseCode = 0;
+    voters = [remote];
+    await controller.tryAutoJoinController();
+    assert.equal(calls.at(-1)[0], 'addRaftVoter');
+    assert.equal(calls.at(-1)[1].voterDirectoryId, identity.directoryId);
+    assert.equal(fetched, 2);
+    voters = [remote, { ...local, directoryId: 'AwMDAwMDAwMDAwMDAwMDAw' }];
+    responseCode = 127;
+    await controller.tryAutoJoinController();
+    assert.equal(calls.at(-1)[0], 'removeRaftVoter');
+    assert.equal(fetched, 3);
+    responseCode = 42;
+    await controller.tryAutoJoinController();
+    assert.equal(fetched, 3);
+    controller.autoJoinEnabled = false;
+    const count = calls.length;
+    await controller.tryAutoJoinController();
+    assert.equal(calls.length, count);
+    assert.equal(controller.controllerVoterUpdateInProgress, false);
+  } finally {
+    Object.assign(controller, {
+      logManager: saved.logManager, quorumState: saved.quorumState,
+      localControllerEndpoints: saved.localControllerEndpoints, autoJoinEnabled: saved.autoJoinEnabled,
+      createPeerClient: saved.createPeerClient, fetchMetadataFromLeader: saved.fetchMetadataFromLeader,
+    });
+    controller.legacyVoterOverrides.delete(local.nodeId);
+    if (saved.voters) {Object.defineProperty(controller, 'currentVoters', saved.voters);}
+    else {delete controller.currentVoters;}
+  }
 });

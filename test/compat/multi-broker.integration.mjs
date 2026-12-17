@@ -278,6 +278,26 @@ test('three brokers replicate acks=all writes and reassign a stopped leader', {
   ]);
   await committedConsumer.close();
 
+  const parallelValues = ['parallel-zero', 'parallel-one', 'parallel-two'];
+  const parallelWrites = await client.send({
+    topic: transactionTopic,
+    messages: parallelValues.map((value, partition) => ({ partition, value })),
+    acks: -1,
+    timeoutMs: 30_000,
+  });
+  assert.deepEqual(parallelWrites.map(({ partition }) => partition), [0, 1, 2]);
+  for (const server of servers) {
+    for (const { partition, baseOffset } of parallelWrites) {
+      assert.equal(typeof baseOffset, 'bigint');
+      const log = server.logManager?.getTopic(transactionTopic)?.[partition];
+      assert.ok(log);
+      const fetched = await log.fetch(baseOffset, 10_000_000);
+      const record = decodeRecordSetWithPosition(fetched.records ?? new Uint8Array()).records
+        .find(({ offset }) => offset === baseOffset);
+      assert.equal(Buffer.from(record?.value ?? []).toString(), parallelValues[partition]);
+    }
+  }
+
   const stoppedServerIndex = nodes.findIndex(({ nodeId }) => nodeId === partitionLeaderId);
   const stoppedServer = servers[stoppedServerIndex];
   assert.ok(stoppedServer);

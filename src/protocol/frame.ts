@@ -194,6 +194,10 @@ export function decodeResponseBody(
   frame: Uint8Array,
   expectedCorrelationId: number,
   headerVersion: ResponseHeaderVersion,
+  options: {
+    /** Return the body as a view of the input frame. */
+    readonly borrowBody?: boolean;
+  } = {},
 ): Uint8Array {
   const decoder = new KafkaDecoder(frame);
   const correlationId = decoder.readInt32();
@@ -205,5 +209,7 @@ export function decodeResponseBody(
   if (headerVersion === 1) {
     decoder.readTaggedFields();
   }
-  return decoder.readRawBytes(decoder.remaining);
+  return options.borrowBody
+    ? decoder.readRawBytesView(decoder.remaining)
+    : decoder.readRawBytes(decoder.remaining);
 }

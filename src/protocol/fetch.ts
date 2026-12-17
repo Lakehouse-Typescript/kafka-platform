@@ -500,7 +500,14 @@ export function encodeFetchResponse(
   return encoder.toUint8Array();
 }
 
-export function decodeFetchResponse(apiVersion: number, body: Uint8Array): KafkaFetchResponse {
+export function decodeFetchResponse(
+  apiVersion: number,
+  body: Uint8Array,
+  options: {
+    /** Return record sets as views of the input buffer. */
+    readonly borrowRecordSets?: boolean;
+  } = {},
+): KafkaFetchResponse {
   assertFetchVersion(apiVersion, 'response');
   const flexible = apiVersion >= flexibleFetchVersion;
   const decoder = new KafkaDecoder(body);
@@ -524,7 +531,7 @@ export function decodeFetchResponse(apiVersion: number, body: Uint8Array): Kafka
         return value;
       }, flexible);
       const preferredReadReplica = apiVersion >= 11 ? partition.readInt32() : -1;
-      const records = readFetchRecords(partition, apiVersion);
+      const records = readFetchRecords(partition, apiVersion, options.borrowRecordSets === true);
       let divergingEpoch: KafkaFetchDivergingEpoch | undefined;
       let currentLeader: KafkaFetchCurrentLeader | undefined;
       let snapshotId: KafkaFetchSnapshotId | undefined;
@@ -708,7 +715,12 @@ function writeNullableArray<Value>(
   }
 }
 
-function readFetchRecords(decoder: KafkaDecoder, apiVersion: number): Uint8Array | null {
+function readFetchRecords(decoder: KafkaDecoder, apiVersion: number, borrow: boolean): Uint8Array | null {
+  if (borrow) {
+    return apiVersion >= compactFetchRecordsVersion
+      ? decoder.readCompactNullableBytesView()
+      : decoder.readNullableBytesView();
+  }
   return apiVersion >= compactFetchRecordsVersion
     ? decoder.readCompactNullableBytes()
     : decoder.readNullableBytes();

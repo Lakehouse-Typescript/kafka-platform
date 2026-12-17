@@ -252,13 +252,43 @@ export class KafkaTopicAdminResponseHandler {
       const result = plan.errorCode === 0 && !request.validateOnly
         ? await this.applyTopicCreation(topic, plan, apiVersion, principal, clientId, deadline, quotaContext)
         : plan;
-      topics.push({
+      const response = {
         name: topic.name,
         ...(result.topicId === undefined ? {} : { topicId: result.topicId }),
         errorCode: result.errorCode,
         errorMessage: result.errorMessage,
         numPartitions: plan.partitionCount,
         replicationFactor: plan.replicationFactor,
+      };
+      if (apiVersion < 5 || result.errorCode !== 0) {
+        topics.push(response);
+        continue;
+      }
+      if (!this.isAuthorized(
+        principal, clientHost, kafkaAclResourceTypes.topic, topic.name, kafkaAclOperations.describeConfigs,
+      )) {
+        topics.push({
+          ...response,
+          numPartitions: -1,
+          replicationFactor: -1,
+          topicConfigErrorCode: topicAuthorizationFailed,
+        });
+        continue;
+      }
+      const configs = new Map(logManager.getTopicDefaultConfigValues(topic.name));
+      for (const [name, value] of plan.topicConfigs) {
+        configs.set(name, value);
+      }
+      topics.push({
+        ...response,
+        configs: [...configs].sort(([left], [right]) => Number(left > right) - Number(left < right))
+          .map(([name, value]) => ({
+            name,
+            value,
+            readOnly: false,
+            configSource: plan.topicConfigs.has(name) ? 1 : logManager.getTopicConfigSource(topic.name, name),
+            isSensitive: false,
+          })),
       });
     }
     return encodeCreateTopicsResponse(apiVersion, topics, quotaContext.throttleTimeMs);

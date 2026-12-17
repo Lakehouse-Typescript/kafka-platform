@@ -439,7 +439,7 @@ export class KafkaBrokerConnectionManager {
       return;
     }
     this.logOffsetFetchFrame(frame, requestLabel);
-    const request = decodeBrokerRequest(frame);
+    const request = decodeBrokerRequest(frame, { borrowBody: true });
     requestLabel.value = 'Kafka API ' + request.apiKey + ' v' + request.apiVersion;
     this.validateSaslReauthentication(state.saslSession, request.apiKey);
     this.logOffsetFetchRequest(request);

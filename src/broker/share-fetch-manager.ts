@@ -14,6 +14,7 @@ import {
   unknownTopicOrPartition,
 } from '../protocol/error-codes.js';
 import { KafkaProtocolError } from '../errors.js';
+import { appendArray } from '../utils/array.js';
 import { compareOrderedScalars } from '../utils/comparison.js';
 import { decodeRecordSetWithPosition } from '../protocol/record-batch.js';
 import type {
@@ -863,7 +864,7 @@ export class KafkaShareFetchManager {
     if (batchBaseOffset <= pending.expectedOffset) {
       return;
     }
-    pending.archived.push(...archiveUnavailableOffsets(
+    appendArray(pending.archived, archiveUnavailableOffsets(
       pending.expectedOffset,
       batchBaseOffset - 1n,
       records.runtime.locks,
@@ -985,7 +986,7 @@ export class KafkaShareFetchManager {
         return this.partitionFetchError(records.identity.partition, writeResult, records.leader);
       }
     }
-    records.runtime.locks.push(...pending.pendingLocks);
+    appendArray(records.runtime.locks, pending.pendingLocks);
     for (const batch of pending.archiving) {
       this.scheduleDeadLetterQueueWrite(records.runtime, records.lookup, batch, deliveryCountExceededMessage);
     }
@@ -1068,8 +1069,8 @@ export class KafkaShareFetchManager {
         if (changes.errorCode !== 0) {
           return { partitionIndex: identity.partition, errorCode: changes.errorCode, errorMessage: null, currentLeader };
         }
-        completions.push(...changes.completions);
-        renewals.push(...changes.renewals);
+        appendArray(completions, changes.completions);
+        appendArray(renewals, changes.renewals);
       }
       if (completions.length > 0) {
         const errorCode = await this.persistState(runtime, coalesceStateBatches(completions));
@@ -1118,8 +1119,8 @@ export class KafkaShareFetchManager {
       if (changes.errorCode !== 0) {
         return changes;
       }
-      completions.push(...changes.completions);
-      renewals.push(...changes.renewals);
+      appendArray(completions, changes.completions);
+      appendArray(renewals, changes.renewals);
     }
     return { errorCode: 0, completions, renewals };
   }

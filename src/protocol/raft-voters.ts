@@ -263,6 +263,7 @@ export function encodeUpdateRaftVoterRequest(
     .writeInt16(request.minSupportedKRaftVersion)
     .writeInt16(request.maxSupportedKRaftVersion)
     .writeTaggedFields()
+    .writeTaggedFields()
     .toUint8Array();
 }
 
@@ -287,6 +288,7 @@ export function decodeUpdateRaftVoterRequest(
   });
   const minSupportedKRaftVersion = decoder.readInt16();
   const maxSupportedKRaftVersion = decoder.readInt16();
+  decoder.readTaggedFields();
   decoder.readTaggedFields();
   decoder.expectEnd(`UpdateRaftVoter v${apiVersion} request`);
   return {

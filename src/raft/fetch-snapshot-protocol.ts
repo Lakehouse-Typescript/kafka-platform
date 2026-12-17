@@ -80,6 +80,7 @@ export function encodeFetchSnapshotRequest(
             .writeInt32(partition.currentLeaderEpoch)
             .writeInt64(partition.snapshotId.endOffset)
             .writeInt32(partition.snapshotId.epoch)
+            .writeTaggedFields()
             .writeInt64(partition.position)
             .writeTaggedFields(partitionTags);
         })
@@ -110,6 +111,7 @@ export function decodeFetchSnapshotRequest(
         endOffset: partitionInput.readInt64(),
         epoch: partitionInput.readInt32(),
       };
+      partitionInput.readTaggedFields();
       const position = partitionInput.readInt64();
       const tags = partitionInput.readTaggedFields();
       const replicaDirectoryIdTag = tags.get(0);
@@ -159,9 +161,10 @@ export function encodeFetchSnapshotResponse(
             .writeInt16(partition.errorCode)
             .writeInt64(partition.snapshotId.endOffset)
             .writeInt32(partition.snapshotId.epoch)
+            .writeTaggedFields()
             .writeInt64(partition.size)
             .writeInt64(partition.position)
-            .writeNullableBytes(partition.records)
+            .writeCompactNullableBytes(partition.records)
             .writeTaggedFields(tags);
         })
         .writeTaggedFields();
@@ -198,9 +201,10 @@ export function decodeFetchSnapshotResponse(
         endOffset: partitionInput.readInt64(),
         epoch: partitionInput.readInt32(),
       };
+      partitionInput.readTaggedFields();
       const size = partitionInput.readInt64();
       const position = partitionInput.readInt64();
-      const records = partitionInput.readNullableBytes();
+      const records = partitionInput.readCompactNullableBytes();
       const tags = partitionInput.readTaggedFields();
       const leaderTag = tags.get(0);
       const currentLeader = leaderTag === undefined
@@ -272,7 +276,7 @@ function decodeUuid(bytes: Uint8Array, label: string): string {
 }
 
 function assertVersion(apiVersion: number): void {
-  if (apiVersion < fetchSnapshotMinVersion || apiVersion > fetchSnapshotMaxVersion) {
+  if (!Number.isInteger(apiVersion) || apiVersion < fetchSnapshotMinVersion || apiVersion > fetchSnapshotMaxVersion) {
     throw new KafkaProtocolError(`FetchSnapshot API version ${apiVersion} is not supported`);
   }
 }

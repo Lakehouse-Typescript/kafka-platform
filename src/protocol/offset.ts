@@ -392,7 +392,11 @@ export function encodeOffsetFetchRequest(
     if (request.groupId === undefined) {
       throw new KafkaProtocolError(`OffsetFetch v${apiVersion} requires a group ID`);
     }
-    encoder.writeString(request.groupId);
+    if (isFlexible(apiVersion, flexibleVersion)) {
+      encoder.writeCompactString(request.groupId);
+    } else {
+      encoder.writeString(request.groupId);
+    }
     const topics = request.topics ?? null;
     if (apiVersion === 1 && topics === null) {
       throw new KafkaProtocolError('OffsetFetch v1 requires a topic list');
@@ -440,7 +444,9 @@ export function decodeOffsetFetchRequest(apiVersion: number, body: Uint8Array): 
   let topics: KafkaOffsetFetchRequestTopic[] | null | undefined;
   let groups: KafkaOffsetFetchRequestGroup[] | undefined;
   if (apiVersion < 8) {
-    groupId = decoder.readString();
+    groupId = isFlexible(apiVersion, flexibleVersion)
+      ? decoder.readCompactString()
+      : decoder.readString();
     topics = apiVersion === 1
       ? readArray(decoder, apiVersion, flexibleVersion, readTopic)
       : readNullableArray(decoder, apiVersion, flexibleVersion, readTopic);

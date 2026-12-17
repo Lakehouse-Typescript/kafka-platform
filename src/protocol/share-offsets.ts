@@ -160,8 +160,7 @@ export function encodeDescribeShareGroupOffsetsRequest(
       .writeCompactNullableArray(group.topics, (topic, topicOutput) => {
         topicOutput.writeCompactString(topic.topicName)
           .writeCompactArray(topic.partitions, (partition, partitionOutput) => {
-            partitionOutput.writeInt32(partition.partitionIndex)
-              .writeTaggedFields();
+            partitionOutput.writeInt32(partition.partitionIndex);
           })
           .writeTaggedFields();
       })
@@ -181,7 +180,6 @@ export function decodeDescribeShareGroupOffsetsRequest(
       const topicName = topicInput.readCompactString();
       const partitions = topicInput.readCompactArray((partitionInput) => {
         const partitionIndex = partitionInput.readInt32();
-        partitionInput.readTaggedFields();
         return { partitionIndex };
       });
       topicInput.readTaggedFields();

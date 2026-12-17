@@ -373,6 +373,7 @@ export class KafkaConnection {
           frame,
           pending.correlationId,
           pending.responseHeaderVersion,
+          { borrowBody: true },
         );
         this.pending.delete(correlationId);
         this.clearPendingRequest(pending);

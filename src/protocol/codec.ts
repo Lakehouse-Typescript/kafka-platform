@@ -437,6 +437,12 @@ export class KafkaDecoder {
   }
 
   readNullableBytes(): Uint8Array | null {
+    const bytes = this.readNullableBytesView();
+    return bytes === null ? null : new Uint8Array(bytes);
+  }
+
+  /** Returns a view backed by the decoder input. */
+  readNullableBytesView(): Uint8Array | null {
     const length = this.readInt32();
     if (length === -1) {
       return null;
@@ -444,7 +450,7 @@ export class KafkaDecoder {
     if (length < 0) {
       throw new KafkaProtocolError('NULLABLE_BYTES has an invalid negative length');
     }
-    return this.readRawBytes(length);
+    return this.readRawBytesView(length);
   }
 
   readString(): string {
@@ -490,8 +496,14 @@ export class KafkaDecoder {
   }
 
   readCompactNullableBytes(): Uint8Array | null {
+    const bytes = this.readCompactNullableBytesView();
+    return bytes === null ? null : new Uint8Array(bytes);
+  }
+
+  /** Returns a view backed by the decoder input. */
+  readCompactNullableBytesView(): Uint8Array | null {
     const encodedLength = this.readUnsignedVarInt();
-    return encodedLength === 0 ? null : this.readRawBytes(encodedLength - 1);
+    return encodedLength === 0 ? null : this.readRawBytesView(encodedLength - 1);
   }
 
   readArray<Value>(readValue: (input: this) => Value, nullable?: false): Value[];

@@ -1333,7 +1333,7 @@ static async open(
     signal?: AbortSignal,
   ): Promise<SyncGroupResponse> {
     return this.consumerGroups.has(request.groupId)
-      ? this.consumerGroupCoordinator.syncClassicGroup(request)
+      ? this.consumerGroupCoordinator.syncClassicGroup(request, signal)
       : this.classicGroupCoordinator.syncGroup(request, signal);
   }
 

@@ -316,6 +316,7 @@ function prepareProduceTimestamp(
 ): { readonly recordSet: Uint8Array; readonly logAppendTimeMs: bigint } {
   const decoded = decodeRecordSetWithPosition(recordSet, {
     includeControlRecords: true,
+    borrowRecordPayloads: true,
     maxDecompressedMessageBytes,
   });
   const timestampType = configs.get('message.timestamp.type') ?? 'CreateTime';
@@ -794,7 +795,7 @@ export async function produceApiResponse(
   quotaContext: KafkaRequestQuotaContext,
 ): Promise<Uint8Array | null> {
   const logManager = context.requireLogManager();
-  const request = decodeProduceRequest(apiVersion, body);
+  const request = decodeProduceRequest(apiVersion, body, { borrowRecordSets: true });
   const transactionalId = request.transactionalId ?? null;
   const transactionalIdAuthorized = transactionalId === null || context.isAuthorized(
     principal,
