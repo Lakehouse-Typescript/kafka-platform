@@ -98,3 +98,40 @@ test('lag queries are shared while an end offset is being resolved', async (t) =
   assert.equal(requests.length, initial + 1);
   assert.equal(consumer.currentLag(partition(0)), 9n);
 });
+
+test('manual commits validate assignments, offsets and metadata before sending', async (t) => {
+  const { consumer } = fixture({ groupId: 'orders-group', enableAutoCommit: false });
+  t.after(() => consumer.close());
+  await assert.rejects(consumer.assign(null), /partitions must be an array/u);
+  await consumer.assign([partition(0), partition(1)]);
+  const entry = { ...partition(0), offset: 4n };
+  for (const [offsets, message] of [
+    [null, /commit offsets must be an array/u],
+    [[{ ...entry, ...partition(2) }], /unassigned partition/u],
+    [[{ ...entry, offset: -1n }], /non-negative INT64/u],
+    [[{ ...entry, offset: 1n << 63n }], /non-negative INT64/u],
+    [[{ ...entry, offset: 4 }], /non-negative INT64/u],
+    [[{ ...entry, leaderEpoch: -2 }], /leader epoch/u],
+    [[{ ...entry, leaderEpoch: 0x8000_0000 }], /leader epoch/u],
+    [[{ ...entry, metadata: 42 }], /metadata must be a string or null/u],
+    [[entry, entry], /duplicate partition/u],
+  ]) {
+    await assert.rejects(consumer.commit(offsets), message);
+  }
+  await consumer.commit([]);
+  await consumer.assign([]);
+  await assert.rejects(consumer.position(partition(0)), /unassigned partition/u);
+});
+
+test('offset queries reject duplicate partitions and aborted operations', async (t) => {
+  const { consumer } = fixture();
+  t.after(() => consumer.close());
+  const duplicate = [partition(0), partition(0)];
+  await assert.rejects(consumer.beginningOffsets(duplicate), /duplicate partition/u);
+  await assert.rejects(consumer.endOffsets(null), /offset queries must be an array/u);
+  await assert.rejects(consumer.committed(duplicate), /duplicate partition/u);
+  const controller = new AbortController();
+  controller.abort(new Error('stop offset query'));
+  await assert.rejects(consumer.beginningOffsets([partition(0)], { signal: controller.signal }), /stop offset query/u);
+  await assert.rejects(consumer.committed([], { signal: controller.signal }), /stop offset query/u);
+});
