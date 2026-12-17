@@ -5,10 +5,11 @@ import { KafkaEncoder } from '../dist/protocol/codec.js';
 import { encodeBrokerHeartbeatResponse, encodeBrokerRegistrationResponse } from '../dist/protocol/broker-lifecycle.js';
 import { encodeControllerLifecycleResponse } from '../dist/protocol/controller-lifecycle.js';
 import { encodeDescribeQuorumResponse } from '../dist/protocol/describe-quorum.js';
+import { decodeFetchRequest, encodeFetchResponse } from '../dist/protocol/fetch.js';
 import { encodeAllocateProducerIdsResponse } from '../dist/protocol/producer-id.js';
 import { encodeAlterPartitionResponseV2 } from '../dist/raft/alter-partition-protocol.js';
 import { encodeBeginQuorumEpochResponse } from '../dist/raft/epoch-protocol.js';
-import { encodeRaftFetchResponseV12 } from '../dist/raft/fetch-protocol.js';
+import { encodeRaftFetchResponseV12, metadataTopicId } from '../dist/raft/fetch-protocol.js';
 import { encodeFetchSnapshotResponse } from '../dist/raft/fetch-snapshot-protocol.js';
 import { encodeVoteResponse } from '../dist/raft/protocol.js';
 import { KafkaRaftPeerClient } from '../dist/raft/peer-client.js';
@@ -156,14 +157,79 @@ test('Raft peer client routes every controller and broker request to its respons
   }
 });
 
-function encodeApiVersionsBody() {
+test('Raft peer fetch maps negotiated request and response partition metadata', async () => {
+  const original = { connect: KafkaConnection.prototype.connect, request: KafkaConnection.prototype.request,
+    close: KafkaConnection.prototype.close };
+  let sent;
+  let timeout;
+  let closed = 0;
+  KafkaConnection.prototype.connect = async function connect() {};
+  KafkaConnection.prototype.request = async function request(options) {
+    if (options.apiKey === 18) {
+      return { body: options.apiVersion === 0
+        ? new KafkaEncoder().writeInt16(0).writeArray([
+          { apiKey: 18, minVersion: 0, maxVersion: 5 }, { apiKey: 1, minVersion: 12, maxVersion: 18 },
+        ], (version, output) => output.writeInt16(version.apiKey)
+          .writeInt16(version.minVersion).writeInt16(version.maxVersion)).toUint8Array()
+        : encodeApiVersionsBody(18) };
+    }
+    assert.equal(options.apiKey, 1);
+    assert.equal(options.apiVersion, 18);
+    sent = decodeFetchRequest(options.apiVersion, options.body);
+    timeout = this.options.requestTimeoutMs;
+    return { body: encodeFetchResponse(18, [{ name: null, topicId: metadataTopicId, partitions: [
+      { partitionIndex: 0, errorCode: 0, highWatermark: 8n, lastStableOffset: 7n, logStartOffset: 1n,
+        preferredReadReplica: -1, records: Uint8Array.of(1, 2), currentLeader: { leaderId: 2, leaderEpoch: 4 },
+        divergingEpoch: { epoch: 3, endOffset: 5n }, snapshotId: { endOffset: 6n, epoch: 4 },
+        abortedTransactions: null },
+      { partitionIndex: 1, errorCode: 47, highWatermark: 0n, lastStableOffset: 0n,
+        logStartOffset: 0n, preferredReadReplica: -1, records: null, abortedTransactions: null },
+    ] }], { sessionId: 2 }) };
+  };
+  KafkaConnection.prototype.close = function close() { closed += 1; };
+  try {
+    const client = new KafkaRaftPeerClient({ endpoint: { name: 'CONTROLLER', host: 'localhost', port: 9093 },
+      requestTimeoutMs: 50 });
+    const response = await client.fetchMetadataLog({
+      clusterId: 'cluster-a', replicaId: 1, maxWaitMs: 7000, minBytes: 1, maxBytes: 1024,
+      isolationLevel: 1, sessionId: 2, sessionEpoch: 0,
+      topics: [{ name: '__cluster_metadata', partitions: [
+        { partitionIndex: 0, currentLeaderEpoch: 4, fetchOffset: 3n, lastFetchedEpoch: 3,
+          logStartOffset: 1n, maxBytes: 512, replicaDirectoryId: directoryId, highWatermark: 2n },
+        { partitionIndex: 1, currentLeaderEpoch: 4, fetchOffset: 0n, lastFetchedEpoch: -1,
+          logStartOffset: 0n, maxBytes: 512 },
+      ] }],
+    });
+    assert.equal(sent.replicaId, 1);
+    assert.equal(sent.clusterId, 'cluster-a');
+    assert.equal(sent.topics[0].topicId, metadataTopicId);
+    assert.equal(sent.topics[0].partitions[0].replicaDirectoryId, directoryId);
+    assert.equal(sent.topics[0].partitions[0].highWatermark, 2n);
+    assert.equal(sent.topics[0].partitions[1].highWatermark, undefined);
+    assert.equal(timeout, 8000);
+    assert.equal(closed, 1);
+    assert.deepEqual(response, { errorCode: 0, sessionId: 2, topics: [{ name: '__cluster_metadata', partitions: [
+      { partitionIndex: 0, errorCode: 0, highWatermark: 8n, lastStableOffset: 7n, logStartOffset: 1n,
+        currentLeaderId: 2, currentLeaderEpoch: 4, preferredReadReplica: -1, records: Uint8Array.of(1, 2),
+        divergingEpoch: { epoch: 3, endOffset: 5n }, snapshotId: { endOffset: 6n, epoch: 4 } },
+      { partitionIndex: 1, errorCode: 47, highWatermark: 0n, lastStableOffset: 0n, logStartOffset: 0n,
+        currentLeaderId: -1, currentLeaderEpoch: -1, preferredReadReplica: -1, records: null },
+    ] }] });
+  } finally {
+    KafkaConnection.prototype.connect = original.connect;
+    KafkaConnection.prototype.request = original.request;
+    KafkaConnection.prototype.close = original.close;
+  }
+});
+
+function encodeApiVersionsBody(maxFetchVersion = 12) {
   const supportedFeatures = new KafkaEncoder().writeCompactArray([{
     name: 'kraft.version', minVersion: 1, maxVersion: 2,
   }], (feature, output) => output.writeCompactString(feature.name)
     .writeInt16(feature.minVersion).writeInt16(feature.maxVersion).writeTaggedFields()).toUint8Array();
   return new KafkaEncoder().writeInt16(0).writeCompactArray([
     { apiKey: 18, minVersion: 0, maxVersion: 5 },
-    { apiKey: 1, minVersion: 12, maxVersion: 12 },
+    { apiKey: 1, minVersion: 12, maxVersion: maxFetchVersion },
     { apiKey: 56, minVersion: 2, maxVersion: 3 },
   ], (version, output) => output.writeInt16(version.apiKey)
     .writeInt16(version.minVersion).writeInt16(version.maxVersion).writeTaggedFields()).writeInt32(0)
