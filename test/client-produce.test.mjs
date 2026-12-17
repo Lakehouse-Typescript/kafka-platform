@@ -1492,6 +1492,58 @@ test('idempotent Produce continues retrying when metadata refresh fails', async 
   assert.ok(refreshes >= 2, 'retry loop should refresh metadata more than once');
 });
 
+test('non-idempotent Produce recovers through unavailable metadata and retries only pending partitions', async (t) => {
+  const { client } = connectedClient([partition(0), partition(1)], { idempotent: false, deliveryTimeoutMs: 5_000 });
+  t.after(() => client.disconnect());
+  const sent = [];
+  let refreshes = 0;
+  client.requestToBrokerWithVersion = async (_broker, _key, _versions, bodyForVersion) => {
+    const request = decodeProduceRequest(9, bodyForVersion(9));
+    const partitions = request.topics[0].partitions.map(({ partitionIndex }) => partitionIndex);
+    sent.push(partitions);
+    return { apiVersion: 9, response: { body: encodeProduceResponse(9, {
+      throttleTimeMs: 0,
+      topics: [{ name: 'events', partitions: partitions.map((partitionIndex) => ({
+        partitionIndex, errorCode: refreshes < 4 && partitionIndex === 0 ? 6 : 0,
+        baseOffset: BigInt(100 + partitionIndex), logAppendTimeMs: -1n, logStartOffset: 0n,
+        recordErrors: [], errorMessage: null,
+      })) }],
+    }) } };
+  };
+  client.fetchMetadata = async () => {
+    refreshes += 1;
+    if (refreshes === 1) { throw 'metadata unavailable'; }
+    if (refreshes === 2) { return { brokers, topics: [] }; }
+    if (refreshes === 3) { return { brokers, topics: [{ name: 'events', errorCode: 3, partitions: [] }] }; }
+    return client.metadataValue;
+  };
+  const result = await client.send({ topic: 'events', messages: [
+    { partition: 0, value: 'retry' }, { partition: 1, value: 'accepted' },
+  ] });
+  assert.deepEqual(sent, [[0, 1], [0], [0]]);
+  assert.equal(refreshes, 4);
+  assert.deepEqual(result.map(({ partition: index, baseOffset }) => [index, baseOffset]), [[0, 100n], [1, 101n]]);
+});
+
+test('non-idempotent Produce stops on a terminal metadata error after a retry', async (t) => {
+  for (const failureAt of ['topic', 'partition']) {
+    const { client } = connectedClient([partition(0)], { idempotent: false, deliveryTimeoutMs: 5_000 });
+    t.after(() => client.disconnect());
+    client.requestToBrokerWithVersion = async () => ({ apiVersion: 9, response: { body: encodeProduceResponse(9, {
+      throttleTimeMs: 0, topics: [{ name: 'events', partitions: [{
+        partitionIndex: 0, errorCode: 6, baseOffset: -1n, logAppendTimeMs: -1n,
+        logStartOffset: 0n, recordErrors: [], errorMessage: null,
+      }] }],
+    }) } });
+    client.fetchMetadata = async () => ({ brokers, topics: [{
+      name: 'events', errorCode: failureAt === 'topic' ? 10 : 0,
+      partitions: [partition(0, 1, failureAt === 'partition' ? 10 : 0)],
+    }] });
+    await assert.rejects(client.send({ topic: 'events', messages: [{ partition: 0, value: 'retry' }] }),
+      (error) => error instanceof KafkaBrokerError && error.errorCode === 10);
+  }
+});
+
 test('idempotent Produce retries CONCURRENT_TRANSACTIONS until its delivery deadline', async (t) => {
   const { client } = connectedClient([partition(0)], { deliveryTimeoutMs: 900 });
   t.after(() => client.disconnect());
