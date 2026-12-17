@@ -32,63 +32,76 @@ const topologyDescription = {
 };
 const tasks = { activeTasks: [{ subtopologyId: '0', partitions: [0, 1] }], standbyTasks: [], warmupTasks: [] };
 
-KafkaClient.prototype.listGroups = async ({ typesFilter = [], statesFilter = [] } = {}) => groups.filter((group) =>
+KafkaClient.prototype.listGroups = async ({ typesFilter = [], statesFilter = [] } = {}) => (scenario === 'empty-list' ? [] : groups).filter((group) =>
   (typesFilter.length === 0 || typesFilter.includes(group.type)) &&
   (statesFilter.length === 0 || statesFilter.includes(group.state)));
-KafkaClient.prototype.describeShareGroups = async ({ groupIds }) => groupIds.map((groupId) => ({
+KafkaClient.prototype.describeShareGroups = async ({ groupIds }) => (scenario === 'describe-omitted' ? [] : groupIds).map((groupId) => ({
   groupId, groupState: state(groupId), groupEpoch: 4, assignmentEpoch: 3, assignorName: 'simple',
   errorCode: scenario === 'describe-error' ? 15 : 0, errorMessage: null,
   members: state(groupId) === 'Empty' ? [] : [{ memberId: 'member', clientId: 'client', clientHost: 'host',
     rackId: null, memberEpoch: 2, subscribedTopicNames: ['orders'],
     assignment: { topicPartitions: [{ topicName: 'orders', partitions: [1, 0] }] } }],
 }));
-KafkaClient.prototype.describeStreamsGroups = async ({ groupIds }) => groupIds.map((groupId) => ({
+KafkaClient.prototype.describeStreamsGroups = async ({ groupIds }) => (scenario === 'describe-omitted' ? [] : groupIds).map((groupId) => ({
   groupId, groupState: state(groupId), groupEpoch: 4, assignmentEpoch: 3, assignorName: 'sticky',
   errorCode: scenario === 'describe-error' ? 15 : 0, errorMessage: null,
-  topology: streamsTopology, topologyDescription,
+  topology: scenario === 'topology-missing' ? null : streamsTopology,
+  topologyDescription: scenario === 'topology-missing' ? null : topologyDescription,
   members: state(groupId) === 'Empty' ? [] : [{ memberId: 'member', clientId: 'client', clientHost: 'host',
     instanceId: null, rackId: null, memberEpoch: 2, topologyEpoch: 1, assignment: tasks, targetAssignment: tasks,
     taskOffsets: [{ subtopologyId: '0', partition: 0, offset: 5n }],
     taskEndOffsets: [{ subtopologyId: '0', partition: 0, offset: 10n }] }],
 }));
-KafkaClient.prototype.describeShareGroupOffsets = async ({ groups: requested }) => ({ groups: requested.map(({ groupId }) => ({
-  groupId, errorCode: 0, topics: [{ topicName: 'orders', partitions: [
-    { partitionIndex: 0, startOffset: 5n, lag: -1n, leaderEpoch: 2, errorCode: 0 },
+KafkaClient.prototype.describeShareGroupOffsets = async ({ groups: requested }) => ({ groups: (scenario === 'share-offsets-omitted' ? [] : requested).map(({ groupId }) => ({
+  groupId, errorCode: scenario === 'share-offsets-error' ? 15 : 0, topics: [{ topicName: 'orders', partitions: [
+    { partitionIndex: 0, startOffset: 5n, lag: scenario === 'share-known-lag' ? 4n : -1n, leaderEpoch: 2,
+      errorCode: scenario === 'share-partition-error' ? 3 : 0 },
     { partitionIndex: 1, startOffset: -1n, lag: -1n, leaderEpoch: -1, errorCode: 0 },
   ] }],
 })) });
-KafkaClient.prototype.fetchOffsetBounds = async () => [
+KafkaClient.prototype.fetchOffsetBounds = async () => scenario === 'empty-bounds' ? [] : [
   { partition: 0, low: 2n, high: 10n }, { partition: 1, low: 0n, high: 6n },
 ];
 KafkaClient.prototype.fetchOffsetsAtTimestamp = async () => [{ partition: 0, offset: 7n }, { partition: 1, offset: -1n }];
-KafkaClient.prototype.fetchMetadata = async (names) => ({ topics: names.map((name) => ({ name, errorCode: 0,
-  partitions: [{ partitionIndex: 0, errorCode: 0 }, { partitionIndex: 1, errorCode: 0 }] })) });
+KafkaClient.prototype.fetchMetadata = async (names) => ({ topics: names.map((name) => ({ name,
+  errorCode: scenario === 'metadata-error' ? 3 : 0,
+  partitions: [{ partitionIndex: 0, errorCode: scenario === 'metadata-partition-error' ? 5 : 0 }, { partitionIndex: 1, errorCode: 0 }] })) });
 KafkaClient.prototype.listOffsets = async ({ partitions }) => ({ topics: [...new Set(partitions.map(({ topic }) => topic))].map((name) => ({
-  name, partitions: partitions.filter(({ topic }) => topic === name).map(({ partition, timestamp }) => ({
-    partitionIndex: partition, errorCode: 0,
+  name, partitions: partitions.filter(({ topic, partition }) => topic === name && !(scenario === 'list-offsets-omitted' && partition === 1)).map(({ partition, timestamp }) => ({
+    partitionIndex: partition, errorCode: scenario === 'list-offsets-error' ? 3 : 0,
     offset: timestamp === -2n ? (partition === 0 ? 2n : 0n) : timestamp === -1n ? (partition === 0 ? 10n : 6n) : (partition === 0 ? 7n : -1n),
   })),
 })) });
-KafkaClient.prototype.fetchGroupOffsets = async () => ({ errorCode: 0, topics: [{ name: 'orders', partitions: [
+KafkaClient.prototype.fetchGroupOffsets = async () => ({ errorCode: scenario === 'group-offsets-error' ? 15 : 0, topics: [{ name: 'orders', partitions: [
   { partitionIndex: 0, committedOffset: 5n, errorCode: 0 },
 ] }] });
 
 KafkaClient.prototype.alterShareGroupOffsets = async (request) => {
   await record('alterShareGroupOffsets', request);
-  return { errorCode: 0, responses: request.topics.map(({ topicName, partitions }) => ({ topicName,
-    partitions: partitions.map(({ partitionIndex }) => ({ partitionIndex, errorCode: 0 })) })) };
+  return { errorCode: scenario === 'share-alter-error' ? 15 : 0, responses: request.topics.map(({ topicName, partitions }) => ({ topicName,
+    partitions: partitions.filter(({ partitionIndex }) => !(scenario === 'share-alter-partial' && partitionIndex === 1))
+      .map(({ partitionIndex }) => ({ partitionIndex, errorCode: scenario === 'share-alter-partial' ? 3 : 0 })) })) };
 };
 KafkaClient.prototype.deleteShareGroupOffsets = async (request) => {
   await record('deleteShareGroupOffsets', request);
-  return { errorCode: 0, responses: request.topics.map(({ topicName }) => ({ topicName, errorCode: 0 })) };
+  return { errorCode: 0, responses: request.topics.filter(({ topicName }) => !(scenario === 'share-delete-partial' && topicName === 'missing'))
+    .map(({ topicName }) => ({ topicName, errorCode: scenario === 'share-delete-partial' ? 3 : 0 })) };
 };
 KafkaClient.prototype.alterGroupOffsets = async (request) => {
   await record('alterGroupOffsets', request);
+  if (scenario === 'streams-alter-partial') {
+    return { topics: [
+      { name: null, partitions: [] },
+      { name: 'unexpected', partitions: [{ partitionIndex: 0, errorCode: 0 }] },
+      { name: 'orders', partitions: [{ partitionIndex: 0, errorCode: 3 }, { partitionIndex: 0, errorCode: 0 }] },
+    ] };
+  }
   return { topics: request.topics.map(({ name, partitions }) => ({ name,
     partitions: partitions.map(({ partitionIndex }) => ({ partitionIndex, errorCode: 0 })) })) };
 };
 KafkaClient.prototype.deleteOffsets = async (request) => {
   await record('deleteOffsets', request);
+  if (scenario === 'streams-delete-offsets-error') {return { errorCode: 15, topics: [] };}
   return { errorCode: 0, topics: request.topics.map(({ name, partitions }) => ({ name,
     partitions: partitions.map((partitionIndex) => ({ partitionIndex, errorCode: 0 })) })) };
 };
@@ -98,9 +111,9 @@ KafkaClient.prototype.deleteShareGroups = async ({ groupIds }) => {
 };
 KafkaClient.prototype.deleteGroups = async ({ groupIds }) => {
   await record('deleteGroups', { groupIds });
-  return groupIds.map((groupId) => ({ groupId, errorCode: 0 }));
+  return groupIds.map((groupId) => ({ groupId, errorCode: scenario === 'delete-group-error' ? 15 : 0 }));
 };
 KafkaClient.prototype.deleteTopics = async ({ topics }) => {
   await record('deleteTopics', { topics });
-  return { topics: topics.map((name) => ({ name, errorCode: 0 })) };
+  return { topics: topics.map((name) => ({ name, errorCode: scenario === 'delete-topic-error' ? 3 : 0 })) };
 };

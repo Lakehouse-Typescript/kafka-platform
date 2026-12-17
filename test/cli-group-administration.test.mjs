@@ -120,3 +120,92 @@ test('group commands validate conflicting scopes and offset targets', { timeout:
     }
   }
 });
+
+async function checkFailures(cases) {
+  let next = 0;
+  async function worker() {
+    while (next < cases.length) {
+      const [command, args, message, scenario = ''] = cases[next++];
+      const result = await run(command, [...connection, ...args], { scenario });
+      assert.equal(result.code, 1, `${command} ${args.join(' ')}: ${result.stderr}`);
+      assert.match(result.stderr, message, `${command} ${args.join(' ')}`);
+    }
+  }
+  await Promise.all(Array.from({ length: 3 }, worker));
+}
+
+test('group commands report incomplete and failed broker responses', { timeout: 180_000 }, async () => {
+  const streamsReset = ['--reset-offsets', '--group', 'streams-empty', '--all-input-topics', '--to-earliest', '--dry-run'];
+  const shareReset = ['--reset-offsets', '--group', 'share-empty', '--all-topics', '--to-current', '--dry-run'];
+  await checkFailures([
+    ['streams', ['--describe', '--group', 'unknown'], /not a Streams group/u],
+    ['share', ['--describe', '--group', 'unknown'], /not a share group/u],
+    ['streams', ['--describe', '--group', 'streams-active'], /Unable to describe/u, 'describe-error'],
+    ['share', ['--describe', '--group', 'share-active'], /Unable to describe/u, 'describe-error'],
+    ['streams', ['--describe', '--group', 'streams-active', '--topology'], /No topology description/u, 'topology-missing'],
+    ['streams', streamsReset, /no recorded source-topic topology/u, 'topology-missing'],
+    ['streams', streamsReset, /Could not load partitions/u, 'metadata-error'],
+    ['streams', streamsReset, /Could not load orders partition 0/u, 'metadata-partition-error'],
+    ['streams', streamsReset, /Could not fetch Streams group offsets/u, 'group-offsets-error'],
+    ['streams', streamsReset, /Could not load offset for/u, 'list-offsets-error'],
+    ['streams', streamsReset, /Could not load offset bounds/u, 'list-offsets-omitted'],
+    ['streams', ['--reset-offsets', '--group', 'streams-empty', '--input-topic', 'orders', '--to-latest', '--execute'],
+      /without a topic name[\s\S]*unexpected offset result[\s\S]*Unable to update[\s\S]*duplicate offset results[\s\S]*no offset result/u, 'streams-alter-partial'],
+    ['streams', ['--delete', '--group', 'streams-empty'], /Unable to delete Streams group/u, 'delete-group-error'],
+    ['streams', ['--delete', '--group', 'streams-empty', '--delete-all-internal-topics'], /Unable to delete internal topic/u, 'delete-topic-error'],
+    ['streams', ['--delete-offsets', '--group', 'streams-empty', '--all-input-topics'], /Unable to delete offsets/u, 'streams-delete-offsets-error'],
+    ['share', ['--reset-offsets', '--group', 'share-empty', '--topic', 'orders', '--to-latest', '--execute'],
+      /Unable to reset offsets/u, 'share-alter-error'],
+    ['share', ['--reset-offsets', '--group', 'share-empty', '--topic', 'orders', '--to-latest', '--execute'],
+      /Unable to reset orders partition 0[\s\S]*omitted orders partition 1/u, 'share-alter-partial'],
+    ['share', shareReset, /omitted group share-empty/u, 'share-offsets-omitted'],
+    ['share', shareReset, /Unable to read offsets/u, 'share-offsets-error'],
+    ['share', shareReset, /Unable to read orders partition 0/u, 'share-partition-error'],
+    ['share', ['--describe', '--group', 'share-active'], /omitted group share-active/u, 'share-offsets-omitted'],
+    ['share', ['--describe', '--group', 'share-active'], /Unable to describe offsets/u, 'share-offsets-error'],
+    ['share', ['--describe', '--group', 'share-active'], /Unable to describe orders partition/u, 'share-partition-error'],
+    ['share', ['--reset-offsets', '--group', 'share-empty', '--topic', 'orders:7', '--to-earliest', '--dry-run'],
+      /has no partition 7/u],
+    ['share', ['--delete-offsets', '--group', 'share-empty', '--topic', 'orders', '--topic', 'missing'],
+      /omitted topic missing[\s\S]*Unable to delete offsets/u, 'share-delete-partial'],
+    ['share', shareReset, /must be EMPTY/u, 'active'],
+    ['share', shareReset, /response omitted group/u, 'describe-omitted'],
+  ]);
+});
+
+test('group commands validate offset files and conflicting options', { timeout: 180_000 }, async (t) => {
+  const root = await workspace(t);
+  const cases = [];
+  const files = [
+    ['', /no data rows/u, /no rows/u],
+    ['orders,0,2\norders,0,3\n', /repeats a topic partition/u, /repeats orders partition 0/u],
+    ['"orders,0,2\n', /unclosed quoted field/u, /unterminated quoted/u],
+    ['"orders"x,0,bad\n', /expected a comma/u, /non-negative integer/u],
+    ['orders,2147483648,2\n', /Invalid partition/u, /must be between/u],
+    ['orders,0,9223372036854775808\n', /outside the supported INT64/u, /must not exceed/u],
+  ];
+  for (const [index, [contents, streamsError, shareError]] of files.entries()) {
+    const file = join(root, `offsets-${index}.csv`);
+    await writeFile(file, contents);
+    for (const [command, error] of [['streams', streamsError], ['share', shareError]]) {
+      cases.push([command, ['--reset-offsets', '--group', `${command}-empty`, '--from-file', file, '--dry-run'], error]);
+    }
+  }
+  cases.push(
+    ['streams', ['--reset-offsets', '--group', 'streams-empty', '--all-input-topics', '--to-datetime', 'invalid', '--dry-run'], /valid date/u],
+    ['streams', ['--reset-offsets', '--group', 'streams-empty', '--all-input-topics', '--by-duration', 'PT0S', '--dry-run'], /positive safe duration/u],
+    ['streams', ['--reset-offsets', '--group', 'streams-empty', '--all-input-topics', '--by-duration', 'bad', '--dry-run'], /ISO-8601/u],
+    ['streams', ['--reset-offsets', '--group', 'streams-empty', '--all-input-topics', '--shift-by=bad', '--dry-run'], /integer/u],
+    ['streams', ['--reset-offsets', '--group', 'streams-empty', '--all-input-topics', '--to-offset=-1', '--dry-run'], /must not be negative/u],
+    ['streams', ['--reset-offsets', '--group', 'streams-empty', '--all-input-topics', '--to-latest', '--execute', '--export'], /only with --dry-run/u],
+    ['streams', ['--reset-offsets', '--group', 'streams-empty', '--all-input-topics', '--to-latest', '--dry-run', '--delete-all-internal-topics'], /only with --execute/u],
+    ['streams', ['--list', '--timeout=0'], /--timeout/u],
+    ['share', ['--reset-offsets', '--group', 'share-empty', '--topic', 'orders:0', '--topic', 'orders', '--to-latest', '--dry-run'], /selects all partitions/u],
+    ['share', ['--reset-offsets', '--group', 'share-empty', '--topic', 'orders:0,0', '--to-latest', '--dry-run'], /repeats orders:0/u],
+    ['share', ['--reset-offsets', '--group', 'share-empty', '--topic', 'orders:', '--to-latest', '--dry-run'], /Invalid --topic/u],
+    ['share', ['--delete-offsets', '--group', 'share-empty', '--topic', 'orders:0'], /whole --topic/u],
+    ['share', ['--reset-offsets', '--group', 'share-empty', '--all-topics', '--to-datetime', 'invalid', '--dry-run'], /valid date/u],
+    ['share', ['--list', '--timeout=0'], /--timeout/u],
+  );
+  await checkFailures(cases);
+});
