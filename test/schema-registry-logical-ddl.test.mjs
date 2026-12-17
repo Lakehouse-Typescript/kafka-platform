@@ -141,3 +141,11 @@ test('DDL reports malformed syntax and invalid declarations', () => {
     assert.throws(() => logicalDdlToNative(imported, format, 'people'), /URI imports are supported only for JSON Schema/u);
   }
 });
+
+test('DDL preserves boolean and null defaults across native schema formats', () => {
+  const ddl = 'STRUCT Flags (enabled BOOLEAN DEFAULT FALSE, active BOOLEAN DEFAULT TRUE, note STRING DEFAULT NULL); TYPE Flags;';
+  const avro = JSON.parse(logicalDdlToNative(ddl, 'AVRO', 'flags'));
+  assert.deepEqual(avro.fields.map(({default: value}) => value), [false, true, null]);
+  const json = JSON.parse(logicalDdlToNative(ddl, 'JSON', 'flags'));
+  assert.deepEqual(['enabled', 'active', 'note'].map((name) => json.$defs.Flags.properties[name].default), [false, true, null]);
+});
