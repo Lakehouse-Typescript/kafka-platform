@@ -120,3 +120,57 @@ test('registry HTTP reports provenance and checks compatibility across versions'
   assert.equal(compatibility.body.is_compatible, true);
   assert.ok(Array.isArray(compatibility.body.messages));
 });
+
+test('association endpoints validate individual request fields', async (t) => {
+  const request = await fixture(t);
+  const resource = { resourceName: 'orders', resourceNamespace: 'cluster', resourceId: 'id' };
+  for (const [body, message] of [
+    [{ ...resource, associations: {} }, /associations: must be an array/u],
+    [{ ...resource, associations: [null] }, /Association info must be a JSON object/u],
+    [{ ...resource, associations: [{ lifecycle: 'NONE' }] }, /lifecycle: must be/u],
+    [{ ...resource, associations: [{ frozen: 'false' }] }, /frozen: must be a boolean/u],
+    [{ ...resource, associations: [{ normalize: 1 }] }, /normalize: must be a boolean/u],
+    [{ ...resource, associations: [{ schema: [] }] }, /schema: must be an object/u],
+    [{ ...resource, associations: [{ schema: null }] }, /schema: must be an object/u],
+    [{ ...resource, resourceName: '', associations: [{}] }, /resourceName: cannot be/u],
+    [{ ...resource, resourceNamespace: '', associations: [{}] }, /resourceNamespace: cannot be/u],
+    [{ ...resource, resourceId: '', associations: [{}] }, /resourceId: cannot be/u],
+    [{ ...resource, resourceType: 'other', associations: [{}] }, /resourceType: must be/u],
+  ]) {
+    const response = await request('POST', '/associations', body);
+    assert.equal(response.status, 422);
+    assert.match(response.body.message, message);
+  }
+  for (const entry of [
+    { ...resource, associations: [] },
+    { ...resource, resourceName: '', associations: [{ opType: 'DELETE' }] },
+    { ...resource, resourceType: 'other', associations: [{ opType: 'DELETE' }] },
+    { ...resource, resourceId: '', associations: [{ opType: 'DELETE' }] },
+  ]) {
+    const response = await request('POST', '/associations:batchMutate', { requests: [entry] });
+    assert.equal(response.status, 207);
+    assert.equal(response.body.results[0].error.error_code, 42212);
+  }
+});
+
+test('configuration and mode routes validate values and reset scopes', async (t) => {
+  const request = await fixture(t);
+  for (const [body, message] of [
+    [{ aliasForDeks: 1 }, /aliasForDeks must be a string/u],
+    [{ alias: 1 }, /alias must be a string/u],
+    [{ compatibilityGroup: 1 }, /compatibilityGroup must be a string/u],
+    [{ compatibilityPolicy: 'UNKNOWN' }, /Invalid compatibility policy/u],
+  ]) {
+    const response = await request('PUT', '/config/orders', body);
+    assert.equal(response.status, 422);
+    assert.match(response.body.message, message);
+  }
+  assert.equal((await request('PUT', '/mode', { mode: 1 })).body.error_code, 42204);
+  assert.equal((await request('PUT', '/mode/orders', { mode: 'READONLY' })).status, 200);
+  assert.equal((await request('PUT', '/mode', { mode: 'READWRITE' })).status, 200);
+  assert.equal((await request('DELETE', '/mode?recursive=true')).status, 200);
+  assert.equal((await request('GET', '/mode/orders?defaultToGlobal=true')).body.mode, 'READWRITE');
+  assert.equal((await request('GET', '/schemas?lifecycle=invalid')).status, 422);
+  assert.equal((await request('GET', '/subjects?limit=not-a-number')).status, 400);
+  assert.equal((await request('GET', '/subjects?offset=-1')).status, 400);
+});
