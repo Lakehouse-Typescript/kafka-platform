@@ -9,6 +9,7 @@ import {
 } from '../dist/broker/group-coordinator.js';
 import { decodeConsumerAssignment, encodeConsumerAssignmentV0, encodeConsumerSubscriptionV0 } from '../dist/protocol/consumer.js';
 import {
+  encodeConsumerGroupClassicMemberMetadata,
   encodeConsumerGroupRecordKey,
   encodeConsumerGroupRecordValue,
 } from '../dist/protocol/consumer-group-record.js';
@@ -5872,11 +5873,12 @@ test('consumer groups downgrade to classic when the last modern member leaves', 
 test('mixed consumer groups validate classic sync and honor cancellation', async (t) => {
   const { coordinator } = await createFixture(t, { initialRebalanceDelayMs: 0 });
   const groupId = 'mixed-classic-sync';
-  const join = await coordinator.joinGroup({
+  const joinRequest = {
     groupId, apiVersion: 1, memberId: '', groupInstanceId: 'classic-instance',
     sessionTimeoutMs: 60_000, rebalanceTimeoutMs: 10_000, protocolType: 'consumer',
     protocols: [{ name: 'range', metadata: encodeConsumerSubscriptionV0(['orders']) }],
-  });
+  };
+  const join = await coordinator.joinGroup(joinRequest);
   assert.equal(join.errorCode, 0);
   assert.equal((await coordinator.syncGroup({
     groupId, generationId: join.generationId, memberId: join.memberId,
@@ -5899,13 +5901,44 @@ test('mixed consumer groups validate classic sync and honor cancellation', async
   assert.equal(await sync({ protocolType: 'other' }), 23);
   assert.equal(await sync({ protocolName: 'other' }), 23);
   const heartbeat = (changes = {}) => coordinator.heartbeat({ ...request, ...changes });
-  assert.equal(heartbeat({ memberId: 'missing' }), 25);
+  assert.equal(heartbeat({ memberId: 'missing', groupInstanceId: null }), 25);
   assert.equal(heartbeat({ memberId: 'wrong' }), 82);
   assert.equal(heartbeat({ generationId: request.generationId + 1 }), 22);
-  const response = await coordinator.syncGroup(request);
-  assert.ok([0, 27].includes(response.errorCode));
-  if (response.errorCode === 0) {
-    assert.equal(response.protocolName, 'range');
-    assert.ok(response.assignment instanceof Uint8Array);
+  assert.equal(await sync(), 27);
+  assert.equal(heartbeat(), 27);
+
+  const refresh = coordinator.refreshOffsetLogPartition;
+  const abort = new AbortController();
+  coordinator.refreshOffsetLogPartition = async function abortDuringRefresh(...args) {
+    await refresh.apply(this, args);
+    abort.abort();
+  };
+  try {
+    assert.equal(await sync({}, abort.signal), 15);
+  } finally {
+    coordinator.refreshOffsetLogPartition = refresh;
+  }
+
+  const rejoined = await coordinator.joinGroup({ ...joinRequest, memberId: join.memberId });
+  assert.equal(rejoined.errorCode, 0);
+  const currentRequest = { ...request, generationId: rejoined.generationId };
+  const response = await coordinator.syncGroup(currentRequest);
+  assert.equal(response.errorCode, 0);
+  assert.equal(response.protocolName, 'range');
+  assert.ok(response.assignment instanceof Uint8Array);
+  assert.equal(coordinator.heartbeat(currentRequest), 0);
+
+  const current = coordinator.consumerGroups.get(groupId).members.get(join.memberId);
+  const metadata = current.metadata.classicMemberMetadata;
+  try {
+    current.metadata.classicMemberMetadata = Uint8Array.of(255);
+    assert.equal((await coordinator.syncGroup(currentRequest)).errorCode, 25);
+    assert.equal(coordinator.heartbeat(currentRequest), 25);
+    current.metadata.classicMemberMetadata = encodeConsumerGroupClassicMemberMetadata({
+      sessionTimeoutMs: 60_000, supportedProtocols: [{ name: 'range', metadata: Uint8Array.of(255) }],
+    });
+    assert.equal((await coordinator.syncGroup(currentRequest)).errorCode, 23);
+  } finally {
+    current.metadata.classicMemberMetadata = metadata;
   }
 });

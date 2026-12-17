@@ -3062,6 +3062,12 @@ test('Controller Fetch API handles metadata versions, errors, snapshots and long
     if (version >= 17) {assert.equal(response.nodeEndpoints[0].nodeId, controller.leaderId);}
   }
   assert.equal((await fetch(17, request(17, { clusterId: 'other' }))).errorCode, 104);
+  for (const changes of [{ maxWaitMs: -1 }, { minBytes: -1 }, { maxBytes: -1 }, { isolationLevel: 1 }]) {
+    assert.equal((await fetch(17, request(17, changes))).errorCode, 42);
+  }
+  for (const changes of [{ maxWaitMs: -1 }, { minBytes: -1 }, { maxBytes: -1 }, { isolationLevel: 1 }]) {
+    assert.equal((await fetch(17, request(17, changes))).errorCode, 42);
+  }
   assert.equal((await fetch(17, request(17, { topics: [] }))).errorCode, 42);
   assert.equal((await fetch(12, request(12, { topics: [{ name: 'other', partitions: [partition] }] }))).errorCode, 42);
   for (const changes of [{ fetchOffset: -1n }, { lastFetchedEpoch: -1 }, { maxBytes: -1 }]) {

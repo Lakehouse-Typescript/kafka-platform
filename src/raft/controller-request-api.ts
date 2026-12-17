@@ -16,6 +16,10 @@ type KafkaRaftFetchResponseBudget = {
   readonly releaseBytes: (bytes: number) => void;
 };
 
+function hasValidMetadataFetchEnvelope(request: KafkaFetchRequest): boolean {
+  return request.maxWaitMs >= 0 && request.minBytes >= 0 && request.maxBytes >= 0 && request.isolationLevel === 0;
+}
+
 export class KafkaRaftControllerRequestApi extends KafkaRaftControllerPartitionApi {
   async handleBeginQuorumEpochRequest(request: KafkaBeginQuorumEpochRequest): Promise<Uint8Array> {
       const apiVersion = request.apiVersion ?? 1;
@@ -372,6 +376,9 @@ export class KafkaRaftControllerRequestApi extends KafkaRaftControllerPartitionA
     if (request.clusterId !== null && request.clusterId !== this.identity.clusterId) {
       return encodeFetchResponse(apiVersion, [], { errorCode: inconsistentClusterId, sessionId: 0 });
     }
+    if (!hasValidMetadataFetchEnvelope(request)) {
+      return encodeFetchResponse(apiVersion, [], { errorCode: invalidRequest, sessionId: 0 });
+    }
 
     const topic = request.topics[0];
     const partition = topic?.partitions[0];
@@ -382,7 +389,7 @@ export class KafkaRaftControllerRequestApi extends KafkaRaftControllerPartitionA
       partition?.partitionIndex !== 0) {
       return encodeFetchResponse(apiVersion, [], { errorCode: invalidRequest, sessionId: 0 });
     }
-    if (!partition || request.maxWaitMs < 0 || partition.fetchOffset < 0n || partition.lastFetchedEpoch < 0 ||
+    if (!partition || partition.fetchOffset < 0n || partition.lastFetchedEpoch < 0 ||
       partition.lastFetchedEpoch > partition.currentLeaderEpoch) {
       return this.encodeFetchApiErrorPartitionResponse(apiVersion, 0, invalidRequest, logManager);
     }
