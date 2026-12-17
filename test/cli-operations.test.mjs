@@ -316,3 +316,61 @@ test('console producer validates settings and reader properties', { timeout: 180
     }));
   }
 });
+
+test('offset commands select topic ranges and validate timestamp modes', { timeout: 180_000 }, async (t) => {
+  const address = await startBroker(t);
+  const client = new KafkaClient({brokers: [address], enableMetricsPush: false});
+  t.after(() => client.disconnect());
+  await client.connect();
+  await client.createTopics({topics: [
+    {name: 'offset-alpha', numPartitions: 3, replicationFactor: 1},
+    {name: 'offset-beta', numPartitions: 2, replicationFactor: 1},
+  ]});
+  const timestamp = Date.now();
+  await client.send({topic: 'offset-alpha', messages: [
+    {partition: 0, value: 'a', timestamp}, {partition: 0, value: 'b', timestamp: timestamp + 1},
+    {partition: 1, value: 'c', timestamp},
+  ]});
+  await client.send({topic: 'offset-beta', messages: [{partition: 0, value: 'd'}, {partition: 1, value: 'e'}]});
+  const offsets = (...args) => run('kafka-get-offsets', ['--bootstrap-server', address, ...args]);
+  const success = async (...args) => {
+    const result = await offsets(...args);
+    assert.equal(result.code, 0, result.stderr);
+    return result.stdout;
+  };
+  assert.equal(await success('--topic-partitions', 'offset-alpha:0-2,offset-beta:1'),
+    'offset-alpha:0:2\noffset-alpha:1:1\noffset-beta:1:1\n');
+  assert.equal(await success('--topic-partitions', 'offset-alpha:1-,offset-beta:-1', '--time', 'earliest'),
+    'offset-alpha:1:0\noffset-alpha:2:0\noffset-beta:0:0\n');
+  assert.equal(await success('--topic', 'offset-(alpha|beta)', '--partitions', '0,2', '--time=-1'),
+    'offset-alpha:0:2\noffset-alpha:2:0\noffset-beta:0:1\n');
+  assert.equal(await success('--topic', 'offset-alpha', '--partitions', '0', '--time', '0'), 'offset-alpha:0:0\n');
+  assert.equal(await success('--topic', 'offset-alpha', '--partitions', '0', '--time', 'max-timestamp'),
+    'offset-alpha:0:1\n');
+  const unmatched = await offsets('--topic', 'does-not-exist');
+  assert.equal(unmatched.code, 1);
+  assert.match(unmatched.stderr, /Could not match any topic-partitions/u);
+});
+
+test('offset commands reject malformed filters and times', { timeout: 180_000 }, async () => {
+  const cases = [
+    [['--topic-partitions', 'a:0', '--topic', 'a'], /cannot be used with/u],
+    [['--topic-partitions', ''], /cannot be empty/u],
+    [['--topic-partitions', 'a:2-1'], /Invalid partition range/u],
+    [['--topic-partitions', 'a:one'], /Invalid --topic-partitions rule/u],
+    [['--topic', '['], /valid regular expression/u],
+    [['--partitions', ''], /cannot be empty/u],
+    [['--partitions', '1,a'], /non-negative partition IDs/u],
+    [['--partitions', '2147483648'], /outside the Kafka INT32/u],
+    [['--time=-7'], /supported negative Kafka offset mode/u],
+    [['--time', '9223372036854775808'], /INT64 range/u],
+    [['--time', 'bad'], /time must be a timestamp/u],
+  ];
+  for (let index = 0; index < cases.length; index += 4) {
+    await Promise.all(cases.slice(index, index + 4).map(async ([args, expected]) => {
+      const result = await run('kafka-get-offsets', ['--bootstrap-server', 'localhost:1', ...args]);
+      assert.equal(result.code, 1, args.join(' ') + ': ' + result.stderr);
+      assert.match(result.stderr, expected);
+    }));
+  }
+});

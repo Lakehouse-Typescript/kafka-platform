@@ -207,3 +207,67 @@ test('OAuth assertion requests use configured files and sign local JWTs', async 
     assert.equal(verify('sha256', Buffer.from(`${header}.${payload}`), key, Buffer.from(signature, 'base64url')), true);
   }
 });
+
+test('OAuth assertion configuration reports invalid files, keys and templates', async (t) => {
+  const root = await temporaryDirectory(t);
+  const endpoint = await tokenEndpoint(t, (_request, response) => {
+    response.writeHead(200).end(JSON.stringify({access_token: 'token'}));
+  });
+  const missing = join(root, 'missing');
+  const keyFile = join(root, 'key.pem');
+  const template = join(root, 'template.json');
+  const base = {'sasl.oauthbearer.token.endpoint.url': endpoint};
+  const fileAssertion = await oauth({...base, 'sasl.oauthbearer.assertion.file': missing});
+  await assert.rejects(fileAssertion.tokenProvider(), /assertion file could not be read/u);
+  await assert.rejects(oauth({...base, 'sasl.oauthbearer.assertion.claim.iss': 'issuer'}), /private.key.file/u);
+
+  const local = {...base, 'sasl.oauthbearer.assertion.claim.iss': 'issuer',
+    'sasl.oauthbearer.assertion.private.key.file': keyFile};
+  await assert.rejects(oauth({...local, 'sasl.oauthbearer.assertion.algorithm': 'HS256'}), /RS256 or ES256/u);
+  await assert.rejects(oauth({...local, 'sasl.oauthbearer.assertion.claim.exp.seconds': '86401'}), /0 to 86400/u);
+  await assert.rejects(oauth({...local, 'sasl.oauthbearer.assertion.claim.nbf.seconds': 'bad'}), /0 to 3600/u);
+  await assert.rejects(oauth({...local, 'sasl.oauthbearer.assertion.claim.jti.include': 'maybe'}), /true or false/u);
+
+  const missingKey = await oauth(local);
+  await assert.rejects(missingKey.tokenProvider(), /private key file could not be read/u);
+  await writeFile(keyFile, 'invalid key');
+  await assert.rejects(missingKey.tokenProvider(), /private key is invalid/u);
+  const {privateKey: ecKey} = generateKeyPairSync('ec', {namedCurve: 'prime256v1'});
+  await writeFile(keyFile, ecKey.export({type: 'pkcs8', format: 'pem'}));
+  await assert.rejects(missingKey.tokenProvider(), /RSA private key/u);
+  const {privateKey: rsaKey} = generateKeyPairSync('rsa', {modulusLength: 2048});
+  await writeFile(keyFile, rsaKey.export({type: 'pkcs8', format: 'pem'}));
+  const wrongCurve = await oauth({...local, 'sasl.oauthbearer.assertion.algorithm': 'ES256'});
+  await assert.rejects(wrongCurve.tokenProvider(), /P-256 EC private key/u);
+
+  const withTemplate = await oauth({...local, 'sasl.oauthbearer.assertion.template.file': template});
+  await assert.rejects(withTemplate.tokenProvider(), /template file could not be read/u);
+  for (const [contents, message] of [
+    ['{', /template must contain valid JSON/u],
+    ['[]', /template must be a JSON object/u],
+    ['{"header":[]}', /header and payload must be JSON objects/u],
+    ['{"payload":false}', /header and payload must be JSON objects/u],
+  ]) {
+    await writeFile(template, contents);
+    await assert.rejects(withTemplate.tokenProvider(), message);
+  }
+});
+
+test('OAuth retriever and timeout settings validate their supported ranges', async (t) => {
+  const endpoint = await tokenEndpoint(t, (_request, response) => {
+    response.writeHead(200).end(JSON.stringify({access_token: 'token', expires_in: 0.0001}));
+  });
+  const prefix = 'org.apache.kafka.common.security.oauthbearer.';
+  const base = {'sasl.oauthbearer.token.endpoint.url': endpoint,
+    'sasl.oauthbearer.client.credentials.client.id': 'client',
+    'sasl.oauthbearer.client.credentials.client.secret': 'secret'};
+  await assert.rejects(oauth({...base, 'sasl.oauthbearer.jwt.retriever.class': prefix + 'FileJwtRetriever'}),
+    /requires a file:\/\//u);
+  await assert.rejects(oauth({'sasl.oauthbearer.token.endpoint.url': 'file:///tmp/token',
+    'sasl.oauthbearer.jwt.retriever.class': prefix + 'ClientCredentialsJwtRetriever'}), /file token endpoints/u);
+  await assert.rejects(oauth({...base, 'sasl.login.connect.timeout.ms': '2147483648'}), /non-negative INT32/u);
+  await assert.rejects(oauth({...base, 'sasl.login.retry.backoff.ms': '9007199254740992'}), /safe integer/u);
+  const expired = await oauth({...base, 'sasl.oauthbearer.jwt.retriever.class': prefix + 'ClientCredentialsJwtRetriever',
+    'sasl.login.connect.timeout.ms': '0', 'sasl.login.read.timeout.ms': '0'});
+  await assert.rejects(expired.tokenProvider(), /expired access token/u);
+});
