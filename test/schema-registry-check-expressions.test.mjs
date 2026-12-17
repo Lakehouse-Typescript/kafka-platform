@@ -193,3 +193,34 @@ test('membership null checks account for null elements and empty collections', (
   assert.match(check('(name IN tags) IS NULL').expr, /size\(this\.tags\) > 0/u);
   assert.match(check('(1 IN scores) IS NULL').expr, /this\.scores\.exists/u);
 });
+
+test('CHECK parses type names, quoted values and SQL comments', () => {
+  for (const [sql, fragment] of [
+    ['CAST(age AS DOUBLE PRECISION) > 0', 'double(this.age)'],
+    ['CAST(payload AS BINARY VARYING(8)) IS NULL', 'bytes(this.payload)'],
+    ["VARIANT_GET(payload, '$' RETURNING DOUBLE PRECISION) > 0", '"double"'],
+    ["TRY_VARIANT_GET(payload, '$' RETURNING BINARY VARYING(8)) IS NULL", '"bytes"'],
+    ["VARIANT_GET(payload, '$' RETURNING CHARACTER VARYING(20)) = 'x'", '"string"'],
+    ["TRIM(BOTH name) = 'O''Brien'", "O'Brien"],
+    ['age > 1e+2 -- a comment\n AND age < 200', '1e+2'],
+    ['age > 0 // a comment\n AND flag', 'this.flag'],
+    ['`a``b` > 1', 'this["a`b"]'],
+  ]) {
+    const extended = new Map(columns).set('a`b', { type: 'INT', nullable: false });
+    const result = logicalCheckRule(sql, undefined, undefined, 'table', extended);
+    assert.ok(result.expr.includes(fragment), sql);
+  }
+  for (const [sql, message] of [
+    ['TRIM(LEADING name) = name', /TRIM LEADING/u],
+    ['TRIM(TRAILING name) = name', /TRIM TRAILING/u],
+    ["TRIM('x' FROM name) = name", /character set/u],
+    ['EXTRACT(WEEK FROM created) > 0', /EXTRACT field/u],
+    ['EXTRACT(YEAR created) > 0', /EXTRACT requires FROM/u],
+    ["POSITION('a' name) > 0", /POSITION requires IN/u],
+    ["VARIANT_GET(payload, '$' RETURNING DATE) IS NULL", /RETURNING type/u],
+    ['CAST(age AS DECIMAL(2.5)) > 0', /integer type parameter/u],
+    ['CAST(age AS SOMETHING) > 0', /Unsupported CAST target/u],
+    ['CASE WHEN flag 1 END', /requires THEN/u], ['CASE 1 END', /requires at least/u],
+    ['CASE WHEN flag THEN TRUE', /requires END/u], ['age > 1e+', /Invalid CHECK number/u],
+  ]) {assert.throws(() => check(sql), message, sql);}
+});
