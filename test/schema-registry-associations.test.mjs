@@ -66,6 +66,52 @@ test('association updates validate lifecycle and protect frozen subjects', async
   await assert.rejects(service.deleteAssociations('id'), SchemaRegistryError);
 });
 
+test('association lookups retain links to deleted versions without returning a missing schema', async (t) => {
+  const service = serviceFor(t);
+  await service.register('shared', schema);
+  const resource = { resourceName: 'orders', resourceNamespace: 'cluster', resourceId: 'id' };
+  await service.createAssociation({ ...resource, associations: [{ subject: 'shared', lifecycle: 'WEAK' }] });
+  await service.deleteVersion('shared', 1);
+  const batch = await service.batchGetAssociations({ requests: [
+    { resourceId: 'id' },
+    { resourceName: 'orders', resourceNamespace: 'cluster', associationTypes: ['value'] },
+    { resourceId: 'id', lifecycle: 'INVALID' },
+    { resourceId: 'id', associationTypes: [1] },
+  ] }, true);
+  for (const result of batch.results.slice(0, 2)) {
+    assert.equal(result.result.associations[0].subject, 'shared');
+    assert.equal(result.result.associations[0].schema, undefined);
+  }
+  assert.ok(batch.results.slice(2).every(({ error }) => error.error_code === 500));
+  assert.equal(await service.deleteAssociations('id'), 1);
+});
+
+test('strong associations protect subjects and reject references and duplicate resources', async (t) => {
+  const service = serviceFor(t, { modeMutability: true });
+  const resource = { resourceName: 'orders', resourceNamespace: 'cluster', resourceId: 'id' };
+  const subject = ':.cluster:orders-value';
+  await service.register(subject, schema);
+  await service.register('envelope', {
+    schemaType: 'AVRO',
+    schema: '{"type":"record","name":"Envelope","fields":[{"name":"order","type":"Order"}]}',
+    references: [{ name: 'Order', subject, version: 1 }],
+  });
+  await assert.rejects(service.createAssociation({ ...resource, associations: [{ lifecycle: 'STRONG' }] }),
+    (error) => error.errorCode === 42206);
+  await service.deleteSubject('envelope');
+  await service.deleteSubject('envelope', { permanent: true });
+  await service.createAssociation({ ...resource, associations: [{ lifecycle: 'STRONG' }] });
+  await assert.rejects(service.createAssociation({ ...resource, resourceId: 'another',
+    associations: [{ lifecycle: 'STRONG' }] }), (error) => error.errorCode === 40905);
+  await assert.rejects(service.deleteSubject(subject), (error) => error.errorCode === 40908);
+  await service.putMode('READONLY', subject);
+  await assert.rejects(service.deleteAssociations('id', { cascadeLifecycle: true }),
+    (error) => error.errorCode === 42205);
+  await service.deleteMode(subject);
+  assert.equal(await service.deleteAssociations('id', { cascadeLifecycle: true }), 1);
+  await assert.rejects(service.getVersion(subject, 'latest'), (error) => error.status === 404);
+});
+
 test('registry modes, configuration scopes and deletion follow their lifecycles', async (t) => {
   const service = serviceFor(t, { modeMutability: true, serverMetadata: {
     kafkaClusterId: 'kafka', schemaRegistryClusterId: 'registry', version: '1', commitId: 'abc', deploymentAttributes: ['local'],
