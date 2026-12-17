@@ -14,11 +14,12 @@ const serde = kafkaStreamsStringSerde;
 const assignment = [{ topic: 'orders', partition: 0 }];
 const source = { topic: 'orders', partition: 0, offset: 4n, leaderEpoch: 2 };
 
-function runtimeFor(directory, factory, stateValues = new Map()) {
+function runtimeFor(directory, factory, stateValues = new Map(), options = {}) {
   const builder = new KafkaStreamsBuilder();
   builder.stream('orders', { keySerde: serde, valueSerde: serde }).process(factory, {
     keySerde: serde, valueSerde: serde,
-    stateStores: [{ name: 'orders-store', keySerde: serde, valueSerde: serde, storeFormat: 'HEADERS' }],
+    stateStores: [{ name: 'orders-store', keySerde: options.storeSerde ?? serde,
+      valueSerde: options.storeSerde ?? serde, storeFormat: options.storeFormat ?? 'HEADERS' }],
   }).to('output');
   const bindings = createKafkaStreamsProcessorBindings(builder.build(), (name) => name);
   for (const store of [...bindings[0].operation.stateStores, ...bindings[0].operation.streamTimeStores]) {
@@ -26,7 +27,8 @@ function runtimeFor(directory, factory, stateValues = new Map()) {
   }
   const punctuation = [];
   const runtime = new KafkaStreamsProcessorRuntime('app', stateValues, bindings, { 'custom.setting': 'yes' },
-    { 'runtime.setting': true }, directory, {}, {}, () => true, { recordTaskPunctuation: (...args) => punctuation.push(args) });
+    { 'runtime.setting': true }, directory, {}, options.globalStoreRuntime ?? {}, () => true,
+    { recordTaskPunctuation: (...args) => punctuation.push(args) });
   return { runtime, operation: bindings[0].operation, stateValues, punctuation };
 }
 
@@ -114,4 +116,64 @@ test('processor initialization failures close the supplier and validate configur
   assert.throws(() => validateKafkaStreamsProcessingGuarantee('other'), KafkaProtocolError);
   assert.throws(() => validateKafkaStreamsReplicationFactor(0, 'store'), KafkaProtocolError);
   validateKafkaStreamsReplicationFactor(-1, 'store');
+});
+
+test('processor contexts validate punctuation, store access, and serialization', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'kafka-processor-validation-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const storeSerde = {
+    serialize: (value) => value === 'unserializable' ? null : serde.serialize(value),
+    deserialize: (value) => serde.deserialize(value),
+  };
+  for (const storeFormat of ['TIMESTAMPED', 'HEADERS']) {
+    const globalStore = {};
+    const globalCalls = [];
+    let context;
+    let store;
+    const { runtime, operation, stateValues } = runtimeFor(directory, () => ({
+      init(ctx) {
+        context = ctx;
+        store = ctx.getStateStore('orders-store');
+        assert.throws(() => ctx.appConfigsWithPrefix(null), /prefix must be a string/u);
+        assert.throws(() => ctx.getStateStore(''), /store name must be non-empty/u);
+        assert.throws(() => ctx.getGlobalStore(''), /global store name must be non-empty/u);
+        assert.equal(ctx.getGlobalStore('customers'), globalStore);
+        assert.equal(ctx.getGlobalStore('customers'), globalStore);
+        for (const [args, message] of [
+          [[], /schedule requires/u], [[0n, 'stream_time', () => {}], /interval/u],
+          [[1n, 'invalid', () => {}], /punctuation type/u], [[1n, 'stream_time', null], /callback/u],
+          [['invalid', 1n, 'stream_time', () => {}], /start time/u],
+          [[1n, 'wall_clock_time', () => {}], /punctuation time/u],
+        ]) {assert.throws(() => ctx.schedule(...args), message);}
+      },
+      process() {
+        assert.throws(() => store.put(null, 'value'), /key must not be null/u);
+        assert.throws(() => store.put('unserializable', 'value'), /serialized a non-null key to null/u);
+        assert.throws(() => store.put('key', 'unserializable'), /serialized a live value to null/u);
+        if (storeFormat === 'HEADERS') {
+          assert.throws(() => store.putWithHeaders('key', 'value', null), /headers must be an array/u);
+        } else {
+          assert.throws(() => store.putWithHeaders('key', 'value', []), /not headers-aware/u);
+          assert.throws(() => store.getWithHeaders('key'), /not headers-aware/u);
+        }
+        store.put('key', 'value');
+        assert.deepEqual(store.range(null, null), [{ key: 'key', value: 'value' }]);
+        store.put('key', null);
+        assert.equal(store.get('key'), null);
+      },
+    }), new Map(), { storeFormat, storeSerde, globalStoreRuntime: {
+      store(name, isRunning) {globalCalls.push([name, isRunning()]); return globalStore;},
+    } });
+    runtime.updateSystemTime((1n << 63n) - 1n);
+    await runtime.syncAssignment(assignment);
+    await runtime.initializeAssigned(assignment, new Map());
+    assert.deepEqual(globalCalls, [['customers', true]]);
+    const values = stateValues.get('orders-store').get(0);
+    stateValues.get('orders-store').delete(0);
+    assert.throws(() => store.get('key'), /not restored for partition/u);
+    stateValues.get('orders-store').set(0, values);
+    await runtime.process(operation, [{ key: 'key', value: 'value', timestamp: 1n }], source, new Map(), 0);
+    await runtime.close();
+    assert.throws(() => context.schedule(1n, 'stream_time', () => {}), /after close/u);
+  }
 });
