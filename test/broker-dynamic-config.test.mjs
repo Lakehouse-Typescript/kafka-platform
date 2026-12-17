@@ -12,16 +12,19 @@ import {
   encodeAlterConfigsRequest, encodeDescribeConfigsRequest, encodeIncrementalAlterConfigsRequest,
 } from '../dist/protocol/configs.js';
 import { KafkaLogManager } from '../dist/storage/log-manager.js';
+import { KafkaFileSystemRemoteLogStorage } from '../dist/storage/remote-log-storage.js';
 import { formatKafkaStorage } from '../dist/storage/storage-format.js';
 
-async function fixture(t) {
+async function fixture(t, remoteStorage = false) {
   const root = await mkdtemp(join(tmpdir(), 'kafka-dynamic-config-'));
   const logDirectory = join(root, 'store');
   await formatKafkaStorage({ logDirectory, clusterId: 'AQEBAQEBAQEBAQEBAQEBAQ', nodeId: 1 });
+  const storage = remoteStorage ? await KafkaFileSystemRemoteLogStorage.open({ rootDirectory: join(root, 'remote') }) : undefined;
   const logs = await KafkaLogManager.open({
     logDirectory, nodeId: 1, maxBatchBytes: 1_000_000, defaultPartitions: 1, logRetentionCheckIntervalMs: 60_000,
+    ...(storage ? { remoteLogStorageProvider: storage } : {}),
   });
-  t.after(async () => {await logs.close(); await rm(root, { recursive: true, force: true });});
+  t.after(async () => {await logs.close(); await storage?.close(); await rm(root, { recursive: true, force: true });});
   const context = {
     clusterResourceName: 'cluster', brokerNodeId: 1, streamsGroupAssignorNames: ['sticky', 'custom'],
     streamsGroupMaxStandbyReplicas: 2, brokerLoggerManager: new KafkaBrokerLoggerManager(),
@@ -71,6 +74,27 @@ test('broker and group configurations replace, validate and persist changes', as
   assert.equal(logs.getDynamicConfigs(32, 'workers').get('errors.deadletterqueue.topic.name'), 'dlq.orders');
   assert.equal((await alter([resource(32, 'workers', [])])).responses[0].errorCode, 0);
   assert.equal(logs.getDynamicConfigs(32, 'workers').size, 0);
+});
+
+test('broker defaults validate effective remote topic configurations and overrides', async (t) => {
+  const { logs, incremental } = await fixture(t, true);
+  await logs.createTopicIfAbsent('__consumer_offsets', 1, 1000);
+  await logs.createTopicIfAbsent('archive', 1, 1000, 1, undefined, new Map([
+    ['remote.storage.enable', 'true'], ['local.retention.ms', '50'],
+  ]));
+  const change = (name, value, broker = '', validateOnly = false) =>
+    incremental([resource(4, broker, [set(name, value)])], validateOnly).then(({ responses }) => responses[0]);
+  const invalid = await change('log.retention.ms', '40', '', true);
+  assert.equal(invalid.errorCode, 40);
+  assert.match(invalid.errorMessage, /archive.*local.retention.ms/u);
+  assert.equal(logs.getDynamicConfigs(4, '').has('log.retention.ms'), false);
+  const compact = await change('log.cleanup.policy', 'compact', '', true);
+  assert.equal(compact.errorCode, 40);
+  assert.match(compact.errorMessage, /archive.*compacted/u);
+  assert.equal((await change('log.retention.ms', '60', '1')).errorCode, 0);
+  assert.equal((await change('log.retention.ms', '40')).errorCode, 0);
+  assert.equal(logs.getTopicDefaultConfigValues('archive').get('retention.ms'), '60');
+  assert.equal((await incremental([resource(4, '1', [remove('log.retention.ms')])], true)).responses[0].errorCode, 40);
 });
 
 test('dynamic config validation reports resource and value errors', async (t) => {
