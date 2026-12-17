@@ -31,10 +31,19 @@ test('Streams print waits for stdout completion and propagates write errors', as
   const lines = [];
   const failure = new Error('write failed');
   try {
-    process.stdout.write = (line, callback) => { lines.push(line); callback(); return true; };
+    process.stdout.write = function (line, callback) {
+      if (line !== 'key, value\n') { return write.call(this, line, callback); }
+      lines.push(line);
+      callback();
+      return true;
+    };
     await action()({ key: 'key', value: 'value' }, null);
     assert.deepEqual(lines, ['key, value\n']);
-    process.stdout.write = (_line, callback) => { callback(failure); return false; };
+    process.stdout.write = function (line, callback) {
+      if (line !== 'key, value\n') { return write.call(this, line, callback); }
+      callback(failure);
+      return false;
+    };
     await assert.rejects(action()({ key: 'key', value: 'value' }, null), (error) => error === failure);
   } finally {
     process.stdout.write = write;
