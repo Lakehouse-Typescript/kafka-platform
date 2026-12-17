@@ -150,3 +150,22 @@ test('Avro validates aliases, field order and enum defaults before normalization
   assert.throws(() => provider.parse(record([{ name: 'x', type: 'int', order: 'unknown' }]), true), /order/u);
   assert.throws(() => provider.parse('{"type":"enum","name":"E","symbols":["A"],"default":"B"}', true), /enum default/u);
 });
+
+test('Avro resolves named type objects and wrapped unions in resolved output', () => {
+  const reference = {
+    name: 'shop.Detail', subject: 'details', version: 1, schemaType: 'AVRO', references: [],
+    schema: JSON.stringify({ type: 'record', name: 'Detail', namespace: 'shop',
+      fields: [{ name: 'id', type: 'long' }] }),
+  };
+  const source = record([
+    { name: 'first', type: { type: 'shop.Detail' } },
+    { name: 'second', type: { type: 'shop.Detail' } },
+    { name: 'optional', type: { type: ['null', 'string'] }, default: null },
+  ]);
+  const parsed = provider.parse(source, false, [reference]);
+  const resolved = JSON.parse(provider.formatSchema(parsed, 'RESOLVED'));
+  assert.equal(resolved.fields[0].type.name, 'shop.Detail');
+  assert.equal(resolved.fields[1].type, 'shop.Detail');
+  assert.deepEqual(resolved.fields[2].type.type, ['null', 'string']);
+  assert.doesNotThrow(() => provider.parse(JSON.stringify(resolved)));
+});
