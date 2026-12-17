@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { KafkaBrokerError } from '../dist/errors.js';
+import { staleMemberEpoch } from '../dist/protocol/error-codes.js';
 import { KafkaStreamsApplicationShutdownError, KafkaStreamsTaskMigrationError } from '../dist/streams/streams-errors.js';
 import { KafkaStreamsThreadRuntime } from '../dist/streams/streams-thread-runtime.js';
 
@@ -169,4 +171,78 @@ test('stream workers propagate fatal failures and wait during application shutdo
   const shutdownError = new KafkaStreamsApplicationShutdownError();
   (await application.nextPoll()).reject(shutdownError);
   assert.equal(await applicationResult, shutdownError);
+});
+
+test('stream workers retry stale epochs, initialize, pause and punctuate', {timeout: 10_000}, async () => {
+  const consumer = controlledConsumer();
+  const membership = {activeTasks: new Set(['0_0']), throwHeartbeatError() {}};
+  const {runtime, options, events} = fixture(consumer, {getMembership: () => membership});
+  options.processorRuntime.needsInitialization = true;
+  options.processorRuntime.hasDueWallClockPunctuation = () => true;
+  options.processBatch = async (records, _consumer, index) => {
+    events.push(['process', records, index]);
+    options.processorRuntime.needsInitialization = false;
+  };
+  const controller = new AbortController();
+  const running = runtime.run(controller);
+  try {
+    (await consumer.nextPoll()).reject(new KafkaBrokerError(staleMemberEpoch, 'membership changed'));
+    options.processingControl.isPaused = true;
+    (await consumer.nextPoll()).resolve([{topic: 'orders', partition: 0, offset: 0n}]);
+    const resumed = await consumer.nextPoll();
+    assert.equal(events.filter(([event]) => event === 'process').length, 1);
+    options.processingControl.isPaused = false;
+    resumed.resolve([]);
+    await consumer.nextPoll();
+    assert.deepEqual(events.filter(([event]) => event === 'process'), [
+      ['process', [], 0], ['process', [], 0],
+    ]);
+  } finally {
+    controller.abort();
+    await running;
+  }
+});
+
+test('stream workers surface handler and replacement failures', {timeout: 10_000}, async () => {
+  for (const mode of ['handler', 'replacement', 'shutdown']) {
+    const consumer = controlledConsumer();
+    const failure = new Error(`${mode} failed`);
+    const {runtime} = fixture(consumer, {
+      handleThreadException() {
+        if (mode === 'handler') {throw failure;}
+        return mode === 'replacement' ? 'REPLACE_THREAD' : 'SHUTDOWN_APPLICATION';
+      },
+      async replaceThread() {throw failure;},
+    });
+    const controller = new AbortController();
+    const result = runtime.run(controller).then(() => undefined, (error) => error);
+    (await consumer.nextPoll()).reject(new Error('worker failed'));
+    if (mode === 'shutdown') {(await consumer.nextPoll()).reject(failure);}
+    assert.equal(await result, failure);
+    assert.equal(runtime.liveWorkerCount, 0);
+  }
+});
+
+test('stream assignment restoration stops cleanly when shutdown interrupts it', {timeout: 10_000}, async () => {
+  const consumer = controlledConsumer([]);
+  const restored = deferred();
+  const release = deferred();
+  const membership = {activeTasks: new Set(), throwHeartbeatError() {}};
+  const {runtime, options, events} = fixture(consumer, {getMembership: () => membership});
+  options.assignedStateRuntime.restore = async () => {restored.resolve(); await release.promise;};
+  await runtime.refreshAssignments();
+  const controller = new AbortController();
+  const running = runtime.run(controller);
+  try {
+    await restored.promise;
+    controller.abort();
+    release.resolve();
+    await running;
+    assert.equal(events.some(([event]) => event === 'ready'), false);
+    await runtime.refreshAssignments();
+  } finally {
+    controller.abort();
+    release.resolve();
+    await running;
+  }
 });

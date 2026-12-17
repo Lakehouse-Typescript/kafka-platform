@@ -128,3 +128,40 @@ test('broker logger levels can be previewed, changed and reset', async (t) => {
     assert.equal((await incremental([entry])).responses[0].errorCode, code);
   }
 });
+
+test('default broker descriptions preserve static and dynamic configuration sources', async (t) => {
+  const { context, alter, describe } = await fixture(t);
+  context.broker.options = {
+    autoLeaderRebalanceEnable: false,
+    numReplicaFetchers: 3,
+    replicaFetchMaxBytes: 8_000_000,
+    uncleanLeaderElectionEnable: true,
+  };
+  const describeDefaults = () => describe([{ resourceType: 4, resourceName: '', configurationKeys: null }]).results[0];
+  const initial = describeDefaults();
+  assert.equal(initial.errorCode, 0);
+  const get = (result, name) => result.configs.find((config) => config.name === name);
+  for (const [name, value] of [
+    ['auto.leader.rebalance.enable', 'false'], ['num.replica.fetchers', '3'],
+    ['replica.fetch.max.bytes', '8000000'], ['unclean.leader.election.enable', 'true'],
+  ]) {
+    const config = get(initial, name);
+    assert.equal(config.value, value);
+    assert.equal(config.configSource, 4);
+    assert.ok(config.documentation);
+    assert.equal(config.synonyms[0].value, value);
+  }
+  assert.equal(get(initial, 'replica.fetch.min.bytes').configSource, 5);
+  assert.equal(get(initial, 'num.replica.fetchers').readOnly, true);
+  assert.equal((await alter([resource(4, '', [
+    {name: 'log.retention.ms', value: '60000'},
+    {name: 'unclean.leader.election.enable', value: 'false'},
+  ])])).responses[0].errorCode, 0);
+  const updated = describeDefaults();
+  assert.equal(get(updated, 'log.retention.ms').configSource, 3);
+  assert.equal(get(updated, 'log.retention.ms').value, '60000');
+  assert.equal(get(updated, 'unclean.leader.election.enable').configSource, 3);
+  assert.equal(get(updated, 'unclean.leader.election.enable').value, 'false');
+  context.isAuthorized = () => false;
+  assert.equal(describeDefaults().errorCode, 31);
+});
