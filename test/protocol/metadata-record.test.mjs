@@ -91,3 +91,47 @@ test('metadata record encoders validate identifiers and feature metadata', () =>
   assert.throws(() => encodeKafkaMetadataRecord({ type: 'feature-level', name: 'x', featureLevel: 0x8000 }), /invalid feature metadata/);
   assert.throws(() => encodeKafkaMetadataRecord({ type: 'client-metrics-config', resourceName: '', name: 'm', value: null }), /empty name/);
 });
+
+test('metadata decoders reject future versions for topology records', () => {
+  const topologyTypes = new Set(['topic', 'partition', 'partition-change', 'remove-topic', 'unregister-broker',
+    'producer-ids', 'broker-registration', 'broker-registration-change', 'controller-registration',
+    'unregister-controller', 'topic-config', 'client-metrics-config', 'feature-level']);
+  for (const record of records.filter(({ type }) => topologyTypes.has(type))) {
+    const encoded = encodeKafkaMetadataRecord(record);
+    assert.equal(encoded[0], 1);
+    const future = Uint8Array.from(encoded);
+    future[2] = 127;
+    assert.throws(() => decodeKafkaMetadataRecord(future), /unsupported version/u, record.type);
+  }
+});
+
+test('metadata decoders validate topology and configuration values', () => {
+  const broker = records.find(({ type }) => type === 'broker-registration');
+  const controller = records.find(({ type }) => type === 'controller-registration');
+  const partition = records.find(({ type }) => type === 'partition');
+  const change = records.find(({ type }) => type === 'partition-change');
+  for (const [record, message] of [
+    [{ type: 'unregister-broker', brokerId: -1, brokerEpoch: 0n }, /invalid broker metadata/u],
+    [{ type: 'producer-ids', brokerId: 1, brokerEpoch: 1n, nextProducerId: 0n }, /invalid producer ID/u],
+    [{ ...broker, endpoints: [] }, /invalid broker metadata/u],
+    [{ ...controller, controllerId: -1 }, /invalid controller metadata/u],
+    [{ type: 'unregister-controller', controllerId: -1 }, /invalid controller ID/u],
+    [{ type: 'topic-config', topicName: 'orders', name: '', value: null }, /unsupported resource type or empty name/u],
+    [{ ...partition, partitionId: -1 }, /invalid partition metadata/u],
+    [{ ...change, leader: -3 }, /invalid partition metadata/u],
+    [{ type: 'broker-registration-change', brokerId: 1, brokerEpoch: 1n, fenced: 2 }, /invalid broker metadata/u],
+  ]) {
+    assert.throws(() => decodeKafkaMetadataRecord(encodeKafkaMetadataRecord(record)), message, record.type);
+  }
+  const snapshot = { type: 'producer-ids', brokerId: -1, brokerEpoch: -1n, nextProducerId: 0n };
+  assert.deepEqual(decodeKafkaMetadataRecord(encodeKafkaMetadataRecord(snapshot)), snapshot);
+  for (const record of [
+    { type: 'dynamic-config', resourceType: 1, resourceName: 'x', name: 'x', value: null },
+    { type: 'dynamic-config', resourceType: 32, resourceName: '', name: 'x', value: null },
+    { type: 'dynamic-config', resourceType: 4, resourceName: '', name: '', value: null },
+  ]) {
+    assert.throws(() => encodeKafkaMetadataRecord(record), /invalid resource or empty name/u);
+  }
+  const dynamic = { type: 'dynamic-config', resourceType: 4, resourceName: '', name: 'setting', value: 'value' };
+  assert.deepEqual(decodeKafkaMetadataRecord(encodeKafkaMetadataRecord(dynamic)), dynamic);
+});
