@@ -51,7 +51,7 @@ async function startBroker(t) {
   });
   broker = new KafkaBrokerServer({
     host: '127.0.0.1', controllerBindHost: '127.0.0.1', port: 0, logDirectory,
-    controlledShutdownEnable: false,
+    controlledShutdownEnable: false, groupInitialRebalanceDelayMs: 0,
   });
   const address = await broker.start();
   return `${address.host}:${address.port}`;
@@ -82,6 +82,31 @@ test('topic and console commands manage and read records through a broker', { ti
     '--formatter-property', 'print.offset=true']);
   assert.match(records, /source:web.*first.*one/u);
   assert.match(records, /source:mobile.*second.*two/u);
+  const configs = (args) => command('kafka-configs', args);
+  const entity = ['--entity-type', 'topics', '--entity-name', 'orders-cli'];
+  assert.match(await configs(['--list', '--entity-type', 'topics']), /orders-cli/u);
+  assert.match(await configs(['--describe', ...entity, '--config', 'retention.ms']), /retention.ms=60000/u);
+  assert.match(await configs(['--alter', ...entity, '--add-config', 'retention.ms=120000', '--validate-only']), /Validated config/u);
+  assert.match(await configs(['--alter', ...entity, '--add-config', 'retention.ms=120000']), /Updated config/u);
+  assert.match(await configs(['--describe', ...entity, '--config', 'retention.ms']), /retention.ms=120000/u);
+  assert.match(await command('kafka-get-offsets', ['--topic', 'orders-cli', '--time', 'earliest']), /orders-cli:0:0/u);
+  assert.match(await command('kafka-get-offsets', ['--topic-partitions', 'orders-cli:0', '--time', 'latest']), /orders-cli:0:2/u);
+
+  const groupRecords = await command('kafka-console-consumer', ['--include', 'orders-cli', '--group', 'cli-group',
+    '--from-beginning', '--max-messages', '1', '--timeout-ms', '30000']);
+  assert.match(groupRecords, /one/u);
+  const groups = (args) => command('kafka-consumer-groups', args);
+  assert.match(await groups(['--list']), /cli-group/u);
+  assert.match(await groups(['--describe', '--group', 'cli-group', '--state']), /cli-group/u);
+  assert.match(await groups(['--describe', '--group', 'cli-group', '--offsets']), /orders-cli/u);
+  assert.match(await groups(['--reset-offsets', '--group', 'cli-group', '--topic', 'orders-cli',
+    '--to-earliest', '--dry-run']), /orders-cli/u);
+  assert.match(await groups(['--reset-offsets', '--group', 'cli-group', '--topic', 'orders-cli',
+    '--to-latest', '--execute']), /orders-cli/u);
+  assert.match(await groups(['--delete-offsets', '--group', 'cli-group', '--topic', 'orders-cli']), /orders-cli/u);
+  assert.match(await groups(['--delete', '--group', 'cli-group']), /cli-group/u);
+  assert.match(await command('kafka-transactions', ['describe-producers', '--topic', 'orders-cli', '--partition', '0']),
+    /ProducerId/u);
   assert.match(await topics(['--alter', '--topic', 'orders-cli', '--partitions', '2']), /Updated partition count/u);
   assert.match(await topics(['--describe', '--topic', 'orders-cli']), /PartitionCount: 2/u);
   assert.match(await topics(['--delete', '--topic', 'orders-cli']), /Deleted topic orders-cli/u);
@@ -106,6 +131,14 @@ test('topic and console commands validate their arguments', { timeout: 180_000 }
     ['kafka-console-consumer', ['--bootstrap-server', 'localhost:9092', '--topic', 'a', '--offset', '1'], 1, /offset requires --partition/u],
     ['kafka-console-consumer', ['--bootstrap-server', 'localhost:9092', '--topic', 'a', '--partition', '0', '--offset', '1',
       '--from-beginning'], 1, /Choose either --from-beginning or --offset/u],
+    ['kafka-configs', ['--describe', '--entity-name', 'a'], 1, /require --entity-type/u],
+    ['kafka-configs', ['--list', '--entity-type', 'a', '--entity-type', 'a'], 1, /unique/u],
+    ['kafka-get-offsets', ['--topic', '['], 1, /regular expression/u],
+    ['kafka-get-offsets', ['--time', 'wrong'], 1, /--time must/u],
+    ['kafka-consumer-groups', ['--reset-offsets', '--group', 'g'], 1, /offset target/u],
+    ['kafka-consumer-groups', ['--list', '--type', 'other'], 1, /--type must/u],
+    ['kafka-transactions', ['describe', '--bootstrap-server', 'localhost:9092'], 1, /transactional-id/u],
+    ['kafka-transactions', ['abort', '--bootstrap-server', 'localhost:9092', '--topic', 'a', '--partition', '0'], 1, /abort requires/u],
   ];
   for (let index = 0; index < cases.length; index += 4) {
     await Promise.all(cases.slice(index, index + 4).map(async ([name, args, code, expected]) => {
