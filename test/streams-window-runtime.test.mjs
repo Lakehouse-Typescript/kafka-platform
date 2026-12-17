@@ -51,6 +51,26 @@ test('window joins match boundaries and restore delayed outer results', async ()
     null, batches, environment), /unexpected source/u);
 });
 
+test('window joins handle null keys and tombstones on both sides', async () => {
+  for (const type of ['join', 'leftJoin', 'outerJoin']) {
+    const operations = joinOperations(type);
+    const processor = new KafkaStreamsWindowJoinProcessor();
+    const stateValues = new Map();
+    const batches = new Map();
+    const environment = { applicationId: 'app', stateValues, physicalTopicName: (name) => name };
+    const process = (side, value) => processor.process(
+      operations[side], [record(null, value, 100n)],
+      { topic: side, partition: 0, offset: 0n }, null, batches, environment,
+    );
+    assert.deepEqual((await process('left', 'L')).map(({ key, value }) => [key, value]),
+      type === 'join' ? [] : [[null, ['L', null]]]);
+    assert.deepEqual((await process('right', 'R')).map(({ key, value }) => [key, value]),
+      type === 'outerJoin' ? [[null, [null, 'R']]] : []);
+    assert.deepEqual(await process('left', null), []);
+    assert.deepEqual(await process('right', null), []);
+  }
+});
+
 test('window joins preserve large fan-out in order', async () => {
   const operations = joinOperations('join');
   const operation = {
