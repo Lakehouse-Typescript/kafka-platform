@@ -1,11 +1,37 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { gunzipSync } from 'node:zlib';
+import { KafkaClient } from '../dist/client/kafka-client.js';
 import { KafkaClientTelemetryReporter } from '../dist/client/kafka-client-telemetry.js';
+import { KafkaProtocolError } from '../dist/errors.js';
 import { invalidRequest, telemetryTooLarge, throttlingQuotaExceeded, unknownSubscriptionId }
   from '../dist/protocol/error-codes.js';
 
 const instanceId = 'AQEBAQEBAQEBAQEBAQEBAQ';
+
+test('client telemetry IDs respect configuration and broker API support', async () => {
+  for (const enabled of [false, true]) {
+    const client = new KafkaClient({ brokers: ['localhost:9092'], enableMetricsPush: enabled });
+    let connections = 0;
+    let requested;
+    client.connect = async () => { connections += 1; };
+    client.telemetryReporter.clientInstanceId = async (timeoutMs) => { requested = timeoutMs; return instanceId; };
+    try {
+      for (const timeout of [-1, 1.5, 0x8000_0000]) {
+        await assert.rejects(client.telemetry.clientInstanceId(timeout), KafkaProtocolError);
+      }
+      client.apiVersionList = [{ apiKey: 71, minVersion: 0, maxVersion: 0 }];
+      assert.equal(await client.telemetry.clientInstanceId(0), null);
+      assert.equal(connections, enabled ? 1 : 0);
+      client.apiVersionList.push({ apiKey: 72, minVersion: 0, maxVersion: 0 });
+      assert.equal(await client.telemetry.clientInstanceId(123), enabled ? instanceId : null);
+      assert.equal(requested, enabled ? 123 : undefined);
+    } finally {
+      client.disconnect();
+    }
+  }
+});
+
 const subscription = (overrides = {}) => ({
   throttleTimeMs: 0, errorCode: 0, clientInstanceId: instanceId, subscriptionId: 4,
   acceptedCompressionTypes: [], pushIntervalMs: 20, telemetryMaxBytes: 1_000_000,

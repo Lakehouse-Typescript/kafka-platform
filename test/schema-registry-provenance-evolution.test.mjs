@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { computeSchemaProvenance } from '../dist/schema-registry/schema/provenance.js';
+import { AvroSchemaProvider } from '../dist/schema-registry/schema/avro.js';
+import { JsonSchemaProvider } from '../dist/schema-registry/schema/json-schema.js';
+import { ProtobufSchemaProvider } from '../dist/schema-registry/schema/protobuf.js';
 
 const root = (children, name = 'Order', extra = {}) => ({ name, kind: 'STRUCT', nativeNames: [name], children, ...extra });
 const version = (number, schemaType, location) => ({ version: number, id: number, schemaType, location });
@@ -8,6 +11,44 @@ const report = (schemaType, before, after) => computeSchemaProvenance('orders', 
   version(1, schemaType, root(before)), version(2, schemaType, root(after)),
 ], { includeInterior: true, fromVersion: 1, toVersion: 2 }).versions;
 const branch = (name, contentKeys, branchTitle) => ({ name, kind: 'SCALAR', role: 'BRANCH', contentKeys, branchTitle });
+
+function nativeReport(provider, sources) {
+  const history = sources.map((source, index) => version(index + 1, provider.schemaType,
+    provider.locationTree(provider.parse(source))));
+  return computeSchemaProvenance('orders', history, { includeInterior: true, fromVersion: 1, toVersion: sources.length }).versions;
+}
+
+test('native JSON and Avro schemas retain identities through compatible evolution', () => {
+  const json = new JsonSchemaProvider();
+  const jsonSchema = (branches) => JSON.stringify({ type: 'object', properties: { value: { anyOf: branches } } });
+  const [before, after] = nativeReport(json, [
+    jsonSchema([{ type: 'integer' }, { type: 'string' }]),
+    jsonSchema([{ type: 'string' }, { type: 'number' }]),
+  ]);
+  assert.deepEqual(after.fields.map(({ pid }) => pid), [before.fields[0].pid, before.fields[2].pid, before.fields[1].pid]);
+
+  const avro = new AvroSchemaProvider();
+  const avroSchema = (name, aliases) => JSON.stringify({ type: 'record', name: 'Order', namespace: 'shop', fields: [
+    { name: 'customer', type: { type: 'record', name, aliases, fields: [{ name: 'id', type: 'string' }] } },
+    { name: 'previous', type: name },
+  ] });
+  const [oldAvro, newAvro] = nativeReport(avro, [avroSchema('Customer', []), avroSchema('Client', ['Customer'])]);
+  assert.deepEqual(newAvro.fields.map(({ pid }) => pid), oldAvro.fields.map(({ pid }) => pid));
+});
+
+test('native Protobuf oneofs preserve the strongest identity when merged', () => {
+  const provider = new ProtobufSchemaProvider();
+  const prefix = 'syntax = "proto3"; message Order { ';
+  const [before, after] = nativeReport(provider, [
+    prefix + 'oneof first { string a = 1; int32 b = 2; } oneof second { string c = 3; int32 d = 4; } string id = 5; }',
+    prefix + 'oneof merged { string a = 1; int32 b = 2; string c = 3; int32 d = 4; } string name = 5; }',
+  ]);
+  const identities = (entry) => new Map(entry.fields.map(({ path, pid }) => [path.join('.'), pid]));
+  const oldIds = identities(before);
+  const newIds = identities(after);
+  for (const path of ['0', '0.0', '0.1']) {assert.equal(newIds.get(path), oldIds.get(path));}
+  assert.equal(newIds.get('1'), oldIds.get('2'));
+});
 
 test('JSON provenance follows named, promoted, titled and positional union branches', () => {
   const cases = [

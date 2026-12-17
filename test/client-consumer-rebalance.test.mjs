@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { performance } from 'node:perf_hooks';
 import test from 'node:test';
 import { KafkaConsumer } from '../dist/client/kafka-consumer.js';
+import { KafkaProtocolError, KafkaTransportError } from '../dist/errors.js';
 import {
   decodeConsumerAssignment, encodeConsumerAssignment, encodeConsumerSubscriptionV1, encodeConsumerSubscriptionV3,
 } from '../dist/protocol/consumer.js';
@@ -17,6 +18,38 @@ function consumer(options = {}, onLog) {
     getMetadataRefreshIntervalMs: () => 0, observeConsumerRebalanceLatency: () => {} };
   return new KafkaConsumer(client, { groupId: 'orders-group', ...options }, onLog);
 }
+
+test('enforced rebalances apply only to subscribed classic groups', async () => {
+  const classic = consumer({ enableAutoCommit: false });
+  classic.needsRejoin = false;
+  classic.enforceRebalance('ignored before subscription');
+  assert.equal(classic.needsRejoin, false);
+  await classic.subscribe(['orders']);
+  classic.needsRejoin = false;
+  assert.throws(() => classic.enforceRebalance(42), KafkaProtocolError);
+  assert.equal(classic.needsRejoin, false);
+  classic.enforceRebalance();
+  assert.equal(classic.needsRejoin, true);
+  assert.equal(classic.rejoinReason, 'rebalance enforced by user');
+  classic.enforceRebalance('partition expansion');
+  assert.equal(classic.rejoinReason, 'partition expansion');
+  await classic.close();
+  assert.throws(() => classic.enforceRebalance(), KafkaTransportError);
+
+  const modern = consumer({ groupProtocol: 'consumer' });
+  await modern.subscribe(['orders']);
+  modern.needsRejoin = false;
+  modern.enforceRebalance('ignored by broker-managed groups');
+  assert.equal(modern.needsRejoin, false);
+  await modern.close();
+
+  const manual = consumer({ enableAutoCommit: false });
+  await manual.assign([partition(0)]);
+  manual.needsRejoin = false;
+  manual.enforceRebalance('ignored for manual assignment');
+  assert.equal(manual.needsRejoin, false);
+  await manual.close();
+});
 
 test('cooperative sticky assignment waits for the old owner to revoke partitions', async () => {
   const member = consumer({ partitionAssignmentStrategy: 'cooperative-sticky' });

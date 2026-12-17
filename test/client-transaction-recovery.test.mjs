@@ -4,6 +4,7 @@ import { KafkaClient } from '../dist/client/kafka-client.js';
 import { KafkaPreparedTxnState } from '../dist/client/prepared-txn-state.js';
 import { KafkaBrokerError, KafkaProtocolError } from '../dist/errors.js';
 import { decodeInitProducerIdRequest, encodeInitProducerIdResponse } from '../dist/protocol/producer-id.js';
+import { decodeDescribeTransactionsRequest, encodeDescribeTransactionsResponse } from '../dist/protocol/transaction-admin.js';
 import {
   decodeEndTxnRequest, decodeWriteTxnMarkersRequest, encodeEndTxnResponse, encodeWriteTxnMarkersResponse,
 } from '../dist/protocol/transaction.js';
@@ -35,6 +36,31 @@ function coordinator(client, ongoing = [-1n, -1]) {
   };
   return requests;
 }
+
+test('transaction descriptions preserve per-ID errors and reject incomplete responses', async (t) => {
+  const client = transactionClient(t);
+  const requests = [];
+  const failure = new Error('connection failed');
+  client.requestTransactionCoordinator = async (id, apiKey, _versions, encode) => {
+    assert.equal(apiKey, 65);
+    assert.deepEqual(decodeDescribeTransactionsRequest(encode(0)).transactionalIds, [id]);
+    requests.push(id);
+    if (id === 'denied') {throw new KafkaBrokerError(29, 'denied');}
+    if (id === 'offline') {throw failure;}
+    const states = id === 'missing' ? [] : [{
+      errorCode: 0, transactionalId: id, transactionState: 'Ongoing', transactionTimeoutMs: 60_000,
+      transactionStartTimeMs: 1n, producerId: 9n, producerEpoch: 2, topics: [{ name: 'orders', partitions: [0] }],
+    }];
+    return { response: { body: encodeDescribeTransactionsResponse({ throttleTimeMs: 7, transactionStates: states }) } };
+  };
+  const result = await client.describeTransactions({ transactionalIds: ['', 'active', 'denied'] });
+  assert.equal(result.throttleTimeMs, 7);
+  assert.deepEqual(requests, ['active', 'denied']);
+  assert.deepEqual(result.transactionStates.map(({ transactionalId, errorCode, producerId }) =>
+    [transactionalId, errorCode, producerId]), [['', 42, -1n], ['active', 0, 9n], ['denied', 29, -1n]]);
+  await assert.rejects(client.describeTransactions({ transactionalIds: ['missing'] }), /omitted missing/u);
+  await assert.rejects(client.describeTransactions({ transactionalIds: ['offline'] }), (error) => error === failure);
+});
 
 test('retaining without an ongoing transaction completes with an empty token', async (t) => {
   const client = transactionClient(t);
