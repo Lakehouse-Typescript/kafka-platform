@@ -99,3 +99,24 @@ test('registry HTTP exposes mode, compatibility and authentication responses', a
   assert.equal((await request('DELETE', '/mode/orders', undefined, headers)).status, 200);
   assert.equal((await request('DELETE', '/config', undefined, headers)).status, 200);
 });
+
+test('registry HTTP reports provenance and checks compatibility across versions', async (t) => {
+  const request = await fixture(t);
+  const first = await request('POST', '/subjects/orders/versions', schema);
+  const updated = { ...schema, schema: JSON.stringify({ type: 'record', name: 'Order', fields: [
+    { name: 'id', type: 'string' }, { name: 'quantity', type: 'int', default: 0 },
+  ] }) };
+  const second = await request('POST', '/subjects/orders/versions', updated);
+  assert.equal(second.status, 200);
+  const provenance = await request('GET',
+    `/subjects/orders/provenance?fromId=${first.body.id}&toId=${second.body.id}&includeInterior=true&compatibilityPolicy=LOGICAL`);
+  assert.equal(provenance.status, 200);
+  assert.deepEqual(provenance.body.versions.map(({ version }) => version), [1, 2]);
+  const byVersion = await request('GET', '/subjects/orders/provenance?fromVersion=1&toVersion=latest');
+  assert.deepEqual(byVersion.body.versions.map(({ version }) => version), [1, 2]);
+  assert.equal((await request('GET', '/subjects/orders/provenance?fromId=invalid&toVersion=1')).status, 422);
+  assert.equal((await request('GET', '/subjects/orders/provenance?fromVersion=1&toVersion=2&includeInterior=yes')).status, 400);
+  const compatibility = await request('POST', '/compatibility/subjects/orders/versions?verbose=true', updated);
+  assert.equal(compatibility.body.is_compatible, true);
+  assert.ok(Array.isArray(compatibility.body.messages));
+});
