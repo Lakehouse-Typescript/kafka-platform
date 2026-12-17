@@ -84,3 +84,28 @@ test('Protobuf tag edits survive descriptor serialization', () => {
   assert.deepEqual(metadata(order.options, 'message_meta').tags, ['order']);
   assert.deepEqual(metadata(order.field[0].options, 'field_meta').tags, ['private', 'key']);
 });
+
+test('Protobuf descriptors retain nested standard options and repeated values', () => {
+  const descriptor = decode(`syntax = "proto2";
+    option java_package = "example";
+    message Order {
+      optional int32 count = 1 [
+        edition_defaults = { edition: EDITION_2023 value: "7" ignored: "extra" },
+        edition_defaults = { edition: EDITION_2024 value: "8" },
+        feature_support = { edition_introduced: EDITION_2023 edition_removed: EDITION_2024 },
+        targets = [TARGET_TYPE_FIELD, TARGET_TYPE_MESSAGE]
+      ];
+    }`);
+  const options = descriptor.messageType[0].field[0].options;
+  assert.equal(descriptor.options.javaPackage, 'example');
+  assert.deepEqual(options.editionDefaults.map(({ edition, value }) => [edition, value]), [[1000, '7'], [1001, '8']]);
+  assert.equal(options.featureSupport.editionIntroduced, 1000);
+  assert.equal(options.featureSupport.editionRemoved, 1001);
+  assert.deepEqual(options.targets, [4, 3]);
+
+  const edition = decode(`edition = "2023";
+    option features = { field_presence: EXPLICIT };
+    message Order { int32 count = 1 [features = { field_presence: IMPLICIT }]; }`);
+  assert.equal(edition.options.features.fieldPresence, 1);
+  assert.equal(edition.messageType[0].field[0].options.features.fieldPresence, 2);
+});
