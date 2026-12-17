@@ -117,3 +117,38 @@ test('append sync coordinator flushes already grouped writes on the next event-l
   await Promise.all([first, second]);
   await coordinator.close();
 });
+
+test('append sync coordinator validates intervals and closes after pending durability work', async () => {
+  for (const interval of [-1, 0.5, 1001, NaN]) {
+    assert.throws(() => new KafkaAppendSyncCoordinator(interval), RangeError);
+  }
+  const coordinator = new KafkaAppendSyncCoordinator(1000);
+  let release;
+  let started;
+  const startedSync = new Promise((resolve) => { started = resolve; });
+  const pendingSync = new Promise((resolve) => { release = resolve; });
+  const file = { datasync() { started(); return pendingSync; } };
+  const operation = coordinator.sync([file], true);
+  await startedSync;
+
+  let closed = false;
+  const closing = coordinator.close().then(() => { closed = true; });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(closed, false);
+  await assert.rejects(coordinator.sync([file]), /closed/u);
+  assert.equal(await coordinator.sync([]), undefined);
+  release();
+  await operation;
+  await closing;
+  assert.equal(closed, true);
+});
+
+test('zero-interval sync preserves single-file errors and aggregates multi-file failures', async () => {
+  const failure = new Error('sync failed');
+  const bad = { async datasync() { throw failure; } };
+  const good = { async datasync() {} };
+  const coordinator = new KafkaAppendSyncCoordinator(0);
+  await assert.rejects(coordinator.sync([bad]), (error) => error === failure);
+  await assert.rejects(coordinator.sync([good, bad]), (error) => error instanceof AggregateError && error.errors[0] === failure);
+  await coordinator.close();
+});
