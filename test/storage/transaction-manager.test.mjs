@@ -4,6 +4,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { encodeRecordBatch } from '../../dist/protocol/produce.js';
+import { encodeTransactionLogKey, transactionStatePartition } from '../../dist/protocol/transaction-state.js';
 import { KafkaProduceError } from '../../dist/errors.js';
 import { KafkaLogManager } from '../../dist/storage/log-manager.js';
 import { KafkaProducerIdManager } from '../../dist/storage/producer-id-manager.js';
@@ -664,4 +665,74 @@ test('transaction manager reports transaction state read, write, and archive fil
   }));
   await mkdir(join(archiveFixture.transactionDirectory, 'transaction-state.json.migrated'));
   await assert.rejects(archiveFixture.openTransactionManager(), /transaction state archive could not be checked/u);
+});
+
+test('transaction coordinator reports unavailable metadata and changes during replication', async (t) => {
+  const fixture = await createFixture(t);
+  const manager = await fixture.openTransactionManager({ brokerId: 1, stateTopicPartitions: 1 });
+  const getMetadata = fixture.logManager.getTopicPartitionMetadata;
+  let metadataChange;
+  fixture.logManager.getTopicPartitionMetadata = function changedMetadata(topic) {
+    const metadata = getMetadata.call(this, topic);
+    return topic === '__transaction_state' && metadataChange
+      ? metadata.map((entry) => ({ ...entry, ...metadataChange })) : metadata;
+  };
+  try {
+    for (const [change, errorCode] of [
+      [{ leaderId: -1 }, 15],
+      [{ leaderEpoch: undefined }, 15],
+      [{ leaderId: 2 }, 16],
+    ]) {
+      metadataChange = change;
+      assert.equal(manager.transactionCoordinatorError('txn-metadata'), errorCode);
+      assert.equal((await manager.describeTransactionAsync('txn-metadata')).errorCode, errorCode);
+      assert.deepEqual(await manager.verifyPartitions('txn-metadata', 1n, 0,
+        [{ topic: 'orders', partition: 0 }]), [errorCode]);
+    }
+
+    metadataChange = undefined;
+    const waitForHighWatermark = fixture.logManager.waitForHighWatermark;
+    fixture.logManager.waitForHighWatermark = async () => false;
+    try {
+      await assert.rejects(manager.initProducerId('txn-timeout', 10_000), (cause) => cause?.errorCode === 7);
+      assert.equal(manager.transactions.has('txn-timeout'), false);
+    } finally {
+      fixture.logManager.waitForHighWatermark = waitForHighWatermark;
+    }
+
+    fixture.logManager.waitForHighWatermark = async (...args) => {
+      const replicated = await waitForHighWatermark.apply(fixture.logManager, args);
+      metadataChange = { leaderId: 2 };
+      return replicated;
+    };
+    try {
+      await assert.rejects(manager.initProducerId('txn-changed', 10_000), (cause) => cause?.errorCode === 16);
+      assert.equal(manager.transactions.has('txn-changed'), false);
+    } finally {
+      fixture.logManager.waitForHighWatermark = waitForHighWatermark;
+      metadataChange = undefined;
+    }
+    assert.equal((await manager.describeTransactionAsync('txn-changed')).transactionState, 'Empty');
+  } finally {
+    fixture.logManager.getTopicPartitionMetadata = getMetadata;
+  }
+});
+
+test('transaction coordinator applies state tombstones during incremental and full recovery', async (t) => {
+  const fixture = await createFixture(t);
+  const manager = await fixture.openTransactionManager({ brokerId: 1, stateTopicPartitions: 2 });
+  const id = 'txn-compacted';
+  assert.equal((await manager.initProducerId(id, 10_000)).errorCode, 0);
+  const partitions = fixture.logManager.getTopic('__transaction_state');
+  const partition = transactionStatePartition(id, partitions.length);
+  const log = partitions[partition];
+  const tombstone = encodeRecordBatch([{ key: encodeTransactionLogKey(id), value: null, timestamp: 100 }],
+    fixture.logManager.maxBatchBytes);
+  await log.append(tombstone);
+  assert.equal((await manager.describeTransactionAsync(id)).errorCode, 105);
+  await manager.close();
+
+  const reopened = await fixture.openTransactionManager({ brokerId: 1, stateTopicPartitions: 2 });
+  assert.equal((await reopened.describeTransactionAsync(id)).errorCode, 105);
+  assert.deepEqual((await reopened.listTransactionsAsync({})).transactionStates, []);
 });
