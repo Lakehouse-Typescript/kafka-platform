@@ -283,3 +283,54 @@ test('share assignment reports missing topics, partitions and leaders', async (t
     await assert.rejects(consumer.poll({ maxWaitMs: 0 }), error);
   }
 });
+
+test('concurrent share commits share one operation and block new work', async (t) => {
+  const { consumer, state } = shareFixture();
+  t.after(() => consumer.close());
+  await consumer.subscribe(['orders']);
+  const records = await consumer.poll({ maxWaitMs: 0 });
+  for (const record of records) {consumer.acknowledge('orders', 0, record.offset, 'accept');}
+  assert.throws(() => consumer.acknowledge('orders', 0, 99n), /latest poll/u);
+  const request = consumer.client.requestBrokerWithVersion;
+  let release;
+  const gate = new Promise((resolve) => {release = resolve;});
+  consumer.client.requestBrokerWithVersion = async (...args) => {
+    if (args[1] === shareAcknowledgeApiKey) {await gate;}
+    return request(...args);
+  };
+  const first = consumer.commitSync();
+  const second = consumer.commitAsync();
+  try {
+    assert.equal(first, second);
+    assert.throws(() => consumer.poll(), /acknowledgement commit/u);
+    assert.throws(() => consumer.subscribe(['other']), /active Kafka share consumer work/u);
+  } finally {
+    release();
+    await first;
+    consumer.client.requestBrokerWithVersion = request;
+  }
+  assert.equal(state.requests.filter(([kind]) => kind === 'ack').length, 1);
+});
+
+test('share assignments sort partitions and close sessions for removed brokers', async (t) => {
+  const { consumer, state } = shareFixture({ acknowledgementMode: 'implicit' });
+  t.after(() => consumer.close());
+  const otherId = 'AAAAAAAAAAAAAAAAAAAAAg';
+  state.assignment = [{ topicId: otherId, partitions: [0] }, { topicId, partitions: [1, 0] }];
+  state.metadata = { brokers: [broker], topics: [
+    { name: 'orders', topicId, errorCode: 0, partitions: [0, 1].map((partitionIndex) => ({ partitionIndex, leaderId: 1, errorCode: 0 })) },
+    { name: 'accounts', topicId: otherId, errorCode: 0, partitions: [{ partitionIndex: 0, leaderId: 1, errorCode: 0 }] },
+  ] };
+  state.empty = true;
+  await consumer.subscribe(['orders', 'accounts']);
+  assert.deepEqual(await consumer.poll({ maxWaitMs: 0 }), []);
+  const fetch = state.requests.find(([kind]) => kind === 'fetch')[1];
+  assert.deepEqual(fetch.topics.map(({ topicId: id, partitions }) => [id, partitions.map(({ partitionIndex }) => partitionIndex)]),
+    [[otherId, [0]], [topicId, [0, 1]]]);
+  state.assignment = [];
+  state.ackErrors.push(shareSessionNotFound);
+  consumer.nextHeartbeatAt = 0;
+  assert.deepEqual(await consumer.poll({ maxWaitMs: 0 }), []);
+  assert.equal(consumer.sessions.size, 0);
+  assert.equal(state.requests.at(-1)[1].shareSessionEpoch, -1);
+});
