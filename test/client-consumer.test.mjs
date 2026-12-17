@@ -1997,6 +1997,38 @@ test('consumer waits for stable offsets when loading positions and querying comm
   assert.equal(aborted.offsetFetchCount(), 1);
 });
 
+test('offset fetches include active consumer and Streams member identities', async () => {
+  const partition = { topic: 'orders', partition: 0 };
+  const responseTopic = {
+    topicId, partitions: [{ partitionIndex: 0, committedOffset: 7n, committedLeaderEpoch: 4, metadata: null, errorCode: 0 }],
+  };
+  for (const mode of ['consumer', 'streams', 'manual']) {
+    const { consumer, requests } = makePositionLoader({
+      groupProtocol: 'consumer', responses: [offsetFetchGroupResponse([responseTopic])],
+    });
+    consumer.memberId = 'member-a';
+    consumer.memberEpoch = 4;
+    consumer.consumerGroupJoined = true;
+    consumer.manualAssignmentActive = mode !== 'consumer';
+    if (mode === 'streams') {consumer.setStreamsGroupMetadata('streams-a', 5);}
+    const offsets = await consumer.fetchCommittedOffsets([partition], true);
+    assert.equal(offsets.get('orders\u00000').offset, 7n);
+    const { apiVersion, body } = requests[0];
+    const request = decodeOffsetFetchRequest(apiVersion, body);
+    assert.equal(request.requireStable, true);
+    const expectedMember = {
+      consumer: { memberId: 'member-a', memberEpoch: 4 },
+      streams: { memberId: 'streams-a', memberEpoch: 5 },
+      manual: { memberId: null, memberEpoch: -1 },
+    }[mode];
+    assert.deepEqual(request.groups[0], {
+      groupId: 'group-a', ...expectedMember,
+      topics: [{ name: null, topicId, partitions: [0] }],
+    });
+    await consumer.close({ groupMembershipOperation: 'REMAIN_IN_GROUP' });
+  }
+});
+
 test('consumer rejects malformed offset fetch responses before applying or retrying offsets', async () => {
   const partition = (partitionIndex, errorCode = 0) => ({
     partitionIndex, committedOffset: 7n, committedLeaderEpoch: 4, metadata: null, errorCode,
