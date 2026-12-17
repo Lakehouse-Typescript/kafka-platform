@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { appendFile, mkdir, mkdtemp, readFile, readdir, rm, unlink, writeFile } from 'node:fs/promises';
+import { appendFile, mkdir, mkdtemp, readFile, readdir, rename, rm, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { KafkaProtocolError } from '../../dist/errors.js';
@@ -2280,6 +2280,68 @@ test('partition log transfers retained producer and transaction state to matchin
   assert.equal(await transactionSource.synchronizeOngoingTransactionsTo(transactionTarget), true);
   assert.equal(transactionTarget.lastStableOffset, 0n);
   assert.equal(await transactionSource.synchronizeOngoingTransactionsTo(target), false);
+});
+
+test('partition log keeps records readable after a compaction replacement fails', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'kafka-compaction-replacement-'));
+  const log = await KafkaPartitionLog.open(options(join(root, 'orders.log'), {
+    logSegmentBytes: 1, compactionEnabled: true, minCleanableDirtyRatio: 0, fileDeleteDelayMs: 0n,
+  }));
+  t.after(async () => {await log.close(); await rm(root, { recursive: true, force: true });});
+  for (const [value, timestamp] of [['old', 100], ['middle', 200], ['latest', 300]]) {
+    await log.append(batch('key', value, timestamp));
+  }
+  await log.advanceHighWatermark(3n);
+  const segment = log.segments[0];
+  const originalPath = segment.path;
+  const blocked = join(root, 'blocked');
+  await mkdir(blocked);
+  segment.path = blocked;
+  try {
+    await assert.rejects(log.compactSegments(0n, 1000), /could not be compacted/u);
+    assert.equal(log.closed, false);
+    assert.equal(log.cleanerOffsetValue, 0n);
+    assert.equal((await readdir(root)).some((entry) => entry.startsWith('blocked.cleaning.')), false);
+  } finally {
+    segment.path = originalPath;
+  }
+  const values = async () => decodeRecordSetWithPosition((await log.fetch(0n, 1_000_000)).records)
+    .records.map(({ value }) => Buffer.from(value ?? []).toString());
+  assert.deepEqual(await values(), ['old', 'middle', 'latest']);
+  await log.compactSegments(0n, 1000);
+  assert.deepEqual(await values(), ['middle', 'latest']);
+  await log.append(batch('other', 'other', 400));
+  await log.advanceHighWatermark(4n);
+  await log.compactSegments(0n, 1000);
+  assert.deepEqual(await values(), ['latest', 'other']);
+});
+
+test('partition log removes temporary index files after a failed replacement', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'kafka-index-replacement-'));
+  const log = await KafkaPartitionLog.open(options(join(root, 'orders.log')));
+  t.after(async () => {await log.close(); await rm(root, { recursive: true, force: true });});
+  await log.append(batch('key', 'value', 100));
+  const segment = log.segments[0];
+  const path = log.offsetIndexPath(segment);
+  const backup = `${path}.backup`;
+  let backedUp = false;
+  try {
+    await rename(path, backup);
+    backedUp = true;
+  } catch (error) {
+    if (error.code !== 'ENOENT') {throw error;}
+  }
+  await mkdir(path);
+  try {
+    await assert.rejects(log.persistSegmentIndexes(segment), /could not be persisted/u);
+    assert.equal((await readdir(root)).some((entry) => entry.includes('.tmp.')), false);
+  } finally {
+    await rm(path, { recursive: true, force: true });
+    if (backedUp) {await rename(backup, path);}
+  }
+  await log.persistSegmentIndexes(segment);
+  const fetched = await log.fetch(0n, 1_000_000);
+  assert.equal(decodeRecordSetWithPosition(fetched.records).records.length, 1);
 });
 
 test('partition log validates producer snapshots and persisted time indexes', async (t) => {
