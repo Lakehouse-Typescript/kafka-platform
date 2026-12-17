@@ -307,13 +307,18 @@ export abstract class KafkaLogManagerApi extends KafkaLogManagerState {
 
   override getTopicDefaultConfigValues(topicName: string): ReadonlyMap<string, string> {
     const values = new Map(this.getStaticTopicDefaultConfigValues(topicName));
+    const nodeConfigs = this.getDynamicConfigs(4, String(this.identity.nodeId));
+    const defaultConfigs = this.getDynamicConfigs(4, '');
     for (const [brokerConfigName, topicConfigName] of brokerTopicConfigNames) {
       if (brokerConfigName === 'log.cleanup.policy' && topicName.startsWith('__')) {
         continue;
       }
       const fallback = values.get(topicConfigName);
       if (fallback !== undefined) {
-        values.set(topicConfigName, this.effectiveBrokerConfigValue(brokerConfigName, fallback));
+        values.set(
+          topicConfigName,
+          nodeConfigs.get(brokerConfigName) ?? defaultConfigs.get(brokerConfigName) ?? fallback,
+        );
       }
     }
     return values;

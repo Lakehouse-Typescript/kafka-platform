@@ -1,0 +1,127 @@
+import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { KafkaLogManager } from '../../dist/storage/log-manager.js';
+import { remoteLogSegmentMetadataRecord } from '../../dist/storage/log-manager-application-utils.js';
+import { formatKafkaStorage, generateKafkaUuid } from '../../dist/storage/storage-format.js';
+
+test('remote segment metadata follows its lifecycle and survives recovery', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'kafka-remote-metadata-'));
+  const logDirectory = join(root, 'broker');
+  const clusterId = generateKafkaUuid();
+  await formatKafkaStorage({ logDirectory, clusterId, nodeId: 1 });
+  const options = { logDirectory, nodeId: 1, maxBatchBytes: 1_000_000, defaultPartitions: 1,
+    logRetentionCheckIntervalMs: 60_000 };
+  let manager = await KafkaLogManager.open(options);
+  t.after(async () => {
+    await manager.close();
+    await rm(root, { recursive: true, force: true });
+  });
+  await manager.createTopicIfAbsent('orders', 1, 1000);
+  const topicId = manager.getTopicId('orders');
+  const scope = { clusterId, topicId, partition: 0 };
+  assert.equal(await manager.isReady(scope), true);
+  assert.equal(await manager.isReady({ ...scope, partition: 1 }), false);
+  assert.equal(await manager.isReady({ ...scope, topicId: generateKafkaUuid() }), false);
+  await assert.rejects(manager.listRemoteLogSegments({ ...scope, clusterId: generateKafkaUuid() }), /different cluster/u);
+  await assert.rejects(manager.listRemoteLogSegments(scope, -1), /leader epoch/u);
+  await assert.rejects(manager.getRemoteLogSegmentMetadata(scope, 0, -1n), /lookup offset/u);
+
+  const registration = await manager.appendBrokerRegistrationRecord({ type: 'broker-registration', brokerId: 1,
+    incarnationId: generateKafkaUuid(), brokerEpoch: 0n, endpoints: [{ name: 'PLAINTEXT', host: 'localhost',
+      port: 9092, securityProtocol: 0 }], features: [], rack: null, fenced: false,
+    inControlledShutdown: false, isMigratingZkBroker: false, logDirs: [], cordonedLogDirs: null }, 1000, true);
+  const leaderEpoch = manager.getPartitionRecord(topicId, 0).leaderEpoch;
+  const expected = { brokerEpoch: registration.brokerEpoch, leaderEpoch };
+  const first = { ...scope, segmentId: generateKafkaUuid(), startOffset: 0n, endOffset: 9n,
+    maxTimestampMs: 12n, eventTimestampMs: 20n, brokerId: 1, segmentSizeBytes: 100,
+    segmentLeaderEpochs: [{ epoch: 0, startOffset: 0n }, { epoch: 1, startOffset: 5n }],
+    transactionIndexEmpty: true, customMetadata: Uint8Array.of(1, 2), state: 'COPY_SEGMENT_STARTED' };
+  await assert.rejects(manager.addRemoteLogSegmentMetadata(first, { ...expected, brokerEpoch: expected.brokerEpoch + 1n }),
+    /stale broker epoch/u);
+  await assert.rejects(manager.addRemoteLogSegmentMetadata(first, { ...expected, leaderEpoch: leaderEpoch + 1 }), /stale leader epoch/u);
+  await manager.commitRemoteLogMetadataFromBroker({ ...expected, record: remoteLogSegmentMetadataRecord(first) });
+  await manager.addRemoteLogSegmentMetadata(first, expected);
+  await assert.rejects(manager.addRemoteLogSegmentMetadata({ ...first, segmentSizeBytes: 101 }, expected), /different contents/u);
+  assert.equal((await manager.listRemoteLogSegments(scope))[0].state, 'COPY_SEGMENT_STARTED');
+  assert.equal(await manager.remoteLogSize(scope, 0), 0n);
+  assert.equal(await manager.getRemoteLogSegmentMetadata(scope, 0, 1n), undefined);
+  const update = (segment, state, eventTimestampMs) => ({ ...scope, segmentId: segment.segmentId,
+    brokerId: 1, state, eventTimestampMs });
+  await assert.rejects(manager.updateRemoteLogSegmentMetadata(update(first, 'DELETE_SEGMENT_FINISHED', 21n)), /lifecycle transition/u);
+  await assert.rejects(manager.updateRemoteLogSegmentMetadata(update(first, 'COPY_SEGMENT_FINISHED', 19n)), /lifecycle transition/u);
+  await manager.updateRemoteLogSegmentMetadata({ ...update(first, 'COPY_SEGMENT_FINISHED', 21n), customMetadata: Uint8Array.of(3) }, expected);
+  assert.equal(await manager.remoteLogSize(scope, 0), 100n);
+  assert.equal(await manager.highestOffsetForEpoch(scope, 0), 4n);
+  assert.equal(await manager.highestOffsetForEpoch(scope, 1), 9n);
+  assert.equal(await manager.highestOffsetForEpoch(scope, 2), undefined);
+  assert.equal((await manager.nextSegmentWithTxnIndex(scope, 1, 7n)).segmentId, first.segmentId);
+  assert.equal(await manager.getRemoteLogSegmentMetadata(scope, 0, 7n), undefined);
+  const clone = await manager.getRemoteLogSegmentMetadataById(first);
+  clone.customMetadata[0] = 99;
+  assert.equal((await manager.getRemoteLogSegmentMetadataById(first)).customMetadata[0], 3);
+
+  const second = { ...first, segmentId: generateKafkaUuid(), startOffset: 10n, endOffset: 19n,
+    segmentLeaderEpochs: [{ epoch: 1, startOffset: 10n }], eventTimestampMs: 22n, segmentSizeBytes: 200 };
+  await manager.addRemoteLogSegmentMetadata(second, expected);
+  await manager.updateRemoteLogSegmentMetadata(update(second, 'COPY_SEGMENT_FINISHED', 23n), expected);
+  assert.equal(await manager.remoteLogSize(scope, 1), 300n);
+  assert.equal(await manager.highestOffsetForEpoch(scope, 1), 19n);
+  await manager.updateRemoteLogSegmentMetadata({ ...update(first, 'DELETE_SEGMENT_STARTED', 24n), customMetadata: null }, expected);
+  await manager.updateRemoteLogSegmentMetadata(update(first, 'DELETE_SEGMENT_FINISHED', 25n), expected);
+  assert.equal((await manager.listRemoteLogSegments(scope)).length, 1);
+  assert.equal((await manager.getRemoteLogSegmentMetadataById(first)).state, 'DELETE_SEGMENT_FINISHED');
+  await manager.close();
+  manager = await KafkaLogManager.open(options);
+  assert.equal(await manager.remoteLogSize(scope, 1), 200n);
+  assert.equal((await manager.getRemoteLogSegmentMetadata(scope, 1, 15n)).segmentId, second.segmentId);
+});
+
+test('remote metadata forwards from the partition leader and waits for the committed view', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'kafka-remote-forward-'));
+  const logDirectory = join(root, 'broker');
+  const clusterId = generateKafkaUuid();
+  await formatKafkaStorage({ logDirectory, clusterId, nodeId: 1 });
+  let notifyForward;
+  const forwarded = new Promise((resolve) => { notifyForward = resolve; });
+  let commitImmediately = false;
+  const requests = [];
+  const manager = await KafkaLogManager.open({ logDirectory, nodeId: 1, maxBatchBytes: 1_000_000, defaultPartitions: 1,
+    logRetentionCheckIntervalMs: 60_000, isMetadataLeader: () => false,
+    async forwardRemoteLogMetadata(record, leaderEpoch) {
+      requests.push({ record, leaderEpoch });
+      const offset = await manager.appendMetadataRecords([record]);
+      manager.applyMetadataRecord(record, offset);
+      if (commitImmediately) {manager.setMetadataLogHighWatermark(offset);}
+      else {notifyForward(offset);}
+      return offset;
+    },
+  });
+  t.after(async () => { await manager.close(); await rm(root, { recursive: true, force: true }); });
+  await manager.createTopicIfAbsent('orders', 1, 1000);
+  const topicId = manager.getTopicId('orders');
+  const epoch = manager.getPartitionRecord(topicId, 0).leaderEpoch;
+  manager.controllerVotersValue = [];
+  const scope = { clusterId, topicId, partition: 0 };
+  const metadata = { ...scope, segmentId: generateKafkaUuid(), startOffset: 0n, endOffset: 9n,
+    maxTimestampMs: 10n, eventTimestampMs: 20n, brokerId: 1, segmentSizeBytes: 100,
+    segmentLeaderEpochs: [{ epoch, startOffset: 0n }], transactionIndexEmpty: true, state: 'COPY_SEGMENT_STARTED' };
+  await assert.rejects(manager.addRemoteLogSegmentMetadata({ ...metadata, brokerId: 2 }), /partition leader/u);
+  assert.equal(requests.length, 0);
+  let completed = false;
+  const adding = manager.addRemoteLogSegmentMetadata(metadata).then(() => { completed = true; });
+  const offset = await forwarded;
+  assert.equal(completed, false);
+  assert.deepEqual(await manager.listRemoteLogSegments(scope), []);
+  assert.equal(requests[0].leaderEpoch, epoch);
+  manager.setMetadataLogHighWatermark(offset);
+  await adding;
+  assert.equal((await manager.listRemoteLogSegments(scope))[0].state, 'COPY_SEGMENT_STARTED');
+  commitImmediately = true;
+  await manager.updateRemoteLogSegmentMetadata({ ...scope, segmentId: metadata.segmentId,
+    eventTimestampMs: 21n, brokerId: 1, state: 'COPY_SEGMENT_FINISHED' });
+  assert.equal(requests[1].record.type, 'remote-log-segment-update');
+  assert.equal((await manager.getRemoteLogSegmentMetadata(scope, epoch, 5n)).state, 'COPY_SEGMENT_FINISHED');
+});

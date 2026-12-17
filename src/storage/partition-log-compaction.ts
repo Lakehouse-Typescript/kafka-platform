@@ -296,10 +296,16 @@ export class PartitionLogCompaction extends PartitionLogAppend {
     if (!plan.shouldCompact || plan.segments.length === 0 || plan.cleanableBytes === 0n) {
       return;
     }
+    const cleanThroughOffset = plan.segments.at(-1)?.batches.at(-1)?.endOffset;
+    if (cleanThroughOffset === undefined) {
+      throw new KafkaProtocolError(`Kafka log ${this.options.path} has an empty cleanable segment`);
+    }
+    // New updates can make records in the previously cleaned prefix obsolete.
+    const cleanPrefix = completedSegments.filter(({ endOffset }) => endOffset <= cleanThroughOffset);
     await Promise.allSettled(this.readOperations);
-    const latestByKey = await this.latestStableRecordByKey(stableOffset);
+    const latestByKey = await this.latestStableRecordByKey(cleanThroughOffset);
     const deleteHorizonMs = this.deleteHorizonFor(nowMs, deleteRetentionMs);
-    const changedSegments = await this.rewriteCleanableSegments(plan.segments, latestByKey, nowMs, deleteHorizonMs);
+    const changedSegments = await this.rewriteCleanableSegments(cleanPrefix, latestByKey, nowMs, deleteHorizonMs);
     if (changedSegments.length > 0) {
       this.rebuildSegmentIndexes();
       await this.persistIndexesBestEffort(changedSegments, this.runtimeConfig.fileDeleteDelayMs);

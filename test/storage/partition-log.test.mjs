@@ -1458,6 +1458,121 @@ test('partition log applies size retention and compaction tombstone horizons', a
   assert.equal(retainedByTransaction.logStartOffset, 0n);
 });
 
+test('partition log compaction revisits cleaned values before expiring tombstones', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'kafka-partition-log-clean-prefix-'));
+  const logOptions = options(join(root, 'orders.log'), {
+    logSegmentBytes: 1,
+    compactionEnabled: true,
+    minCleanableDirtyRatio: 0,
+    maxCompactionLagMs: 1n,
+  });
+  let log = await KafkaPartitionLog.open(logOptions);
+  t.after(async () => {
+    await log.close();
+    await rm(root, { recursive: true, force: true });
+  });
+  const valuesForKey = async (key) => {
+    const fetched = await log.fetch(0n, 1_000_000);
+    return decodeRecordSetWithPosition(fetched.records).records
+      .filter((record) => record.key !== null && Buffer.from(record.key).toString() === key)
+      .map(({ value }) => value === null ? null : Buffer.from(value).toString());
+  };
+
+  await log.append(batch('order', 'old', 100));
+  await log.append(batch('other', 'first', 200));
+  await log.advanceHighWatermark(2n);
+  await log.compactSegments(10n, 1_000);
+  assert.deepEqual(await valuesForKey('order'), ['old']);
+
+  await log.append(batch('order', null, 300));
+  await log.append(batch('other', 'second', 400));
+  await log.advanceHighWatermark(4n);
+  await log.compactSegments(10n, 2_000);
+  assert.deepEqual(await valuesForKey('order'), [null]);
+
+  await log.close();
+  log = await KafkaPartitionLog.open(logOptions);
+  await log.append(batch('trigger', 'next pass', 500));
+  await log.advanceHighWatermark(5n);
+  await log.compactSegments(10n, 2_010);
+  assert.deepEqual(await valuesForKey('order'), []);
+});
+
+test('partition log compaction respects the minimum lag when choosing newer values', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'kafka-partition-log-compaction-lag-'));
+  const log = await KafkaPartitionLog.open(options(join(root, 'orders.log'), {
+    logSegmentBytes: 1,
+    compactionEnabled: true,
+    minCleanableDirtyRatio: 0,
+    minCompactionLagMs: 100n,
+    maxCompactionLagMs: 10_000n,
+  }));
+  t.after(async () => {
+    await log.close();
+    await rm(root, { recursive: true, force: true });
+  });
+  const values = async () => decodeRecordSetWithPosition((await log.fetch(0n, 1_000_000)).records).records
+    .filter((record) => record.key !== null && Buffer.from(record.key).toString() === 'order')
+    .map(({ value }) => value === null ? null : Buffer.from(value).toString());
+  await log.append(batch('order', 'old', 100));
+  await log.append(batch('order', 'new', 1_000));
+  await log.append(batch('other', 'tail', 1_100));
+  await log.advanceHighWatermark(3n);
+  await log.compactSegments(10n, 500);
+  assert.deepEqual(await values(), ['old', 'new']);
+  await log.compactSegments(10n, 1_200);
+  assert.deepEqual(await values(), ['new']);
+});
+
+test('partition log compaction preserves the latest values across repeated passes and restarts', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'kafka-partition-log-compaction-model-'));
+  const logOptions = options(join(root, 'orders.log'), {
+    logSegmentBytes: 1, compactionEnabled: true, minCleanableDirtyRatio: 0, maxCompactionLagMs: 1n,
+  });
+  let log = await KafkaPartitionLog.open(logOptions);
+  t.after(async () => {
+    await log.close();
+    await rm(root, { recursive: true, force: true });
+  });
+  const expected = new Map();
+  let seed = 3917;
+  let offset = 0n;
+  for (let round = 0; round < 12; round += 1) {
+    for (let index = 0; index < 3; index += 1) {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      const key = `key-${(seed >>> 16) % 6}`;
+      const value = (seed >>> 24) % 4 === 0 ? null : `value-${offset}`;
+      await log.append(batch(key, value, 100 + Number(offset) * 10));
+      offset += 1n;
+      if (value === null) {
+        expected.delete(key);
+      } else {
+        expected.set(key, value);
+      }
+    }
+    await log.advanceHighWatermark(offset);
+    await log.compactSegments(5n, 10_000 + round * 10);
+    const records = decodeRecordSetWithPosition((await log.fetch(0n, 10_000_000)).records).records;
+    const actual = new Map();
+    for (const record of records) {
+      if (record.key === null) {
+        continue;
+      }
+      const key = Buffer.from(record.key).toString();
+      if (record.value === null) {
+        actual.delete(key);
+      } else {
+        actual.set(key, Buffer.from(record.value).toString());
+      }
+    }
+    assert.deepEqual([...actual].sort(), [...expected].sort(), `compaction round ${round}`);
+    if (round % 3 === 2) {
+      await log.close();
+      log = await KafkaPartitionLog.open(logOptions);
+    }
+  }
+});
+
 test('partition log compaction respects cleaner progress, stable bounds, and missing indexes', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'kafka-partition-log-compaction-edges-'));
   const pending = await KafkaPartitionLog.open(options(join(root, 'pending.log'), {

@@ -508,6 +508,45 @@ test('transaction manager converts marker transport failures into coordinator er
   assert.equal(manager.describeTransaction('txn-marker-transport').transactionState, 'CompleteCommit');
 });
 
+test('transaction manager preserves prepared identities and verifies partition membership', async (t) => {
+  const fixture = await createFixture(t);
+  await fixture.logManager.createTopicIfAbsent('orders', 1, 100);
+  const getFeatureLevel = fixture.logManager.getFeatureLevel;
+  fixture.logManager.getFeatureLevel = (name) => name === 'transaction.version'
+    ? 2 : getFeatureLevel.call(fixture.logManager, name);
+  const manager = await fixture.openTransactionManager({ transaction2PcEnabled: true });
+  const partition = { topic: 'orders', partition: 0 };
+  const other = { topic: 'orders', partition: 1 };
+  const identity = await manager.initProducerId('prepared', 10_000);
+  assert.deepEqual(await manager.verifyPartitions('missing', 0n, 0, [partition]), [49]);
+  assert.deepEqual(await manager.verifyPartitions('prepared', identity.producerId, 1, [partition]), [90]);
+  assert.deepEqual(await manager.verifyPartitions('prepared', identity.producerId, 0, [partition], 47), [47]);
+  assert.equal(await manager.addPartitions('prepared', identity.producerId, 0, [partition]), 0);
+  assert.deepEqual(await manager.verifyPartitions('prepared', identity.producerId, 0, [partition, other]), [0, 120]);
+  assert.equal((await manager.initProducerId('prepared', 10_000, {
+    keepPreparedTxn: true, expectedProducerId: identity.producerId, expectedProducerEpoch: 0,
+  })).errorCode, 42);
+  assert.equal((await manager.initProducerId('prepared', 10_000, { keepPreparedTxn: true, enable2Pc: true })).errorCode, 48);
+  const next = await manager.initProducerId('prepared', 10_000, { keepPreparedTxn: true });
+  assert.deepEqual(next, { errorCode: 0, producerId: identity.producerId, producerEpoch: 1,
+    ongoingTxnProducerId: identity.producerId, ongoingTxnProducerEpoch: 0 });
+  assert.deepEqual(await manager.verifyPartitions('prepared', next.producerId, 1, [partition]), [90]);
+  assert.equal(await manager.addPartitions('prepared', next.producerId, 1, [partition]), 90);
+  const ended = await manager.endTransaction('prepared', next.producerId, 1, true, 5);
+  assert.equal(ended.errorCode, 0);
+  assert.equal(manager.describeTransaction('prepared').transactionState, 'CompleteCommit');
+
+  const rollover = await manager.initProducerId('rollover-prepared', 10_000);
+  assert.equal(await manager.addPartitions('rollover-prepared', rollover.producerId, 0, [partition]), 0);
+  const state = manager.transactions.get('rollover-prepared');
+  await manager.replaceState('rollover-prepared', { ...state, producerEpoch: 0x7ffe });
+  const rotated = await manager.initProducerId('rollover-prepared', 10_000, { keepPreparedTxn: true });
+  assert.notEqual(rotated.producerId, rollover.producerId);
+  assert.equal(rotated.producerEpoch, 0);
+  assert.equal(rotated.ongoingTxnProducerId, rollover.producerId);
+  assert.equal(rotated.ongoingTxnProducerEpoch, 0x7ffe);
+});
+
 test('transaction manager rejects malformed legacy state partition entries', async (t) => {
   const fixture = await createFixture(t);
   await mkdir(fixture.transactionDirectory, { recursive: true });

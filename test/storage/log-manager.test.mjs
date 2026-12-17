@@ -875,6 +875,39 @@ test('topic config sources expose broker defaults and committed topic overrides'
   ]);
 });
 
+test('topic defaults resolve dynamic broker scopes once and preserve override precedence', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'kafka-log-manager-topic-defaults-'));
+  const manager = await openManager(root, { logRetentionMs: 30_000n });
+  t.after(async () => {
+    await manager.close();
+    await rm(root, { recursive: true, force: true });
+  });
+
+  const created = await manager.createTopicIfAbsent('orders', 1, 100, 1, undefined,
+    new Map([['retention.ms', '5000']]));
+  assert.equal(created.committed, true);
+  assert.equal(await manager.alterDynamicConfigs(4, '', new Map([['log.retention.ms', '10000']])), 'updated');
+  assert.equal(await manager.alterDynamicConfigs(4, '1', new Map([['log.retention.ms', '20000']])), 'updated');
+
+  const calls = [];
+  const getDynamicConfigs = manager.getDynamicConfigs.bind(manager);
+  manager.getDynamicConfigs = (...args) => {
+    calls.push(args);
+    return getDynamicConfigs(...args);
+  };
+  try {
+    assert.equal(manager.getTopicDefaultConfigValues('orders').get('retention.ms'), '20000');
+    assert.deepEqual(calls, [[4, '1'], [4, '']]);
+  } finally {
+    manager.getDynamicConfigs = getDynamicConfigs;
+  }
+  assert.equal(manager.getTopicConfigValues('orders').get('retention.ms'), '5000');
+  assert.equal(await manager.alterDynamicConfigs(4, '1', new Map([['log.retention.ms', null]])), 'updated');
+  assert.equal(manager.getTopicDefaultConfigValues('orders').get('retention.ms'), '10000');
+  assert.equal(await manager.alterDynamicConfigs(4, '', new Map([['log.retention.ms', null]])), 'updated');
+  assert.equal(manager.getTopicDefaultConfigValues('orders').get('retention.ms'), '30000');
+});
+
 test('topic log runtime configuration rejects invalid integer and ratio values', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'kafka-log-manager-topic-runtime-config-'));
   const manager = await openManager(root);

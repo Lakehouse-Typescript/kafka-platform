@@ -1,4 +1,5 @@
 import { KafkaProtocolError } from '../errors.js';
+import { appendArray } from '../utils/array.js';
 import { compareOrderedScalars } from '../utils/comparison.js';
 import { crc32c } from '../protocol/crc32c.js';
 import { decodeRecordSetWithPosition, filterRecordBatchFromOffset } from '../protocol/record-batch.js';
@@ -252,6 +253,7 @@ interface SegmentFetchSelection {
   readonly nextOffset: bigint;
   readonly oversized: boolean;
   readonly completed: boolean;
+  readonly stoppedByFetchLimit?: true;
 }
 
 interface RemoteSegmentBatchCollection {
@@ -259,6 +261,7 @@ interface RemoteSegmentBatchCollection {
   readonly size: number;
   readonly nextOffset: bigint;
   readonly oversized: boolean;
+  readonly stoppedByFetchLimit?: true;
 }
 
 async function selectRemoteSegmentBatches(
@@ -288,7 +291,7 @@ async function selectRemoteSegmentBatches(
       throw new KafkaProtocolError('Kafka remote record batch exceeds its segment metadata');
     }
     if (header.baseOffset >= visibleOffset || header.endOffset > visibleOffset) {
-      return { bytes: selected, size, nextOffset, oversized: false, completed: false };
+      return { bytes: selected, size, nextOffset, oversized: false, completed: false, stoppedByFetchLimit: true };
     }
     if (header.endOffset <= startOffset) {
       position += header.byteLength;
@@ -297,8 +300,9 @@ async function selectRemoteSegmentBatches(
     if (header.byteLength > request.maxFirstBatchBytes && firstSelected) {
       return { bytes: selected, size, nextOffset, oversized: true, completed: false };
     }
-    if (size + header.byteLength > remainingBytes && (selected.length > 0 || !request.allowOversizedFirstBatch)) {
-      return { bytes: selected, size, nextOffset, oversized: false, completed: false };
+    if (header.baseOffset >= startOffset && size + header.byteLength > remainingBytes &&
+      (selected.length > 0 || !request.allowOversizedFirstBatch)) {
+      return { bytes: selected, size, nextOffset, oversized: false, completed: false, stoppedByFetchLimit: true };
     }
     const rawBatch = await readRemoteRecordBatch(
       request.provider,
@@ -316,7 +320,7 @@ async function selectRemoteSegmentBatches(
         return { bytes: selected, size, nextOffset, oversized: true, completed: false };
       }
       if (size + outputBatch.byteLength > remainingBytes && (selected.length > 0 || !request.allowOversizedFirstBatch)) {
-        return { bytes: selected, size, nextOffset, oversized: false, completed: false };
+        return { bytes: selected, size, nextOffset, oversized: false, completed: false, stoppedByFetchLimit: true };
       }
       selected.push(outputBatch);
       size += outputBatch.byteLength;
@@ -405,12 +409,15 @@ async function collectRemoteSegmentBatches(
     if (selection.oversized) {
       return { bytes: selected, size, nextOffset, oversized: true };
     }
-    selected.push(...selection.bytes);
+    appendArray(selected, selection.bytes);
     size += selection.size;
     nextOffset = selection.nextOffset;
     firstBatch &&= selection.bytes.length === 0;
     if (!selection.completed) {
-      break;
+      return {
+        bytes: selected, size, nextOffset, oversized: false,
+        ...(selection.stoppedByFetchLimit ? { stoppedByFetchLimit: true } : {}),
+      };
     }
     nextOffset = metadata.endOffset + 1n;
     if (nextOffset >= request.localLogStartOffset || size >= request.maxBytes) {
@@ -460,7 +467,7 @@ function remoteFetchResult(
       nextOffset: collection.nextOffset,
     };
   }
-  if (collection.bytes.length === 0 && request.offset < visibleOffset &&
+  if (!collection.stoppedByFetchLimit && collection.bytes.length === 0 && request.offset < visibleOffset &&
     collection.nextOffset === request.offset &&
     request.offset < request.localLogStartOffset) {
     throw new KafkaProtocolError('Kafka remote segments do not contain the requested offset');

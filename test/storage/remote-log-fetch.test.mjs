@@ -1,0 +1,84 @@
+import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { encodeRecordBatch } from '../../dist/protocol/produce.js';
+import { decodeRecordSetWithPosition, filterRecordBatchFromOffset } from '../../dist/protocol/record-batch.js';
+import { KafkaLogManager } from '../../dist/storage/log-manager.js';
+import { KafkaFileSystemRemoteLogStorage } from '../../dist/storage/remote-log-storage.js';
+import { formatKafkaStorage, generateKafkaUuid } from '../../dist/storage/storage-format.js';
+
+test('remote fetch joins segments, respects byte limits and handles short reads', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'kafka-remote-fetch-'));
+  const logDirectory = join(root, 'broker');
+  await formatKafkaStorage({ logDirectory, clusterId: generateKafkaUuid(), nodeId: 1 });
+  const provider = await KafkaFileSystemRemoteLogStorage.open({ rootDirectory: join(root, 'remote') });
+  const manager = await KafkaLogManager.open({
+    logDirectory, nodeId: 1, maxBatchBytes: 1_000_000, defaultPartitions: 1,
+    logSegmentBytes: 1, logLocalRetentionMs: 0n, logRemoteCopyLagMs: 0n,
+    logRetentionCheckIntervalMs: 60_000, remoteLogStorageProvider: provider,
+  });
+  t.after(async () => {
+    await manager.close();
+    await provider.close();
+    await rm(root, { recursive: true, force: true });
+  });
+  await manager.createTopicIfAbsent('tiered', 1, 1000, 1, undefined,
+    new Map([['remote.storage.enable', 'true'], ['retention.ms', '-1']]));
+  const log = manager.getTopic('tiered')[0];
+  const firstBatch = encodeRecordBatch([{ value: 'one', timestamp: 1 }, { value: 'two', timestamp: 1 }], 1_000_000);
+  await log.append(firstBatch, 1);
+  for (const value of ['three', 'four']) {
+    await log.append(encodeRecordBatch([{ value, timestamp: 1 }], 1_000_000), 1);
+  }
+  await log.advanceHighWatermark(4n);
+  await manager.offloadRemoteLogSegments('tiered', 0, log);
+  await manager.cleanupRetentionOnce();
+  assert.ok(log.localLogStartOffset >= 2n);
+
+  const read = provider.readSegmentFile.bind(provider);
+  provider.readSegmentFile = (identity, name, position, length) => read(identity, name, position, Math.min(length, 13));
+  const fetch = (options = {}) => manager.fetchRemotePartition('tiered', 0, {
+    offset: 1n, maxOffset: 4n, maxBytes: 1_000_000, allowOversizedFirstBatch: true,
+    isolationLevel: 0, maxFirstBatchBytes: 1_000_000, log, ...options,
+  });
+  const fetched = await fetch();
+  const records = decodeRecordSetWithPosition(fetched.records ?? new Uint8Array()).records;
+  assert.deepEqual(records.map(({ offset, value }) => [offset, Buffer.from(value).toString()]),
+    ['two', 'three', 'four'].slice(0, Number(log.localLogStartOffset - 1n)).map((value, index) => [BigInt(index + 1), value]));
+  assert.equal(fetched.nextOffset, log.localLogStartOffset);
+  assert.equal((await fetch({ maxBytes: 0, allowOversizedFirstBatch: false })).records, null);
+  assert.equal((await fetch({ maxBytes: 1, allowOversizedFirstBatch: false })).records, null);
+  assert.equal((await fetch({ offset: 0n, maxOffset: 1n })).records, null);
+  const partial = filterRecordBatchFromOffset(firstBatch, 1n);
+  assert.ok(partial && partial.byteLength < firstBatch.byteLength);
+  const bounded = await fetch({ maxOffset: 2n, maxBytes: partial.byteLength, allowOversizedFirstBatch: false });
+  assert.deepEqual(decodeRecordSetWithPosition(bounded.records).records.map(({ offset }) => offset), [1n]);
+  assert.ok((await fetch({ maxBytes: 0 })).records);
+  assert.equal((await fetch({ maxFirstBatchBytes: 1 })).oversizedBatch, true);
+  assert.deepEqual((await fetch({ isolationLevel: 1 })).abortedTransactions, []);
+
+  await manager.createTopicIfAbsent('transactions', 1, 1000, 1, undefined,
+    new Map([['remote.storage.enable', 'true'], ['retention.ms', '-1']]));
+  const transactionalLog = manager.getTopic('transactions')[0];
+  const transactionalBatch = encodeRecordBatch([{ key: 'k', value: 'aborted', timestamp: 1 }], 1_000_000, {
+    producerId: 31n, producerEpoch: 0, baseSequence: 0, isTransactional: true,
+  });
+  const abortMarker = encodeRecordBatch([{
+    key: Uint8Array.of(0, 0, 0, 0), value: Uint8Array.of(0, 1, 0, 0, 0, 7),
+  }], 1_000_000, { producerId: 31n, producerEpoch: 0, isTransactional: true, isControlBatch: true });
+  await transactionalLog.appendTransactional(transactionalBatch, 31n, 0, 1);
+  await transactionalLog.appendTransactionMarker(abortMarker, 31n, 0, false, 1);
+  await transactionalLog.append(encodeRecordBatch([{ value: 'next', timestamp: 2 }], 1_000_000), 1);
+  await transactionalLog.advanceHighWatermark(3n);
+  await manager.offloadRemoteLogSegments('transactions', 0, transactionalLog);
+  await manager.cleanupRetentionOnce();
+  assert.ok(transactionalLog.localLogStartOffset >= 2n);
+  const committed = await manager.fetchRemotePartition('transactions', 0, {
+    offset: 0n, maxOffset: 3n, maxBytes: 1_000_000, allowOversizedFirstBatch: true,
+    isolationLevel: 1, maxFirstBatchBytes: 1_000_000, log: transactionalLog,
+  });
+  assert.deepEqual(committed.abortedTransactions, [{ producerId: 31n, firstOffset: 0n, markerOffset: 1n }]);
+  assert.deepEqual(decodeRecordSetWithPosition(committed.records).records.map(({ offset }) => offset), [0n]);
+});
