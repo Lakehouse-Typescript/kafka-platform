@@ -79,6 +79,40 @@ test('transaction preparation rejects invalid lifecycle transitions', async (t) 
   assert.equal(client.transactionPreparing, false);
 });
 
+test('transaction preparation handles concurrent operations and failures', async (t) => {
+  const unconfigured = new KafkaClient({ brokers: ['broker:9092'] });
+  const disabled = new KafkaClient({ brokers: ['broker:9092'], transactionalId: 'orders-txn' });
+  t.after(() => {unconfigured.disconnect(); disabled.disconnect();});
+  await assert.rejects(unconfigured.prepareTransaction(), /Configure transactionalId/u);
+  await assert.rejects(disabled.prepareTransaction(), /Enable two-phase commit/u);
+
+  const client = transactionClient(t);
+  client.beginTransaction();
+  const failure = new Error('transaction failed');
+  client.transactionFailure = failure;
+  await assert.rejects(client.prepareTransaction(), (error) => error === failure);
+  client.transactionFailure = undefined;
+  client.flush = async () => {client.transactionFailure = failure;};
+  await assert.rejects(client.prepareTransaction(), (error) => error === failure);
+  assert.equal(client.transactionPreparing, false);
+  client.transactionFailure = undefined;
+  client.flush = async () => {};
+  client.ensureProducerIdentity = async () => {};
+  await assert.rejects(client.prepareTransaction(), /producer identity is not initialized/u);
+
+  let release;
+  client.flush = () => new Promise((resolve) => {release = resolve;});
+  const preparing = client.prepareTransaction();
+  await assert.rejects(client.prepareTransaction(), /already being prepared/u);
+  await assert.rejects(client.completeTransaction('9:3'), /preparation to finish/u);
+  await assert.rejects(client.commitTransaction(), /operation to finish/u);
+  client.producerId = 9n;
+  client.transactionProducerIdentity = { producerId: 9n, producerEpoch: 3 };
+  release();
+  assert.equal((await preparing).toString(), '9:3');
+  assert.equal(client.transactionPreparing, false);
+});
+
 test('administrative abort validates metadata and marker responses', async (t) => {
   const client = transactionClient(t);
   const options = { topic: 'orders', partition: 2, producerId: 9n, producerEpoch: 2, coordinatorEpoch: 4 };
