@@ -1387,6 +1387,32 @@ test('leaving consumer members reassign their partitions to the remaining group 
   assert.deepEqual(remaining.assignment?.topicPartitions.flatMap(({ partitions }) => partitions), [0, 1]);
 });
 
+test('consumer leave requests preserve membership when persistence fails', async (t) => {
+  const { coordinator } = await createFixture(t);
+  const groupId = 'leave-persistence';
+  const joined = await coordinator.consumerGroupHeartbeat(1, consumerHeartbeat(groupId, {
+    memberId: 'static-member', instanceId: 'instance',
+  }), 'client', 'localhost');
+  assert.equal(joined.errorCode, 0);
+  const heartbeat = (changes) => coordinator.consumerGroupHeartbeat(1, consumerHeartbeat(groupId, {
+    memberId: joined.memberId, instanceId: 'instance', memberEpoch: -1, subscribedTopicNames: null, ...changes,
+  }), 'client', 'localhost');
+  assert.equal((await heartbeat({ instanceId: 'missing' })).errorCode, 25);
+  assert.equal((await heartbeat({ memberId: 'other' })).errorCode, 82);
+  assert.equal((await heartbeat({ groupId: 'missing-group', instanceId: null })).errorCode, 69);
+  assert.equal((await heartbeat({ memberId: 'missing', instanceId: null })).errorCode, 25);
+
+  const failure = t.mock.method(coordinator, 'appendConsumerGroupRecords', async () => false);
+  assert.equal((await heartbeat({})).errorCode, 15);
+  assert.equal((await heartbeat({ memberEpoch: -2 })).errorCode, 15);
+  const leaving = await coordinator.leaveGroup({ groupId, members: [{ memberId: joined.memberId }] });
+  assert.equal(leaving.errorCode, 15);
+  assert.equal(coordinator.consumerGroups.get(groupId)?.members.has(joined.memberId), true);
+  failure.mock.restore();
+  assert.equal((await heartbeat({})).errorCode, 0);
+  assert.equal(coordinator.consumerGroups.get(groupId)?.members.has(joined.memberId), false);
+});
+
 test('group coordinator migrates classic groups and rejects incompatible share and Streams protocols', async (t) => {
   const { coordinator } = await createFixture(t);
   const classicRequest = {

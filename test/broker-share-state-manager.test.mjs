@@ -335,3 +335,87 @@ test('share state manager reports state topic configuration failures and missing
     logManager.alterTopicConfigs = originalAlterTopicConfigs;
   }
 });
+
+test('share state maintenance snapshots cold partitions, prunes safely, and retries failures', async (t) => {
+  const { logManager } = await createFixture(t);
+  const manager = await KafkaShareStateManager.open(logManager, 1, false, {
+    coldPartitionSnapshotIntervalMs: 1000,
+    stateTopicPruneIntervalMs: 1000,
+  });
+  t.after(() => manager.close());
+  clearTimeout(manager.maintenanceTimer);
+  manager.maintenanceTimer = undefined;
+  const identity = { groupId: 'cold-share-group', topicId: logManager.getTopicId('orders'), partition: 0 };
+  const statePartition = shareCoordinatorPartition(identity.groupId, identity.topicId, identity.partition,
+    logManager.getTopic('__share_group_state').length);
+  const log = logManager.getTopic('__share_group_state')[statePartition];
+  const oldTimestamp = BigInt(Date.now() - 10_000);
+  await manager.writeSnapshot(identity, snapshot({ writeTimestamp: oldTimestamp }));
+  await manager.writeUpdate(identity, {
+    snapshotEpoch: 7, leaderEpoch: 2, startOffset: 13n, deliveryCompleteCount: 2, stateBatches: [],
+  });
+  await manager.runMaintenance();
+  assert.equal(log.logStartOffset, 0n);
+  manager.lastColdSnapshotAt = 0;
+  manager.lastPruneAt = 0;
+  await manager.runMaintenance();
+  assert.equal((await manager.readState(identity)).snapshotEpoch, 8);
+  assert.ok(log.logStartOffset > 0n);
+
+  await manager.writeSnapshot(identity, snapshot({ snapshotEpoch: 9, writeTimestamp: oldTimestamp }));
+  const appendRecord = manager.appendRecord;
+  manager.appendRecord = async () => {throw new Error('snapshot unavailable');};
+  manager.lastColdSnapshotAt = 0;
+  try {
+    await manager.runMaintenance();
+    assert.equal(manager.lastColdSnapshotAt, 0);
+    assert.equal((await manager.readState(identity)).snapshotEpoch, 9);
+  } finally {
+    manager.appendRecord = appendRecord;
+  }
+  await manager.runMaintenance();
+  assert.equal((await manager.readState(identity)).snapshotEpoch, 10);
+  assert.ok(manager.lastColdSnapshotAt > 0);
+});
+
+test('share state writes report replication timeouts and coordinator changes', async (t) => {
+  const { logManager, stateManager } = await createFixture(t);
+  const identity = { groupId: 'replication-share-group', topicId: logManager.getTopicId('orders'), partition: 0 };
+  const statePartition = shareCoordinatorPartition(identity.groupId, identity.topicId, identity.partition,
+    logManager.getTopic('__share_group_state').length);
+  const log = logManager.getTopic('__share_group_state')[statePartition];
+  await stateManager.writeSnapshot(identity, snapshot());
+  const waitForHighWatermark = logManager.waitForHighWatermark;
+  Object.defineProperty(log, 'highWatermark', { configurable: true, get: () => 0n });
+  logManager.waitForHighWatermark = async () => false;
+  try {
+    await assert.rejects(stateManager.writeUpdate(identity, {
+      snapshotEpoch: 7, leaderEpoch: 2, startOffset: 13n, deliveryCompleteCount: 2, stateBatches: [],
+    }), (error) => error.errorCode === 7);
+    assert.equal(log.logEndOffset, 1n);
+  } finally {
+    delete log.highWatermark;
+    logManager.waitForHighWatermark = waitForHighWatermark;
+  }
+  assert.equal((await stateManager.readState(identity)).snapshotEpoch, 7);
+
+  const getMetadata = logManager.getTopicPartitionMetadata;
+  let changed = false;
+  logManager.waitForHighWatermark = async (...args) => {
+    const replicated = await waitForHighWatermark.apply(logManager, args);
+    changed = true;
+    return replicated;
+  };
+  logManager.getTopicPartitionMetadata = function changedMetadata(topic) {
+    const metadata = getMetadata.call(this, topic);
+    return changed && topic === '__share_group_state'
+      ? metadata.map((entry) => ({ ...entry, leaderId: 2 })) : metadata;
+  };
+  try {
+    await assert.rejects(stateManager.deleteState(identity), (error) => error.errorCode === 16);
+  } finally {
+    logManager.waitForHighWatermark = waitForHighWatermark;
+    logManager.getTopicPartitionMetadata = getMetadata;
+  }
+  assert.equal(await stateManager.readState(identity), undefined);
+});
