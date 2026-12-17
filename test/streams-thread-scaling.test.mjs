@@ -147,6 +147,49 @@ test('removal validates timeouts and completes cleanup after a timed out caller'
   assert.ok(events.some(([kind]) => kind === 'close'));
 });
 
+test('removal releases every resource and reports the first failure', async () => {
+  const { runtime, options, state, events } = scalingFixture({ protocol: 'streams', guarantee: 'exactly_once_v2' });
+  await runtime.addStreamThread();
+  state.failRefresh = true;
+  state.failClose = true;
+  options.workerClients[1].disconnectAsync = async () => {
+    events.push(['disconnect', 'worker-1']);
+    throw new Error('disconnect failed');
+  };
+  await assert.rejects(runtime.removeStreamThread(), /refresh failed/u);
+  await runtime.waitForPendingScaleChanges();
+  assert.equal(runtime.threadCount, 1);
+  assert.equal(options.transactionClients.has(1), false);
+  assert.ok(events.some(([kind, name]) => kind === 'disconnect' && name === 'worker-1'));
+  assert.ok(events.some(([kind, name]) => kind === 'disconnect' && name === 'transaction-1'));
+  assert.ok(events.some(([kind, message]) => kind === 'failure' && message === 'refresh failed'));
+});
+
+test('scaling stops cleanly when shutdown begins during an operation', async () => {
+  const adding = scalingFixture();
+  const createConsumer = adding.options.createConsumer;
+  adding.options.createConsumer = (client, index) => {
+    const consumer = createConsumer(client, index);
+    consumer.subscribe = async () => {adding.state.running = false;};
+    return consumer;
+  };
+  assert.equal(await adding.runtime.addStreamThread(), undefined);
+  assert.equal(adding.runtime.threadCount, 1);
+  assert.deepEqual(adding.events.find(([kind]) => kind === 'close'),
+    ['close', 1, { groupMembershipOperation: 'LEAVE_GROUP' }]);
+
+  const removing = scalingFixture();
+  let release;
+  removing.state.stopGate = new Promise((resolve) => {release = resolve;});
+  const pending = removing.runtime.removeStreamThread();
+  await Promise.resolve();
+  removing.state.running = false;
+  release();
+  assert.equal(await pending, undefined);
+  assert.equal(removing.runtime.threadCount, 1);
+  assert.equal(removing.events.some(([kind]) => kind === 'close'), false);
+});
+
 test('thread exception handling requests application shutdown and validates actions', () => {
   const { runtime, state, events } = scalingFixture();
   const failure = new Error('worker failed');
