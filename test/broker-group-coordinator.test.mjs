@@ -1413,6 +1413,116 @@ test('consumer leave requests preserve membership when persistence fails', async
   assert.equal(coordinator.consumerGroups.get(groupId)?.members.has(joined.memberId), false);
 });
 
+test('modern group batch leaves report individual identities and preserve members on failure', async (t) => {
+  const { coordinator } = await createFixture(t);
+  const groupId = 'batch-modern-leave';
+  const dynamic = await coordinator.consumerGroupHeartbeat(1, consumerHeartbeat(groupId, {
+    memberId: 'dynamic',
+  }), 'dynamic', 'localhost');
+  const fixed = await coordinator.consumerGroupHeartbeat(1, consumerHeartbeat(groupId, {
+    memberId: 'fixed', instanceId: 'instance',
+  }), 'fixed', 'localhost');
+  assert.equal(dynamic.errorCode, 0);
+  assert.equal(fixed.errorCode, 0);
+  const request = { groupId, members: [
+    { memberId: 'wrong', groupInstanceId: 'instance' },
+    { memberId: 'missing' },
+    { memberId: dynamic.memberId },
+    { memberId: '', groupInstanceId: 'instance' },
+  ] };
+  const append = t.mock.method(coordinator, 'appendConsumerGroupRecords', async () => false);
+  const failed = await coordinator.leaveGroup(request);
+  assert.equal(failed.errorCode, 15);
+  assert.deepEqual(failed.members.map(({ errorCode }) => errorCode), [82, 25, 0, 0]);
+  assert.equal(coordinator.consumerGroups.get(groupId).members.size, 2);
+  append.mock.restore();
+  const left = await coordinator.leaveGroup(request);
+  assert.equal(left.errorCode, 0);
+  assert.deepEqual(left.members.map(({ errorCode }) => errorCode), [82, 25, 0, 0]);
+  assert.equal(coordinator.consumerGroups.get(groupId).members.size, 0);
+  assert.equal((await coordinator.consumerGroupCoordinator.leaveClassicGroup({
+    groupId: 'absent', members: [{ memberId: 'missing' }],
+  })).members[0].errorCode, 25);
+});
+
+test('pending consumer assignments retry when the coordinator is unavailable', async (t) => {
+  const { coordinator } = await createFixture(t);
+  const groupId = 'pending-assignment-retry';
+  const joined = await coordinator.consumerGroupHeartbeat(1, consumerHeartbeat(groupId, {
+    memberId: 'member',
+  }), 'client', 'localhost');
+  assert.equal(joined.errorCode, 0);
+  const group = coordinator.consumerGroups.get(groupId);
+  group.assignmentEpoch = group.groupEpoch - 1;
+  const runtime = coordinator.consumerGroupCoordinator;
+  runtime.schedulePendingConsumerGroupAssignment(groupId);
+  const pending = runtime.pendingAssignments.get(groupId);
+  assert.ok(pending);
+  const clearPendingTimer = () => {
+    clearTimeout(pending.timer);
+    pending.timer = undefined;
+  };
+  const available = t.mock.method(coordinator, 'isCoordinatorAvailable', () => false);
+  for (const expectedDelay of [2000, 4000]) {
+    clearPendingTimer();
+    await runtime.completePendingConsumerGroupAssignment(groupId, pending);
+    assert.equal(pending.retryDelayMs, expectedDelay);
+    assert.equal(pending.running, false);
+    assert.ok(pending.timer);
+  }
+  available.mock.restore();
+  clearPendingTimer();
+  await runtime.completePendingConsumerGroupAssignment(groupId, pending);
+  assert.equal(runtime.pendingAssignments.has(groupId), false);
+  const restored = coordinator.consumerGroups.get(groupId);
+  assert.equal(restored.assignmentEpoch, restored.groupEpoch);
+});
+
+test('classic members in modern groups retry expired join and sync deadlines', async (t) => {
+  const { coordinator } = await createFixture(t, { initialRebalanceDelayMs: 0 });
+  const runtime = coordinator.consumerGroupCoordinator;
+  for (const kind of ['Join', 'Sync']) {
+    const groupId = `classic-${kind.toLowerCase()}-retry`;
+    const classic = await coordinator.joinGroup({
+      groupId, apiVersion: 1, memberId: '', sessionTimeoutMs: 60_000, rebalanceTimeoutMs: 10_000,
+      protocolType: 'consumer', protocols: [{ name: 'range', metadata: encodeConsumerSubscriptionV0(['orders']) }],
+    });
+    assert.equal(classic.errorCode, 0);
+    const synced = await coordinator.syncGroup({
+      groupId, generationId: classic.generationId, memberId: classic.memberId,
+      assignments: [{ memberId: classic.memberId, assignment: encodeConsumerAssignmentV0([]) }],
+    });
+    assert.equal(synced.errorCode, 0);
+    const modern = await coordinator.consumerGroupHeartbeat(1, consumerHeartbeat(groupId, {
+      memberId: 'modern',
+    }), 'modern', 'localhost');
+    assert.equal(modern.errorCode, 0);
+    assert.ok(coordinator.consumerGroups.get(groupId).members.get(classic.memberId).metadata.classicMemberMetadata);
+    runtime[`cancelClassic${kind}Timeout`](groupId, classic.memberId);
+    const schedule = kind === 'Join' ? 'scheduleClassicJoinTimeoutIfAbsent' : 'scheduleClassicSyncTimeout';
+    runtime[schedule](groupId, classic.memberId, 60_000);
+    const timeouts = runtime[`classic${kind}Timeouts`];
+    const timeout = timeouts.get(groupId).get(classic.memberId);
+    const clearTimer = () => {clearTimeout(timeout.timer); timeout.timer = undefined;};
+    const expire = () => runtime[`expireClassic${kind}Timeout`](groupId, classic.memberId, timeout);
+    clearTimer();
+    const available = t.mock.method(coordinator, 'isCoordinatorAvailable', () => false);
+    try {
+      await expire();
+      assert.equal(timeout.retryDelayMs, 2000);
+      assert.ok(timeout.timer);
+      assert.equal(coordinator.consumerGroups.get(groupId).members.has(classic.memberId), true);
+    } finally {
+      available.mock.restore();
+    }
+    clearTimer();
+    await expire();
+    assert.equal(timeouts.get(groupId)?.has(classic.memberId) ?? false, false);
+    assert.equal(coordinator.consumerGroups.get(groupId).members.has(classic.memberId), false);
+    assert.equal(coordinator.consumerGroups.get(groupId).members.has(modern.memberId), true);
+  }
+});
+
 test('group coordinator migrates classic groups and rejects incompatible share and Streams protocols', async (t) => {
   const { coordinator } = await createFixture(t);
   const classicRequest = {
