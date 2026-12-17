@@ -313,7 +313,7 @@ export class KafkaShareStateManager {
       const update: KafkaShareUpdateValue = {
         snapshotEpoch: current.snapshotEpoch,
         leaderEpoch: current.leaderEpoch < 0 ? partition.leaderEpoch : current.leaderEpoch,
-        startOffset: partition.startOffset,
+        startOffset,
         deliveryCompleteCount,
         stateBatches: partition.stateBatches as readonly KafkaShareStateApiBatch[],
       };

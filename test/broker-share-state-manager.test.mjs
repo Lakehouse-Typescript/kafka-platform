@@ -419,3 +419,64 @@ test('share state writes report replication timeouts and coordinator changes', a
   }
   assert.equal(await stateManager.readState(identity), undefined);
 });
+
+test('leader epoch changes write updates and then snapshots at the configured threshold', async (t) => {
+  const { logManager } = await createFixture(t);
+  const manager = await KafkaShareStateManager.open(logManager, 1, false, {
+    snapshotUpdateRecordsPerSnapshot: 1,
+  });
+  const identity = { groupId: 'leader-epochs', topicId: logManager.getTopicId('orders'), partition: 0 };
+  try {
+    assert.equal(await manager.initializeCoordinatorState(identity, 2, -1n), 0);
+    const first = await manager.readCoordinatorState(identity, 0);
+    assert.equal(first.errorCode, 0);
+    assert.equal(first.state.snapshotEpoch, 0);
+    assert.equal(first.state.leaderEpoch, 0);
+    assert.equal(first.state.deliveryCompleteCount, -1);
+
+    const second = await manager.readCoordinatorState(identity, 1);
+    assert.equal(second.errorCode, 0);
+    assert.equal(second.state.snapshotEpoch, 1);
+    assert.equal(second.state.leaderEpoch, 1);
+    assert.equal((await manager.readCoordinatorState(identity, 0)).errorCode, 74);
+
+    const update = { stateEpoch: 2, leaderEpoch: 1, startOffset: 10n,
+      deliveryCompleteCount: 3, stateBatches: [] };
+    assert.equal(await manager.writeCoordinatorState(identity, update), 0);
+    assert.equal(await manager.writeCoordinatorState(identity, { ...update, deliveryCompleteCount: 1 }), 0);
+    assert.equal((await manager.readState(identity)).deliveryCompleteCount, 3);
+    assert.equal(await manager.writeCoordinatorState(identity, { ...update, startOffset: 5n }), 0);
+    assert.equal((await manager.readState(identity)).startOffset, 10n);
+    assert.equal(await manager.writeCoordinatorState(identity, { ...update, stateEpoch: 1 }), 124);
+  } finally {
+    await manager.close();
+  }
+});
+
+test('leader epoch changes report timeouts for both update and snapshot writes', async (t) => {
+  for (const threshold of [0, 2]) {
+    await t.test(`snapshot threshold ${threshold}`, async (t) => {
+      const { logManager } = await createFixture(t);
+      const manager = await KafkaShareStateManager.open(logManager, 1, false, {
+        snapshotUpdateRecordsPerSnapshot: threshold,
+      });
+      const identity = { groupId: 'leader-timeout', topicId: logManager.getTopicId('orders'), partition: 0 };
+      const logs = logManager.getTopic('__share_group_state');
+      const partition = shareCoordinatorPartition(identity.groupId, identity.topicId, identity.partition, logs.length);
+      const log = logs[partition];
+      const waitForHighWatermark = logManager.waitForHighWatermark;
+      try {
+        assert.equal(await manager.initializeCoordinatorState(identity, 0, 0n), 0);
+        const highWatermark = log.highWatermark;
+        Object.defineProperty(log, 'highWatermark', { configurable: true, get: () => highWatermark });
+        logManager.waitForHighWatermark = async () => false;
+        assert.deepEqual(await manager.readCoordinatorState(identity, 1), { errorCode: 7 });
+        assert.equal((await manager.readState(identity)).leaderEpoch, -1);
+      } finally {
+        delete log.highWatermark;
+        logManager.waitForHighWatermark = waitForHighWatermark;
+        await manager.close();
+      }
+    });
+  }
+});
