@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -181,4 +181,86 @@ test('storage loader rejects bootstrap state without a usable controller endpoin
   await mkdir(metadataDirectory);
   await writeFile(join(metadataDirectory, '00000000000000000000-0000000000.checkpoint'), snapshot);
   await assert.rejects(loadKafkaStorageIdentity(directory), /is invalid/u);
+});
+
+test('format and load static and uninitialized KRaft storage', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'kafka-storage-quorums-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const staticControllerVoters = [
+    { nodeId: 1, endpoints: [{ ...endpoint, host: 'first.local' }] },
+    { nodeId: 2, endpoints: [endpoint] },
+  ];
+  const options = { clusterId, nodeId: 2, logDirectory: join(root, 'static') };
+  const identity = await formatKafkaStorage({ ...options, staticControllerVoters });
+  assert.equal(identity.kraftVersion, 0);
+  assert.deepEqual(identity.controllerEndpoint, endpoint);
+  assert.equal(identity.controllerVoters[0].directoryId, 'AAAAAAAAAAAAAAAAAAAAAA');
+  await assert.rejects(loadKafkaStorageIdentity(options.logDirectory), (error) =>
+    /Static KRaft startup requires/u.test(error.cause?.message));
+  assert.deepEqual(await loadKafkaStorageIdentity(options.logDirectory, { staticControllerVoters }), identity);
+
+  const uninitialized = join(root, 'uninitialized');
+  const empty = await formatKafkaStorage({ ...options, logDirectory: uninitialized, noInitialControllers: true,
+    controllerEndpoint: endpoint });
+  assert.deepEqual(empty.controllerVoters, []);
+  assert.deepEqual(await loadKafkaStorageIdentity(uninitialized), empty);
+  await assert.rejects(loadKafkaStorageIdentity(uninitialized, { staticControllerVoters }), (error) =>
+    /Dynamic KRaft startup cannot/u.test(error.cause?.message));
+});
+
+test('reformatting preserves existing identities and formats only new directories', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'kafka-storage-reformat-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const logDirectory = join(root, 'metadata');
+  const firstData = join(root, 'data-a');
+  const nextData = join(root, 'data-b');
+  const options = { clusterId, nodeId: 2, logDirectory, controllerEndpoint: endpoint };
+  const original = await formatKafkaStorage({ ...options, logDirectories: [firstData] });
+  const savedMetadata = await readFile(join(logDirectory, 'meta.properties'), 'utf8');
+  const repeated = await formatKafkaStorage({ ...options, controllerEndpoint: { ...endpoint, port: 9094 },
+    logDirectories: [firstData, nextData], ignoreFormatted: true });
+  assert.deepEqual(repeated, original);
+  assert.equal(await readFile(join(logDirectory, 'meta.properties'), 'utf8'), savedMetadata);
+  const dataIds = await Promise.all([firstData, nextData].map(async (path) =>
+    (await loadKafkaStorageDirectoryIdentity(path)).directoryId));
+  assert.equal(new Set([original.directoryId, ...dataIds]).size, 3);
+  assert.deepEqual(await formatKafkaStorage({ ...options, logDirectories: [firstData, nextData],
+    ignoreFormatted: true }), original);
+
+  await assert.rejects(formatKafkaStorage({ ...options, clusterId: 'AwMDAwMDAwMDAwMDAwMDAw',
+    ignoreFormatted: true }), /different cluster/u);
+  await assert.rejects(formatKafkaStorage({ ...options, nodeId: 3, ignoreFormatted: true }), /different node/u);
+  const alias = join(root, 'alias');
+  await symlink(logDirectory, alias);
+  await assert.rejects(formatKafkaStorage({ ...options, logDirectories: [alias], ignoreFormatted: true }), /already listed/u);
+  const duplicate = join(root, 'duplicate');
+  await mkdir(duplicate);
+  await writeFile(join(duplicate, 'meta.properties'), savedMetadata);
+  await assert.rejects(formatKafkaStorage({ ...options, logDirectories: [duplicate], ignoreFormatted: true }),
+    /share a directory ID/u);
+  const occupied = join(root, 'occupied');
+  await mkdir(occupied);
+  await writeFile(join(occupied, 'other'), 'data');
+  await assert.rejects(formatKafkaStorage({ ...options, logDirectories: [occupied], ignoreFormatted: true }),
+    /must be empty/u);
+});
+
+test('format validates mutually exclusive quorum settings and option types', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'kafka-storage-options-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const options = { clusterId, nodeId: 2, logDirectory: join(root, 'store') };
+  const staticControllerVoters = [{ nodeId: 2, endpoints: [endpoint] }];
+  const controllerVoters = [{ nodeId: 2, directoryId, endpoints: [endpoint],
+    minSupportedKRaftVersion: 0, maxSupportedKRaftVersion: 1 }];
+  for (const [overrides, message] of [
+    [{ staticControllerVoters, controllerVoters }, /cannot combine/u],
+    [{ noInitialControllers: true, controllerVoters }, /cannot combine/u],
+    [{ noInitialControllers: true, staticControllerVoters }, /static quorum/u],
+    [{ kraftVersion: 0 }, /requires controller.quorum.voters/u],
+    [{ kraftVersion: 1, staticControllerVoters }, /cannot include/u],
+    [{ kraftVersion: 2 }, /supports KRaft versions/u],
+    [{ ignoreFormatted: 'true' }, /boolean values/u],
+    [{ noInitialControllers: 'true' }, /boolean values/u],
+    [{ logDirectories: Array(1000).fill('path') }, /list of non-empty paths/u],
+  ]) {await assert.rejects(formatKafkaStorage({ ...options, ...overrides }), message);}
 });

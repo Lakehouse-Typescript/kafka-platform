@@ -179,3 +179,17 @@ test('CHECK handles typed substring indexes, decimal casts and membership nulls'
     'CAST(amount AS INT) > 0', 'CAST(amount AS BOOLEAN) = TRUE',
   ]) {assert.throws(() => check(sql), undefined, sql);}
 });
+
+test('membership null checks account for null elements and empty collections', () => {
+  const nullableList = check('(age IN scores) IS NULL').expr;
+  assert.match(nullableList, /size\(this\.scores\) > 0/u);
+  assert.match(nullableList, /this\.scores\.exists\(v, dyn\(v\) == null\)/u);
+  assert.match(nullableList, /!\(\(this\.age in this\.scores\)\)/u);
+  assert.equal(check('(age NOT IN scores) IS NULL').expr, nullableList);
+  const literalList = check('(age IN (1, 2, NULL)) IS NULL').expr;
+  assert.match(literalList, /!\(\(this\.age in \[1, 2, null\]\)\)/u);
+  assert.doesNotMatch(check('(age IN (1, 2, 3)) IS NULL').expr, / in /u);
+  assert.match(check('(name IN labels) IS NOT NULL').expr, /size\(this\.labels\) > 0/u);
+  assert.match(check('(name IN tags) IS NULL').expr, /size\(this\.tags\) > 0/u);
+  assert.match(check('(1 IN scores) IS NULL').expr, /this\.scores\.exists/u);
+});

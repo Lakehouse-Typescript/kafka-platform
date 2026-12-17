@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { KafkaBrokerServer } from '../dist/broker/server.js';
+import { KafkaClient } from '../dist/client/index.js';
 import { formatKafkaStorage } from '../dist/storage/storage-format.js';
 
 async function run(command, args, input = '') {
@@ -145,6 +146,160 @@ test('topic and console commands validate their arguments', { timeout: 180_000 }
       const result = await run(name, args);
       assert.equal(result.code, code, `${name} ${args.join(' ')}: ${result.stderr}`);
       assert.match(result.stdout + result.stderr, expected);
+    }));
+  }
+});
+
+test('config, group and transaction commands cover administrative workflows', { timeout: 240_000 }, async (t) => {
+  const address = await startBroker(t);
+  const root = await mkdtemp(join(tmpdir(), 'kafka-cli-admin-'));
+  t.after(() => rm(root, {recursive: true, force: true}));
+  const command = async (name, args) => {
+    const result = await run(name, ['--bootstrap-server', address, ...args]);
+    assert.equal(result.code, 0, `${name} ${args.join(' ')}: ${result.stderr}`);
+    return result.stdout;
+  };
+  const configs = (...args) => command('kafka-configs', args);
+  const client = new KafkaClient({brokers: [address], enableMetricsPush: false});
+  t.after(() => client.disconnect());
+  await client.connect();
+  await client.createTopics({topics: [{name: 'admin-cli', numPartitions: 2, replicationFactor: 1}]});
+  await client.send({topic: 'admin-cli', messages: [
+    {partition: 0, value: 'one'}, {partition: 0, value: 'two'}, {partition: 1, value: 'three'},
+  ]});
+
+  assert.match(await configs('--describe', '--entity-type', 'topics', '--include-synonyms', '--include-documentation'), /admin-cli/u);
+  assert.match(await configs('--describe', '--entity-type', 'brokers', '--entity-name', '1', '--config', 'log.retention.ms'),
+    /log.retention.ms/u);
+  assert.match(await configs('--describe', '--broker-logger', '1', '--config', 'kafka.server'), /broker logger/u);
+  assert.match(await configs('--alter', '--broker-logger', '1', '--add-config', 'kafka.server=DEBUG', '--validate-only'), /Validated/u);
+  const properties = join(root, 'configs.properties');
+  await writeFile(properties, 'retention.ms=45000\n');
+  assert.match(await configs('--alter', '--entity-type', 'topics', '--entity-name', 'admin-cli', '--add-config-file', properties), /Updated/u);
+  assert.match(await configs('--describe', '--entity-type', 'topics', '--entity-name', 'admin-cli', '--config', 'retention.ms'), /45000/u);
+  assert.match(await configs('--alter', '--entity-type', 'topics', '--entity-name', 'admin-cli', '--delete-config', 'retention.ms'), /Updated/u);
+  assert.match(await configs('--alter', '--entity-type', 'groups', '--entity-name', 'workers',
+    '--add-config', 'streams.num.standby.replicas=1'), /Updated/u);
+  assert.match(await configs('--describe', '--entity-type', 'groups', '--entity-name', 'workers'), /streams.num.standby.replicas=1/u);
+
+  const quota = ['--entity-type', 'clients', '--entity-name', 'cli-client'];
+  assert.match(await configs('--alter', ...quota, '--add-config', 'request_percentage=25', '--validate-only'), /Validated quota/u);
+  assert.match(await configs('--alter', ...quota, '--add-config', 'request_percentage=25'), /Updated quota/u);
+  assert.match(await configs('--describe', ...quota), /client-id 'cli-client'.*request_percentage=25/u);
+  assert.match(await configs('--describe', '--entity-type', 'clients'), /cli-client/u);
+  assert.match(await configs('--alter', ...quota, '--delete-config', 'request_percentage'), /Updated quota/u);
+  assert.match(await configs('--alter', '--entity-type', 'ips', '--entity-default',
+    '--add-config', 'connection_creation_rate=5', '--validate-only'), /default ip/u);
+
+  const passwordFile = join(root, 'password');
+  await writeFile(passwordFile, 'temporary-test-password\n');
+  const user = ['--entity-type', 'users', '--entity-name', 'cli-user'];
+  assert.match(await configs('--alter', ...user, '--password-file', passwordFile,
+    '--add-config', 'SCRAM-SHA-256=[iterations=4096]'), /Updated SCRAM/u);
+  assert.match(await configs('--describe', '--scram', ...user), /cli-user\s+SCRAM-SHA-256\s+4096/u);
+  assert.match(await configs('--describe', '--scram', '--entity-type', 'users'), /cli-user/u);
+  assert.match(await configs('--alter', ...user, '--delete-config', 'SCRAM-SHA-256'), /Updated SCRAM/u);
+
+  const group = await command('kafka-console-consumer', ['--topic', 'admin-cli', '--group', 'admin-cli-group',
+    '--from-beginning', '--max-messages', '1', '--timeout-ms', '30000']);
+  assert.match(group, /one|three/u);
+  const groups = (...args) => command('kafka-consumer-groups', args);
+  assert.match(await groups('--describe', '--group', 'admin-cli-group', '--members'), /GROUP\s+CONSUMER-ID/u);
+  for (const target of [['--to-current'], ['--shift-by=100'], ['--shift-by=-100'], ['--to-offset', '999'],
+    ['--to-datetime', '1970-01-02T00:00:00Z'], ['--by-duration', 'PT1S']]) {
+    assert.match(await groups('--reset-offsets', '--group', 'admin-cli-group', '--topic', 'admin-cli:0',
+      ...target, '--dry-run'), /admin-cli\s+0/u);
+  }
+  const offsetFile = join(root, 'offsets.csv');
+  await writeFile(offsetFile, 'topic,partition,offset\nadmin-cli,0,1\nadmin-cli,1,1\n');
+  assert.equal(await groups('--reset-offsets', '--group', 'admin-cli-group', '--from-file', offsetFile, '--export'),
+    'admin-cli,0,1\nadmin-cli,1,1\n');
+  assert.match(await groups('--reset-offsets', '--group', 'admin-cli-group', '--from-file', offsetFile, '--execute'), /Reset 2 offsets/u);
+  assert.match(await groups('--reset-offsets', '--group', 'admin-cli-group', '--all-topics', '--to-current', '--export'), /admin-cli/u);
+
+  const producer = new KafkaClient({brokers: [address], transactionalId: 'cli-transaction', enableMetricsPush: false});
+  t.after(() => producer.disconnect());
+  await producer.connect();
+  producer.beginTransaction();
+  await producer.send({topic: 'admin-cli', messages: [{partition: 0, value: 'transactional'}]});
+  const transactions = (...args) => command('kafka-transactions', args);
+  assert.match(await transactions('list', '--transactional-id-pattern', 'cli-.*', '--state-filter', 'Ongoing'), /cli-transaction/u);
+  assert.match(await transactions('describe', '--transactional-id', 'cli-transaction'), /cli-transaction.*Ongoing/u);
+  assert.match(await transactions('describe-producers', '--topic', 'admin-cli', '--partition', '0', '--broker-id', '1'), /ProducerId/u);
+  const hanging = await transactions('find-hanging', '--topic', 'admin-cli', '--partition', '0', '--max-transaction-timeout', '0');
+  assert.equal(hanging.trim().split('\n').length, 2);
+  assert.match(await transactions('abort', '--topic', 'admin-cli', '--partition', '0', '--start-offset', '2'), /Aborted transaction/u);
+  assert.match(await transactions('find-hanging', '--broker-id', '1', '--max-transaction-timeout', '0'), /StartOffset/u);
+
+  const explicit = new KafkaClient({brokers: [address], transactionalId: 'cli-explicit', enableMetricsPush: false});
+  t.after(() => explicit.disconnect());
+  await explicit.connect();
+  explicit.beginTransaction();
+  await explicit.send({topic: 'admin-cli', messages: [{partition: 1, value: 'explicit'}]});
+  const producers = await client.admin.topics.describeProducers({topics: [{name: 'admin-cli', partitionIndexes: [1]}]});
+  const active = producers.topics[0].partitions[0].activeProducers.find(({currentTxnStartOffset}) => currentTxnStartOffset >= 0n);
+  assert.ok(active);
+  assert.match(await transactions('abort', '--topic', 'admin-cli', '--partition', '1', '--producer-id',
+    String(active.producerId), '--producer-epoch', String(active.producerEpoch),
+    `--coordinator-epoch=${active.coordinatorEpoch}`), /Aborted transaction/u);
+
+  const forced = new KafkaClient({brokers: [address], transactionalId: 'cli-forced', enableMetricsPush: false});
+  t.after(() => forced.disconnect());
+  await forced.connect();
+  forced.beginTransaction();
+  await forced.send({topic: 'admin-cli', messages: [{partition: 0, value: 'forced'}]});
+  assert.match(await transactions('force-terminate', '--transactional-id', 'cli-forced'), /Terminated transaction cli-forced/u);
+});
+
+test('administrative commands validate conflicting and malformed options', { timeout: 240_000 }, async () => {
+  const cases = [
+    ['kafka-configs', ['--help'], 0, /Usage: kafka-configs/u],
+    ['kafka-configs', ['--list', '--describe'], 1, /Choose exactly one/u],
+    ['kafka-configs', ['--list', '--entity-type', 'unknown'], 1, /Unsupported configuration entity/u],
+    ['kafka-configs', ['--list', '--entity-type', 'topics', '--entity-name', 'x'], 1, /--list accepts/u],
+    ['kafka-configs', ['--list', '--entity-type', 'clients'], 1, /use --describe/u],
+    ['kafka-configs', ['--describe', '--entity-type', 'topics', '--entity-default'], 1, /supported for broker/u],
+    ['kafka-configs', ['--describe', '--entity-type', 'topics', '--entity-name', 'x', '--validate-only'], 1, /Alter options/u],
+    ['kafka-configs', ['--alter', '--entity-type', 'topics'], 1, /requires --entity-name/u],
+    ['kafka-configs', ['--alter', '--entity-type', 'topics', '--entity-name', 'x', '--add-config', 'broken'], 1, /expected name=value/u],
+    ['kafka-configs', ['--alter', '--entity-type', 'topics', '--entity-name', 'x', '--add-config', 'x=[a'], 1, /Invalid config assignment/u],
+    ['kafka-configs', ['--alter', '--entity-type', 'topics', '--entity-name', 'x', '--add-config', 'x=1,x=2'], 1, /only once/u],
+    ['kafka-configs', ['--alter', '--entity-type', 'topics', '--entity-name', 'x', '--config-operation', 'bad', '--add-config', 'x=1'], 1, /config-operation must/u],
+    ['kafka-configs', ['--alter', '--entity-type', 'clients', '--add-config', 'request_percentage=1'], 1, /requires --entity-name/u],
+    ['kafka-configs', ['--alter', '--entity-type', 'clients', '--entity-name', 'x', '--add-config', 'request_percentage=NaN'], 1, /finite numeric/u],
+    ['kafka-configs', ['--describe', '--scram', '--entity-type', 'topics'], 1, /--scram requires/u],
+    ['kafka-configs', ['--alter', '--scram', '--entity-type', 'users'], 1, /requires --entity-name/u],
+    ['kafka-configs', ['--alter', '--entity-type', 'users', '--entity-name', 'x', '--add-config', 'SCRAM-SHA-256=plain'], 1, /bracketed/u],
+    ['kafka-configs', ['--alter', '--entity-type', 'users', '--entity-name', 'x', '--add-config', 'SCRAM-SHA-256=[password=x,iterations=2]'], 1, /iterations must be between/u],
+    ['kafka-consumer-groups', ['--help'], 0, /Usage: kafka-consumer-groups/u],
+    ['kafka-consumer-groups', ['--describe'], 1, /requires one or more --group/u],
+    ['kafka-consumer-groups', ['--describe', '--group', 'x', '--state', '--members'], 1, /mutually exclusive/u],
+    ['kafka-consumer-groups', ['--delete', '--group', 'x', '--topic', 't'], 1, /accepts only --group/u],
+    ['kafka-consumer-groups', ['--delete-offsets', '--group', 'x'], 1, /requires --group and/u],
+    ['kafka-consumer-groups', ['--reset-offsets', '--group', 'x', '--topic', 't', '--to-earliest', '--to-latest'], 1, /Choose exactly one offset target/u],
+    ['kafka-consumer-groups', ['--reset-offsets', '--group', 'x', '--topic', 't', '--shift-by=abc'], 1, /shift-by must/u],
+    ['kafka-consumer-groups', ['--reset-offsets', '--group', 'x', '--topic', 't', '--to-offset=-1'], 1, /to-offset must be between/u],
+    ['kafka-consumer-groups', ['--reset-offsets', '--group', 'x', '--topic', 't', '--to-datetime', 'bad'], 1, /valid date/u],
+    ['kafka-consumer-groups', ['--reset-offsets', '--group', 'x', '--topic', 't', '--by-duration', 'P'], 1, /ISO-8601/u],
+    ['kafka-consumer-groups', ['--reset-offsets', '--group', 'x', '--topic', 't', '--to-current', '--dry-run', '--execute'], 1, /cannot be combined/u],
+    ['kafka-consumer-groups', ['--reset-offsets', '--group', 'x', '--topic', 't', '--from-file', 'file'], 1, /supplies its own/u],
+    ['kafka-transactions', ['--help'], 0, /Usage: kafka-transactions/u],
+    ['kafka-transactions', ['--version'], 0, /\d+\.\d+/u],
+    ['kafka-transactions', ['unknown'], 1, /Unknown kafka-transactions command/u],
+    ['kafka-transactions', ['list', '--topic', 't'], 1, /not valid with list/u],
+    ['kafka-transactions', ['list', '--producer-id-filter=-1'], 1, /outside its supported INT64/u],
+    ['kafka-transactions', ['list', '--duration-filter', 'bad'], 1, /must be an integer/u],
+    ['kafka-transactions', ['describe-producers', '--topic', 't'], 1, /requires both/u],
+    ['kafka-transactions', ['find-hanging'], 1, /requires either/u],
+    ['kafka-transactions', ['find-hanging', '--broker-id', '1', '--partition', '0'], 1, /requires --topic/u],
+    ['kafka-transactions', ['abort', '--topic', 't', '--partition', '0', '--start-offset', '1', '--producer-id', '1'], 1, /cannot be combined/u],
+    ['kafka-transactions', ['abort', '--topic', 't', '--partition', '0', '--producer-id', '1', '--producer-epoch', '40000', '--coordinator-epoch', '0'], 1, /outside its supported range/u],
+  ];
+  for (let index = 0; index < cases.length; index += 6) {
+    await Promise.all(cases.slice(index, index + 6).map(async ([name, args, code, message]) => {
+      const result = await run(name, ['--bootstrap-server', 'localhost:1', ...args]);
+      assert.equal(result.code, code, `${name} ${args.join(' ')}: ${result.stderr}`);
+      assert.match(result.stdout + result.stderr, message, `${name} ${args.join(' ')}`);
     }));
   }
 });

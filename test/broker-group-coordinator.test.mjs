@@ -5942,3 +5942,97 @@ test('mixed consumer groups validate classic sync and honor cancellation', async
     current.metadata.classicMemberMetadata = metadata;
   }
 });
+
+test('classic requests retry when deletion or a tombstone starts inside the partition mutation', async (t) => {
+  const { coordinator } = await createFixture(t, { initialRebalanceDelayMs: 0 });
+  const mutate = coordinator.withOffsetPartitionMutation;
+  const runDuringDeletion = async (groupId, kind, operation) => {
+    const pending = kind === 'tombstone' ? coordinator.pendingClassicGroupTombstones : coordinator.pendingGroupDeletions;
+    let injected = false;
+    coordinator.withOffsetPartitionMutation = function (partition, mutation) {
+      return mutate.call(this, partition, async () => {
+        if (!injected) {
+          injected = true;
+          let finish;
+          pending.set(groupId, new Promise((resolve) => {finish = resolve;}));
+          setImmediate(() => {pending.delete(groupId); finish(true);});
+        }
+        return mutation();
+      });
+    };
+    try {
+      const result = await operation();
+      assert.equal(injected, true);
+      return result;
+    } finally {
+      coordinator.withOffsetPartitionMutation = mutate;
+      pending.delete(groupId);
+    }
+  };
+  for (const kind of ['tombstone', 'deletion']) {
+    const groupId = `classic-pending-${kind}`;
+    const request = {groupId, apiVersion: 1, memberId: '', sessionTimeoutMs: 60_000, rebalanceTimeoutMs: 100,
+      protocolType: 'consumer', protocols: [{name: 'range', metadata: encodeConsumerSubscriptionV0(['orders'])}]};
+    const joined = await runDuringDeletion(groupId, kind, () => coordinator.joinGroup(request));
+    assert.equal(joined.errorCode, 0);
+    const sync = {groupId, generationId: joined.generationId, memberId: joined.memberId,
+      assignments: [{memberId: joined.memberId, assignment: encodeConsumerAssignmentV0([])}]};
+    assert.equal((await runDuringDeletion(groupId, kind, () => coordinator.syncGroup(sync))).errorCode, 0);
+    const left = await runDuringDeletion(groupId, kind, () => coordinator.leaveGroup({groupId, members: [{memberId: 'missing'}]}));
+    assert.equal(left.errorCode, 0);
+    assert.equal(left.members[0].errorCode, 25);
+  }
+});
+
+test('classic initial rebalance extends its delay when another member joins', async (t) => {
+  const { coordinator } = await createFixture(t, {initialRebalanceDelayMs: 17});
+  const originalTimeout = globalThis.setTimeout;
+  const delays = [];
+  globalThis.setTimeout = (callback, delay, ...args) => {
+    if (delay !== 17) {return originalTimeout(callback, delay, ...args);}
+    const timer = originalTimeout(callback, 60_000, ...args);
+    delays.push({callback, timer});
+    return timer;
+  };
+  const waitFor = async (condition) => {
+    const deadline = Date.now() + 5000;
+    while (!condition()) {
+      assert.ok(Date.now() < deadline, 'timed out waiting for rebalance state');
+      await new Promise(setImmediate);
+    }
+  };
+  const groupId = 'initial-delay-extension';
+  const request = {groupId, apiVersion: 1, memberId: '', sessionTimeoutMs: 60_000, rebalanceTimeoutMs: 80,
+    protocolType: 'consumer', protocols: [{name: 'range', metadata: encodeConsumerSubscriptionV0(['orders'])}]};
+  try {
+    const first = coordinator.joinGroup(request);
+    await waitFor(() => coordinator.groups.get(groupId)?.joinWaiters.length === 1);
+    const second = coordinator.joinGroup(request);
+    await waitFor(() => coordinator.groups.get(groupId)?.joinWaiters.length === 2);
+    const group = coordinator.groups.get(groupId);
+    assert.equal(group.newMemberAdded, true);
+    assert.equal(delays.length, 1);
+    clearTimeout(delays[0].timer);
+    delays[0].callback();
+    await waitFor(() => delays.length === 2);
+    assert.equal(group.initialRebalanceDelay, true);
+    assert.equal(group.newMemberAdded, false);
+    clearTimeout(delays[1].timer);
+    delays[1].callback();
+    const joins = await Promise.all([first, second]);
+    assert.deepEqual(joins.map(({errorCode}) => errorCode), [0, 0]);
+    assert.equal(group.initialRebalanceDelay, false);
+    assert.equal(group.state, 'completing');
+    assert.equal(joins[0].leader, joins[0].memberId);
+    const assignment = encodeConsumerAssignmentV0([]);
+    const follower = coordinator.syncGroup({groupId, generationId: joins[1].generationId,
+      memberId: joins[1].memberId, assignments: []});
+    const leader = await coordinator.syncGroup({groupId, generationId: joins[0].generationId,
+      memberId: joins[0].memberId, assignments: joins.map(({memberId}) => ({memberId, assignment}))});
+    assert.equal(leader.errorCode, 0);
+    assert.equal((await follower).errorCode, 0);
+  } finally {
+    globalThis.setTimeout = originalTimeout;
+    for (const {timer} of delays) {clearTimeout(timer);}
+  }
+});
