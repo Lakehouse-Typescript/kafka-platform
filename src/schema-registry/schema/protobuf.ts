@@ -997,6 +997,7 @@ export class ProtobufSchemaProvider implements SchemaProvider {
       source,
       canonical: normalize ? parsed.canonical : parsed.canonical,
       value: parsed,
+      resolvedReferences: references,
       topLevelFields: file.declarations.flatMap((declaration) => declaration.kind === 'message'
         ? declaration.fields.map((field) => field.name)
         : []),

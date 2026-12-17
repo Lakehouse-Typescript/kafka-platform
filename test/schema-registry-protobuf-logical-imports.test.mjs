@@ -60,3 +60,13 @@ test('Protobuf logical references are followed through collections, unions and c
   assert.equal(logical.namedTypes['common.Item'].fields[1].schema.element.ref, 'common.Item');
   assert.equal(logical.root.fields[2].schema.branches[1].schema.ref, 'common.State');
 });
+
+test('Protobuf parsed schemas retain resolved references and their versions', () => {
+  const references = [reference];
+  const parsed = provider.parse(`syntax = "proto3"; import "common.proto";
+    message Order { common.Item item = 1; }`, false, references);
+  assert.deepEqual(parsed.resolvedReferences, references);
+  const logical = provider.toLogicalSchema(parsed);
+  assert.deepEqual(Object.keys(logical.namedTypes).sort(), ['Order', 'common.Item', 'common.Key']);
+  assert.equal(logical.root.fields[0].schema.ref, 'common.Item');
+});
