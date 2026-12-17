@@ -831,6 +831,25 @@ test('client flush includes sends still resolving metadata', async (t) => {
   assert.equal((await pending)[0]?.baseOffset, 100n);
 });
 
+test('disconnect rejects buffered sends without producing them', async (t) => {
+  const { client, requests } = connectedClient([partition(0)], { lingerMs: 60_000 });
+  t.after(() => client.disconnect());
+
+  const pending = [
+    client.send({ topic: 'events', messages: [{ value: 'first' }] }),
+    client.send({ topic: 'events', messages: [{ value: 'second' }] }),
+  ];
+  const rejected = Promise.all(pending.map((send) => assert.rejects(send, (error) =>
+    error instanceof KafkaTransportError && /disconnected before buffered Produce/u.test(error.message))));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.ok(client.pendingBufferedProduceBatch);
+
+  client.disconnect();
+  await rejected;
+  await client.flush();
+  assert.equal(requests.length, 0);
+});
+
 test('flush waits for an immediate non-idempotent send to be acknowledged', async (t) => {
   const { client } = connectedClient([partition(0)], { lingerMs: 0, idempotent: false });
   t.after(() => client.disconnect());
