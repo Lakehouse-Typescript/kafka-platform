@@ -29,24 +29,40 @@ cd kafka-platform
 docker compose up --build
 ```
 
-The broker listens at `localhost:9092`.
+The broker listens at `localhost:9092` with mutual TLS. Startup generates a
+local CA and client certificate in the Kafka data volume.
 
 In another terminal, create an app and install the package:
 
 ```sh
-mkdir kafka-platform-quickstart
-cd kafka-platform-quickstart
+mkdir ../kafka-platform-quickstart
+docker compose cp kafka:/var/lib/kafka/tls/ca.crt ../kafka-platform-quickstart/ca.crt
+docker compose cp kafka:/var/lib/kafka/tls/client.crt ../kafka-platform-quickstart/client.crt
+docker compose cp kafka:/var/lib/kafka/tls/client.key ../kafka-platform-quickstart/client.key
+chmod 600 ../kafka-platform-quickstart/client.key
+cd ../kafka-platform-quickstart
 npm init -y
 npm install kafka-platform@0.4.0
 ```
+
+Run the copy commands after the broker reports that it is listening. Keep
+`client.key` private. These credentials are for the local quickstart.
 
 Save this as `example.mjs` and run `node example.mjs`. The broker creates the
 `orders` topic when the app first writes to it.
 
 ```js
+import { readFileSync } from 'node:fs';
 import { KafkaClient } from 'kafka-platform/client';
 
-const kafka = new KafkaClient({ brokers: ['127.0.0.1:9092'] });
+const kafka = new KafkaClient({
+  brokers: ['localhost:9092'],
+  tls: {
+    ca: readFileSync('./ca.crt'),
+    cert: readFileSync('./client.crt'),
+    key: readFileSync('./client.key'),
+  },
+});
 const consumer = kafka.consumer({
   groupId: 'quickstart',
   autoOffsetReset: 'earliest',
@@ -109,7 +125,10 @@ The service listens at `0.0.0.0:8081`. See the
 ## Development
 
 Run `npm test`, `npm run lint`, and `npm run typecheck` to check the project.
+Run `npm run coverage` for a local coverage report.
 Run `npm run test:multi-broker` to test replication across three brokers.
+Run `npm run benchmark:producer-routing -- --partitions=10000` to measure
+producer routing with a large metadata snapshot. The benchmark runs in memory.
 
 ## License
 

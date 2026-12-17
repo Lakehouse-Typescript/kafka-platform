@@ -1022,6 +1022,19 @@ traffic. The TypeScript client can use the matching CA certificate through its
 
 The implementation uses Apache Kafka 4.4.0 as its protocol reference.
 
+The schema-vector suite compares request and response bodies with Kafka's Java
+serializers for all 309 advertised API/version combinations. Its 618 vectors
+cover both directions, including nested flexible fields. Produce v0–v2 remain
+available for version negotiation and are covered separately by the listener
+range checks. The vectors verify wire compatibility for populated examples.
+The protocol and integration suites also exercise request handling and runtime
+behavior.
+
+To regenerate the vectors, run
+`node scripts/update-kafka-schema-vectors.mjs <apache-kafka-4.4.0-distribution>`
+with a JDK and the Kafka distribution installed. The generated fixture records
+the Kafka revision used as its reference.
+
 - Wire format and API definitions.
   [Protocol guide](https://kafka.apache.org/44/design/protocol/) ·
   [API keys](https://github.com/apache/kafka/blob/4.4.0/clients/src/main/java/org/apache/kafka/common/protocol/ApiKeys.java) ·

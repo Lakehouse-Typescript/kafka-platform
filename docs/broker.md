@@ -381,7 +381,7 @@ The configuration creates a static KRaft quorum with `kraft.version=0`.
 
 ```sh
 CLUSTER_ID=$(./node_modules/.bin/kafka-storage random-uuid)
-./node_modules/.bin/kafka-storage format --config ./server.properties --cluster-id "$CLUSTER_ID"
+./node_modules/.bin/kafka-storage format --config ./server.properties --cluster-id="$CLUSTER_ID"
 ./node_modules/.bin/kafka-server --config ./server.properties \
   --controller-tls-cert-file ./data/kafka/controller.crt \
   --controller-tls-key-file ./data/kafka/controller.key \

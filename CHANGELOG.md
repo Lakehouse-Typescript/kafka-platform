@@ -2,6 +2,24 @@
 
 Release notes follow package versions and highlight user-facing capabilities.
 
+## Unreleased
+
+## 0.5.0
+
+- Add Kafka 4.4 schema vectors and expand broker, protocol, and multi-broker
+  interoperability coverage.
+- Extend clients with manual partition assignment, offset queries, consumer
+  rebalancing, shared delivery controls, transaction recovery, and telemetry.
+- Expand Schema Registry support with JSON Schema validation, logical DDL,
+  references, scopes, associations, and schema evolution checks.
+- Improve Streams group coordination, state restoration, foreign-key joins,
+  table queries, sink metadata, sliding windows, and source pattern handling.
+- Add remote-log metadata, fetch, retention, and storage tools.
+- Add Java, TypeScript, and Confluent interoperability fixtures, plus local
+  Docker stack and benchmark commands.
+- To use updated shared-state and foreign-key join semantics, replay with a new
+  application ID or reset the application and its internal topics together.
+
 ## 0.4.0
 
 - Match more Kafka broker settings for compression, timestamps, retention, log

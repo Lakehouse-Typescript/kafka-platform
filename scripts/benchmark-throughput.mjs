@@ -11,6 +11,7 @@ import { controllerTestTls } from '../test/fixtures/controller-tls.mjs';
 
 const defaults = {
   records: 100_000,
+  partitions: 1,
   'batch-size': 100,
   concurrency: 4,
   'value-bytes': 100,
@@ -27,8 +28,9 @@ function printUsage() {
     '',
     'Options:',
     '  --records=N       Records per run (default: 100000)',
-    '  --batch-size=N    Records per Produce request (default: 100)',
-    '  --concurrency=N   Concurrent Produce requests (default: 4)',
+    '  --partitions=N    Topic partitions (default: 1)',
+    '  --batch-size=N    Records per send call (default: 100)',
+    '  --concurrency=N   Concurrent send calls (default: 4)',
     '  --value-bytes=N   Value size in bytes (default: 100)',
     '  --batch-size-bytes=N  Per-partition producer batch size (default: 16384)',
     '  --linger-ms=N     Producer linger in milliseconds (default: 5)',
@@ -65,6 +67,7 @@ function integerOption(name, minimum, maximum) {
 
 const options = {
   records: integerOption('records', 1, 10_000_000),
+  partitions: integerOption('partitions', 1, 1_000),
   batchSize: integerOption('batch-size', 1, 100_000),
   concurrency: integerOption('concurrency', 1, 128),
   valueBytes: integerOption('value-bytes', 1, 1_048_576),
@@ -121,6 +124,7 @@ async function startBroker() {
         port: 0,
         logDirectory,
         logAppendSyncIntervalMs: options.logAppendSyncIntervalMs,
+        controlledShutdownEnable: false,
         controllerTls: controllerTestTls,
       });
       return { root, broker, address: await broker.start() };
@@ -136,11 +140,20 @@ async function startBroker() {
 }
 
 function median(values) {
+  if (values.length === 0) {
+    return null;
+  }
   const sorted = [...values].sort((left, right) => left - right);
   const middle = Math.floor(sorted.length / 2);
   return sorted.length % 2 === 0
     ? (sorted[middle - 1] + sorted[middle]) / 2
     : sorted[middle];
+}
+
+function latencyPercentiles(samples) {
+  const sorted = [...samples].sort((left, right) => left - right);
+  const percentile = (fraction) => Number(sorted[Math.ceil(sorted.length * fraction) - 1].toFixed(2));
+  return { p50: percentile(0.5), p95: percentile(0.95), p99: percentile(0.99) };
 }
 
 async function runOnce(runNumber) {
@@ -165,7 +178,7 @@ async function runOnce(runNumber) {
 
   try {
     const created = await producer.createTopics({
-      topics: [{ name: topic, numPartitions: 1, replicationFactor: 1 }],
+      topics: [{ name: topic, numPartitions: options.partitions, replicationFactor: 1 }],
       timeoutMs: 30_000,
     });
     if (created.topics[0]?.errorCode !== 0) {
@@ -174,6 +187,8 @@ async function runOnce(runNumber) {
 
     const payload = Buffer.alloc(options.valueBytes, 0x61);
     let acknowledgedRecords = 0;
+    const produceLatenciesMs = [];
+    const latencySampleInterval = Math.max(1, Math.ceil(Math.ceil(options.records / options.batchSize) / 100_000));
     const produceStarted = performance.now();
     let nextRecord = 0;
     const produceWorker = async () => {
@@ -182,7 +197,12 @@ async function runOnce(runNumber) {
         const count = Math.min(options.batchSize, options.records - start);
         nextRecord += count;
         const messages = Array.from({ length: count }, () => ({ value: payload }));
+        const sample = Math.floor(start / options.batchSize) % latencySampleInterval === 0;
+        const requestStarted = sample ? performance.now() : 0;
         await producer.send({ topic, messages, acks: -1, timeoutMs: 60_000 });
+        if (sample) {
+          produceLatenciesMs.push(performance.now() - requestStarted);
+        }
         acknowledgedRecords += count;
       }
     };
@@ -204,6 +224,7 @@ async function runOnce(runNumber) {
     let firstPollElapsedMs = 0;
     let firstPollRecords = 0;
     let firstPollMeasured = false;
+    const nextOffsets = Array.from({ length: options.partitions }, () => 0n);
     const deadline = Date.now() + options.timeoutMs;
     while (consumedRecordCount < options.records) {
       if (Date.now() >= deadline) {
@@ -212,7 +233,7 @@ async function runOnce(runNumber) {
       const pollStarted = performance.now();
       const records = await consumer.poll();
       for (const record of records) {
-        if (record.topic !== topic || record.partition !== 0) {
+        if (record.topic !== topic || record.partition < 0 || record.partition >= options.partitions) {
           throw new Error(`Unexpected benchmark record location: ${record.topic}[${record.partition}].`);
         }
         if (record.value?.byteLength !== options.valueBytes) {
@@ -221,10 +242,11 @@ async function runOnce(runNumber) {
         if (consumedRecordCount >= options.records) {
           throw new Error(`Consumer delivered more than ${options.records} records.`);
         }
-        const expectedOffset = BigInt(consumedRecordCount);
+        const expectedOffset = nextOffsets[record.partition];
         if (record.offset !== expectedOffset) {
-          throw new Error(`Expected offset ${expectedOffset}, received ${record.offset}.`);
+          throw new Error(`Expected offset ${expectedOffset} in partition ${record.partition}, received ${record.offset}.`);
         }
+        nextOffsets[record.partition] += 1n;
         consumedRecordCount += 1;
       }
       if (!firstPollMeasured) {
@@ -242,6 +264,8 @@ async function runOnce(runNumber) {
       acknowledgedRecords,
       consumedRecords: consumedRecordCount,
       produceElapsedMs: Number(produceElapsedMs.toFixed(2)),
+      produceLatencyMs: latencyPercentiles(produceLatenciesMs),
+      produceLatencySamples: produceLatenciesMs.length,
       consumeElapsedMs: Number(consumeElapsedMs.toFixed(2)),
       firstPollElapsedMs: Number(firstPollElapsedMs.toFixed(2)),
       firstPollRecords,
@@ -274,7 +298,7 @@ process.stdout.write(`${JSON.stringify({
   },
   workload: {
     brokers: 1,
-    partitions: 1,
+    partitions: options.partitions,
     recordsPerRun: options.records,
     valueBytes: options.valueBytes,
     batchSize: options.batchSize,
@@ -288,6 +312,10 @@ process.stdout.write(`${JSON.stringify({
   results,
   median: {
     produceRecordsPerSecond: median(results.map(({ produceRecordsPerSecond }) => produceRecordsPerSecond)),
+    produceLatencyMs: Object.fromEntries(['p50', 'p95', 'p99'].map((percentile) => [
+      percentile,
+      median(results.map(({ produceLatencyMs }) => produceLatencyMs[percentile])),
+    ])),
     consumeRecordsPerSecond: median(results.map(({ consumeRecordsPerSecond }) => consumeRecordsPerSecond)),
     postInitialPollRecordsPerSecond: median(results
       .map(({ postInitialPollRecordsPerSecond }) => postInitialPollRecordsPerSecond)

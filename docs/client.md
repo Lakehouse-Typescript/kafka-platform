@@ -130,6 +130,8 @@ Keys and values can be strings, bytes, or `null`. Use the same key to route
 records to the same partition while the partition count stays fixed. Pass
 `partition` on a message to select a partition explicitly. A keyed record
 with a null value is a tombstone on a compacted topic.
+When an explicit partition is absent from cached metadata, the producer refreshes
+the topic metadata before routing the record.
 Pass `timestamp` as a safe integer number or a signed 64-bit bigint in
 milliseconds. Bigint preserves the complete Kafka timestamp range.
 
@@ -205,6 +207,10 @@ Use `consumer.records({ signal })` to iterate records one at a time. Aborting
 the signal cancels a pending broker request and stops the next poll. If a Fetch
 response has already arrived, the current records are still delivered. The
 consumer remains open, so close it when the worker stops.
+
+When the broker supports OffsetFetch v7 or later, the consumer requests stable
+offsets. Position loading and `committed()` retry while a transaction is
+pending, for up to `sessionTimeoutMs`. An abort signal can stop the wait.
 
 Grouped consumers automatically commit offsets every 5 seconds by default.
 Set `enableAutoCommit: false` for manual commit control, or set
@@ -400,6 +406,8 @@ accept `KafkaConsumerMetadataOptions` for a request timeout and abort signal.
 Set `allowAutoTopicCreation: false` to look up a topic without creating it.
 The same setting is available as the third argument to `fetchMetadata()` and
 requires Metadata v4 or later.
+An explicit `requestTimeoutMs` passed to `fetchMetadata()` bounds the refresh
+across bootstrap and broker fallback attempts.
 
 Use `shareGroupHeartbeat()` and `describeShareGroups()` to manage share group
 membership and inspect its state. Use `streamsGroupHeartbeat()` and

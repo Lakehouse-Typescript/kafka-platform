@@ -3,7 +3,8 @@
 TLS encrypts network traffic. SCRAM, PLAIN, OAUTHBEARER, and GSSAPI authenticate
 clients, and ACLs control which actions each principal can take. This guide
 covers broker client connections and controller peer connections. The
-[local quickstart](../README.md#quickstart) configures TLS for its controller.
+[local quickstart](../README.md#quickstart) configures mutual TLS for its broker
+and controller.
 
 On this page
 
@@ -80,7 +81,7 @@ Internal broker-to-controller connections present the configured controller
 certificate, and the verified certificate supplies their controller principal.
 Use certificates issued by a shared cluster CA for multi-node deployments. The
 [local quickstart](../README.md#quickstart) includes a localhost certificate
-setup for a single-node broker.
+setup for a single-node broker and exports a separate client certificate.
 
 For SASL controller channels, set `sasl.mechanism.controller.protocol` and the
 mechanism-specific JAAS entry for the first controller listener. The server

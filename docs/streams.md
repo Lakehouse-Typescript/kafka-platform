@@ -45,6 +45,9 @@ const topology = builder.build();
 The stream method accepts one topic or a list of topics. Built-in serdes encode
 bytes, strings, and JSON values. Implement KafkaStreamsSerde<T> for application
 formats such as Avro or Protocol Buffers.
+Source and sink serdes receive record headers as the optional second argument to
+`deserialize` and `serialize`. State-store operations can call serdes without
+headers.
 
 Pass a JavaScript RegExp to subscribe to matching topics as they appear. Topic
 names and patterns can be combined in one source list. Patterns use RE2-compatible
@@ -125,6 +128,11 @@ for each record. Sink options can set key and value serdes and a partitioner;
 the partitioner receives the selected topic, record data, headers, and current
 partition count. Return `null` to use the producer's default partitioning or a
 list of partitions to choose where the record is written.
+Sink partition counts follow the client’s refreshed metadata. Configure
+`metadataRefreshIntervalMs` to set the refresh interval for topic expansions.
+Each destination uses one partition count per output batch.
+Measure fixed and dynamic sink serialization with `npm run benchmark:streams-sinks`.
+Use `--records=N`, `--runs=N`, and `--destinations=N` after `--` to adjust the workload.
 
 ~~~ts
 builder.stream<string, Order>('orders', {
@@ -464,6 +472,11 @@ from changelogs and appear in local thread metadata, state queries, and host
 metadata. The Streams group protocol uses broker-coordinated task assignments
 with `group.streams.num.standby.replicas` and
 `group.streams.max.standby.replicas` from broker group configuration.
+When a broker supports source patterns in Streams groups, the runtime sends
+them directly. Kafka 4.4 uses the matching topics found at startup. The runtime
+checks for changes every five minutes and reports when a coordinated restart
+with a new application ID is needed. Use classic groups for automatic discovery
+of new matching topics.
 Set `applicationConfig['client.tag.<key>']` and list selected keys in
 `applicationConfig['rack.aware.assignment.tags']` to spread classic standby
 replicas across matching client tag values.
@@ -739,6 +752,12 @@ initializer and result serde. Co-grouped inputs use the same partition count;
 `repartition({ numberOfPartitions })` aligns topics before grouping, and the
 runtime checks their partition counts before processing. `windowedBy()` can add
 tumbling, hopping, session, or sliding windows before the shared aggregation.
+Inputs that share a state store run in the same subtopology and partition task.
+This keeps their state together as tasks move between instances.
+
+When upgrading an application with shared-state inputs, use a new application ID
+and replay the source topics, or reset the application and its internal topics
+together. The shared inputs use a common task ID and changelog ownership.
 
 ~~~ts
 const debits = builder
@@ -1335,7 +1354,14 @@ Foreign-key joins repartition subscriptions by the right table key and route
 result changes by the original left table key. The tables can have different
 partition counts. Both tables must belong to the same builder. Set `storeName`
 to name the result store and `valueSerde` when the result value needs its own
-serde.
+serde. Revision tracking keeps delayed changes from an earlier subscription from
+overwriting a newer result. The join keeps its revision state in recoverable
+changelogs.
+
+For an existing foreign-key join, deploy the revised topology with a new
+application ID and replay the source topics, or reset the application and its
+internal topics together. The revised join uses additional state stores and a
+versioned repartition value.
 
 ~~~ts
 interface Order {
@@ -1366,17 +1392,41 @@ ordersWithCustomers.toStream().to('orders-with-customers');
 ~~~
 
 Call `repartition()` to materialize a stream boundary explicitly. Set `name`,
-`numberOfPartitions`, `keySerde`, `valueSerde`, or a custom `partitioner` to
+`numberOfPartitions`, `partitionCountSourceTopic`, `keySerde`, `valueSerde`, or a custom `partitioner` to
 shape the internal topic and its routing. By default, repartition topics use
 the largest upstream partition count and Kafka's key partitioning. Their names
 follow `${applicationId}-${name}-repartition`; grouped operations use the
 `groupBy` name or state store name. Topics use infinite retention and records
 are purged after the runtime commits their consumed offsets. Set
 `repartitionTopicReplicationFactor` to choose their replication factor; the
-default is `1`. `partitionCountSourceTopic` pins a table or grouped-table
-repartition to the partition count of a selected source topic.
+default is `1`. `partitionCountSourceTopic` pins a repartition to the partition
+count of a selected source topic in the topology.
 
 A custom partitioner receives `(topic, key, value, headers, numberOfPartitions)`.
 Return `null` to use Kafka's default partitioner, an empty array to drop a
 record, or an array of zero-based partition numbers to route it to one or more
 partitions.
+
+## Java Streams interoperability
+
+The integration check runs an Apache Kafka Streams application against the
+TypeScript broker using both the classic and Streams group protocols with
+at-least-once and exactly-once processing. It also verifies that the application
+restores its count store from the changelog after restarting with a fresh state
+directory.
+
+Install a JDK and point the check to the `libs` directory of an Apache Kafka
+4.4 distribution.
+
+~~~sh
+KAFKA_JAVA_CLIENT_LIB_DIR=/path/to/kafka_2.13-4.4.0/libs npm run test:java-streams
+~~~
+
+The TypeScript Streams interoperability check runs two instances against an
+Apache broker and verifies shared state and restoration after a rebalance.
+Enable the Streams group protocol on the broker to exercise both group protocols.
+Kafka 4.4 also requires `unstable.api.versions.enable=true`.
+
+~~~sh
+KAFKA_TEST_BROKER=localhost:9092 npm run test:typescript-streams
+~~~

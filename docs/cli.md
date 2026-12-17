@@ -645,8 +645,8 @@ Format KRaft storage using the latest Kafka 4.4 metadata version or select an
 earlier release and override supported initial feature levels:
 
 ```sh
-kafka-storage format --config server.properties --cluster-id "$CLUSTER_ID"
-kafka-storage format --config server.properties --cluster-id "$CLUSTER_ID" \
+kafka-storage format --config server.properties --cluster-id="$CLUSTER_ID"
+kafka-storage format --config server.properties --cluster-id="$CLUSTER_ID" \
   --release-version 4.2 --feature share.version=0
 ```
 
@@ -658,7 +658,7 @@ directories; matching formatted directories are kept as-is while empty
 directories are initialized.
 
 ```sh
-kafka-storage format --config server.properties --cluster-id "$CLUSTER_ID" \
+kafka-storage format --config server.properties --cluster-id="$CLUSTER_ID" \
   --ignore-formatted
 ```
 
@@ -670,8 +670,8 @@ voters. `--initial-controllers` accepts comma-separated
 controller.
 
 ```sh
-kafka-storage format --config server.properties --cluster-id "$CLUSTER_ID" --standalone
-kafka-storage format --config server.properties --cluster-id "$CLUSTER_ID" \
+kafka-storage format --config server.properties --cluster-id="$CLUSTER_ID" --standalone
+kafka-storage format --config server.properties --cluster-id="$CLUSTER_ID" \
   --initial-controllers '1@kafka-1:9093:AQEBAQEBAQEBAQEBAQEBAQ,2@kafka-2:9093:AgICAgICAgICAgICAgICAg'
 ```
 

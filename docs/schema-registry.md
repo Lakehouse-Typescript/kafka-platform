@@ -12,6 +12,8 @@ and a typed HTTP client in the `kafka-platform` package.
 - Validate JSON Schema drafts 4, 6, 7, 2019-09, and 2020-12.
 - Resolve Avro, JSON Schema, and Protocol Buffers references during registration
   and compatibility checks.
+- Normalize Avro names, aliases, field order, and properties while preserving
+  signed 64-bit defaults.
 - Preserve named `CHECK` rules when converting Avro, JSON Schema, and Protocol
   Buffers. Translate common expressions, typed literals, and collection checks
   to CEL.
@@ -21,6 +23,14 @@ and a typed HTTP client in the `kafka-platform` package.
 - Store registry state in memory or in a compacted Kafka topic.
 - Serve the REST API over HTTPS with optional mutual TLS and request authentication.
 - Use the typed `SchemaRegistryClient` for HTTP access from TypeScript.
+
+Use version `-1` in a reference to select the latest active version at
+registration or lookup time. Registrations store the selected version.
+Referenced versions remain available while active schemas use them.
+
+Set the `confluent:version` metadata property to opt into subject version
+metadata. The registry assigns the registered version and carries metadata and
+rules forward when a new registration omits them.
 
 ## Requirements
 
@@ -164,6 +174,15 @@ custom `fetch` implementation.
 ```sh
 npm run typecheck
 npm run build
+```
+
+Run the Confluent Java serializer interoperability check with a JDK and Maven.
+The check covers Avro, JSON Schema, Protobuf, and referenced schemas.
+Maven resolves the pinned serializer dependencies on the first run. Set
+`CONFLUENT_SERDES_CLASSPATH` to use an existing dependency classpath.
+
+```sh
+npm run test:confluent-serdes
 ```
 
 ## License
