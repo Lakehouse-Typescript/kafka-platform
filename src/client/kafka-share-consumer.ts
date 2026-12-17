@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { appendArray } from '../utils/array.js';
 import { compareOrderedScalars } from '../utils/comparison.js';
 import { KafkaBrokerError, KafkaProtocolError, KafkaTransportError } from '../errors.js';
 import { decodeRecordSetWithPosition } from '../protocol/record-batch.js';
@@ -285,10 +286,12 @@ export class KafkaShareConsumer {
       () => {
         this.lastPollAt = Date.now();
         if (this.activePoll === operation) {this.activePoll = undefined;}
+        this.scheduleHeartbeat(Math.max(0, this.nextHeartbeatAt - Date.now()));
       },
       () => {
         this.lastPollAt = Date.now();
         if (this.activePoll === operation) {this.activePoll = undefined;}
+        this.scheduleHeartbeat(Math.max(0, this.nextHeartbeatAt - Date.now()));
       },
     );
     return operation;
@@ -461,7 +464,7 @@ export class KafkaShareConsumer {
       const renewedRecords = await this.commitPreviousPoll(brokerAssignments, signal);
       throwIfAborted(signal);
       if (renewedRecords.length > 0) {
-        this.bufferedRecords.unshift(...renewedRecords);
+        this.bufferedRecords = renewedRecords.concat(this.bufferedRecords);
       }
       const activeBrokerIds = new Set(brokerAssignments.keys());
       for (const record of this.bufferedRecords) {
@@ -500,20 +503,22 @@ export class KafkaShareConsumer {
         result.status === 'fulfilled' ? result.value.errors : [])[0];
       if (fetchFailure?.status === 'rejected') {
         if (fetched.length > 0) {
-          this.bufferedRecords.push(...fetched);
+          this.bufferedRecords = this.bufferedRecords.concat(fetched);
         }
         throw fetchFailure.reason;
       }
       if (partitionError !== undefined) {
         if (fetched.length > 0) {
-          this.bufferedRecords.push(...fetched);
+          this.bufferedRecords = this.bufferedRecords.concat(fetched);
         }
         throw partitionError;
       }
       const delivered = this.shareAcquireMode === 'record_limit'
         ? fetched.slice(0, this.maxRecords)
         : fetched;
-      this.bufferedRecords.push(...fetched.slice(delivered.length));
+      for (let index = delivered.length; index < fetched.length; index += 1) {
+        this.bufferedRecords.push(fetched[index]!);
+      }
       return this.deliver(delivered);
     } finally {
       externalSignal?.removeEventListener('abort', abortFromExternalSignal);
@@ -625,7 +630,7 @@ export class KafkaShareConsumer {
     const brokerAssignments = this.resolveAssignment(metadata);
     const renewedRecords = await this.commitPreviousPoll(brokerAssignments, new AbortController().signal);
     if (renewedRecords.length > 0) {
-      this.bufferedRecords.unshift(...renewedRecords);
+      this.bufferedRecords = renewedRecords.concat(this.bufferedRecords);
     }
   }
 
@@ -869,12 +874,12 @@ export class KafkaShareConsumer {
             throw brokerError(retried.sessionError, 'Kafka share acknowledgement session failed');
           }
           for (const token of retried.completedTokens) {completedTokens.add(token);}
-          renewed.push(...retried.renewedRecords);
+          appendArray(renewed, retried.renewedRecords);
           if (retried.error !== undefined) {acknowledgementError ??= retried.error;}
           continue;
         }
         for (const token of result.completedTokens) {completedTokens.add(token);}
-        renewed.push(...result.renewedRecords);
+        appendArray(renewed, result.renewedRecords);
         if (result.error !== undefined) {acknowledgementError ??= result.error;}
       } catch (cause) {
         acknowledgementError ??= cause;

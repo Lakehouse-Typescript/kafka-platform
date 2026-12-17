@@ -9,6 +9,7 @@ import { emptyTransactionDescription, groupTransactionalOffsetTopics, isKafkaCoo
 import type { KafkaDescribeTransactionsOptions, KafkaTransactionalGroupMetadata, KafkaTransactionalOffset } from './kafka-client-shared.js';
 import { KafkaClientAdmin } from './kafka-client-admin.js';
 import { KafkaPreparedTxnState } from './prepared-txn-state.js';
+import { validateOffsetCommitResponse } from './offset-commit-response.js';
 
 class KafkaTxnOffsetCommitTopicIdUnavailableError extends Error {
   constructor() {
@@ -68,7 +69,9 @@ export abstract class KafkaClientTransactions extends KafkaClientAdmin {
     if (keepPreparedTxn) {
       const ongoingProducerId = result.ongoingTxnProducerId ?? -1n;
       const ongoingProducerEpoch = result.ongoingTxnProducerEpoch ?? -1;
-      this.preparedTransactionState = new KafkaPreparedTxnState(ongoingProducerId, ongoingProducerEpoch);
+      this.preparedTransactionState = ongoingProducerId === -1n && ongoingProducerEpoch === -1
+        ? new KafkaPreparedTxnState()
+        : new KafkaPreparedTxnState(ongoingProducerId, ongoingProducerEpoch);
       this.transactionProducerIdentity = { producerId: result.producerId, producerEpoch: result.producerEpoch };
       this.transactionActive = true;
       this.transactionPrepared = true;
@@ -554,7 +557,7 @@ export abstract class KafkaClientTransactions extends KafkaClientAdmin {
           response = result.response;
           apiVersion = result.apiVersion;
         }
-        this.throwOnTransactionalOffsetCommitErrors(apiVersion, response.body, topicNamesById);
+        this.throwOnTransactionalOffsetCommitErrors(apiVersion, response.body, topics, topicNamesById);
         return;
       } catch (cause) {
         if (!this.isRetryableCoordinatorFailure(cause)) {
@@ -570,9 +573,16 @@ export abstract class KafkaClientTransactions extends KafkaClientAdmin {
   protected throwOnTransactionalOffsetCommitErrors(
     apiVersion: number,
     body: Uint8Array,
+    requestedTopics: readonly KafkaTxnOffsetCommitTopicV0[],
     topicNamesById: ReadonlyMap<string, string>,
   ): void {
     const result = decodeTxnOffsetCommitResponse(apiVersion, body);
+    validateOffsetCommitResponse(
+      'TxnOffsetCommit',
+      new Map(requestedTopics.map(({ name, partitions }) => [name, partitions])),
+      result.topics,
+      topicNamesById,
+    );
     const partitionResults = result.topics.flatMap((topic) =>
       topic.partitions.map((partition) => ({ topic, partition })));
     const failed = partitionResults.find(({ partition }) => partition.errorCode === unknownTopicId) ??

@@ -12,6 +12,8 @@ import { performance } from 'node:perf_hooks';
 
 type ProduceTopicMetadata = KafkaMetadata['topics'][number];
 
+const maxConcurrentIdempotentBrokers = 5;
+
 interface ProducePartitionBatch {
   readonly partition: number;
   readonly messages: readonly KafkaProduceMessage[];
@@ -45,6 +47,11 @@ interface ProduceRequestPlan {
   readonly requestsByBroker: Map<number, ProduceBrokerBatch>;
   readonly retryPartitions: Map<number, KafkaProduceMessage[]>;
   readonly lastRetriableError: Error | undefined;
+}
+
+interface IdempotentBrokerQueue {
+  readonly entries: [number, KafkaProduceMessage[]][];
+  next: number;
 }
 
 export abstract class KafkaClientProducer extends KafkaClientConnection {
@@ -174,13 +181,31 @@ export abstract class KafkaClientProducer extends KafkaClientConnection {
     partitions: readonly KafkaPartitionMetadata[],
   ): Map<number, KafkaProduceMessage[]> {
     const recordsByPartition = new Map<number, KafkaProduceMessage[]>();
+    const selectPartition = this.createPartitionSelector(partitions, options.topic);
     for (const message of options.messages) {
-      const partition = this.selectPartition(message, partitions, options.topic);
+      const partition = selectPartition(message);
       const records = recordsByPartition.get(partition.partitionIndex) ?? [];
       records.push(message);
       recordsByPartition.set(partition.partitionIndex, records);
     }
     return recordsByPartition;
+  }
+
+  protected async topicMetadataForProduce(options: KafkaSendOptions, deliveryDeadlineMs: number) {
+    const metadata = await this.topicMetadata(options.topic, deliveryDeadlineMs);
+    let partitionIndices: Set<number> | undefined;
+    for (const { partition } of options.messages) {
+      if (partition === undefined || !Number.isSafeInteger(partition) || partition < 0 ||
+        metadata.partitions[partition]?.partitionIndex === partition) {
+        continue;
+      }
+      partitionIndices ??= new Set(metadata.partitions.map(({ partitionIndex }) => partitionIndex));
+      if (!partitionIndices.has(partition)) {
+        // A topic can expand after the producer cached its metadata.
+        return this.topicMetadata(options.topic, deliveryDeadlineMs, partition);
+      }
+    }
+    return metadata;
   }
 
   protected createProduceMetadataInPartitionOrder(
@@ -201,8 +226,8 @@ export abstract class KafkaClientProducer extends KafkaClientConnection {
     options: KafkaSendOptions,
     deliveryDeadlineMs: number,
   ): Promise<{ readonly recordsByPartition: Map<number, KafkaProduceMessage[]>; readonly metadata: KafkaMetadata }> {
-    const metadata = await this.topicMetadata(options.topic, deliveryDeadlineMs);
-    const partitions = [...metadata.partitions].sort((left, right) => left.partitionIndex - right.partitionIndex);
+    const metadata = await this.topicMetadataForProduce(options, deliveryDeadlineMs);
+    const partitions = this.orderedPartitions(metadata.partitions);
     if (partitions.length === 0) {
       throw new KafkaBrokerError(3, `Kafka topic ${options.topic} has no partitions`, { topic: options.topic });
     }
@@ -512,17 +537,17 @@ export abstract class KafkaClientProducer extends KafkaClientConnection {
     deliveryDeadlineMs: number,
     onEnqueued: () => void,
   ): Promise<readonly KafkaRecordMetadata[]> {
-    const metadata = await this.topicMetadata(options.topic, deliveryDeadlineMs);
-    const partitions = [...metadata.partitions].sort((left, right) =>
-      left.partitionIndex - right.partitionIndex);
+    const metadata = await this.topicMetadataForProduce(options, deliveryDeadlineMs);
+    const partitions = this.orderedPartitions(metadata.partitions);
     if (partitions.length === 0) {
       throw new KafkaBrokerError(3, `Kafka topic ${options.topic} has no partitions`, {
         topic: options.topic,
       });
     }
 
+    const selectPartition = this.createPartitionSelector(partitions, options.topic);
     const messages = options.messages.map((message) => {
-      const selectedPartition = this.selectPartition(message, partitions, options.topic);
+      const selectedPartition = selectPartition(message);
       return { ...message, partition: selectedPartition.partitionIndex };
     });
     const enqueuedAt = performance.now();
@@ -711,23 +736,40 @@ export abstract class KafkaClientProducer extends KafkaClientConnection {
     }
     await this.ensureProducerIdentity(deliveryDeadlineMs);
     await this.flushPendingIdempotentBatches();
-    const metadata = await this.topicMetadata(options.topic, deliveryDeadlineMs);
-    const partitions = [...metadata.partitions].sort((left, right) =>
-      left.partitionIndex - right.partitionIndex);
+    const metadata = await this.topicMetadataForProduce(options, deliveryDeadlineMs);
+    const partitions = this.orderedPartitions(metadata.partitions);
     if (partitions.length === 0) {
       throw new KafkaBrokerError(3, `Kafka topic ${options.topic} has no partitions`, {
         topic: options.topic,
       });
     }
     const recordsByPartition = new Map<number, KafkaProduceMessage[]>();
+    const selectPartition = this.createPartitionSelector(partitions, options.topic);
     for (const message of options.messages) {
-      const partition = this.selectPartition(message, partitions, options.topic);
+      const partition = selectPartition(message);
       const records = recordsByPartition.get(partition.partitionIndex) ?? [];
       records.push(message);
       recordsByPartition.set(partition.partitionIndex, records);
     }
 
     const results: KafkaRecordMetadata[] = [];
+    if (this.transactionalId === undefined && recordsByPartition.size > 1 &&
+      partitions.some(({ leaderId }) => leaderId !== partitions[0]!.leaderId) &&
+      this.produceIdempotentPartition === KafkaClientProducer.prototype.produceIdempotentPartition &&
+      this.flushIdempotentBatch === KafkaClientProducer.prototype.flushIdempotentBatch) {
+      // Keep one partition in flight per broker to reduce connection contention.
+      const leaders = new Map(partitions.map(({ partitionIndex, leaderId }) => [partitionIndex, leaderId]));
+      const queues = new Map<number, IdempotentBrokerQueue>();
+      for (const entry of recordsByPartition) {
+        const leader = leaders.get(entry[0]) ?? -1;
+        const queue = queues.get(leader) ?? { entries: [], next: 0 };
+        queue.entries.push(entry);
+        queues.set(leader, queue);
+      }
+      if (queues.size > 1) {
+        return this.produceIdempotentAcrossBrokers(options.topic, queues, recordsByPartition, timeoutMs, deliveryDeadlineMs);
+      }
+    }
     for (const [partition, messages] of recordsByPartition) {
       if (Date.now() >= deliveryDeadlineMs) {
         throw new KafkaTransportError('Idempotent Kafka produce delivery deadline expired');
@@ -741,6 +783,45 @@ export abstract class KafkaClientProducer extends KafkaClientConnection {
       ));
     }
     return results;
+  }
+
+  private async produceIdempotentAcrossBrokers(
+    topic: string,
+    queues: Map<number, IdempotentBrokerQueue>,
+    recordsByPartition: ReadonlyMap<number, KafkaProduceMessage[]>,
+    timeoutMs: number,
+    deliveryDeadlineMs: number,
+  ): Promise<readonly KafkaRecordMetadata[]> {
+    const resultsByPartition = new Map<number, KafkaRecordMetadata>();
+    while (queues.size > 0) {
+      if (Date.now() >= deliveryDeadlineMs) {
+        throw new KafkaTransportError('Idempotent Kafka produce delivery deadline expired');
+      }
+      const batch: [number, KafkaProduceMessage[]][] = [];
+      const count = Math.min(maxConcurrentIdempotentBrokers, queues.size);
+      for (let index = 0; index < count; index += 1) {
+        const [leader, queue] = queues.entries().next().value!;
+        queues.delete(leader);
+        batch.push(queue.entries[queue.next++]!);
+        if (queue.next < queue.entries.length) {
+          queues.set(leader, queue);
+        }
+      }
+      const settled = await Promise.allSettled(batch.map(([partition, messages]) => this.produceIdempotentPartition(
+        topic, partition, messages, timeoutMs, deliveryDeadlineMs, true,
+      )));
+      const failure = settled.find((result) => result.status === 'rejected');
+      if (failure?.status === 'rejected') {
+        this.resetIdempotentProducer();
+        throw failure.reason;
+      }
+      for (const result of settled) {
+        if (result.status === 'fulfilled') {
+          resultsByPartition.set(result.value.partition, result.value);
+        }
+      }
+    }
+    return [...recordsByPartition.keys()].map((partition) => resultsByPartition.get(partition)!);
   }
 
   protected async ensureProducerIdentity(deliveryDeadlineMs = Date.now() + this.deliveryTimeoutMs): Promise<void> {
@@ -924,6 +1005,7 @@ export abstract class KafkaClientProducer extends KafkaClientConnection {
     messages: readonly KafkaProduceMessage[],
     timeoutMs: number,
     deliveryDeadlineMs: number,
+    deferProducerReset = false,
   ): Promise<KafkaRecordMetadata> {
     await this.ensureProducerIdentity(deliveryDeadlineMs);
     const transactionalId = this.transactionalId ?? null;
@@ -954,7 +1036,7 @@ export abstract class KafkaClientProducer extends KafkaClientConnection {
       transactionalId,
     };
     this.pendingIdempotentBatches.set(key, pending);
-    return this.flushIdempotentBatch(pending);
+    return this.flushIdempotentBatch(pending, deferProducerReset);
   }
 
   protected async flushPendingIdempotentBatches(): Promise<void> {
@@ -970,14 +1052,17 @@ export abstract class KafkaClientProducer extends KafkaClientConnection {
       : produceApiMaxVersion;
   }
 
-  protected async flushIdempotentBatch(pending: PendingIdempotentBatch): Promise<KafkaRecordMetadata> {
+  protected async flushIdempotentBatch(
+    pending: PendingIdempotentBatch,
+    deferProducerReset = false,
+  ): Promise<KafkaRecordMetadata> {
     let lastError: Error | undefined;
     const deliveryDeadlineMs = Number.isSafeInteger(pending.deliveryDeadlineMs)
       ? pending.deliveryDeadlineMs
       : Date.now() + this.deliveryTimeoutMs;
     for (let attempt = 0; Date.now() < deliveryDeadlineMs; attempt += 1) {
       try {
-        const metadata = await this.topicMetadata(pending.topic, deliveryDeadlineMs);
+        const metadata = await this.topicMetadata(pending.topic, deliveryDeadlineMs, pending.partition);
         const partitionMetadata = metadata.partitions.find((entry) =>
           entry.partitionIndex === pending.partition);
         if (!partitionMetadata) {
@@ -1058,15 +1143,13 @@ export abstract class KafkaClientProducer extends KafkaClientConnection {
         }
         const error = this.produceError(partitionResponse.errorCode, pending.topic, pending.partition);
         if (!isRetriableIdempotentError(error)) {
-          this.resetIdempotentProducer();
           throw error;
         }
         lastError = error;
       } catch (cause) {
         const error = cause instanceof Error ? cause : new Error(String(cause));
         if (!isRetriableIdempotentError(error)) {
-          this.pendingIdempotentBatches.delete(pending.key);
-          this.resetIdempotentProducer();
+          this.discardIdempotentBatch(pending, deferProducerReset);
           throw error;
         }
         lastError = error;
@@ -1085,9 +1168,15 @@ export abstract class KafkaClientProducer extends KafkaClientConnection {
       }
     }
     const error = lastError ?? new KafkaTransportError('Idempotent Kafka produce delivery deadline expired');
-    this.pendingIdempotentBatches.delete(pending.key);
-    this.resetIdempotentProducer();
+    this.discardIdempotentBatch(pending, deferProducerReset);
     throw error;
+  }
+
+  private discardIdempotentBatch(pending: PendingIdempotentBatch, deferProducerReset: boolean): void {
+    this.pendingIdempotentBatches.delete(pending.key);
+    if (!deferProducerReset) {
+      this.resetIdempotentProducer();
+    }
   }
 
   protected resetIdempotentProducer(): void {

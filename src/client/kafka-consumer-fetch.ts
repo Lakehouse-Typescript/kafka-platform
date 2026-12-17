@@ -1,5 +1,5 @@
 import { KafkaBrokerError, KafkaProtocolError, KafkaTransportError } from '../errors.js';
-import type { KafkaBroker, KafkaMetadata } from '../protocol/metadata.js';
+import type { KafkaBroker, KafkaMetadata, KafkaPartitionMetadata } from '../protocol/metadata.js';
 import { offsetOutOfRange } from '../protocol/error-codes.js';
 import { brokerError, decodeFetchResponse, encodeFetchRequest, fetchApiKey } from '../protocol/consumer.js';
 import { decodeRecordSetWithPosition } from '../protocol/record-batch.js';
@@ -14,16 +14,31 @@ interface KafkaConsumerFetchBatch extends KafkaConsumerBrokerFetchResult {
 }
 
 interface BufferedKafkaConsumerPartitionFetch {
-  records: KafkaConsumerRecord[];
+  records: Array<KafkaConsumerRecord | undefined>;
+  nextRecordIndex: number;
   readonly nextOffset: bigint | undefined;
   readonly nextLeaderEpoch: number | undefined;
   readonly assignmentRevision: number;
   readonly seekRevision: number;
 }
 
+const minimumBufferedRecordsBeforeCompaction = 1024;
+
 interface PreferredReadReplica {
   readonly nodeId: number;
   readonly expiresAt: number;
+}
+
+function indexPartitions<Partition extends { readonly partitionIndex: number }>(
+  partitions: readonly Partition[],
+): Map<number, Partition> {
+  const index = new Map<number, Partition>();
+  for (const partition of partitions) {
+    if (!index.has(partition.partitionIndex)) {
+      index.set(partition.partitionIndex, partition);
+    }
+  }
+  return index;
 }
 
 export abstract class KafkaConsumerFetch extends KafkaConsumerOffsets {
@@ -149,11 +164,21 @@ export abstract class KafkaConsumerFetch extends KafkaConsumerOffsets {
   } {
     const brokers = new Map(metadata.brokers.map((broker) => [broker.nodeId, broker]));
     const partitionsByBroker = new Map<number, { broker: KafkaBroker; partitions: AssignedFetchPartition[] }>();
+    const partitionIndexes = new Map<string, ReadonlyMap<number, KafkaPartitionMetadata>>();
     const seekRevisionsAtFetch = new Map<string, number>();
     for (const partition of activeAssignment) {
       const metadataTopic = metadataTopics.get(partition.topic);
-      const partitionMetadata = metadataTopic?.partitions.find(({ partitionIndex }) =>
-        partitionIndex === partition.partition);
+      let partitionMetadata: KafkaPartitionMetadata | undefined;
+      if (activeAssignment.length === 1) {
+        partitionMetadata = metadataTopic?.partitions.find(({ partitionIndex }) => partitionIndex === partition.partition);
+      } else if (metadataTopic) {
+        let index = partitionIndexes.get(partition.topic);
+        if (!index) {
+          index = indexPartitions(metadataTopic.partitions);
+          partitionIndexes.set(partition.topic, index);
+        }
+        partitionMetadata = index.get(partition.partition);
+      }
       if (!partitionMetadata || partitionMetadata.leaderId < 0) {
         throw new KafkaBrokerError(5, `Kafka topic ${partition.topic} partition ${partition.partition} has no leader`, {
           topic: partition.topic,
@@ -334,7 +359,7 @@ export abstract class KafkaConsumerFetch extends KafkaConsumerOffsets {
       this.clearPreferredReadReplicasForBroker(broker.nodeId, partitions);
       throw cause;
     }
-    const decoded = decodeFetchResponse(apiVersion, responseBody);
+    const decoded = decodeFetchResponse(apiVersion, responseBody, { borrowRecordSets: true });
     if (decoded.errorCode !== 0) {
       this.clearPreferredReadReplicasForBroker(broker.nodeId, partitions);
       throw brokerError(decoded.errorCode, 'Fetch');
@@ -346,12 +371,25 @@ export abstract class KafkaConsumerFetch extends KafkaConsumerOffsets {
       resetPartitions: [],
     };
     const retryOnLeaders = new Map<number, AssignedFetchPartition[]>();
+    const responseIndexes = new Map<string, ReadonlyMap<number, KafkaDecodedFetchPartitionResponse>>();
     for (const requested of partitions) {
-      const topicId = metadataTopics.get(requested.topic)?.topicId;
-      const topicResponse = decoded.topics.find(({ name, topicId: responseTopicId }) =>
-        name === requested.topic || (topicId !== undefined && responseTopicId === topicId));
-      const partitionResponse = topicResponse?.partitions.find(({ partitionIndex }) =>
-        partitionIndex === requested.partition);
+      let index = responseIndexes.get(requested.topic);
+      let singleResponse: KafkaDecodedFetchPartitionResponse | undefined;
+      if (!index) {
+        const topicId = metadataTopics.get(requested.topic)?.topicId;
+        const topicResponse = decoded.topics.find(({ name, topicId: responseTopicId }) =>
+          name === requested.topic || (topicId !== undefined && responseTopicId === topicId));
+        if (topicResponse) {
+          if (partitions.length === 1) {
+            singleResponse = topicResponse.partitions.find(({ partitionIndex }) =>
+              partitionIndex === requested.partition);
+          } else {
+            index = indexPartitions(topicResponse.partitions);
+            responseIndexes.set(requested.topic, index);
+          }
+        }
+      }
+      const partitionResponse = singleResponse ?? index?.get(requested.partition);
       if (!partitionResponse) {
         throw new KafkaProtocolError(`Fetch response omitted ${requested.topic} partition ${requested.partition}`);
       }
@@ -387,14 +425,18 @@ export abstract class KafkaConsumerFetch extends KafkaConsumerOffsets {
         );
       }));
       for (const leaderResult of leaderResults) {
-        result.records.push(...leaderResult.records);
+        for (const record of leaderResult.records) {
+          result.records.push(record);
+        }
         for (const [key, offset] of leaderResult.nextOffsets) {
           result.nextOffsets.set(key, offset);
         }
         for (const [key, epoch] of leaderResult.nextLeaderEpochs) {
           result.nextLeaderEpochs.set(key, epoch);
         }
-        result.resetPartitions.push(...leaderResult.resetPartitions);
+        for (const partition of leaderResult.resetPartitions) {
+          result.resetPartitions.push(partition);
+        }
       }
     }
     return result;
@@ -609,6 +651,7 @@ export abstract class KafkaConsumerFetch extends KafkaConsumerOffsets {
       }
       this.pendingPartitionFetches.set(key, {
         records,
+        nextRecordIndex: 0,
         nextOffset,
         nextLeaderEpoch,
         assignmentRevision: batch.assignmentRevision,
@@ -619,59 +662,58 @@ export abstract class KafkaConsumerFetch extends KafkaConsumerOffsets {
 
   private collectPolledRecords(): readonly KafkaConsumerRecord[] {
     const availablePartitions = [...this.pendingPartitionFetches.entries()]
-      .filter(([key, buffered]) => !this.pausedPartitions.has(key) && buffered.records.length > 0)
+      .filter(([key, buffered]) => !this.pausedPartitions.has(key) &&
+        buffered.nextRecordIndex < buffered.records.length)
       .sort(([left], [right]) => left.localeCompare(right));
     const availableKeys = availablePartitions.map(([key]) => key);
-    const availableRecords = new Map(availablePartitions);
     const initialIndex = this.nextPollPartitionKey === undefined
       ? 0
       : Math.max(0, availableKeys.indexOf(this.nextPollPartitionKey));
     let cursor = initialIndex;
+    const partitionCount = availablePartitions.length;
+    const nextActive = new Uint32Array(partitionCount);
+    for (let index = 0; index < partitionCount; index += 1) {
+      nextActive[index] = (index + 1) % partitionCount;
+    }
+    let activeCount = partitionCount;
+    let index = initialIndex;
+    let previous = initialIndex === 0 ? partitionCount - 1 : initialIndex - 1;
     const polledRecords: KafkaConsumerRecord[] = [];
-    const returnedCountByPartition = new Map<string, number>();
     const lastReturnedByPartition = new Map<string, KafkaConsumerRecord>();
-    while (polledRecords.length < this.maxPollRecords && availableKeys.length > 0) {
-      let selected = false;
-      for (let offset = 0; offset < availableKeys.length; offset += 1) {
-        const index = (cursor + offset) % availableKeys.length;
-        const key = availableKeys[index];
-        if (key === undefined) {
-          continue;
-        }
-        const buffered = availableRecords.get(key);
-        if (!buffered) {
-          continue;
-        }
-        const returnedCount = returnedCountByPartition.get(key) ?? 0;
-        const record = buffered.records[returnedCount];
-        if (!record) {
-          continue;
-        }
+    while (polledRecords.length < this.maxPollRecords && activeCount > 0) {
+      const [key, buffered] = availablePartitions[index]!;
+      const record = buffered.records[buffered.nextRecordIndex];
+      if (record) {
+        buffered.records[buffered.nextRecordIndex++] = undefined;
         polledRecords.push(record);
-        returnedCountByPartition.set(key, returnedCount + 1);
         lastReturnedByPartition.set(key, record);
-        cursor = (index + 1) % availableKeys.length;
-        selected = true;
-        break;
+        cursor = (index + 1) % partitionCount;
+        if (buffered.nextRecordIndex < buffered.records.length) {
+          previous = index;
+          index = nextActive[index]!;
+          continue;
+        }
       }
-      if (!selected) {
-        break;
-      }
+      // Remove exhausted partitions from the round-robin cycle.
+      nextActive[previous] = nextActive[index]!;
+      activeCount -= 1;
+      index = nextActive[index]!;
     }
     if (availableKeys.length > 0) {
       this.nextPollPartitionKey = availableKeys[cursor];
     }
     const records = polledRecords.sort(compareKafkaConsumerRecords);
     for (const [key, buffered] of this.pendingPartitionFetches) {
-      const returnedCount = returnedCountByPartition.get(key) ?? 0;
-      if (returnedCount > 0) {
-        buffered.records.splice(0, returnedCount);
-      }
       const lastReturned = lastReturnedByPartition.get(key);
-      if (buffered.records.length > 0) {
+      if (buffered.nextRecordIndex < buffered.records.length) {
         if (lastReturned) {
           this.positions.set(key, lastReturned.offset + 1n);
           this.positionLeaderEpochs.set(key, lastReturned.leaderEpoch);
+        }
+        if (buffered.nextRecordIndex >= minimumBufferedRecordsBeforeCompaction &&
+          buffered.nextRecordIndex * 2 >= buffered.records.length) {
+          buffered.records = buffered.records.slice(buffered.nextRecordIndex);
+          buffered.nextRecordIndex = 0;
         }
         continue;
       }

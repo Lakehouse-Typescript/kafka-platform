@@ -4,7 +4,7 @@ import { isIP } from 'node:net';
 import { KafkaBootstrapResolutionError, KafkaBrokerError, KafkaProtocolError, KafkaTransportError } from '../errors.js';
 import { requestHeaderVersionForApi as requestHeaderVersion, responseHeaderVersionForApi as responseHeaderVersion } from '../protocol/frame.js';
 import { apiVersionsKey, negotiateApiVersion, type KafkaApiVersion, type KafkaApiVersionsResponse, type KafkaFinalizedFeature } from '../protocol/api-versions.js';
-import { decodeMetadataResponse, decodeMetadataResponseV1, type KafkaBroker, type KafkaMetadata, type KafkaMetadataTopicInput } from '../protocol/metadata.js';
+import { decodeMetadataResponse, decodeMetadataResponseV1, type KafkaBroker, type KafkaMetadata, type KafkaMetadataTopicInput, type KafkaPartitionMetadata } from '../protocol/metadata.js';
 import { type KafkaProduceMessage } from '../protocol/produce.js';
 import { KafkaConnection, type KafkaResponse } from '../network/kafka-connection.js';
 import { emitKafkaLog } from '../observability.js';
@@ -12,6 +12,8 @@ import { authenticateKafkaConnection } from './sasl.js';
 import { KafkaBrokerConnectionError, assertMetadataSuccess, canRefreshMetadataFromAnotherBroker, isRetryableBootstrapConnectionFailure, kafkaClientDebug, mergeKafkaMetadata, metadataApiKey, metadataRequestBody, positiveInteger, positiveMurmur2, requestApiVersions, requestKafkaAdminOnController, topicMetadataRetryIntervalMs, waitForAbort } from './kafka-client-shared.js';
 import type { KafkaBrokerAddress, KafkaBrokerConnection, KafkaBrokerRequestOptions } from './kafka-client-shared.js';
 import { KafkaClientBase } from './kafka-client-base.js';
+
+const partitionKeyEncoder = new TextEncoder();
 
 interface KafkaBootstrapConnectionTarget {
   readonly bootstrapAddress: KafkaBrokerAddress;
@@ -23,6 +25,11 @@ interface KafkaBootstrapLookupResult {
   readonly bootstrapAddress: KafkaBrokerAddress;
   readonly results: readonly { readonly address: string; readonly family: number }[];
   readonly error: unknown | undefined;
+}
+
+interface KafkaPartitionRouting {
+  readonly byIndex: ReadonlyMap<number, KafkaPartitionMetadata>;
+  available?: readonly KafkaPartitionMetadata[];
 }
 
 function isRebootstrapRequired(cause: unknown): cause is KafkaBrokerError {
@@ -48,6 +55,12 @@ function mergeApiVersionsResponses(
 }
 
 export abstract class KafkaClientConnection extends KafkaClientBase {
+  private readonly orderedPartitionCache = new WeakMap<
+    readonly KafkaPartitionMetadata[], readonly KafkaPartitionMetadata[]
+  >();
+
+  private readonly partitionRoutingCache = new WeakMap<readonly KafkaPartitionMetadata[], KafkaPartitionRouting>();
+
   private bootstrapResolutionError: KafkaBootstrapResolutionError | undefined;
 
   private apiVersionsResponse: KafkaApiVersionsResponse | undefined;
@@ -348,28 +361,44 @@ export abstract class KafkaClientConnection extends KafkaClientBase {
     const timeoutMs = requestTimeoutMs === undefined
       ? undefined
       : positiveInteger(requestTimeoutMs, 'requestTimeoutMs');
+    const deadlineMs = timeoutMs === undefined ? undefined : Date.now() + timeoutMs;
     this.metadataRequestsInFlight += 1;
     try {
       let bootstrapError: unknown;
       try {
-        await this.connect();
-        const connection = this.connection;
-        if (!connection) {
-          throw new KafkaTransportError('Kafka bootstrap connection is unavailable');
-        }
-        const version = negotiateApiVersion(
-          this.apiVersionList,
-          metadataApiKey,
-          { minimum: allowAutoTopicCreation ? 0 : 4, maximum: 13 },
+        const { connection, version, response } = await this.metadataAttempt(
+          deadlineMs,
+          (this.metadataValue?.brokers.length ?? 0) > 0 ? 2 : 1,
+          async (attemptTimeoutMs, signal) => {
+            if (attemptTimeoutMs === undefined) {
+              await this.connect();
+            } else {
+              await this.connectInternal(Date.now() + attemptTimeoutMs);
+            }
+            if (signal?.aborted) {
+              throw signal.reason;
+            }
+            const connection = this.connection;
+            if (!connection) {
+              throw new KafkaTransportError('Kafka bootstrap connection is unavailable');
+            }
+            const version = negotiateApiVersion(
+              this.apiVersionList,
+              metadataApiKey,
+              { minimum: allowAutoTopicCreation ? 0 : 4, maximum: 13 },
+            );
+            const response = await connection.request({
+              apiKey: metadataApiKey,
+              apiVersion: version,
+              body: metadataRequestBody(topics, version, allowAutoTopicCreation),
+              requestHeaderVersion: requestHeaderVersion(metadataApiKey, version),
+              responseHeaderVersion: responseHeaderVersion(metadataApiKey, version),
+              ...(attemptTimeoutMs === undefined ? {} : { timeoutMs: attemptTimeoutMs }),
+              ...(signal === undefined ? {} : { signal }),
+            });
+            return { connection, version, response };
+          },
         );
-        const response = await connection.request({
-          apiKey: metadataApiKey,
-          apiVersion: version,
-          body: metadataRequestBody(topics, version, allowAutoTopicCreation),
-          requestHeaderVersion: requestHeaderVersion(metadataApiKey, version),
-          responseHeaderVersion: responseHeaderVersion(metadataApiKey, version),
-          ...(timeoutMs === undefined ? {} : { timeoutMs }),
-        });
         const metadata = decodeMetadataResponse(version, response.body);
         assertMetadataSuccess(metadata);
         const merged = mergeKafkaMetadata(this.metadataValue, metadata, topics);
@@ -390,15 +419,23 @@ export abstract class KafkaClientConnection extends KafkaClientBase {
         throw bootstrapError;
       }
       const failures: unknown[] = [bootstrapError];
-      for (const broker of knownBrokers) {
+      for (const [index, broker] of knownBrokers.entries()) {
         try {
-          const { response, apiVersion } = await this.requestToBrokerWithVersion(
-            broker,
-            metadataApiKey,
-            { minimum: allowAutoTopicCreation ? 0 : 4, maximum: 13 },
-            (version) => metadataRequestBody(topics, version, allowAutoTopicCreation),
-            true,
-            timeoutMs === undefined ? {} : { timeoutMs },
+          const { response, apiVersion } = await this.metadataAttempt(
+            deadlineMs,
+            knownBrokers.length - index,
+            (attemptTimeoutMs, signal) => this.requestToBrokerWithVersion(
+              broker,
+              metadataApiKey,
+              { minimum: allowAutoTopicCreation ? 0 : 4, maximum: 13 },
+              (version) => metadataRequestBody(topics, version, allowAutoTopicCreation),
+              true,
+              attemptTimeoutMs === undefined ? {} : {
+                timeoutMs: attemptTimeoutMs,
+                connectionTimeoutMs: Math.min(this.connectionTimeoutMs, attemptTimeoutMs),
+                ...(signal === undefined ? {} : { signal }),
+              },
+            ),
           );
           if (!response) {
             throw new KafkaProtocolError('Kafka broker returned no Metadata response');
@@ -423,9 +460,38 @@ export abstract class KafkaClientConnection extends KafkaClientBase {
           failures.push(cause);
         }
       }
+      if (deadlineMs !== undefined && Date.now() >= deadlineMs) {
+        throw new KafkaTransportError('Kafka Metadata request timed out', {
+          cause: new AggregateError(failures, 'Kafka Metadata failed on the bootstrap and known brokers'),
+        });
+      }
       throw new AggregateError(failures, 'Kafka Metadata failed on the bootstrap and known brokers');
     } finally {
       this.metadataRequestsInFlight -= 1;
+    }
+  }
+
+  private async metadataAttempt<T>(
+    deadlineMs: number | undefined,
+    remainingAttempts: number,
+    operation: (timeoutMs?: number, signal?: AbortSignal) => Promise<T>,
+  ): Promise<T> {
+    if (deadlineMs === undefined) {
+      return operation();
+    }
+    const remainingMs = deadlineMs - Date.now();
+    if (remainingMs <= 0) {
+      throw new KafkaTransportError('Kafka Metadata request timed out');
+    }
+    const timeoutMs = Math.max(1, Math.floor(remainingMs / remainingAttempts));
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      controller.abort(new KafkaTransportError('Kafka Metadata request timed out'));
+    }, timeoutMs);
+    try {
+      return await waitForAbort(operation(timeoutMs, controller.signal), controller.signal);
+    } finally {
+      clearTimeout(timer);
     }
   }
 
@@ -564,9 +630,11 @@ export abstract class KafkaClientConnection extends KafkaClientBase {
     return { response, apiVersion };
   }
 
-  protected async topicMetadata(topic: string, deliveryDeadlineMs?: number) {
+  protected async topicMetadata(topic: string, deliveryDeadlineMs?: number, requiredPartition?: number) {
     let metadata = this.metadataValue?.topics.find((candidate) => candidate.name === topic);
-    if (metadata?.errorCode === 0) {
+    if (metadata?.errorCode === 0 && (requiredPartition === undefined ||
+      metadata.partitions[requiredPartition]?.partitionIndex === requiredPartition ||
+      metadata.partitions.some(({ partitionIndex }) => partitionIndex === requiredPartition))) {
       return metadata;
     }
 
@@ -597,41 +665,85 @@ export abstract class KafkaClientConnection extends KafkaClientBase {
 
   protected selectPartition(
     message: KafkaProduceMessage,
-    partitions: readonly KafkaMetadata['topics'][number]['partitions'][number][],
+    partitions: readonly KafkaPartitionMetadata[],
     topic: string,
-  ): KafkaMetadata['topics'][number]['partitions'][number] {
-    let partitionIndex: number;
-    if (message.partition !== undefined) {
-      if (!Number.isSafeInteger(message.partition) || message.partition < 0) {
-        throw new KafkaProtocolError('Kafka record partition must be a non-negative safe integer');
-      }
-      partitionIndex = message.partition;
-    } else {
-      const key = typeof message.key === 'string'
-        ? new TextEncoder().encode(message.key)
-        : message.key;
-      if (key !== undefined && key !== null) {
-        partitionIndex = positiveMurmur2(key) % partitions.length;
-      } else {
-        const available = partitions.filter((candidate) =>
-          candidate.errorCode === 0 && candidate.leaderId >= 0);
-        if (available.length === 0) {
-          throw new KafkaBrokerError(5, `Kafka topic ${topic} has no available partition leaders`, {
-            topic,
-          });
+  ): KafkaPartitionMetadata {
+    return this.buildPartitionSelector(partitions, topic)(message);
+  }
+
+  protected createPartitionSelector(
+    partitions: readonly KafkaPartitionMetadata[],
+    topic: string,
+  ): (message: KafkaProduceMessage) => KafkaPartitionMetadata {
+    if (this.selectPartition !== KafkaClientConnection.prototype.selectPartition) {
+      return (message) => this.selectPartition(message, partitions, topic);
+    }
+    return this.buildPartitionSelector(partitions, topic);
+  }
+
+  protected orderedPartitions(partitions: readonly KafkaPartitionMetadata[]): readonly KafkaPartitionMetadata[] {
+    let ordered = this.orderedPartitionCache.get(partitions);
+    if (ordered === undefined) {
+      ordered = [...partitions].sort((left, right) => left.partitionIndex - right.partitionIndex);
+      this.orderedPartitionCache.set(partitions, ordered);
+    }
+    return ordered;
+  }
+
+  private partitionRouting(partitions: readonly KafkaPartitionMetadata[]): KafkaPartitionRouting {
+    let routing = this.partitionRoutingCache.get(partitions);
+    if (routing === undefined) {
+      const byIndex = new Map<number, KafkaPartitionMetadata>();
+      for (const partition of partitions) {
+        if (!byIndex.has(partition.partitionIndex)) {
+          byIndex.set(partition.partitionIndex, partition);
         }
-        partitionIndex = available[this.nextPartition % available.length]?.partitionIndex ?? 0;
-        this.nextPartition += 1;
       }
+      routing = { byIndex };
+      this.partitionRoutingCache.set(partitions, routing);
     }
-    const partition = partitions.find((candidate) => candidate.partitionIndex === partitionIndex);
-    if (!partition) {
-      throw new KafkaProtocolError(`Kafka topic ${topic} has no partition ${partitionIndex}`);
-    }
-    if (partition.errorCode !== 0) {
-      throw this.produceError(partition.errorCode, topic, partitionIndex);
-    }
-    return partition;
+    return routing;
+  }
+
+  private buildPartitionSelector(
+    partitions: readonly KafkaPartitionMetadata[],
+    topic: string,
+  ): (message: KafkaProduceMessage) => KafkaPartitionMetadata {
+    const routing = this.partitionRouting(partitions);
+    return (message) => {
+      let partitionIndex: number;
+      if (message.partition !== undefined) {
+        if (!Number.isSafeInteger(message.partition) || message.partition < 0) {
+          throw new KafkaProtocolError('Kafka record partition must be a non-negative safe integer');
+        }
+        partitionIndex = message.partition;
+      } else {
+        const key = typeof message.key === 'string'
+          ? partitionKeyEncoder.encode(message.key)
+          : message.key;
+        if (key !== undefined && key !== null) {
+          partitionIndex = positiveMurmur2(key) % partitions.length;
+        } else {
+          const available = routing.available ??= partitions.filter((candidate) =>
+            candidate.errorCode === 0 && candidate.leaderId >= 0);
+          if (available.length === 0) {
+            throw new KafkaBrokerError(5, `Kafka topic ${topic} has no available partition leaders`, {
+              topic,
+            });
+          }
+          partitionIndex = available[this.nextPartition % available.length]?.partitionIndex ?? 0;
+          this.nextPartition += 1;
+        }
+      }
+      const partition = routing.byIndex.get(partitionIndex);
+      if (!partition) {
+        throw new KafkaProtocolError(`Kafka topic ${topic} has no partition ${partitionIndex}`);
+      }
+      if (partition.errorCode !== 0) {
+        throw this.produceError(partition.errorCode, topic, partitionIndex);
+      }
+      return partition;
+    };
   }
 
   protected produceError(errorCode: number, topic: string, partition?: number): KafkaBrokerError {
@@ -982,7 +1094,8 @@ export abstract class KafkaClientConnection extends KafkaClientBase {
       if (deliveryDeadlineMs !== undefined && Date.now() >= deliveryDeadlineMs) {
         throw new KafkaTransportError('Kafka Produce delivery deadline expired');
       }
-      if (!successfulResolution && Date.now() >= resolutionDeadlineMs) {
+      if (!successfulResolution && Date.now() >= resolutionDeadlineMs &&
+        outcome.results.some(({ error, results }) => error === undefined && results.length > 0)) {
         lastFailure = new KafkaTransportError('Kafka bootstrap DNS resolution did not succeed before its timer');
         break;
       }

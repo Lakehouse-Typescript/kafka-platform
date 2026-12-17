@@ -3,7 +3,10 @@ import test from 'node:test';
 import { KafkaClient } from '../dist/client/kafka-client.js';
 import { KafkaBrokerError, KafkaProtocolError } from '../dist/errors.js';
 import { KafkaDecoder, KafkaEncoder } from '../dist/protocol/codec.js';
-import { encodeDescribeConfigsResponse } from '../dist/protocol/configs.js';
+import {
+  decodeDescribeConfigsRequest, decodeIncrementalAlterConfigsRequest,
+  encodeDescribeConfigsResponse, encodeIncrementalAlterConfigsResponse,
+} from '../dist/protocol/configs.js';
 import { encodeDescribeAclsResponse } from '../dist/protocol/acl.js';
 import { encodeDescribeClientQuotasResponse } from '../dist/protocol/client-quotas.js';
 import { encodeDescribeUserScramCredentialsResponse } from '../dist/protocol/scram-admin.js';
@@ -859,4 +862,54 @@ test('Kafka client routes delegation-token APIs through bootstrap when metadata 
   await assert.rejects(client.alterUserScramCredentials({
     upsertions: [{ name: 'alice', password: 'secret', mechanism: 'SCRAM-SHA-256', iterations: 4095 }],
   }), /credential name, password, or iteration count is invalid/u);
+});
+
+test('broker config operations preserve resource order and report missing responses', async (t) => {
+  const { client } = connectedClient();
+  t.after(() => client.disconnect());
+  client.requestBootstrapBroker = async (apiKey) => {
+    assert.equal(apiKey, 3);
+    return { body: metadataResponse() };
+  };
+  const routed = [];
+  const responseFor = (apiKey, version, body, route) => {
+    const request = apiKey === 32 ? decodeDescribeConfigsRequest(version, body)
+      : decodeIncrementalAlterConfigsRequest(version, body);
+    routed.push([route, request.resources.map(({ resourceName }) => resourceName)]);
+    const resource = request.resources[0];
+    const result = { errorCode: 0, errorMessage: null, resourceType: resource.resourceType, resourceName: resource.resourceName };
+    return {
+      apiVersion: version,
+      response: { body: apiKey === 32
+        ? encodeDescribeConfigsResponse(version, { throttleTimeMs: 3, results: [{ ...result, configs: [] }] })
+        : encodeIncrementalAlterConfigsResponse(version, { throttleTimeMs: 3, responses: [result] }) },
+    };
+  };
+  client.requestAdminBrokerWithVersion = async (apiKey, _versions, body) => {
+    const version = apiKey === 32 ? 4 : 1;
+    return responseFor(apiKey, version, body(version), 'admin');
+  };
+  client.requestBrokerWithVersion = async (target, apiKey, _versions, body) => {
+    assert.equal(target.nodeId, 1);
+    const version = apiKey === 32 ? 4 : 1;
+    return responseFor(apiKey, version, body(version), 'broker');
+  };
+  for (const operation of ['describe', 'alter']) {
+    const type = operation === 'describe' ? 4 : 8;
+    const resources = [
+      { resourceType: type, resourceName: 'bad' }, { resourceType: type, resourceName: '2147483648' },
+      { resourceType: type, resourceName: '2' }, { resourceType: type, resourceName: '1' },
+      { resourceType: type, resourceName: '01' }, { resourceType: 2, resourceName: 'orders' },
+      { resourceType: type, resourceName: '' },
+    ];
+    const result = operation === 'describe'
+      ? await client.describeConfigs({ resources })
+      : await client.incrementalAlterConfigs({ resources: resources.map((resource) => ({ ...resource, configs: [] })), validateOnly: true });
+    const entries = operation === 'describe' ? result.results : result.responses;
+    assert.equal(result.throttleTimeMs, 3);
+    assert.deepEqual(entries.map(({ errorCode, resourceName }) => [errorCode, resourceName]), [
+      [42, 'bad'], [42, '2147483648'], [8, '2'], [0, '1'], [8, '01'], [0, 'orders'], [8, ''],
+    ]);
+    assert.deepEqual(routed.splice(0), [['admin', ['orders', '']], ['broker', ['1', '01']]]);
+  }
 });

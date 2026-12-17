@@ -385,6 +385,54 @@ test('metadata requests fail when connection setup completes without a bootstrap
   await assert.rejects(client.fetchMetadata(), /bootstrap connection is unavailable/u);
 });
 
+test('metadata fallback shares its timeout across broker attempts', async (t) => {
+  const client = new KafkaClient({ brokers: ['broker-a:9092'], metadataRefreshIntervalMs: 0 });
+  t.after(() => client.disconnect());
+  const brokers = [1, 2].map((nodeId) => ({ nodeId, host: `broker-${nodeId}`, port: 9092 }));
+  client.metadataValue = { brokers, topics: [] };
+  client.apiVersionList = [{ apiKey: 3, minVersion: 0, maxVersion: 0 }];
+  client.connectInternal = async () => {};
+  const stalled = (signal) => new Promise((_, reject) => {
+    const timer = setTimeout(() => reject(new KafkaTransportError('request stalled')), 1_000);
+    signal?.addEventListener('abort', () => {
+      clearTimeout(timer);
+      reject(signal.reason);
+    }, { once: true });
+  });
+  client.connection = { request: ({ signal }) => stalled(signal), close() {} };
+  const attempts = [];
+  client.requestToBrokerWithVersion = async (broker, _apiKey, _versions, _body, _response, options) => {
+    attempts.push({ broker: broker.nodeId, timeoutMs: options.timeoutMs });
+    if (broker.nodeId === 1) {
+      return stalled(options.signal);
+    }
+    return { apiVersion: 0, response: { body: metadataResponse(0, 9092, ['events'], brokers).subarray(4) } };
+  };
+
+  const metadata = await client.fetchMetadata(['events'], 600);
+  assert.equal(metadata.topics[0]?.name, 'events');
+  assert.deepEqual(attempts.map(({ broker }) => broker), [1, 2]);
+  assert.ok(attempts.every(({ timeoutMs }) => timeoutMs > 0 && timeoutMs < 600));
+});
+
+test('a timed-out metadata response cannot replace the current snapshot later', async (t) => {
+  const client = new KafkaClient({ brokers: ['broker-a:9092'], metadataRefreshIntervalMs: 0 });
+  t.after(() => client.disconnect());
+  const brokers = [{ nodeId: 1, host: 'broker-a', port: 9092 }];
+  const snapshot = { brokers, topics: [] };
+  client.metadataValue = snapshot;
+  client.apiVersionList = [{ apiKey: 3, minVersion: 0, maxVersion: 0 }];
+  client.connectInternal = async () => {};
+  let finish;
+  client.connection = { request: () => new Promise((resolve) => { finish = resolve; }), close() {} };
+  client.requestToBrokerWithVersion = async () => { throw new KafkaTransportError('broker unavailable'); };
+
+  await assert.rejects(client.fetchMetadata(['events'], 80));
+  finish({ body: metadataResponse(0, 9092, ['events'], brokers).subarray(4) });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(client.metadataSnapshot, snapshot);
+});
+
 test('broker connection setup replaces stale sockets and reuses an in-flight connection', async (t) => {
   const fixture = apiVersionsServer([
     { apiKey: 3, minVersion: 0, maxVersion: 0 },

@@ -1,4 +1,4 @@
-import { unknownTopicId, unsupportedForMessageFormat } from '../protocol/error-codes.js';
+import { unknownTopicId, unstableOffsetCommit, unsupportedForMessageFormat } from '../protocol/error-codes.js';
 import { KafkaBrokerError, KafkaProtocolError, KafkaTransportError } from '../errors.js';
 import { brokerError, decodeListOffsetsResponse, decodeOffsetCommitResponse, decodeOffsetFetchResponse, encodeListOffsetsRequest, encodeOffsetCommitRequest, encodeOffsetFetchRequest, listOffsetsApiKey, offsetCommitApiKey, offsetFetchApiKey, type KafkaTopicPartitions } from '../protocol/consumer.js';
 import { listOffsetsEarliestTimestamp, listOffsetsLatestTimestamp } from '../protocol/list-offsets.js';
@@ -7,8 +7,61 @@ import type { KafkaBroker, KafkaMetadata, KafkaTopicMetadata } from '../protocol
 import { groupAssignment, isKafkaTransportFailure, kafkaAutoOffsetResetTimestamp, partitionKey, throwIfAborted, validateConsumerPartitionKey, waitForAbort } from './kafka-consumer-shared.js';
 import type { KafkaConsumerCommittedOffset, KafkaConsumerOffset, KafkaConsumerOffsetCommit, KafkaConsumerOffsetTimestamp, KafkaConsumerOffsetTimestampQuery, KafkaConsumerPartition, KafkaConsumerPollOptions } from './kafka-consumer-shared.js';
 import { KafkaConsumerGroup } from './kafka-consumer-group.js';
+import { validateOffsetCommitResponse } from './offset-commit-response.js';
 
 const retriableListOffsetsErrorCodes = new Set([3, 5, 6, 74, unknownTopicId]);
+
+type OffsetFetchTopics = ReturnType<typeof decodeOffsetFetchResponse>['topics'];
+
+function validateOffsetFetchTopics(
+  topics: OffsetFetchTopics,
+  requested: readonly KafkaTopicPartitions[],
+  topicNamesById: ReadonlyMap<string, string>,
+): OffsetFetchTopics {
+  const remaining = new Map(requested.map(({ topic, partitions }) => [topic, new Set(partitions)]));
+  const seenTopics = new Set<string>();
+  const resolved: Array<{ name: string; partitions: OffsetFetchTopics[number]['partitions'] }> = [];
+  for (const topic of topics) {
+    const name = topic.topicId === undefined ? topic.name : topicNamesById.get(topic.topicId);
+    if (name === undefined) {
+      throw new KafkaProtocolError(`OffsetFetch response contains an unknown topic ID ${topic.topicId}`);
+    }
+    const partitions = remaining.get(name);
+    if (!partitions || seenTopics.has(name)) {
+      throw new KafkaProtocolError(`OffsetFetch response contains an unexpected or duplicate topic ${name}`);
+    }
+    seenTopics.add(name);
+    for (const partition of topic.partitions) {
+      if (!partitions.delete(partition.partitionIndex)) {
+        throw new KafkaProtocolError(
+          `OffsetFetch response contains an unexpected or duplicate ${name} partition ${partition.partitionIndex}`,
+        );
+      }
+    }
+    resolved.push({ name, partitions: topic.partitions });
+  }
+  for (const [name, partitions] of remaining) {
+    const omitted = partitions.values().next();
+    if (!omitted.done) {
+      throw new KafkaProtocolError(`OffsetFetch response omitted ${name} partition ${omitted.value}`);
+    }
+  }
+  return resolved;
+}
+
+function hasUnstableOffsets(topics: OffsetFetchTopics): boolean {
+  let unstable = false;
+  for (const topic of topics) {
+    for (const partition of topic.partitions) {
+      if (partition.errorCode === unstableOffsetCommit) {
+        unstable = true;
+      } else if (partition.errorCode !== 0) {
+        return false;
+      }
+    }
+  }
+  return unstable;
+}
 
 interface KafkaConsumerResolvedOffsetQuery {
   readonly query: KafkaConsumerOffsetTimestampQuery;
@@ -391,11 +444,9 @@ export abstract class KafkaConsumerOffsets extends KafkaConsumerGroup {
       signal,
     );
     const commitResult = decodeOffsetCommitResponse(apiVersion, response.body);
+    validateOffsetCommitResponse('OffsetCommit', offsetsByTopic, commitResult.topics, topicNamesById);
     for (const topic of commitResult.topics) {
       const topicName = topic.topicId === undefined ? topic.name : topicNamesById.get(topic.topicId);
-      if (topicName === undefined) {
-        throw new KafkaProtocolError(`OffsetCommit response contains an unknown topic ID ${topic.topicId}`);
-      }
       for (const partition of topic.partitions) {
         if (partition.errorCode !== 0) {
           await this.handleCoordinatorError(partition.errorCode);
@@ -413,7 +464,12 @@ export abstract class KafkaConsumerOffsets extends KafkaConsumerGroup {
     await this.commitOffsets(undefined, signal);
   }
 
-  protected async loadPositions(retryUnknownTopicId = true, signal?: AbortSignal): Promise<void> {
+  protected async loadPositions(
+    retryUnknownTopicId = true,
+    signal?: AbortSignal,
+    stableOffsetDeadlineMs = Date.now() + this.sessionTimeoutMs,
+    stableOffsetAttempt = 0,
+  ): Promise<void> {
     if (this.currentAssignment.length === 0) {
       return;
     }
@@ -454,6 +510,7 @@ export abstract class KafkaConsumerOffsets extends KafkaConsumerGroup {
       },
       (version) => usesMemberOffsetFetch
         ? encodeOffsetFetchRequest(version, {
+          requireStable: true,
           groups: [{
             groupId: this.groupId,
             memberId: this.memberId,
@@ -466,6 +523,7 @@ export abstract class KafkaConsumerOffsets extends KafkaConsumerGroup {
         })
         : encodeOffsetFetchRequest(version, {
           groupId: this.groupId,
+          requireStable: true,
           topics: assignedByTopic.map((topic) => ({
             ...topic,
             ...(version >= 10 ? { topicId: topicIds.get(topic.topic)! } : {}),
@@ -483,9 +541,18 @@ export abstract class KafkaConsumerOffsets extends KafkaConsumerGroup {
       await this.handleCoordinatorError(offsetGroup.errorCode);
       throw brokerError(offsetGroup.errorCode, 'OffsetFetch');
     }
+    const topics = validateOffsetFetchTopics(offsetGroup.topics, assignedByTopic, topicNamesById);
+    if (hasUnstableOffsets(topics)) {
+      if (!await this.waitForStableOffsetRetry(stableOffsetDeadlineMs, stableOffsetAttempt, signal)) {
+        throw brokerError(unstableOffsetCommit, 'OffsetFetch');
+      }
+      if (assignmentRevision !== this.assignmentRevision) {
+        return;
+      }
+      return this.loadPositions(retryUnknownTopicId, signal, stableOffsetDeadlineMs, stableOffsetAttempt + 1);
+    }
     const committedOffsets = await this.collectCommittedOffsets(
-      offsetGroup.topics,
-      topicNamesById,
+      topics,
       apiVersion,
       assignedByTopic,
       retryUnknownTopicId,
@@ -526,8 +593,7 @@ export abstract class KafkaConsumerOffsets extends KafkaConsumerGroup {
   }
 
   protected async collectCommittedOffsets(
-    topics: ReturnType<typeof decodeOffsetFetchResponse>['topics'],
-    topicNamesById: ReadonlyMap<string, string>,
+    topics: OffsetFetchTopics,
     apiVersion: number,
     assignedByTopic: readonly KafkaTopicPartitions[],
     retryUnknownTopicId: boolean,
@@ -536,11 +602,9 @@ export abstract class KafkaConsumerOffsets extends KafkaConsumerGroup {
   ): Promise<Map<string, { readonly offset: bigint; readonly leaderEpoch: number }> | undefined> {
     const committedOffsets = new Map<string, { readonly offset: bigint; readonly leaderEpoch: number }>();
     for (const topic of topics) {
-      const topicName = topic.topicId === undefined ? topic.name : topicNamesById.get(topic.topicId);
-      if (topicName === undefined) {
-        throw new KafkaProtocolError(`OffsetFetch response contains an unknown topic ID ${topic.topicId}`);
-      }
+      const topicName = topic.name;
       for (const partition of topic.partitions) {
+        const key = partitionKey(topicName, partition.partitionIndex);
         if (partition.errorCode !== 0) {
           const didRetry = await this.handleOffsetFetchPartitionError(
             partition.errorCode,
@@ -557,7 +621,7 @@ export abstract class KafkaConsumerOffsets extends KafkaConsumerGroup {
           }
         }
         if (partition.committedOffset >= 0n) {
-          committedOffsets.set(partitionKey(topicName, partition.partitionIndex), {
+          committedOffsets.set(key, {
             offset: partition.committedOffset,
             leaderEpoch: partition.committedLeaderEpoch ?? -1,
           });
@@ -1018,6 +1082,8 @@ export abstract class KafkaConsumerOffsets extends KafkaConsumerGroup {
     partitions: readonly KafkaConsumerPartition[],
     retryUnknownTopicId: boolean,
     signal?: AbortSignal,
+    stableOffsetDeadlineMs = Date.now() + this.sessionTimeoutMs,
+    stableOffsetAttempt = 0,
   ): Promise<Map<string, {
     readonly offset: bigint | null;
     readonly leaderEpoch: number;
@@ -1039,6 +1105,7 @@ export abstract class KafkaConsumerOffsets extends KafkaConsumerGroup {
       { minimum: usesMemberOffsetFetch ? 9 : 1, maximum: canUseTopicIds ? 10 : 9 },
       (version) => usesMemberOffsetFetch
         ? encodeOffsetFetchRequest(version, {
+          requireStable: true,
           groups: [{
             groupId: this.groupId,
             memberId: this.memberId,
@@ -1051,6 +1118,7 @@ export abstract class KafkaConsumerOffsets extends KafkaConsumerGroup {
         })
         : encodeOffsetFetchRequest(version, {
           groupId: this.groupId,
+          requireStable: true,
           topics: topicPartitions.map((topic) => ({
             ...topic,
             ...(version >= 10 ? { topicId: topicIds.get(topic.topic)! } : {}),
@@ -1064,20 +1132,25 @@ export abstract class KafkaConsumerOffsets extends KafkaConsumerGroup {
       await this.handleCoordinatorError(offsetGroup.errorCode);
       throw brokerError(offsetGroup.errorCode, 'OffsetFetch');
     }
+    const topics = validateOffsetFetchTopics(offsetGroup.topics, assignedByTopic, topicNamesById);
+    if (hasUnstableOffsets(topics)) {
+      if (!await this.waitForStableOffsetRetry(stableOffsetDeadlineMs, stableOffsetAttempt, signal)) {
+        throw brokerError(unstableOffsetCommit, 'OffsetFetch');
+      }
+      return this.fetchCommittedOffsets(partitions, retryUnknownTopicId, signal,
+        stableOffsetDeadlineMs, stableOffsetAttempt + 1);
+    }
     const result = new Map<string, {
       readonly offset: bigint | null;
       readonly leaderEpoch: number;
       readonly metadata: string | null;
     }>();
-    for (const topic of offsetGroup.topics) {
-      const topicName = topic.topicId === undefined ? topic.name : topicNamesById.get(topic.topicId);
-      if (topicName === undefined) {
-        throw new KafkaProtocolError(`OffsetFetch response contains an unknown topic ID ${topic.topicId}`);
-      }
+    for (const topic of topics) {
+      const topicName = topic.name;
       for (const partition of topic.partitions) {
         if (partition.errorCode === unknownTopicId && apiVersion >= 10 && retryUnknownTopicId) {
           await waitForAbort(this.client.fetchMetadata(topicNames), signal);
-          return this.fetchCommittedOffsets(partitions, false, signal);
+          return this.fetchCommittedOffsets(partitions, false, signal, stableOffsetDeadlineMs, stableOffsetAttempt);
         }
         if (partition.errorCode !== 0) {
           await this.handleCoordinatorError(partition.errorCode);
@@ -1090,13 +1163,23 @@ export abstract class KafkaConsumerOffsets extends KafkaConsumerGroup {
         });
       }
     }
-    for (const partition of partitions) {
-      if (!result.has(partitionKey(partition.topic, partition.partition))) {
-        throw new KafkaProtocolError(
-          `OffsetFetch response omitted ${partition.topic} partition ${partition.partition}`,
-        );
+    return result;
+  }
+
+  private async waitForStableOffsetRetry(deadlineMs: number, attempt: number, signal?: AbortSignal): Promise<boolean> {
+    const remainingMs = deadlineMs - Date.now();
+    if (remainingMs <= 0 || this.closed || this.closing) {
+      return false;
+    }
+    const delayMs = Math.min(50 * 2 ** Math.min(attempt, 5), 1_000, remainingMs);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await waitForAbort(new Promise<void>((resolve) => { timer = setTimeout(resolve, delayMs); }), signal);
+    } finally {
+      if (timer !== undefined) {
+        clearTimeout(timer);
       }
     }
-    return result;
+    return Date.now() < deadlineMs && !this.closed && !this.closing;
   }
 }

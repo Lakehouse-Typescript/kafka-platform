@@ -16,7 +16,7 @@ export async function describeConfigsWithBrokerResources(
   }
 
   type DescribeConfigResult = KafkaDescribeConfigsResponse['results'][number];
-  const results: (DescribeConfigResult | undefined)[] = new Array(request.resources.length);
+  const results: (DescribeConfigResult | undefined)[] = new Array<DescribeConfigResult | undefined>(request.resources.length).fill(undefined);
   let throttleTimeMs = 0;
   const nonBrokerResources = request.resources.map((resource, index) => ({ resource, index }))
     .filter(({ resource }) =>
@@ -133,7 +133,7 @@ export async function incrementalAlterConfigsWithBrokerLoggers(
   }
 
   type AlterConfigResult = KafkaIncrementalAlterConfigsResponse['responses'][number];
-  const responses: (AlterConfigResult | undefined)[] = new Array(request.resources.length);
+  const responses: (AlterConfigResult | undefined)[] = new Array<AlterConfigResult | undefined>(request.resources.length).fill(undefined);
   let throttleTimeMs = 0;
   const nonLoggerResources = request.resources.map((resource, index) => ({ resource, index }))
     .filter(({ resource }) => resource.resourceType !== kafkaConfigResourceTypes.brokerLogger ||

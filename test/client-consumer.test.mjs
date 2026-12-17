@@ -210,12 +210,14 @@ function makeConsumer({
         }) } };
       }
       if (apiKey === 9) {
-        return { apiVersion, response: { body: encodeOffsetFetchResponse(1, [{
-          name: 'orders',
-          partitions: assignedPartitions.map((partitionIndex) => ({
+        const fetch = decodeOffsetFetchRequest(apiVersion, body);
+        const topics = (fetch.topics ?? []).map(({ name, partitions }) => ({
+          name,
+          partitions: partitions.map((partitionIndex) => ({
             partitionIndex, committedOffset: -1n, committedLeaderEpoch: -1, metadata: null, errorCode: 0,
           })),
-        }]) } };
+        }));
+        return { apiVersion, response: { body: encodeOffsetFetchResponse(apiVersion, topics) } };
       }
       if (apiKey === 2) {
         return { apiVersion, response: { body: encodeListOffsetsResponse(1, {
@@ -244,11 +246,12 @@ function makeConsumer({
         return { apiVersion, response: { body: encodeFetchResponse(4, topics) } };
       }
       if (apiKey === 8) {
-        const partitions = assignedPartitions.map((partitionIndex) => ({ partitionIndex, errorCode: 0 }));
-        return { apiVersion, response: { body: encodeOffsetCommitResponse(apiVersion, [{
-          ...(apiVersion >= 10 ? { topicId } : { name: 'orders' }),
-          partitions,
-        }]) } };
+        const commit = decodeOffsetCommitRequest(apiVersion, body);
+        const topics = commit.topics.map((topic) => ({
+          ...(topic.topicId === undefined ? { name: topic.name } : { topicId: topic.topicId }),
+          partitions: topic.partitions.map(({ partitionIndex }) => ({ partitionIndex, errorCode: 0 })),
+        }));
+        return { apiVersion, response: { body: encodeOffsetCommitResponse(apiVersion, topics) } };
       }
       if (apiKey === 12) {
         return { apiVersion, response: { body: encodeHeartbeatResponse(apiVersion, {
@@ -313,6 +316,142 @@ function makeAssignedConsumer({
   return { consumer, requests, client, metadataFetchCount: () => metadataFetchCount };
 }
 
+test('consumer routes and reads partitions from out-of-order metadata and responses', async (t) => {
+  const metadataValue = metadata(4);
+  metadataValue.topics[0].partitions.reverse();
+  const { consumer, requests } = makeAssignedConsumer({
+    metadataValue,
+    fetchResponse: () => encodeFetchResponse(16, [{
+      topicId,
+      partitions: [3, 1].map((partitionIndex) => ({
+        partitionIndex,
+        errorCode: 0,
+        highWatermark: 1n,
+        lastStableOffset: 1n,
+        abortedTransactions: null,
+        records: encodeRecordBatch([{ value: `partition-${partitionIndex}` }], 1024, {
+          partitionLeaderEpoch: 5, baseOffset: 0n, baseTimestamp: 1,
+        }),
+      })),
+    }]),
+  });
+  t.after(() => consumer.close({ timeoutMs: 0 }));
+  consumer.currentAssignment = [3, 1].map((partition) => ({ topic: 'orders', partition }));
+  consumer.positions.set('orders\u00003', 0n);
+  consumer.positions.set('orders\u00001', 0n);
+  const batch = await consumer.fetchAssignedPartitionsWithCurrentMetadata();
+  assert.equal(requests.filter(({ apiKey }) => apiKey === 1).length, 1);
+  assert.deepEqual(batch.records.map(({ partition, offset, value }) => [partition, offset, Buffer.from(value).toString()]), [
+    [1, 0n, 'partition-1'], [3, 0n, 'partition-3'],
+  ]);
+  assert.equal(batch.nextOffsets.get('orders\u00001'), 1n);
+  assert.equal(batch.nextOffsets.get('orders\u00003'), 1n);
+});
+
+test('consumer merges large leader fetches after a replica returns an out-of-range offset', async (t) => {
+  const metadataValue = metadata(1);
+  const { consumer } = makeAssignedConsumer({
+    metadataValue,
+    fetchResponse: () => encodeFetchResponse(16, [{
+      topicId,
+      partitions: [{
+        partitionIndex: 0, errorCode: 1, highWatermark: 0n, lastStableOffset: 0n,
+        abortedTransactions: null, records: null,
+      }],
+    }]),
+  });
+  t.after(() => consumer.close({ timeoutMs: 0 }));
+  const record = {
+    topic: 'orders', partition: 0, offset: 0n, leaderEpoch: 5,
+    timestamp: 0n, key: null, value: null, headers: [],
+  };
+  const records = Array(150_000).fill(record);
+  const fetch = consumer.fetchPartitionsFromBroker.bind(consumer);
+  consumer.fetchPartitionsFromBroker = (target, ...args) => target.nodeId === broker.nodeId
+    ? Promise.resolve({
+      records, nextOffsets: new Map([['orders\u00000', 150_000n]]),
+      nextLeaderEpochs: new Map(), resetPartitions: [],
+    })
+    : fetch(target, ...args);
+  const result = await fetch(
+    { nodeId: 2, host: 'replica', port: 9092 },
+    [{ topic: 'orders', partition: 0, fetchOffset: 0n, currentLeaderId: 1,
+      currentLeaderEpoch: 5, lastFetchedEpoch: -1 }],
+    metadataValue,
+    new Map([['orders', metadataValue.topics[0]]]),
+    new Map([['orders\u00000', 0]]),
+    1,
+  );
+  assert.equal(result.records.length, records.length);
+  assert.equal(result.nextOffsets.get('orders\u00000'), 150_000n);
+});
+
+test('polling rotates across uneven and paused partition buffers', async (t) => {
+  const { consumer } = makeAssignedConsumer();
+  t.after(() => consumer.close({ timeoutMs: 0 }));
+  consumer.maxPollRecords = 4;
+  const key = (partition) => `orders\u0000${partition}`;
+  for (const [partition, count] of [4, 1, 2, 3].entries()) {
+    consumer.pendingPartitionFetches.set(key(partition), {
+      records: Array.from({ length: count }, (_, offset) => ({
+        topic: 'orders', partition, offset: BigInt(offset), leaderEpoch: 5,
+        timestamp: 0n, key: null, value: null, headers: [],
+      })),
+      nextRecordIndex: 0,
+      nextOffset: BigInt(count), nextLeaderEpoch: 5, assignmentRevision: 1, seekRevision: 0,
+    });
+  }
+  consumer.pausedPartitions.add(key(3));
+  const offsets = () => consumer.collectPolledRecords().map(({ partition, offset }) => [partition, offset]);
+  assert.deepEqual(offsets(), [[0, 0n], [0, 1n], [1, 0n], [2, 0n]]);
+  assert.deepEqual(offsets(), [[0, 2n], [0, 3n], [2, 1n]]);
+  assert.equal(consumer.positions.get(key(0)), 4n);
+  assert.equal(consumer.positions.get(key(2)), 2n);
+  consumer.pausedPartitions.delete(key(3));
+  assert.deepEqual(offsets(), [[3, 0n], [3, 1n], [3, 2n]]);
+  assert.equal(consumer.pendingPartitionFetches.size, 0);
+});
+
+test('small polls release consumed records and preserve offsets through compaction', async (t) => {
+  const { consumer } = makeAssignedConsumer();
+  t.after(() => consumer.close({ timeoutMs: 0 }));
+  consumer.maxPollRecords = 1;
+  const key = 'orders\u00000';
+  const count = 4097;
+  const records = Array.from({ length: count }, (_, index) => ({
+    topic: 'orders', partition: 0, offset: BigInt(index * 2), leaderEpoch: 5,
+    timestamp: 0n, key: null, value: null, headers: [],
+  }));
+  const buffered = {
+    records, nextRecordIndex: 0, nextOffset: BigInt(count * 2 + 1), nextLeaderEpoch: 9,
+    assignmentRevision: 1, seekRevision: 0,
+  };
+  consumer.pendingPartitionFetches.set(key, buffered);
+
+  assert.equal(consumer.collectPolledRecords()[0].offset, 0n);
+  assert.equal(records[0], undefined);
+  assert.equal(buffered.records, records);
+  assert.equal(consumer.positions.get(key), 1n);
+  consumer.pausedPartitions.add(key);
+  assert.deepEqual(consumer.collectPolledRecords(), []);
+  assert.equal(consumer.positions.get(key), 1n);
+  consumer.pausedPartitions.delete(key);
+
+  for (let index = 1; index < count; index += 1) {
+    const [record] = consumer.collectPolledRecords();
+    assert.equal(record.offset, BigInt(index * 2));
+    if (index < count - 1) {
+      assert.equal(consumer.positions.get(key), BigInt(index * 2 + 1));
+    }
+    if (index === 2048) {
+      assert.notEqual(buffered.records, records);
+    }
+  }
+  assert.equal(consumer.positions.get(key), BigInt(count * 2 + 1));
+  assert.equal(consumer.positionLeaderEpochs.get(key), 9);
+  assert.equal(consumer.pendingPartitionFetches.size, 0);
+});
+
 function makePositionLoader({
   responses,
   metadataValue = metadata(1),
@@ -347,7 +486,7 @@ function makePositionLoader({
       return { apiVersion, response: { body: response } };
     },
   };
-  consumer = new KafkaConsumer(client, { groupId: 'group-a', groupProtocol });
+  consumer = new KafkaConsumer(client, { groupId: 'group-a', groupProtocol, enableAutoCommit: false });
   consumer.currentCoordinator = broker;
   consumer.currentAssignment = [{ topic: 'orders', partition: 0 }];
   consumer.assignmentRevision = 1;
@@ -1758,6 +1897,130 @@ test('consumer commit and reset-offset paths handle empty and omitted responses'
   };
   await assert.rejects(failedResponse.consumer.fetchResetPositions([{ topic: 'orders', partition: 0 }]),
     (error) => error instanceof KafkaBrokerError && error.errorCode === 5);
+});
+
+test('consumer commits require exactly one acknowledgement per requested partition', async (t) => {
+  const ids = {
+    orders: topicId,
+    payments: 'AgICAgICAgICAgICAgICAg',
+    inventory: 'AwMDAwMDAwMDAwMDAwMDAw',
+  };
+  const topicResponse = (name, partitions) => ({
+    name, topicId: ids[name],
+    partitions: partitions.map((partitionIndex) => ({ partitionIndex, errorCode: 0 })),
+  });
+  const metadataSnapshot = {
+    topics: Object.entries(ids).map(([name, id]) => ({ name, topicId: id })),
+  };
+  for (const version of [2, 8, 10]) {
+    let responseTopics;
+    const consumer = new KafkaConsumer({
+      metadataSnapshot,
+      async requestBrokerWithVersion(_broker, apiKey, _versions, bodyForVersion) {
+        assert.equal(apiKey, 8);
+        bodyForVersion(version);
+        return { apiVersion: version, response: { body: encodeOffsetCommitResponse(version, responseTopics) } };
+      },
+    }, { groupId: 'commit-acknowledgements', enableAutoCommit: false });
+    t.after(() => consumer.close());
+    consumer.currentCoordinator = broker;
+    consumer.manualAssignmentActive = true;
+    consumer.currentAssignment = [
+      { topic: 'orders', partition: 0 }, { topic: 'orders', partition: 1 }, { topic: 'payments', partition: 0 },
+    ];
+    for (const { topic, partition } of consumer.currentAssignment) {
+      consumer.positions.set(`${topic}\u0000${partition}`, 3n);
+    }
+    consumer.lastSuccessfulCommitMs = 0;
+    for (const [topics, expected] of [
+      [[], /omitted orders partition 0/u],
+      [[topicResponse('orders', [0, 1])], /omitted payments partition 0/u],
+      [[topicResponse('orders', [0]), topicResponse('payments', [0])], /omitted orders partition 1/u],
+      [[topicResponse('orders', [0, 0])], /unexpected or duplicate orders partition 0/u],
+      [[topicResponse('orders', [0]), topicResponse('orders', [1])], /unexpected or duplicate topic orders/u],
+      [[topicResponse('orders', [2])], /unexpected or duplicate orders partition 2/u],
+      [[topicResponse('inventory', [0])], /unexpected or duplicate topic inventory/u],
+    ]) {
+      responseTopics = topics;
+      await assert.rejects(consumer.commit(), expected);
+      assert.equal(consumer.lastSuccessfulCommitMs, 0);
+    }
+    responseTopics = [topicResponse('payments', [0]), topicResponse('orders', [1, 0])];
+    await consumer.commit();
+    assert.ok(consumer.lastSuccessfulCommitMs > 0);
+  }
+});
+
+test('consumer waits for stable offsets when loading positions and querying commits', async () => {
+  const response = (errorCode, offset = 7n) => offsetFetchGroupResponse([{
+    topicId,
+    partitions: [{
+      partitionIndex: 0, committedOffset: offset, committedLeaderEpoch: 4, metadata: null, errorCode,
+    }],
+  }]);
+  const partitions = [{ topic: 'orders', partition: 0 }];
+  for (const loadPositions of [true, false]) {
+    const { consumer, requests, offsetFetchCount } = makePositionLoader({ responses: [response(88, 3n), response(0)] });
+    const result = loadPositions ? await consumer.loadPositions() : await consumer.committed(partitions);
+    assert.equal(offsetFetchCount(), 2);
+    for (const { apiVersion, body } of requests) {
+      assert.equal(decodeOffsetFetchRequest(apiVersion, body).requireStable, true);
+    }
+    if (loadPositions) {
+      assert.equal(consumer.positions.get('orders\u00000'), 7n);
+    } else {
+      assert.equal(result[0]?.offset, 7n);
+    }
+    await consumer.close({ groupMembershipOperation: 'REMAIN_IN_GROUP' });
+  }
+
+  const expired = makePositionLoader({ responses: [response(88)] });
+  await assert.rejects(expired.consumer.loadPositions(true, undefined, Date.now() - 1),
+    (error) => error instanceof KafkaBrokerError && error.errorCode === 88);
+  assert.equal(expired.offsetFetchCount(), 1);
+  const expiredQuery = makePositionLoader({ responses: [response(88)] });
+  await assert.rejects(expiredQuery.consumer.fetchCommittedOffsets(partitions, true, undefined, Date.now() - 1),
+    (error) => error instanceof KafkaBrokerError && error.errorCode === 88);
+
+  const omitted = makePositionLoader({ responses: [offsetFetchGroupResponse([])] });
+  omitted.consumer.fetchResetPositions = async () => { assert.fail('missing responses must not reset offsets'); };
+  await assert.rejects(omitted.consumer.loadPositions(), /OffsetFetch response omitted orders partition 0/u);
+  assert.equal(omitted.consumer.positions.size, 0);
+
+  const controller = new AbortController();
+  const reason = new Error('stop waiting');
+  const aborted = makePositionLoader({
+    responses: [response(88)],
+    onOffsetFetch: () => controller.abort(reason),
+  });
+  await assert.rejects(aborted.consumer.loadPositions(true, controller.signal), (error) => error === reason);
+  assert.equal(aborted.offsetFetchCount(), 1);
+});
+
+test('consumer rejects malformed offset fetch responses before applying or retrying offsets', async () => {
+  const partition = (partitionIndex, errorCode = 0) => ({
+    partitionIndex, committedOffset: 7n, committedLeaderEpoch: 4, metadata: null, errorCode,
+  });
+  const topic = (partitions) => ({ topicId, partitions });
+  const cases = [
+    [[], /omitted orders partition 0/u],
+    [[topic([partition(0), partition(0)])], /unexpected or duplicate orders partition 0/u],
+    [[topic([partition(0)]), topic([])], /unexpected or duplicate topic orders/u],
+    [[topic([partition(1, 88)])], /unexpected or duplicate orders partition 1/u],
+    [[{ topicId: 'AwMDAwMDAwMDAwMDAwMDAw', partitions: [] }], /unknown topic ID/u],
+  ];
+  for (const [topics, expected] of cases) {
+    for (const loadPositions of [true, false]) {
+      const { consumer, offsetFetchCount } = makePositionLoader({ responses: [offsetFetchGroupResponse(topics)] });
+      const operation = loadPositions
+        ? consumer.loadPositions()
+        : consumer.committed([{ topic: 'orders', partition: 0 }]);
+      await assert.rejects(operation, expected);
+      assert.equal(offsetFetchCount(), 1);
+      assert.equal(consumer.positions.size, 0);
+      await consumer.close({ groupMembershipOperation: 'REMAIN_IN_GROUP' });
+    }
+  }
 });
 
 test('consumer skips missing partition positions and ignores reset results after reassignment', async () => {

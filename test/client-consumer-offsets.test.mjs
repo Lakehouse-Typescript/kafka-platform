@@ -1,0 +1,100 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { setImmediate as nextTurn } from 'node:timers/promises';
+import { KafkaConsumer } from '../dist/client/kafka-consumer.js';
+import { KafkaBrokerError, KafkaProtocolError, KafkaTransportError } from '../dist/errors.js';
+import { decodeListOffsetsRequest, encodeListOffsetsResponse } from '../dist/protocol/list-offsets.js';
+
+const partition = (partition) => ({ topic: 'orders', partition });
+const broker = { nodeId: 1, host: 'broker', port: 9092 };
+
+function fixture(options = {}) {
+  const requests = [];
+  const state = { error: 0, omit: false };
+  const client = {
+    registerBuiltinTelemetryMetric: () => () => {},
+    getMetadataRefreshIntervalMs: () => 0,
+    fetchMetadata: async () => ({ brokers: [broker], topics: [{ name: 'orders', errorCode: 0,
+      partitions: [0, 1].map((partitionIndex) => ({ partitionIndex, leaderId: 1, leaderEpoch: 4, errorCode: 0 })) }] }),
+    requestBrokerWithVersion: async (target, apiKey, _versions, encode) => {
+      assert.equal(target, broker);
+      assert.equal(apiKey, 2);
+      const apiVersion = 4;
+      const request = decodeListOffsetsRequest(apiVersion, encode(apiVersion));
+      requests.push(request);
+      const topics = state.omit ? [] : request.topics.map(({ name, partitions }) => ({
+        name, partitions: partitions.map(({ partitionIndex, timestamp }) => ({
+          partitionIndex, errorCode: state.error, leaderEpoch: 4,
+          timestamp: timestamp < 0n ? -1n : timestamp + 1n,
+          offset: resolveOffset(timestamp),
+        })),
+      }));
+      return { apiVersion, response: { body: encodeListOffsetsResponse(apiVersion, { throttleTimeMs: 0, topics }) } };
+    },
+  };
+  return { consumer: new KafkaConsumer(client, { autoOffsetReset: 'earliest', ...options }), requests, state };
+}
+
+function resolveOffset(timestamp) {
+  if (timestamp === -2n) {return 3n;}
+  if (timestamp === -1n) {return 12n;}
+  if (timestamp === 99n) {return -1n;}
+  return 7n;
+}
+
+test('manual assignments track positions, lag and offset boundaries', async (t) => {
+  const { consumer, requests } = fixture();
+  t.after(() => consumer.close());
+  await consumer.assign([partition(1), partition(0), partition(1)]);
+  assert.equal(consumer.currentLag(partition(0)), null);
+  assert.equal(await consumer.position(partition(0)), 3n);
+  assert.deepEqual(await consumer.beginningOffsets([partition(0), partition(1)]), [
+    { ...partition(0), offset: 3n }, { ...partition(1), offset: 3n },
+  ]);
+  assert.deepEqual(await consumer.endOffsets([partition(0)]), [{ ...partition(0), offset: 12n }]);
+  assert.equal(consumer.currentLag(partition(0)), 9n);
+  await consumer.seekToEnd([partition(0)]);
+  assert.equal(await consumer.position(partition(0)), 12n);
+  assert.equal(consumer.currentLag(partition(0)), 0n);
+  await consumer.seekToBeginning();
+  assert.equal(await consumer.position(partition(1)), 3n);
+  assert.ok(requests.length >= 4);
+  await assert.rejects(consumer.position(partition(2)), KafkaProtocolError);
+  assert.throws(() => consumer.currentLag(partition(2)), KafkaProtocolError);
+  await assert.rejects(consumer.seekToEnd([partition(2)]), KafkaProtocolError);
+});
+
+test('timestamp queries preserve missing offsets and validate responses', async (t) => {
+  const { consumer, state } = fixture();
+  t.after(() => consumer.close());
+  const queries = [{ ...partition(0), timestamp: 10n }, { ...partition(1), timestamp: 99n }];
+  assert.deepEqual(await consumer.offsetsForTimes(queries), [
+    { ...partition(0), requestedTimestamp: 10n, timestamp: 11n, offset: 7n, leaderEpoch: 4 },
+    { ...partition(1), requestedTimestamp: 99n, timestamp: null, offset: null, leaderEpoch: null },
+  ]);
+  for (const invalid of [[queries[0], queries[0]], [{ ...partition(0), timestamp: -1n }], null]) {
+    await assert.rejects(consumer.offsetsForTimes(invalid), KafkaProtocolError);
+  }
+  state.omit = true;
+  await assert.rejects(consumer.offsetsForTimes(queries), /omitted topic/u);
+  state.omit = false;
+  state.error = 29;
+  await assert.rejects(consumer.offsetsForTimes(queries), (error) => error instanceof KafkaBrokerError && error.errorCode === 29);
+  const controller = new AbortController();
+  controller.abort(new Error('cancel query'));
+  await assert.rejects(consumer.offsetsForTimes(queries, { signal: controller.signal }), /cancel query/u);
+  await assert.rejects(consumer.committed([partition(0)]), KafkaTransportError);
+});
+
+test('lag queries are shared while an end offset is being resolved', async (t) => {
+  const { consumer, requests } = fixture();
+  t.after(() => consumer.close());
+  await consumer.assign([partition(0)]);
+  await consumer.position(partition(0));
+  const initial = requests.length;
+  assert.equal(consumer.currentLag(partition(0)), null);
+  assert.equal(consumer.currentLag(partition(0)), null);
+  await nextTurn();
+  assert.equal(requests.length, initial + 1);
+  assert.equal(consumer.currentLag(partition(0)), 9n);
+});
