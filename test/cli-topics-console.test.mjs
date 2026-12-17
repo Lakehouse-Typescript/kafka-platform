@@ -304,3 +304,37 @@ test('administrative commands validate conflicting and malformed options', { tim
     }));
   }
 });
+
+test('config commands validate resource selection and change syntax', { timeout: 180_000 }, async () => {
+  const topic = ['--entity-type', 'topics', '--entity-name', 'orders'];
+  const client = ['--entity-type', 'clients', '--entity-name', 'reader'];
+  const cases = [
+    [['extra', '--list'], /does not accept positional/u],
+    [['--describe', '--broker-logger', '1', ...topic], /--broker-logger cannot be combined/u],
+    [['--list', '--entity-type='], /non-empty and unique/u],
+    [['--describe', '--entity-type', 'topics', '--entity-name', 'a', '--entity-name', 'b'], /must be non-empty and correspond/u],
+    [['--describe', ...topic, '--entity-default'], /requires the final --entity-type/u],
+    [['--describe', '--entity-type', 'topics', '--entity-type', 'brokers'], /exactly one resource/u],
+    [['--list', '--config', 'retention.ms'], /cannot be combined with --list/u],
+    [['--describe', ...topic, '--add-config', 'x=1'], /Alter options cannot be combined/u],
+    [['--alter', ...topic, '--include-synonyms'], /Describe options cannot be combined/u],
+    [['--alter', ...topic], /--alter requires --add-config/u],
+    [['--alter', ...topic, '--add-config', '=value'], /Config names must not be empty/u],
+    [['--alter', ...topic, '--add-config', ' =value'], /Config names must not be empty/u],
+    [['--alter', ...topic, '--add-config', 'x=1,'], /empty entry/u],
+    [['--alter', ...topic, '--add-config', 'x=]'], /Invalid config assignment/u],
+    [['--alter', ...topic, '--delete-config', 'x,'], /values must be non-empty/u],
+    [['--alter', ...topic, '--add-config', 'x=1', '--delete-config', 'x'], /only once/u],
+    [['--describe', ...client, '--include-documentation'], /Alter options cannot be combined/u],
+    [['--alter', ...client, '--config-operation', 'SET'], /do not apply to quota changes/u],
+    [['--alter', ...client], /--alter quotas requires/u],
+    [['--alter', ...client, '--add-config', 'request_percentage='], /finite numeric/u],
+  ];
+  for (let index = 0; index < cases.length; index += 4) {
+    await Promise.all(cases.slice(index, index + 4).map(async ([args, expected]) => {
+      const result = await run('kafka-configs', ['--bootstrap-server', 'localhost:1', ...args]);
+      assert.equal(result.code, 1, args.join(' '));
+      assert.match(result.stderr, expected, args.join(' '));
+    }));
+  }
+});
