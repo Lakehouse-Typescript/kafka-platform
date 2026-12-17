@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { KafkaStreamsBuilder, kafkaStreamsLongSerde, kafkaStreamsStringSerde } from '../dist/streams/index.js';
-import { createKafkaStreamsSubtopologyMapping } from '../dist/streams/streams-group-runtime.js';
+import {
+  createKafkaStreamsGroupTopologyDescription, createKafkaStreamsSubtopologyMapping,
+} from '../dist/streams/streams-group-runtime.js';
 
 const strings = { keySerde: kafkaStreamsStringSerde, valueSerde: kafkaStreamsStringSerde };
 
@@ -42,4 +44,29 @@ test('a pattern and a matching named source share a subtopology', () => {
   builder.stream(/^orders-.+$/, strings).to('pattern-out');
   builder.stream('orders-eu', strings).to('named-out');
   assert.deepEqual(createKafkaStreamsSubtopologyMapping(builder.build()).branchIds, [0, 0]);
+});
+
+test('topology descriptions preserve shared branches, table stores, and global stores', () => {
+  const builder = new KafkaStreamsBuilder();
+  const filtered = builder.stream('orders', strings).filter((_key, value) => value !== null);
+  filtered.to('accepted');
+  filtered.to('audit');
+  builder.table('prices', { ...strings, storeName: 'prices-store' }).toStream().to('price-events');
+  builder.globalTable('catalog', { ...strings, storeName: 'catalog-store' });
+  const topology = builder.build();
+  const mapping = createKafkaStreamsSubtopologyMapping(topology);
+  const description = createKafkaStreamsGroupTopologyDescription(topology, mapping, (name) => 'physical-' + name);
+  const orderGroup = description.subtopologies.find(({ nodes }) =>
+    nodes.some(({ sourceTopics }) => sourceTopics.includes('physical-orders')));
+  const filter = orderGroup.nodes.find(({ name }) => name.startsWith('KSTREAM-FILTER'));
+  assert.equal(filter.successors.length, 2);
+  assert.deepEqual(orderGroup.nodes.filter(({ nodeType }) => nodeType === 3)
+    .map(({ sinkTopic }) => sinkTopic).sort(), ['physical-accepted', 'physical-audit']);
+  const tableGroup = description.subtopologies.find(({ nodes }) =>
+    nodes.some(({ sourceTopics }) => sourceTopics.includes('physical-prices')));
+  assert.ok(tableGroup.nodes.some(({ stores }) => stores.includes('prices-store')));
+  const global = description.globalStores[0];
+  assert.deepEqual(global.source.sourceTopics, ['physical-catalog']);
+  assert.deepEqual(global.source.successors, [global.processor.name]);
+  assert.deepEqual(global.processor.stores, ['catalog-store']);
 });
