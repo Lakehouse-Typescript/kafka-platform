@@ -68,3 +68,28 @@ test('JSON Schema validates each supported dialect and reports invalid reference
   assert.throws(() => parse({ type: 'object' }, [{ name: 'bad', subject: 'bad', version: 1,
     schemaType: 'JSON', schema: '42', references: [] }]), /Invalid JSON Schema reference/u);
 });
+
+test('JSON logical unions use unique discriminators and fall back to titles', () => {
+  const branch = (title, properties) => ({ title, type: 'object', properties });
+  const tagged = parse({ oneOf: [
+    branch('Card payment', { kind: { const: 'card' }, amount: { type: 'number' } }),
+    branch('Cash payment', { kind: { enum: ['cash'] }, amount: { type: 'integer' } }),
+    { type: 'null' },
+  ] });
+  const logical = provider.toLogicalSchema(tagged, 'V2').root;
+  assert.equal(logical.type, 'UNION');
+  assert.equal(logical.nullable, true);
+  assert.deepEqual(logical.branches.map(({ name }) => name), ['card', 'cash']);
+
+  for (const branches of [
+    [branch('First', { kind: { const: 'same' } }), branch('Second', { kind: { enum: ['same'] } })],
+    [branch('First', { kind: { const: 'a' }, other: { const: 'x' } }), branch('Second', { kind: { const: 'b' } })],
+    [branch('First', { kind: false }), branch('Second', { code: { const: 'b' } })],
+  ]) {
+    const result = provider.toLogicalSchema(parse({ anyOf: branches }), 'V2').root;
+    assert.deepEqual(result.branches.map(({ name }) => name), ['First', 'Second']);
+  }
+  const single = provider.toLogicalSchema(parse({ anyOf: [{ type: 'null' }, { type: 'string' }] }), 'V2').root;
+  assert.equal(single.type, 'VARCHAR');
+  assert.equal(single.nullable, true);
+});
