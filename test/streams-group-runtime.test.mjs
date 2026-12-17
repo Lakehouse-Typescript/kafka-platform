@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { KafkaBrokerError } from '../dist/errors.js';
 import { KafkaStreamsBuilder, kafkaStreamsStringSerde } from '../dist/streams/index.js';
+import { compileKafkaStreamsTopicPattern } from '../dist/streams/streams-pattern.js';
 import {
   createKafkaStreamsGroupTopology,
   createKafkaStreamsSubtopologyMapping,
@@ -84,7 +85,13 @@ function patternMembership(supportsPatterns, existingTopology = null, publishDes
   const requests = [];
   const descriptions = [];
   const topics = [{ name: 'orders-b' }, { name: 'orders-a' }, { name: 'other' }, { name: 'orders-internal' }];
-  const consumer = { assignment: [], listTopics: async () => topics };
+  const state = { activeTasks: null };
+  const consumer = {
+    assignment: [],
+    listTopics: async () => topics,
+    partitionsFor: async (name) => Array.from({ length: name === 'orders-b' ? 1 : 2 }, (_, partition) => ({ partition })),
+    async assign(partitions) { this.assignment = partitions; },
+  };
   const group = new KafkaStreamsGroupMembership({
     client: { fetchMetadata: async (names) => ({ topics: names.map((name) => ({
       name, errorCode: 0, partitions: [{ replicas: [1] }],
@@ -98,19 +105,21 @@ function patternMembership(supportsPatterns, existingTopology = null, publishDes
         }
         return {
           errorCode: 0, memberId: request.memberId, memberEpoch: 1, heartbeatIntervalMs: 1_000,
-          endpointInformationEpoch: 0, activeTasks: null, standbyTasks: null, warmupTasks: null,
+          endpointInformationEpoch: 0, activeTasks: state.activeTasks, standbyTasks: null, warmupTasks: null,
           status: null, partitionsByUserEndpoint: null, topologyDescriptionRequired: publishDescription,
         };
       },
     } } },
     consumer, applicationId: 'app', topology, mapping: createKafkaStreamsSubtopologyMapping(topology),
-    topicPatternBranches: [{ branch: topology.branches[0] }], internalPhysicalTopicNames: new Set(['orders-internal']),
+    topicPatternBranches: [{ branch: topology.branches[0],
+      matchers: topology.branches[0].sourceTopicPatterns.map(compileKafkaStreamsTopicPattern) }],
+    internalPhysicalTopicNames: new Set(['orders-internal']),
     stateChangelogReplicationFactor: 1, physicalTopicName: (name) => name, rebalanceTimeoutMs: 1_000,
     groupInstanceId: null, rackId: null, applicationServer: null, applicationConfig: {},
     topologyDescriptionPushEnabled: publishDescription, readTaskOffsets: async () => ({ taskOffsets: [], taskEndOffsets: [] }),
     setConsumerGroupMetadata: () => {}, clearConsumerGroupMetadata: () => {},
   });
-  return { group, requests, topics, descriptions };
+  return { group, requests, topics, descriptions, consumer, state };
 }
 
 test('Streams groups preserve patterns when the coordinator supports them', async () => {
@@ -120,6 +129,37 @@ test('Streams groups preserve patterns when the coordinator supports them', asyn
   await group.join(signal);
   assert.equal(requests.length, 1);
   assert.deepEqual(requests[0].topology.subtopologies[0].sourceTopicRegex, ['^orders-.+$']);
+});
+
+test('Streams groups assign matching source partitions and discover new topics', async (t) => {
+  const { group, consumer, topics, state } = patternMembership(true);
+  state.activeTasks = [{ subtopologyId: '0', partitions: [0, 1, 2] }];
+  topics.push({ name: null }, { name: 'orders-a' });
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const signal = new AbortController().signal;
+  const sorted = () => consumer.assignment.map(({ topic, partition }) => `${topic}-${partition}`).sort();
+  await group.prepare(signal);
+  await group.join(signal);
+  assert.equal(await group.applyAssignment(signal), true);
+  assert.deepEqual(sorted(), ['orders-a-0', 'orders-a-1', 'orders-b-0']);
+  topics.push({ name: 'orders-c' });
+  now += 300_001;
+  assert.equal(await group.applyAssignment(signal), true);
+  assert.deepEqual(sorted(), ['orders-a-0', 'orders-a-1', 'orders-b-0', 'orders-c-0', 'orders-c-1']);
+  await group.leave();
+});
+
+test('Streams groups assign resolved patterns without including internal topics', async () => {
+  const { group, consumer, state } = patternMembership(false);
+  state.activeTasks = [{ subtopologyId: '0', partitions: [0, 1] }];
+  const signal = new AbortController().signal;
+  await group.prepare(signal);
+  await group.join(signal);
+  await group.applyAssignment(signal);
+  assert.deepEqual(consumer.assignment.map(({ topic, partition }) => `${topic}-${partition}`).sort(),
+    ['orders-a-0', 'orders-a-1', 'orders-b-0']);
+  await group.leave();
 });
 
 test('Streams groups resolve unsupported patterns and report subsequent changes', async (t) => {
