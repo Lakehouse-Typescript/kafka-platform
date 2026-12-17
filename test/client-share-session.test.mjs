@@ -216,3 +216,70 @@ test('share record iteration yields polled records and stops when closed', async
   await consumer.close();
   assert.equal((await iterator.next()).done, true);
 });
+
+test('unsubscribe closes sessions and clears membership even when session close fails', async (t) => {
+  for (const errorCode of [shareSessionNotFound, 5]) {
+    const { consumer, state } = shareFixture();
+    t.after(() => consumer.close());
+    await consumer.subscribe(['orders']);
+    const records = await consumer.poll({ maxWaitMs: 0 });
+    for (const record of records) { consumer.acknowledge(record, 'release'); }
+    state.ackErrors.push(errorCode);
+    if (errorCode === shareSessionNotFound) {
+      await consumer.unsubscribe();
+    } else {
+      await assert.rejects(consumer.unsubscribe(), (error) => error instanceof KafkaBrokerError && error.errorCode === 5);
+    }
+    assert.deepEqual(consumer.subscription(), []);
+    assert.deepEqual(consumer.getAssignment(), []);
+    assert.equal(state.heartbeats.at(-1).memberEpoch, -1);
+    assert.equal(state.requests.at(-1)[1].shareSessionEpoch, -1);
+    await consumer.subscribe(['orders']);
+    await consumer.poll({ maxWaitMs: 0 });
+    assert.notEqual(state.heartbeats.at(-1).memberId, state.heartbeats[0].memberId);
+  }
+});
+
+test('a queued subscription proceeds after a failed leave', async (t) => {
+  const { consumer, state } = shareFixture();
+  t.after(() => consumer.close());
+  await consumer.subscribe(['orders']);
+  await consumer.poll({ maxWaitMs: 0 });
+  const heartbeat = consumer.client.shareGroupHeartbeat.bind(consumer.client);
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  consumer.client.shareGroupHeartbeat = async (request) => {
+    if (request.memberEpoch !== -1) { return heartbeat(request); }
+    await gate;
+    return { errorCode: 29, errorMessage: 'Leave rejected' };
+  };
+  const leaving = consumer.unsubscribe();
+  const rejected = assert.rejects(leaving, (error) => error instanceof KafkaBrokerError && error.errorCode === 29);
+  const subscription = consumer.subscribe(['invoices']);
+  try {
+    assert.throws(() => consumer.poll(), /membership change/u);
+    assert.throws(() => consumer.commitSync(), /membership change/u);
+  } finally {
+    release();
+    await rejected;
+    await subscription;
+    consumer.client.shareGroupHeartbeat = heartbeat;
+  }
+  assert.deepEqual(consumer.subscription(), ['invoices']);
+  assert.equal(state.heartbeats[0].memberId, state.heartbeats.at(-1).memberId);
+});
+
+test('share assignment reports missing topics, partitions and leaders', async (t) => {
+  for (const [metadata, error] of [
+    [{ brokers: [broker], topics: [] }, /did not include share topic ID/u],
+    [{ brokers: [broker], topics: [{ name: 'orders', topicId, partitions: [] }] }, /no available leader/u],
+    [{ brokers: [], topics: [{ name: 'orders', topicId, partitions: [{ partitionIndex: 0, leaderId: 1, errorCode: 0 }] }] },
+      /no address for leader 1/u],
+  ]) {
+    const { consumer, state } = shareFixture();
+    t.after(() => consumer.close());
+    state.metadata = metadata;
+    await consumer.subscribe(['orders']);
+    await assert.rejects(consumer.poll({ maxWaitMs: 0 }), error);
+  }
+});
