@@ -8,6 +8,7 @@ import { KafkaProtocolError } from '../../dist/errors.js';
 import { crc32c } from '../../dist/protocol/crc32c.js';
 import { decodeRecordSetWithPosition } from '../../dist/protocol/record-batch.js';
 import { encodeRecordBatch } from '../../dist/protocol/produce.js';
+import { decodeCleanShutdownMarker, encodeCleanShutdownMarker } from '../../dist/storage/partition-log-format.js';
 import { KafkaPartitionLog } from '../../dist/storage/partition-log.js';
 
 function options(path, overrides = {}) {
@@ -754,6 +755,64 @@ test('partition log falls back to full recovery when a batch index is corrupt', 
   assert.deepEqual(decodeRecordSetWithPosition((await log.fetch(0n, 1_000_000)).records)
     .records.map(({ value }) => Buffer.from(value ?? []).toString()), ['from-data']);
   await assert.rejects(readFile(path + '.clean'), { code: 'ENOENT' });
+});
+
+test('partition log recovers from damaged clean-start indexes and markers', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'kafka-partition-log-index-recovery-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const cases = {
+    truncated: async (path, index) => writeFile(path + '.batch-index', index.subarray(0, -1)),
+    header: async (path, index) => {
+      index[0] ^= 0xff;
+      await writeFile(path + '.batch-index', index);
+    },
+    offset: async (path, index) => {
+      index.writeBigInt64BE(1n, 28);
+      await writeFile(path + '.batch-index', index);
+    },
+    length: async (path, index) => {
+      index.writeUInt32BE(index.readUInt32BE(28 + 44) + 1, 28 + 44);
+      await writeFile(path + '.batch-index', index);
+    },
+    missing: async (path) => unlink(path + '.batch-index'),
+    marker: async (path) => {
+      const marker = decodeCleanShutdownMarker(await readFile(path + '.clean'));
+      marker[0] = { ...marker[0], mtimeNs: marker[0].mtimeNs + 1n };
+      await writeFile(path + '.clean', encodeCleanShutdownMarker(marker));
+    },
+    segment: async (path) => {
+      const marker = decodeCleanShutdownMarker(await readFile(path + '.clean'));
+      marker[0] = { ...marker[0], baseOffset: 1n };
+      await writeFile(path + '.clean', encodeCleanShutdownMarker(marker));
+    },
+  };
+  const originalRecover = KafkaPartitionLog.prototype.recover;
+  let recoveries = 0;
+  KafkaPartitionLog.prototype.recover = async function (...args) {
+    recoveries += 1;
+    return originalRecover.apply(this, args);
+  };
+  try {
+    for (const [name, damage] of Object.entries(cases)) {
+      const path = join(root, `${name}.log`);
+      const logOptions = options(path, { logSegmentBytes: 1_000_000 });
+      const initial = await KafkaPartitionLog.open(logOptions);
+      await initial.append(batch('recover', name, 100), 1);
+      await initial.close();
+      await damage(path, await readFile(path + '.batch-index'));
+      const before = recoveries;
+      const recovered = await KafkaPartitionLog.open(logOptions);
+      try {
+        assert.equal(recoveries, before + 1, name);
+        const records = decodeRecordSetWithPosition((await recovered.fetch(0n, 1_000_000)).records).records;
+        assert.deepEqual(records.map(({ value }) => Buffer.from(value).toString()), [name]);
+      } finally {
+        await recovered.close();
+      }
+    }
+  } finally {
+    KafkaPartitionLog.prototype.recover = originalRecover;
+  }
 });
 
 test('partition log removes segment indexes and tolerates missing index files', async (t) => {
