@@ -2,8 +2,9 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   bigintOption, brokerCompressionOptions, brokerMaxDecompressedMessageBytesOption, brokerOption,
-  compressionTypeOption, integerOption, kafkaControlledShutdownServerOptions,
-  kafkaLeaderRebalanceServerOptions, kafkaLogFlushServerOptions, kafkaReplicaFetchOptionDefinitions,
+  compressionTypeOption, integerOption, kafkaControlledShutdownOptionDefinitions, kafkaControlledShutdownServerOptions,
+  kafkaLeaderElectionOptionDefinitions, kafkaLeaderRebalanceServerOptions, kafkaLogFlushOptionDefinitions,
+  kafkaLogFlushServerOptions, kafkaUncleanLeaderElectionOptionDefinitions, kafkaReplicaFetchOptionDefinitions,
   kafkaReplicaFetchServerOptions, kafkaReplicaHighWatermarkCheckpointOptionDefinitions,
   kafkaReplicaHighWatermarkCheckpointServerOptions, logMessageTimestampTypeOption,
 } from '../dist/bin/kafka-server-value-parsers.js';
@@ -66,4 +67,37 @@ test('server compression and timestamp options validate supported values', () =>
   assert.equal(logMessageTimestampTypeOption('CreateTime'), 'CreateTime');
   assert.equal(logMessageTimestampTypeOption('LogAppendTime'), 'LogAppendTime');
   assert.throws(() => logMessageTimestampTypeOption('other'), /CreateTime or LogAppendTime/u);
+});
+
+test('server option definitions respect and validate environment settings', (t) => {
+  const names = ['KAFKA_UNCLEAN_LEADER_ELECTION_ENABLE', 'KAFKA_AUTO_LEADER_REBALANCE_ENABLE',
+    'KAFKA_LEADER_IMBALANCE_CHECK_INTERVAL_SECONDS', 'KAFKA_CONTROLLED_SHUTDOWN_ENABLE',
+    'KAFKA_LOG_FLUSH_SCHEDULER_INTERVAL_MS', 'KAFKA_LOG_FLUSH_INTERVAL_MESSAGES', 'KAFKA_LOG_FLUSH_INTERVAL_MS'];
+  const previous = new Map(names.map((name) => [name, process.env[name]]));
+  t.after(() => {
+    for (const [name, value] of previous) {
+      if (value === undefined) {delete process.env[name];}
+      else {process.env[name] = value;}
+    }
+  });
+  for (const name of names) {delete process.env[name];}
+  const unclean = 'unclean-leader-election-enable';
+  assert.equal(kafkaUncleanLeaderElectionOptionDefinitions()[unclean].default, undefined);
+  assert.equal(kafkaLeaderElectionOptionDefinitions()['auto-leader-rebalance-enable'].default, true);
+  assert.equal(kafkaControlledShutdownOptionDefinitions()['controlled-shutdown-enable'].default, true);
+  assert.equal(kafkaLogFlushOptionDefinitions()['log-flush-scheduler-interval-ms'].default, '9223372036854775807');
+  process.env.KAFKA_UNCLEAN_LEADER_ELECTION_ENABLE = 'false';
+  process.env.KAFKA_AUTO_LEADER_REBALANCE_ENABLE = 'false';
+  process.env.KAFKA_LEADER_IMBALANCE_CHECK_INTERVAL_SECONDS = '120';
+  process.env.KAFKA_CONTROLLED_SHUTDOWN_ENABLE = 'false';
+  process.env.KAFKA_LOG_FLUSH_SCHEDULER_INTERVAL_MS = '100';
+  process.env.KAFKA_LOG_FLUSH_INTERVAL_MESSAGES = '200';
+  process.env.KAFKA_LOG_FLUSH_INTERVAL_MS = '300';
+  assert.equal(kafkaUncleanLeaderElectionOptionDefinitions()[unclean].default, false);
+  assert.equal(kafkaLeaderElectionOptionDefinitions()['auto-leader-rebalance-enable'].default, false);
+  assert.equal(kafkaLeaderElectionOptionDefinitions()['leader-imbalance-check-interval-seconds'].default, '120');
+  assert.equal(kafkaControlledShutdownOptionDefinitions()['controlled-shutdown-enable'].default, false);
+  assert.deepEqual(Object.values(kafkaLogFlushOptionDefinitions()).map(({default: value}) => value), ['100', '200', '300']);
+  process.env.KAFKA_UNCLEAN_LEADER_ELECTION_ENABLE = 'invalid';
+  assert.throws(kafkaUncleanLeaderElectionOptionDefinitions, /true or false/u);
 });
