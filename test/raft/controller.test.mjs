@@ -3628,3 +3628,98 @@ test('Raft controller reconciles local voter registration and joins through the 
     else {delete controller.currentVoters;}
   }
 });
+
+test('Raft controller learns voter endpoints from a bootstrap quorum', async (t) => {
+  const { identity, controller } = await createFixture(t);
+  const saved = {
+    bootstrapEndpoints: controller.bootstrapEndpoints, createPeerClient: controller.createPeerClient,
+    scheduleFollowerFetch: controller.scheduleFollowerFetch,
+    voters: Object.getOwnPropertyDescriptor(controller, 'currentVoters'),
+  };
+  const bootstrap = { name: 'CONTROLLER', host: '127.0.0.1', port: 19094 };
+  const remote = { name: 'CONTROLLER', host: '127.0.0.1', port: 19095 };
+  const epoch = controller.epoch + 1;
+  let response = { errorCode: 1, topics: [] };
+  let scheduled = 0;
+  controller.discoveredVoters = [];
+  controller.bootstrapEndpoints = [bootstrap];
+  Object.defineProperty(controller, 'currentVoters', { configurable: true, get: () => controller.discoveredVoters });
+  controller.createPeerClient = (endpoint) => {
+    assert.deepEqual(endpoint, bootstrap);
+    return { describeMetadataQuorum: async () => response };
+  };
+  controller.scheduleFollowerFetch = () => {scheduled += 1;};
+  try {
+    assert.equal(await controller.discoverLeader(), false);
+    response = {
+      errorCode: 0,
+      topics: [{ name: '__cluster_metadata', partitions: [{
+        partitionIndex: 0, errorCode: 0, leaderId: 2, leaderEpoch: epoch,
+        currentVoters: [
+          { replicaId: identity.nodeId, replicaDirectoryId: identity.directoryId },
+          { replicaId: 2, replicaDirectoryId: incarnationId },
+          { replicaId: 3 },
+          { replicaId: 4, replicaDirectoryId: 'AwMDAwMDAwMDAwMDAwMDAw' },
+        ],
+      }] }],
+      nodes: [
+        { nodeId: identity.nodeId, listeners: [identity.controllerEndpoint] },
+        { nodeId: 2, listeners: [remote] },
+        { nodeId: 3, listeners: [bootstrap] },
+        { nodeId: 4, listeners: [{ name: 'OTHER', host: '127.0.0.1', port: 19096 }] },
+      ],
+    };
+    assert.equal(await controller.discoverLeader(), true);
+    assert.deepEqual(controller.discoveredVoters.map(({ nodeId }) => nodeId), [identity.nodeId, 2]);
+    assert.deepEqual(controller.discoveredVoters[1].endpoints, [remote]);
+    assert.equal(controller.leaderId, 2);
+    assert.equal(controller.epoch, epoch);
+    assert.equal(scheduled, 1);
+  } finally {
+    Object.assign(controller, {
+      bootstrapEndpoints: saved.bootstrapEndpoints, createPeerClient: saved.createPeerClient,
+      scheduleFollowerFetch: saved.scheduleFollowerFetch,
+    });
+    controller.discoveredVoters = [];
+    if (saved.voters) {Object.defineProperty(controller, 'currentVoters', saved.voters);}
+    else {delete controller.currentVoters;}
+  }
+});
+
+test('Raft controller resumes preferred leader elections after the per-check limit', async (t) => {
+  const { identity, logManager, controller } = await createFixture(t);
+  const topicId = logManager.getTopicId('orders');
+  const base = logManager.getPartitionRecord(topicId, 0);
+  const partitions = Array.from({ length: 1001 }, (_, partitionId) => ({
+    ...base, partitionId, replicas: [identity.nodeId, 2], isr: [identity.nodeId, 2], leader: 2,
+  }));
+  const saved = {
+    active: controller.isReplicaMetadataActive, fresh: controller.isReplicaContactFresh,
+    records: logManager.getCommittedPartitionRecords, commit: logManager.commitPartitionChanges,
+  };
+  const changes = [];
+  let remaining = partitions;
+  controller.isReplicaMetadataActive = () => true;
+  controller.isReplicaContactFresh = () => true;
+  logManager.getCommittedPartitionRecords = () => remaining;
+  logManager.commitPartitionChanges = async (requests) => {
+    changes.push(...requests);
+    return requests.map(() => ({ status: 'updated' }));
+  };
+  try {
+    controller.preferredLeaderElectionCheckPending = true;
+    await controller.checkPartitionLeadership();
+    assert.equal(changes.length, 1000);
+    assert.ok(changes.every(({ leader }) => leader === identity.nodeId));
+    assert.equal(controller.preferredLeaderElectionCheckPending, true);
+    remaining = partitions.slice(1000);
+    await controller.checkPartitionLeadership();
+    assert.equal(changes.at(-1).partitionId, 1000);
+    assert.equal(controller.preferredLeaderElectionCheckPending, false);
+  } finally {
+    controller.isReplicaMetadataActive = saved.active;
+    controller.isReplicaContactFresh = saved.fresh;
+    logManager.getCommittedPartitionRecords = saved.records;
+    logManager.commitPartitionChanges = saved.commit;
+  }
+});
