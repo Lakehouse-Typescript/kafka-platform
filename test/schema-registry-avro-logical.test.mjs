@@ -39,3 +39,42 @@ test('Avro compatibility resolves named records, enums, fixed values and maps', 
   assert.equal(check(writer, reader), true);
   assert.equal(check(reader, writer), false);
 });
+
+test('Avro converts primitive and logical scalar types at the root and in fields', () => {
+  const cases = [
+    ['null', 'VARIANT', true], ['boolean', 'BOOLEAN', false], ['int', 'INT', false],
+    ['long', 'BIGINT', false], ['float', 'FLOAT', false], ['double', 'DOUBLE', false],
+    ['string', 'VARCHAR', false], ['bytes', 'VARBINARY', false],
+    [{type: 'null'}, 'VARIANT', true],
+    [{type: 'int', logicalType: 'date'}, 'DATE', false],
+    [{type: 'int', logicalType: 'time-millis'}, 'TIME', false, 3],
+    [{type: 'long', logicalType: 'time-micros'}, 'TIME', false, 6],
+    [{type: 'long', logicalType: 'time-nanos'}, 'TIME', false, 9],
+    [{type: 'bytes', logicalType: 'decimal', precision: 9}, 'DECIMAL', false],
+    [{type: 'string', logicalType: 'uuid'}, 'VARCHAR', false],
+    [{type: 'fixed', name: 'Digest', size: 4}, 'BINARY', false],
+  ];
+  for (const [native, type, nullable, precision] of cases) {
+    const parsed = parse(native);
+    const logical = provider.toLogicalSchema(parsed).root;
+    assert.equal(logical.type, type);
+    assert.equal(logical.nullable, nullable);
+    if (precision !== undefined) {assert.equal(logical.precision, precision);}
+    assert.equal(provider.checkCompatibility(parsed, parsed).isCompatible, true);
+  }
+  assert.equal(provider.toLogicalSchema(parse({type: 'bytes', logicalType: 'decimal', precision: 9})).root.scale, 0);
+});
+
+test('Avro resolves external names within unions and collections and preserves enum defaults', () => {
+  const reference = {name: 'shop.Status', subject: 'status', version: 1, schemaType: 'AVRO', references: [],
+    schema: JSON.stringify({type: 'enum', name: 'Status', namespace: 'shop', symbols: ['OPEN', 'CLOSED'], default: 'OPEN'})};
+  const source = JSON.stringify(['null', {type: 'array', items: 'shop.Status'}, {type: 'map', values: 'shop.Status'}]);
+  const parsed = provider.parse(source, true, [reference]);
+  const resolved = JSON.parse(provider.formatSchema(parsed, 'RESOLVED'));
+  assert.equal(resolved[1].items.name, 'shop.Status');
+  assert.equal(resolved[1].items.default, 'OPEN');
+  assert.equal(resolved[2].values, 'shop.Status');
+  assert.doesNotThrow(() => provider.parse(JSON.stringify(resolved)));
+  const normalized = JSON.parse(provider.parse(reference.schema, true).canonical);
+  assert.equal(normalized.default, 'OPEN');
+});
