@@ -52,6 +52,7 @@ async function createShareFixture(t, {
   stateClient = createStateClient(),
   maximumInFlightRecords = 2_000,
   recordLockDurationMs = 100,
+  deadLetterQueue,
 } = {}) {
   const root = await mkdtemp(join(tmpdir(), 'kafka-share-fetch-fixture-'));
   const logDirectory = join(root, 'store');
@@ -82,6 +83,7 @@ async function createShareFixture(t, {
     recordLockDurationMs,
     5,
     maximumInFlightRecords,
+    deadLetterQueue,
   );
   t.after(async () => {
     await manager.close();
@@ -1014,6 +1016,60 @@ test('share fetch returns empty when the partition log has no readable records',
     assert.deepEqual(direct.response.acquiredRecords, []);
   } finally {
     log.fetch = originalFetch;
+  }
+});
+
+test('dead-letter queue writes deduplicate and retry archival after state failures', async (t) => {
+  for (const failureMode of ['error code', 'exception']) {
+    const entries = [];
+    let rejectWrite;
+    const queue = {
+      isEnabledForGroup: () => true,
+      enqueue(entry) {
+        entries.push(entry);
+        return new Promise((_resolve, reject) => {rejectWrite = reject;});
+      },
+      async close() {},
+    };
+    const {topicId, manager, stateClient, log} = await createShareFixture(t, {
+      deadLetterQueue: queue, recordLockDurationMs: 30_000,
+    });
+    const acquired = await manager.fetch(2, fetchRequest(topicId), 'connection', new AbortController().signal);
+    assert.equal(acquired.responses[0].partitions[0].acquiredRecords[0].firstOffset, 0n);
+    const originalWrite = stateClient.writeState;
+    stateClient.writeState = (identity, update) => {
+      if (update.stateBatches.some(({deliveryState}) => deliveryState === 4)) {
+        if (failureMode === 'exception') {throw new Error('state unavailable');}
+        return {partition: 0, errorCode: 56, errorMessage: 'state unavailable'};
+      }
+      return originalWrite(identity, update);
+    };
+    const response = await manager.acknowledge(2, {
+      groupId: 'share-orders', memberId: 'reader-one', shareSessionEpoch: 1, isRenewAck: false,
+      topics: [{topicId, partitions: [{partitionIndex: 0, acknowledgementBatches: [
+        {firstOffset: 0n, lastOffset: 0n, acknowledgeTypes: [3]},
+      ]}]}],
+    });
+    assert.equal(response.responses[0].partitions[0].errorCode, 0);
+    const runtime = [...manager.partitions.values()][0];
+    const lookup = manager.lookupPartition(topicId, 0);
+    const batch = runtime.stateBatches.find(({deliveryState}) => deliveryState === 3);
+    assert.ok(batch);
+    assert.equal(entries[0].sourceLog, log);
+    assert.equal(entries[0].message, 'Offset rejected by client.');
+    manager.scheduleDeadLetterQueueWrite(runtime, lookup, batch, undefined);
+    manager.scheduleDeadLetterQueueWrite(runtime, lookup, {...batch, deliveryState: 4}, undefined);
+    assert.equal(entries.length, 1);
+    rejectWrite(new Error('queue unavailable'));
+    await Promise.all([...manager.deadLetterQueueTasks]);
+    assert.ok(runtime.stateBatches.some(({deliveryState}) => deliveryState === 3));
+    stateClient.writeState = originalWrite;
+    queue.enqueue = async (entry) => {entries.push(entry);};
+    manager.scheduleDeadLetterQueueWrite(runtime, lookup, batch, undefined);
+    await Promise.all([...manager.deadLetterQueueTasks]);
+    assert.equal(entries.length, 2);
+    assert.equal(runtime.startOffset, 1n);
+    assert.equal(runtime.stateBatches.length, 0);
   }
 });
 
