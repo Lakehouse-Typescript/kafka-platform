@@ -209,6 +209,38 @@ function runtimeMembership(overrides = {}) {
   return { group, groups, topology, consumer, requests, updates, assignments, metadata, logs };
 }
 
+test('Streams heartbeats reuse offset snapshots only for the same task assignment', async () => {
+  const failure = new Error('offsets unavailable');
+  const snapshot = {
+    taskOffsets: [{ subtopologyId: '0', partition: 0, offset: 4n }],
+    taskEndOffsets: [{ subtopologyId: '0', partition: 0, offset: 8n }],
+  };
+  let unavailable = true;
+  const { group, logs } = runtimeMembership({ options: { readTaskOffsets: async () => {
+    if (unavailable) {throw failure;}
+    return snapshot;
+  } } });
+  const signal = new AbortController().signal;
+  await group.prepare(signal);
+  const initial = await group.createHeartbeatRequest(signal);
+  assert.deepEqual(initial.request.taskOffsets, []);
+  assert.deepEqual(initial.request.taskEndOffsets, []);
+  unavailable = false;
+  const read = await group.createHeartbeatRequest(signal);
+  assert.deepEqual(read.request.taskOffsets, snapshot.taskOffsets);
+  group.memberEpoch = 1;
+  group.lastSentAssignment = read.assignmentSignature;
+  unavailable = true;
+  const cached = await group.createHeartbeatRequest(signal);
+  assert.deepEqual(cached.request.taskOffsets, snapshot.taskOffsets);
+  assert.deepEqual(cached.request.taskEndOffsets, snapshot.taskEndOffsets);
+  group.activeTaskIds.add('0_1');
+  const changed = await group.createHeartbeatRequest(signal);
+  assert.equal(changed.request.taskOffsets, null);
+  assert.equal(changed.request.taskEndOffsets, null);
+  assert.equal(logs.filter(({ cause }) => cause === failure).length, 3);
+});
+
 test('Streams membership applies task assignments, refreshes them, and leaves', async () => {
   const fixture = runtimeMembership();
   const heartbeat = fixture.groups.streamsGroupHeartbeat;
