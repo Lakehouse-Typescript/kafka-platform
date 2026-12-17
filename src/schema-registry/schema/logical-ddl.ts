@@ -508,7 +508,10 @@ function resolveScript(script: Script, schemaType: SchemaType, subject: string):
       let target: string;
       if (!alias) {target = qualifyDdlReference(raw, namespace, declarations);}
       else if (alias.uri) {target = fullName(alias.name, namespace);}
-      else {target = alias.target;}
+      else {
+        const localTarget = qualifyDdlReference(alias.target, namespace, declarations);
+        target = declarations.has(localTarget) ? localTarget : alias.target;
+      }
       const resolvedName = target;
       return { ...type, ref: resolvedName, ...(alias?.uri ? { refUri: alias.uri } : {}) };
     }
