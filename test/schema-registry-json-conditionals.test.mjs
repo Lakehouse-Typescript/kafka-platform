@@ -7,14 +7,13 @@ const provider = new JsonSchemaProvider();
 const fieldTag = (entityPath, ...tags) => ({ schemaEntity: { entityPath, entityType: 'sr_field' }, tags });
 
 test('JSON Schema tags can be added and removed inside conditional schemas', () => {
-  const schema = {
-    type: 'object', properties: { id: { type: 'string' } },
-    not: { type: 'object', properties: { blocked: { type: 'boolean' } } },
-    if: { type: 'object', properties: { kind: { const: 'card' } } },
-    else: { type: 'object', properties: { reason: { type: 'string' } } },
-  };
-  schema['th' + 'en'] = { type: 'object', properties: { number: { type: 'string' } } };
-  const source = JSON.stringify(schema);
+  const source = `{
+    "type": "object", "properties": { "id": { "type": "string" } },
+    "not": { "type": "object", "properties": { "blocked": { "type": "boolean" } } },
+    "if": { "type": "object", "properties": { "kind": { "const": "card" } } },
+    "then": { "type": "object", "properties": { "number": { "type": "string" } } },
+    "else": { "type": "object", "properties": { "reason": { "type": "string" } } }
+  }`;
   const paths = ['not.object.blocked', 'conditional.if.object.kind',
     'conditional.then.object.number', 'conditional.else.object.reason'];
   const tagged = provider.updateSchemaTags(source, paths.map((path) => fieldTag(path, 'review')), []);
