@@ -102,3 +102,33 @@ test('window aggregates handle late records, session merges and sliding windows'
     assert.deepEqual(await process(10n), []);
   }
 });
+
+test('window aggregates report invalid key serdes and restored window state', async () => {
+  const cases = [
+    ['time', KafkaStreamsTimeWindows.ofSizeAndGrace(10, 5)],
+    ['session', KafkaStreamsSessionWindows.ofInactivityGapAndGrace(5, 10)],
+    ['sliding', KafkaStreamsSlidingWindows.ofTimeDifferenceAndGrace(5, 10)],
+  ];
+  for (const [type, windows] of cases) {
+    const builder = new KafkaStreamsBuilder();
+    builder.stream('input', serdes).groupByKey().windowedBy(windows).count({ storeName: type }).toStream().to('out');
+    const operation = builder.build().branches[0].operations.find(({ kind }) => kind === 'windowed-aggregate');
+    const processor = new KafkaStreamsWindowedAggregateProcessor();
+    const state = new Map();
+    const batches = new Map();
+    const process = (op, timestamp) => processor.process(op, [record('k', 'v', timestamp)],
+      { topic: 'input', partition: 0, offset: 0n }, null, batches, state, 'app', (name) => name);
+    await assert.rejects(process({ ...operation, streamTimeStore: { ...operation.streamTimeStore,
+      keySerde: { serialize: () => null } } }, 10n), /could not encode its stream-time key/u);
+    await assert.rejects(process({ ...operation, stateStore: { ...operation.stateStore,
+      keySerde: { serialize: () => null } } }, 10n), /serialized a non-null/u);
+    await process(operation, 10n);
+    if (type !== 'time') {
+      const keySerde = operation.stateStore.keySerde;
+      const invalid = { ...operation, stateStore: { ...operation.stateStore, keySerde: {
+        serialize: (key) => keySerde.serialize(key), deserialize: () => null,
+      } } };
+      await assert.rejects(process(invalid, 11n), /contains invalid state/u);
+    }
+  }
+});
