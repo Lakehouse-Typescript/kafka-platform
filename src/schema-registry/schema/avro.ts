@@ -76,6 +76,18 @@ function namespaceOf(fullName: string): string {
   return separator < 0 ? '' : fullName.slice(0, separator);
 }
 
+function referenceName(name: string, namespace: string): string {
+  return namespace && !name.includes('.') ? `.${name}` : name;
+}
+
+function referenceTarget(target: AvroObject, name: string): AvroObject {
+  return {
+    ...target,
+    name,
+    ...(namespaceOf(name) === '' && typeof target.namespace === 'string' ? { namespace: '' } : {}),
+  };
+}
+
 function resolveAvroReferences(
   schema: AvroSchema,
   namespace: string,
@@ -85,9 +97,9 @@ function resolveAvroReferences(
   if (typeof schema === 'string') {
     if (primitives.has(schema)) {return schema;}
     const name = fullName(schema, namespace);
-    if (emitted.has(name)) {return name;}
+    if (emitted.has(name)) {return referenceName(name, namespace);}
     const target = names.get(name);
-    return target ? resolveAvroReferences({ ...target, name }, namespaceOf(name), names, emitted) : schema;
+    return target ? resolveAvroReferences(referenceTarget(target, name), namespaceOf(name), names, emitted) : schema;
   }
   if (Array.isArray(schema)) {
     return schema.map((branch) => resolveAvroReferences(branch, namespace, names, emitted));
@@ -98,15 +110,15 @@ function resolveAvroReferences(
     !['record', 'error', 'enum', 'fixed', 'array', 'map'].includes(type)) {
     const name = fullName(type, namespace);
     const target = names.get(name);
-    if (emitted.has(name)) {return name;}
-    if (target) {return resolveAvroReferences({ ...target, name }, namespaceOf(name), names, emitted);}
+    if (emitted.has(name)) {return referenceName(name, namespace);}
+    if (target) {return resolveAvroReferences(referenceTarget(target, name), namespaceOf(name), names, emitted);}
   }
 
   let childNamespace = namespace;
   if (typeof type === 'string' && ['record', 'error', 'enum', 'fixed'].includes(type)) {
     const name = definitionName(schema, namespace);
     if (name) {
-      if (emitted.has(name)) {return name;}
+      if (emitted.has(name)) {return referenceName(name, namespace);}
       emitted.add(name);
       childNamespace = namespaceOf(name);
     }
@@ -682,18 +694,22 @@ function normalizeAvroField(field: AvroObject, namespace: string, names: Set<str
 }
 
 function normalizeAvroSchema(schema: AvroSchema, namespace = '', names = new Set<string>()): unknown {
-  if (typeof schema === 'string') {return primitives.has(schema) ? schema : fullName(schema, namespace);}
+  if (typeof schema === 'string') {
+    return primitives.has(schema) ? schema : referenceName(fullName(schema, namespace), namespace);
+  }
   if (Array.isArray(schema)) {return schema.map((branch) => normalizeAvroSchema(branch, namespace, names));}
   const type = schema.type;
   if (typeof type !== 'string') {return normalizeAvroSchema(type as AvroSchema, namespace, names);}
   const named = ['record', 'error', 'enum', 'fixed'].includes(type);
   const name = named ? definitionName(schema, namespace) : undefined;
-  if (name && names.has(name)) {return name;}
+  if (name && names.has(name)) {return referenceName(name, namespace);}
   if (name) {names.add(name);}
-  if (!named && !primitives.has(type) && type !== 'array' && type !== 'map') {return fullName(type, namespace);}
+  if (!named && !primitives.has(type) && type !== 'array' && type !== 'map') {
+    return referenceName(fullName(type, namespace), namespace);
+  }
 
   const entries: [string, unknown][] = [];
-  if (name) {entries.push(['name', name]);}
+  appendAvroName(entries, name, namespace);
   entries.push(['type', type === 'error' ? 'record' : type]);
   if (type === 'record' || type === 'error') {
     const childNamespace = name ? namespaceOf(name) : namespace;
@@ -710,6 +726,12 @@ function normalizeAvroSchema(schema: AvroSchema, namespace = '', names = new Set
   }
   appendAvroSchemaProperties(entries, schema, type, named, name, namespace);
   return entries.length === 1 ? type : Object.fromEntries(entries);
+}
+
+function appendAvroName(entries: [string, unknown][], name: string | undefined, namespace: string): void {
+  if (!name) {return;}
+  entries.push(['name', name]);
+  if (namespace && !name.includes('.')) {entries.push(['namespace', '']);}
 }
 
 function appendAvroSchemaProperties(entries: [string, unknown][], schema: AvroObject, type: string,
