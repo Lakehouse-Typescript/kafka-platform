@@ -428,6 +428,7 @@ export class KafkaStreamsWindowedAggregateProcessor {
 
     if (previousRecordTimestamp !== undefined) {
       const previousRightStart = previousRecordTimestamp + 1n;
+      // The previous right window and current left window can share a start.
       if (previousRightStart !== timestamp - difference &&
         !windowStarts.has(previousRightStart.toString()) && previousRightStart + difference >= timestamp) {
         const updated = await this.updateSlidingWindow(
