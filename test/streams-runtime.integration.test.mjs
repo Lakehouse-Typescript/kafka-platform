@@ -51,24 +51,27 @@ async function waitForCondition(predicate, description, timeoutMs = 90_000) {
 }
 
 async function startBroker(root, options = {}) {
-  const logDirectory = join(root, 'broker');
-  await formatKafkaStorage({
-    logDirectory, clusterId: 'AQEBAQEBAQEBAQEBAQEBAQ', nodeId: 1,
-    controllerEndpoint: { name: 'CONTROLLER', host: '127.0.0.1', port: await reservePort() },
-  });
-  const broker = createTestBrokerServer({
-    host: '127.0.0.1', controllerBindHost: '127.0.0.1', port: 0, logDirectory,
-    controllerTls: controllerTestTls, controlledShutdownEnable: false, groupInitialRebalanceDelayMs: 0,
-    groupStreamsHeartbeatIntervalMs: 25, groupStreamsSessionTimeoutMs: 60_000,
-    ...options,
-  });
-  try {
-    const address = await broker.start();
-    return { broker, brokers: [`${address.host}:${address.port}`] };
-  } catch (cause) {
-    await broker.close().catch(() => undefined);
-    throw cause;
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const logDirectory = join(root, attempt === 0 ? 'broker' : `broker-retry-${attempt}`);
+    await formatKafkaStorage({
+      logDirectory, clusterId: 'AQEBAQEBAQEBAQEBAQEBAQ', nodeId: 1,
+      controllerEndpoint: { name: 'CONTROLLER', host: '127.0.0.1', port: await reservePort() },
+    });
+    const broker = createTestBrokerServer({
+      host: '127.0.0.1', controllerBindHost: '127.0.0.1', port: 0, logDirectory,
+      controllerTls: controllerTestTls, controlledShutdownEnable: false, groupInitialRebalanceDelayMs: 0,
+      groupStreamsHeartbeatIntervalMs: 25, groupStreamsSessionTimeoutMs: 60_000,
+      ...options,
+    });
+    try {
+      const address = await broker.start();
+      return { broker, brokers: [`${address.host}:${address.port}`] };
+    } catch (cause) {
+      await broker.close().catch(() => undefined);
+      if (cause?.code !== 'EADDRINUSE' || attempt === 4) {throw cause;}
+    }
   }
+  throw new Error('Kafka test broker failed to reserve a controller port');
 }
 
 test('Streams restores state across both processing guarantees and group protocols', { timeout: 180_000 }, async () => {

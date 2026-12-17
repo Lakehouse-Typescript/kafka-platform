@@ -35,23 +35,33 @@ async function reservePort() {
   return port;
 }
 
-export async function startBroker(t) {
+export async function startBroker(t, options = {}) {
   const root = await mkdtemp(join(tmpdir(), 'kafka-cli-integration-'));
-  const logDirectory = join(root, 'store');
   let broker;
   t.after(async () => {
     try {await broker?.close();}
     finally {await rm(root, { recursive: true, force: true });}
   });
-  await formatKafkaStorage({
-    logDirectory, clusterId: 'AQEBAQEBAQEBAQEBAQEBAQ', nodeId: 1,
-    controllerEndpoint: { name: 'CONTROLLER', host: '127.0.0.1', port: await reservePort() },
-  });
-  broker = new KafkaBrokerServer({
-    host: '127.0.0.1', controllerBindHost: '127.0.0.1', port: 0, logDirectory,
-    controlledShutdownEnable: false, groupInitialRebalanceDelayMs: 0,
-  });
-  const address = await broker.start();
-  return `${address.host}:${address.port}`;
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const logDirectory = join(root, attempt === 0 ? 'store' : `store-retry-${attempt}`);
+    await formatKafkaStorage({
+      logDirectory, clusterId: 'AQEBAQEBAQEBAQEBAQEBAQ', nodeId: 1,
+      controllerEndpoint: { name: 'CONTROLLER', host: '127.0.0.1', port: await reservePort() },
+    });
+    broker = new KafkaBrokerServer({
+      host: '127.0.0.1', controllerBindHost: '127.0.0.1', port: 0, logDirectory,
+      controlledShutdownEnable: false, groupInitialRebalanceDelayMs: 0,
+      ...options,
+    });
+    try {
+      const address = await broker.start();
+      return `${address.host}:${address.port}`;
+    } catch (cause) {
+      await broker.close().catch(() => undefined);
+      broker = undefined;
+      if (cause?.code !== 'EADDRINUSE' || attempt === 4) {throw cause;}
+    }
+  }
+  throw new Error('Kafka CLI test broker failed to reserve a controller port');
 }
 
