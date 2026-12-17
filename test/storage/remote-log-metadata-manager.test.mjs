@@ -79,6 +79,48 @@ test('remote segment metadata follows its lifecycle and survives recovery', asyn
   assert.equal((await manager.getRemoteLogSegmentMetadata(scope, 1, 15n)).segmentId, second.segmentId);
 });
 
+test('metadata snapshots retain remote segments in topic, partition and offset order', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'kafka-remote-snapshot-'));
+  const logDirectory = join(root, 'broker');
+  const clusterId = generateKafkaUuid();
+  await formatKafkaStorage({ logDirectory, clusterId, nodeId: 1 });
+  const options = { logDirectory, nodeId: 1, maxBatchBytes: 1_000_000, defaultPartitions: 1,
+    logRetentionCheckIntervalMs: 60_000, metadataSnapshotMaxRecordBytesBetweenSnapshots: 1n };
+  let manager = await KafkaLogManager.open(options);
+  t.after(async () => {await manager.close(); await rm(root, { recursive: true, force: true });});
+  await manager.createTopicIfAbsent('alpha', 2, 1000);
+  await manager.createTopicIfAbsent('beta', 1, 1000);
+  const alpha = manager.getTopicId('alpha');
+  const beta = manager.getTopicId('beta');
+  const segments = [[beta, 0, 10n], [alpha, 1, 0n], [alpha, 0, 10n], [alpha, 0, 0n], [alpha, 0, 0n]]
+    .map(([topicId, partition, startOffset]) => ({ clusterId, topicId, partition, startOffset,
+      endOffset: startOffset + 9n, segmentId: generateKafkaUuid(), maxTimestampMs: 12n,
+      eventTimestampMs: 20n, brokerId: 1, segmentSizeBytes: 100,
+      segmentLeaderEpochs: [{ epoch: 1, startOffset }], transactionIndexEmpty: true, state: 'COPY_SEGMENT_STARTED' }));
+  for (const segment of segments) {
+    await manager.addRemoteLogSegmentMetadata(segment);
+    await manager.updateRemoteLogSegmentMetadata({ clusterId, topicId: segment.topicId, partition: segment.partition,
+      segmentId: segment.segmentId, brokerId: 1, eventTimestampMs: 21n, state: 'COPY_SEGMENT_FINISHED' });
+  }
+  const expected = [...segments].sort((a, b) => {
+    const topicOrder = a.topicId.localeCompare(b.topicId);
+    if (topicOrder !== 0) {return topicOrder;}
+    const partitionOrder = a.partition - b.partition;
+    if (partitionOrder !== 0) {return partitionOrder;}
+    if (a.startOffset < b.startOffset) {return -1;}
+    if (a.startOffset > b.startOffset) {return 1;}
+    return a.segmentId.localeCompare(b.segmentId);
+  });
+  const records = [...manager.metadataImageRecords()].filter(({ type }) => type === 'remote-log-segment');
+  assert.deepEqual(records.map(({ segmentId }) => segmentId), expected.map(({ segmentId }) => segmentId));
+  assert.equal(await manager.maybeCreateMetadataSnapshot(), true);
+  await manager.close();
+  manager = await KafkaLogManager.open(options);
+  for (const segment of segments) {
+    assert.equal((await manager.getRemoteLogSegmentMetadataById(segment)).state, 'COPY_SEGMENT_FINISHED');
+  }
+});
+
 test('remote metadata forwards from the partition leader and waits for the committed view', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'kafka-remote-forward-'));
   const logDirectory = join(root, 'broker');
