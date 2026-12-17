@@ -31,6 +31,17 @@ async function reservePort() {
   return address.port;
 }
 
+test('server CLI closes after a storage startup failure', { timeout: 60_000 }, async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'kafka-server-cli-storage-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const logPath = join(root, 'file');
+  await writeFile(logPath, 'not a directory');
+  const result = await run(['--log-dir', logPath, '--port', '0']);
+  assert.equal(result.code, 1);
+  assert.match(result.stderr, /EEXIST|ENOTDIR/u);
+  assert.equal(result.stdout, '');
+});
+
 test('server CLI reports invalid configuration before opening storage', { timeout: 60_000 }, async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'kafka-server-cli-errors-'));
   t.after(() => rm(root, { recursive: true, force: true }));
