@@ -149,3 +149,17 @@ test('DDL preserves boolean and null defaults across native schema formats', () 
   const json = JSON.parse(logicalDdlToNative(ddl, 'JSON', 'flags'));
   assert.deepEqual(['enabled', 'active', 'note'].map((name) => json.$defs.Flags.properties[name].default), [false, true, null]);
 });
+
+test('DDL preserves field comments, tags, parameters and rules across formats', () => {
+  const ddl = `STRUCT Order (id BIGINT NOT NULL CHECK (id > 0) MESSAGE 'positive'
+    COMMENT 'order id' TAGS ('key', 'public') WITH ('owner' = 'sales')); TYPE Order;`;
+  for (const [format, provider] of formats) {
+    const native = logicalDdlToNative(ddl, format, 'orders');
+    const [field] = provider.toLogicalSchema(provider.parse(native), 'V2').root.fields;
+    assert.equal(field.comment, 'order id', format);
+    assert.deepEqual(field.tags, ['key', 'public'], format);
+    assert.deepEqual(field.params, { owner: 'sales' }, format);
+    assert.equal(field.rules[0].doc, 'positive', format);
+    assert.equal(field.rules[0].sql, 'id > 0', format);
+  }
+});
