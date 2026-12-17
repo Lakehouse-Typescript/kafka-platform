@@ -157,3 +157,47 @@ test('remote fetch joins segments, respects byte limits and handles short reads'
   assert.deepEqual(committed.abortedTransactions, [{ producerId: 31n, firstOffset: 0n, markerOffset: 1n }]);
   assert.deepEqual(decodeRecordSetWithPosition(committed.records).records.map(({ offset }) => offset), [0n]);
 });
+
+test('remote fetch seeks through sparse indexes and reports incomplete index reads', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'kafka-remote-index-'));
+  const logDirectory = join(root, 'broker');
+  await formatKafkaStorage({ logDirectory, clusterId: generateKafkaUuid(), nodeId: 1 });
+  const provider = await KafkaFileSystemRemoteLogStorage.open({ rootDirectory: join(root, 'remote') });
+  const manager = await KafkaLogManager.open({ logDirectory, nodeId: 1, maxBatchBytes: 1_000_000,
+    defaultPartitions: 1, logSegmentBytes: 1024, logIndexIntervalBytes: 0, logLocalRetentionMs: 0n,
+    logRemoteCopyLagMs: 0n, logRetentionCheckIntervalMs: 60_000, remoteLogStorageProvider: provider });
+  t.after(async () => {await manager.close(); await provider.close(); await rm(root, { recursive: true, force: true });});
+  await manager.createTopicIfAbsent('indexed', 1, 1000, 1, undefined,
+    new Map([['remote.storage.enable', 'true'], ['retention.ms', '-1']]));
+  const log = manager.getTopic('indexed')[0];
+  for (const value of ['one', 'two', 'three', 'x'.repeat(1200)]) {
+    await log.append(encodeRecordBatch([{ value, timestamp: 1 }], 1_000_000), 1);
+  }
+  await log.advanceHighWatermark(4n);
+  await manager.offloadRemoteLogSegments('indexed', 0, log);
+  await manager.cleanupRetentionOnce();
+  assert.equal(log.localLogStartOffset, 3n);
+  const read = provider.readSegmentFile.bind(provider);
+  const positions = [];
+  let mode = 'normal';
+  provider.readSegmentFile = async (identity, name, position, length) => {
+    if (name === 'log') {positions.push(position);}
+    if (name === 'offset-index' && mode === 'empty') {return new Uint8Array();}
+    const bytes = await read(identity, name, position, length);
+    if (name === 'offset-index' && mode === 'checksum' && length > 20) {
+      const damaged = Buffer.from(bytes);
+      damaged[damaged.length - 1] ^= 1;
+      return damaged;
+    }
+    return bytes;
+  };
+  const fetch = () => manager.fetchRemotePartition('indexed', 0, { offset: 2n, maxOffset: 3n,
+    maxBytes: 1_000_000, allowOversizedFirstBatch: true, isolationLevel: 0, maxFirstBatchBytes: 1_000_000, log });
+  const result = await fetch();
+  assert.deepEqual(decodeRecordSetWithPosition(result.records).records.map(({ offset }) => offset), [2n]);
+  assert.ok(positions[0] > 0n);
+  mode = 'empty';
+  await assert.rejects(fetch(), /offset-index file ended before/u);
+  mode = 'checksum';
+  await assert.rejects(fetch(), /offset index checksum is invalid/u);
+});
