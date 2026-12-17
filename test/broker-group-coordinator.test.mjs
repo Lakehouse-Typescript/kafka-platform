@@ -1198,6 +1198,52 @@ test('coordinator member expiry ignores stale callbacks and removes overdue memb
   await coordinator.expireStreamsGroupMember('closed', 'member', 0);
 });
 
+test('member expiration retries failures with backoff and drops stale work', async (t) => {
+  const { coordinator } = await createFixture(t);
+  const nativeTimeout = globalThis.setTimeout;
+  const nativeWarning = process.emitWarning;
+  const timers = [];
+  const warnings = [];
+  globalThis.setTimeout = (callback, delay) => {
+    const timer = { callback, delay, unref() {} };
+    timers.push(timer);
+    return timer;
+  };
+  process.emitWarning = (warning) => {
+    warnings.push(warning.message);
+    if (warnings.length === 2) {throw new Error('warning handler failed');}
+  };
+  try {
+    const member = { lastHeartbeatAt: 10, heartbeatTimer: undefined };
+    let attempts = 0;
+    const expire = () => {
+      attempts += 1;
+      if (attempts === 1) {throw new Error('sync failure');}
+      if (attempts === 2) {return Promise.reject('async failure');}
+      return Promise.resolve();
+    };
+    coordinator.runMemberExpiration(member, 10, () => true, expire, 7);
+    assert.equal(member.heartbeatTimer, timers[0]);
+    timers[0].callback();
+    await Promise.resolve();
+    assert.equal(member.heartbeatTimer, timers[1]);
+    timers[1].callback();
+    await Promise.resolve();
+    assert.deepEqual(timers.map(({ delay }) => delay), [7, 14]);
+    assert.deepEqual(warnings, ['sync failure', 'async failure']);
+    assert.equal(attempts, 3);
+    assert.equal(member.heartbeatTimer, undefined);
+
+    member.lastHeartbeatAt = 11;
+    coordinator.runMemberExpiration(member, 10, () => true, () => {throw new Error('stale');}, 7);
+    coordinator.runMemberExpiration(member, 11, () => false, () => {throw new Error('removed');}, 7);
+    assert.equal(timers.length, 2);
+  } finally {
+    globalThis.setTimeout = nativeTimeout;
+    process.emitWarning = nativeWarning;
+  }
+});
+
 test('consumer and share member timers expire members when their callbacks fire', async (t) => {
   const { coordinator } = await createFixture(t);
   const scheduledTimers = [];
