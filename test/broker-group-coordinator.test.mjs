@@ -6006,6 +6006,32 @@ test('consumer groups downgrade to classic when the last modern member leaves', 
   }
 });
 
+test('a classic static replacement downgrades only after the group change commits', async (t) => {
+  const { coordinator } = await createFixture(t, { initialRebalanceDelayMs: 0 });
+  const groupId = 'static-replacement-downgrade';
+  const modern = await coordinator.consumerGroupHeartbeat(1, consumerHeartbeat(groupId, {
+    memberId: 'modern', instanceId: 'instance',
+  }), 'modern', 'host');
+  assert.equal(modern.errorCode, 0);
+  const request = {
+    groupId, apiVersion: 1, memberId: '', groupInstanceId: 'instance', sessionTimeoutMs: 60_000,
+    rebalanceTimeoutMs: 10_000, protocolType: 'consumer',
+    protocols: [{ name: 'range', metadata: encodeConsumerSubscriptionV0(['orders']) }],
+  };
+  const complete = coordinator.completeConsumerGroupDowngrade;
+  coordinator.completeConsumerGroupDowngrade = async () => false;
+  try {
+    assert.equal((await coordinator.joinGroup(request)).errorCode, 15);
+    assert.equal(coordinator.consumerGroups.get(groupId).members.has(modern.memberId), true);
+  } finally {
+    coordinator.completeConsumerGroupDowngrade = complete;
+  }
+  const classic = await coordinator.joinGroup(request);
+  assert.equal(classic.errorCode, 0);
+  assert.equal(coordinator.consumerGroups.has(groupId), false);
+  assert.equal(coordinator.groups.get(groupId).members.has(classic.memberId), true);
+});
+
 test('mixed consumer groups validate classic sync and honor cancellation', async (t) => {
   const { coordinator } = await createFixture(t, { initialRebalanceDelayMs: 0 });
   const groupId = 'mixed-classic-sync';
