@@ -97,3 +97,48 @@ test('co-group accepts repartitioned inputs while retaining a shared store', asy
   }
   assert.deepEqual(results, [1n, 11n]);
 });
+
+test('windowed co-groups align repartitioned inputs and share window state', async () => {
+  const windows = [
+    KafkaStreamsTimeWindows.ofSizeAndGrace(10, 5),
+    KafkaStreamsSlidingWindows.ofTimeDifferenceAndGrace(5, 10),
+    KafkaStreamsSessionWindows.ofInactivityGapAndGrace(5, 10),
+  ];
+  for (const window of windows) {
+    for (const repartitionLeft of [false, true]) {
+      const builder = new KafkaStreamsBuilder();
+      const leftStream = builder.stream('left', serdes);
+      const rightStream = builder.stream('right', serdes);
+      const left = (repartitionLeft ? leftStream.selectKey(() => 'key') : leftStream).groupByKey();
+      const right = rightStream.selectKey(() => 'key').groupByKey();
+      const grouped = left.cogroup((_key, _value, current) => (current ?? 0n) + 1n)
+        .cogroup(right, (_key, _value, current) => (current ?? 0n) + 10n).windowedBy(window);
+      const options = { storeName: 'sum', valueSerde: kafkaStreamsLongSerde };
+      const table = window instanceof KafkaStreamsSessionWindows
+        ? grouped.aggregate(() => 0n, (_key, a, b) => (a ?? 0n) + (b ?? 0n), options)
+        : grouped.aggregate(() => 0n, options);
+      table.toStream().to('out');
+      const built = builder.build();
+      const topics = built.repartitionTopics;
+      assert.equal(topics.length, repartitionLeft ? 2 : 1);
+      assert.equal(topics.at(-1).partitionCountSourceTopic, repartitionLeft ? topics[0].name : 'left');
+      const branches = built.branches.filter((branch) =>
+        branch.operations.some(({ kind }) => kind === 'windowed-aggregate'));
+      const state = new Map();
+      const batches = new Map();
+      const processor = new KafkaStreamsWindowedAggregateProcessor();
+      const results = [];
+      for (const branch of branches) {
+        const operation = branch.operations.find(({ kind }) => kind === 'windowed-aggregate');
+        const storeSource = repartitionLeft ? topics[0].name : 'left';
+        assert.equal(operation.stateStore.sourceTopic, storeSource);
+        assert.equal(operation.streamTimeStore.sourceTopic, storeSource);
+        const source = { topic: physicalTopicName(branch.sourceTopics[0]), partition: 0, offset: 0n };
+        const messages = [{ key: 'key', value: 'value', timestamp: 100n, headers: [] }];
+        const output = await processor.process(operation, messages, source, null, batches, state, 'app', physicalTopicName);
+        results.push(output.at(-1).value);
+      }
+      assert.deepEqual(results, [1n, 11n]);
+    }
+  }
+});
