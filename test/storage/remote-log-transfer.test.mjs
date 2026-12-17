@@ -31,6 +31,8 @@ function createTransfer(failCopy) {
   };
   return {
     transfer: new KafkaRemoteLogSegmentTransferManager(storage, manager),
+    manager,
+    storage,
     updates,
     get deleted() {return deleted;},
   };
@@ -53,4 +55,64 @@ test('a replacement leader cleans up a failed copy under its own broker ID', asy
     [2, 'DELETE_SEGMENT_STARTED'], [2, 'DELETE_SEGMENT_FINISHED'],
   ]);
   assert.equal(fixture.deleted, 1);
+});
+
+test('remote copy and deletion serialize and remain idempotent', async () => {
+  const fixture = createTransfer(false);
+  let finishCopy;
+  let copyStarted;
+  const started = new Promise((resolve) => {copyStarted = resolve;});
+  fixture.storage.storeSegment = async () => {
+    copyStarted();
+    await new Promise((resolve) => {finishCopy = resolve;});
+  };
+  const copying = fixture.transfer.copySegment(descriptor, original, {});
+  await started;
+  const deleting = fixture.transfer.deleteSegment(descriptor, 2);
+  assert.equal(fixture.deleted, 0);
+  finishCopy();
+  assert.equal((await copying).state, 'COPY_SEGMENT_FINISHED');
+  await deleting;
+  await fixture.transfer.deleteSegment(descriptor, 2);
+  assert.deepEqual(fixture.updates.map(({state, brokerId}) => [state, brokerId]), [
+    ['COPY_SEGMENT_FINISHED', 1], ['DELETE_SEGMENT_STARTED', 2], ['DELETE_SEGMENT_FINISHED', 2],
+  ]);
+  assert.equal(fixture.deleted, 2);
+  await assert.rejects(fixture.transfer.copySegment(descriptor, original, {}), /delete lifecycle/u);
+  await assert.rejects(fixture.transfer.deleteSegment({...descriptor, baseOffset: -1n}, 2), /identity or broker ID/u);
+  await assert.rejects(fixture.transfer.deleteSegment(descriptor, -1), /identity or broker ID/u);
+  await assert.rejects(fixture.transfer.copySegment({...descriptor, endOffset: 8n}, original, {}), /does not match/u);
+});
+
+test('failed remote cleanup reports both errors and resumes the delete lifecycle', async () => {
+  const fixture = createTransfer(true);
+  const remove = fixture.storage.deleteSegment;
+  fixture.storage.deleteSegment = async () => {throw new Error('delete unavailable');};
+  await assert.rejects(fixture.transfer.copySegment(descriptor, original, {}), (error) => {
+    assert.ok(error instanceof AggregateError);
+    assert.deepEqual(error.errors.map(({message}) => message), ['storage unavailable', 'delete unavailable']);
+    return true;
+  });
+  assert.deepEqual(fixture.updates.map(({state}) => state), ['DELETE_SEGMENT_STARTED']);
+  fixture.storage.deleteSegment = remove;
+  await fixture.transfer.deleteSegment(descriptor, 2);
+  assert.deepEqual(fixture.updates.map(({state}) => state), ['DELETE_SEGMENT_STARTED', 'DELETE_SEGMENT_FINISHED']);
+});
+
+test('remote transfer reports metadata that was not committed', async () => {
+  const copying = createTransfer(false);
+  copying.manager.getRemoteLogSegmentMetadataById = async () => undefined;
+  await assert.rejects(copying.transfer.copySegment(descriptor, original, {}), /not ready for storage transfer/u);
+  await copying.transfer.deleteSegment(descriptor, 1);
+  assert.equal(copying.deleted, 1);
+
+  const finishing = createTransfer(false);
+  finishing.manager.updateRemoteLogSegmentMetadata = async () => {};
+  await assert.rejects(finishing.transfer.copySegment(descriptor, original, {}), /not committed as finished/u);
+  await assert.rejects(finishing.transfer.deleteSegment(descriptor, 1), /deletion state was not committed/u);
+
+  const cleanup = createTransfer(true);
+  cleanup.manager.updateRemoteLogSegmentMetadata = async () => {};
+  await assert.rejects(cleanup.transfer.copySegment(descriptor, original, {}), (error) =>
+    error instanceof AggregateError && /cleanup state was not committed/u.test(error.errors[1].message));
 });
