@@ -99,6 +99,58 @@ test('topic and console commands validate their arguments', { timeout: 180_000 }
   }
 });
 
+test('topic commands reject incompatible and malformed options before connecting', { timeout: 180_000 }, async () => {
+  const cases = [
+    [['unexpected', '--list'], /does not accept positional arguments/u],
+    [['--create'], /--create requires at least one --topic/u],
+    [['--delete'], /--delete requires at least one --topic/u],
+    [['--describe', '--topic='], /--topic cannot be empty/u],
+    [['--create', '--topic', 'a', '--config', 'x=1', '--config', 'x=2'], /empty or duplicate name/u],
+    [['--create', '--topic', 'a', '--config', ' =value'], /empty or duplicate name/u],
+    [['--create', '--topic', 'a', '--replica-assignment='], /must list one broker assignment/u],
+    [['--create', '--topic', 'a', '--replica-assignment', 'x'], /must be an integer/u],
+    [['--create', '--topic', 'a', '--partitions', '2', '--replica-assignment', '1'], /cannot be combined/u],
+    [['--create', '--topic', 'a', '--replication-factor', '1', '--replica-assignment', '1'], /cannot be combined/u],
+    [['--list', '--config', 'x=1'], /--config is available with --create/u],
+    [['--list', '--replica-assignment', '1'], /--replica-assignment is available with --create/u],
+    [['--list', '--replication-factor', '1'], /--replication-factor is available with --create/u],
+    [['--describe', '--partitions', '2'], /--partitions is available with --create or --alter/u],
+    [['--alter', '--topic', 'a', '--partitions', 'invalid'], /--partitions must be an integer/u],
+    [['--list', '--timeout-ms', '1'], /--timeout-ms is available/u],
+    [['--list', '--validate-only'], /--validate-only is available/u],
+    [['--delete', '--topic', 'a', '--exclude-internal'], /--exclude-internal is available/u],
+    [['--list'], /requires at least one --bootstrap-server/u],
+    [['--list', '--bootstrap-server=localhost:9092,'], /requires at least one --bootstrap-server/u],
+  ];
+  for (let index = 0; index < cases.length; index += 4) {
+    await Promise.all(cases.slice(index, index + 4).map(async ([args, expected]) => {
+      const result = await run('kafka-topics', args);
+      assert.equal(result.code, 1, args.join(' '));
+      assert.match(result.stderr, expected, args.join(' '));
+    }));
+  }
+});
+
+test('topic commands report broker errors and preserve successful results', { timeout: 180_000 }, async (t) => {
+  const address = await startBroker(t);
+  const invoke = (args) => run('kafka-topics', ['--bootstrap-server', address, ...args]);
+  const created = await invoke(['--create', '--topic', 'existing', '--replica-assignment', '1']);
+  assert.equal(created.code, 0, created.stderr);
+  const duplicate = await invoke(['--create', '--topic', 'existing', '--topic', 'new-topic']);
+  assert.equal(duplicate.code, 1);
+  assert.match(duplicate.stdout, /Created topic new-topic/u);
+  assert.match(duplicate.stderr, /Unable to create topic existing: TOPIC_ALREADY_EXISTS/u);
+  const missing = await invoke(['--describe', '--topic', 'missing-topic']);
+  assert.equal(missing.code, 1);
+  assert.match(missing.stderr, /Unable to describe topic missing-topic/u);
+  const altered = await invoke(['--alter', '--topic', 'missing-topic', '--partitions', '2']);
+  assert.equal(altered.code, 1);
+  assert.match(altered.stderr, /Unable to increase partitions for missing-topic/u);
+  const deleted = await invoke(['--delete', '--topic', 'missing-topic']);
+  assert.equal(deleted.code, 1);
+  assert.match(deleted.stderr, /Unable to delete topic missing-topic/u);
+});
+
 test('config, group and transaction commands cover administrative workflows', { timeout: 240_000 }, async (t) => {
   const address = await startBroker(t);
   const root = await mkdtemp(join(tmpdir(), 'kafka-cli-admin-'));
