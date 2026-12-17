@@ -12,6 +12,8 @@ import {
   filterRecordBatchByRemovedOffsets,
   filterRecordBatchFromOffset,
   filterRecordBatchRange,
+  rewriteRecordSetCompression,
+  rewriteRecordSetToLogAppendTime,
 } from '../../dist/protocol/record-batch.js';
 import { encodeRecordBatch } from '../../dist/protocol/produce.js';
 
@@ -326,6 +328,53 @@ test('Record batch filtering preserves range boundaries and rewrites retained re
       [11n, 12n],
     );
   }
+});
+
+test('Record set compression preserves records and control batches across codecs', () => {
+  const codecs = { uncompressed: 'none', gzip: 'gzip', snappy: 'snappy', lz4: 'lz4', zstd: 'zstd' };
+  const marker = encodeRecordBatch([{
+    key: Uint8Array.of(0, 0, 0, 1), value: Uint8Array.of(0, 1, 0, 0, 0, 7),
+  }], 10_000, { baseOffset: 9n, baseTimestamp: 50, producerId: 99n, producerEpoch: 2,
+    isTransactional: true, isControlBatch: true });
+  for (const [source, encoderCodec] of Object.entries(codecs)) {
+    const original = batch({ compression: encoderCodec, producerId: 42n, producerEpoch: 3, baseSequence: 8, isTransactional: true });
+    const mixed = Buffer.concat([Buffer.from(marker), Buffer.from(original)]);
+    assert.equal(rewriteRecordSetCompression(mixed, 'producer'), mixed);
+    for (const target of Object.keys(codecs)) {
+      const rewritten = rewriteRecordSetCompression(mixed, target);
+      if (source === target) {assert.equal(rewritten, mixed);}
+      assert.deepEqual(Buffer.from(rewritten.subarray(0, marker.length)), Buffer.from(marker));
+      const decoded = decodeRecordSetWithPosition(rewritten, { includeControlRecords: true });
+      assert.deepEqual(recordProjection(decoded.records),
+        recordProjection(decodeRecordSetWithPosition(mixed, { includeControlRecords: true }).records));
+      assert.equal(decoded.batches[1].producerId, 42n);
+      assert.equal(decoded.batches[1].isTransactional, true);
+    }
+  }
+  assert.equal(rewriteRecordSetCompression(marker, 'gzip'), marker);
+  assert.throws(() => rewriteRecordSetCompression(batch(), 'unsupported'), /compression.type/u);
+  const corrupt = rewriteBatch(withCompression(batch(), 1), (bytes) => bytes.fill(0, 61));
+  assert.throws(() => rewriteRecordSetCompression(corrupt, 'uncompressed'), /invalid gzip/u);
+});
+
+test('LogAppendTime rewrites ordinary batches and keeps control records intact', () => {
+  const marker = encodeRecordBatch([{
+    key: Uint8Array.of(0, 0, 0, 1), value: Uint8Array.of(0, 1, 0, 0, 0, 7),
+  }], 10_000, { baseOffset: 9n, baseTimestamp: 50, producerId: 99n, producerEpoch: 2,
+    isTransactional: true, isControlBatch: true });
+  for (const compression of ['none', 'gzip', 'snappy', 'lz4', 'zstd']) {
+    const mixed = Buffer.concat([Buffer.from(marker), Buffer.from(batch({ compression }))]);
+    const rewritten = rewriteRecordSetToLogAppendTime(mixed, 999n);
+    assert.deepEqual(Buffer.from(rewritten.subarray(0, marker.length)), Buffer.from(marker));
+    const decoded = decodeRecordSetWithPosition(rewritten, { includeControlRecords: true });
+    assert.equal(decoded.batches[0].usesLogAppendTime, false);
+    assert.equal(decoded.batches[1].usesLogAppendTime, true);
+    assert.deepEqual(decoded.records.slice(1).map(({ timestamp }) => timestamp), [999n, 999n, 999n]);
+    assert.throws(() => rewriteRecordSetToLogAppendTime(rewritten, 1000n), /LogAppendTime/u);
+  }
+  assert.equal(rewriteRecordSetToLogAppendTime(marker, 0n), marker);
+  assert.throws(() => rewriteRecordSetToLogAppendTime(batch(), -1n), /INT64 range/u);
+  assert.throws(() => rewriteRecordSetToLogAppendTime(batch(), 0x8000_0000_0000_0000n), /INT64 range/u);
 });
 
 test('Record compaction removes offsets, rebases timestamps, and applies delete horizons', () => {

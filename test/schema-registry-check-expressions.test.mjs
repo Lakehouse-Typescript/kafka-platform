@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { logicalCheckRule } from '../dist/schema-registry/schema/logical-check.js';
-import { intervalSeconds, likeRegex, normalizeSqlTimestamp, validateVariantPath }
+import { integerExpression, integerLiteralValue, intervalSeconds, isDecimalExpression, likeRegex,
+  normalizeSqlTimestamp, validateVariantPath }
   from '../dist/schema-registry/schema/logical-check-expressions.js';
 
 const columns = new Map(Object.entries({
@@ -133,4 +134,48 @@ test('SQL literal helpers handle time zones, intervals, escapes and variant path
   for (const path of ['name', '$.', '$[', '$[-1]', '$[x]', '$[2147483648]', '$[1', '$["unterminated']) {
     assert.throws(() => validateVariantPath(path), undefined, path);
   }
+});
+
+test('integer and decimal classification follows resolved SQL types', () => {
+  const number = (text) => ({ kind: 'literal', text, valueKind: 'number' });
+  const field = (type) => ({ kind: 'identifier', path: ['value'], text: 'this.value', valueKind: 'number',
+    ...(type ? { logicalType: { type } } : {}) });
+  const cast = (target) => ({ kind: 'cast', target, value: number('1'), valueKind: 'number' });
+  const binary = (left, right) => ({ kind: 'binary', operator: '+', left, right, valueKind: 'number' });
+  const unary = (operator, value) => ({ kind: 'unary', operator, value, valueKind: 'number' });
+  for (const [expression, expected] of [
+    [number('12'), true], [number('1.2'), false], [number('1e2'), false],
+    [number('9007199254740992'), false], [{ kind: 'literal', text: 'null', valueKind: 'null' }, undefined],
+    [field('BIGINT'), true], [field('DOUBLE'), false], [field(), undefined],
+    [cast('INTEGER'), true], [cast('DOUBLE PRECISION'), false], [cast('VARCHAR'), undefined],
+    [unary('-', number('2')), true], [binary(number('2'), field('INT')), true],
+    [binary(field(), number('2')), undefined], [binary(field(), number('2.5')), false],
+    [{ kind: 'call', name: 'LENGTH', args: [], valueKind: 'number' }, true],
+  ]) {assert.equal(integerExpression(expression), expected, JSON.stringify(expression));}
+  assert.equal(integerLiteralValue(unary('-', unary('+', number('12')))), -12);
+  for (const expression of [number('1.2'), number('9007199254740992'), field(), unary('-', field())]) {
+    assert.equal(integerLiteralValue(expression), undefined);
+  }
+  assert.equal(isDecimalExpression(field('DECIMAL')), true);
+  assert.equal(isDecimalExpression(cast('NUMERIC')), true);
+  assert.equal(isDecimalExpression(field('INT')), false);
+  assert.equal(isDecimalExpression(number('1')), false);
+});
+
+test('CHECK handles typed substring indexes, decimal casts and membership nulls', () => {
+  for (const [sql, fragment] of [
+    ['SUBSTRING(name FROM CAST(age AS INT) FOR LENGTH(name)) = \'x\'', '.substring('],
+    ["SUBSTRING(name FROM (1 + 2) FOR 2) = 'ab'", '.substring('],
+    ["POSITION('x' IN name FROM 2) > 0", '.indexOf('],
+    ['CAST(amount AS DECIMAL(12, 2)) > 0', 'decimals.round(this.amount, 2)'],
+    ['CAST(CAST(NULL AS INT) AS INT) IS NULL', '!(!(true))'],
+    ["VARIANT_GET(payload, '$.x') IS NULL", 'variants.path('],
+    ['age IN (age, NULL, 3)', 'this.age in [this.age, null, 3]'],
+    ['age NOT IN scores', 'this.scores'],
+  ]) {assert.ok(check(sql).expr.includes(fragment), sql);}
+  for (const sql of [
+    "SUBSTRING(name FROM CAST(age AS DOUBLE)) = 'x'", "SUBSTRING(name FROM 1 FOR -2) = 'x'",
+    "POSITION('x' IN name FROM CAST(age AS DOUBLE)) > 0", 'scores[1.5] > 0',
+    'CAST(amount AS INT) > 0', 'CAST(amount AS BOOLEAN) = TRUE',
+  ]) {assert.throws(() => check(sql), undefined, sql);}
 });
