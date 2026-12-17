@@ -9,6 +9,47 @@ import { KafkaLogManager } from '../../dist/storage/log-manager.js';
 import { KafkaFileSystemRemoteLogStorage } from '../../dist/storage/remote-log-storage.js';
 import { formatKafkaStorage, generateKafkaUuid } from '../../dist/storage/storage-format.js';
 
+test('completed remote segments expose repeatable bounded reads and leader epochs', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'kafka-remote-segments-'));
+  await formatKafkaStorage({ logDirectory: directory, clusterId: generateKafkaUuid(), nodeId: 1 });
+  const manager = await KafkaLogManager.open({
+    logDirectory: directory, nodeId: 1, maxBatchBytes: 1_000_000, defaultPartitions: 1,
+    logSegmentBytes: 1024, logRetentionCheckIntervalMs: 60_000,
+  });
+  t.after(async () => {
+    await manager.close();
+    await rm(directory, { recursive: true, force: true });
+  });
+  await manager.createTopicIfAbsent('segments', 1, 1000);
+  const log = manager.getTopic('segments')[0];
+  for (const [value, epoch] of [['one', 1], ['two', 1], ['three', 2], ['x'.repeat(1200), 2]]) {
+    await log.append(encodeRecordBatch([{ value, timestamp: 1 }], 1_000_000), epoch);
+  }
+  let visited = 0;
+  const count = await log.withCompletedRemoteLogSegments(async (segment) => {
+    visited += 1;
+    assert.equal(segment.baseOffset, 0n);
+    assert.equal(segment.endOffset, 2n);
+    assert.deepEqual(segment.segmentLeaderEpochs, [
+      { epoch: 1, startOffset: 0n }, { epoch: 2, startOffset: 2n },
+    ]);
+    for (const source of Object.values(segment.files)) {
+      assert.ok(source.sizeBytes > 0n);
+      const first = await source.read(0n, 1);
+      assert.equal(first.byteLength, 1);
+      assert.deepEqual(await source.read(0n, 1), first);
+      assert.equal((await source.read(source.sizeBytes, 0)).byteLength, 0);
+      await assert.rejects(source.read(-1n, 1), /read range is invalid/u);
+      await assert.rejects(source.read(0n, -1), /read range is invalid/u);
+      await assert.rejects(source.read(source.sizeBytes, 1), /read range is invalid/u);
+    }
+  });
+  assert.equal(count, 1);
+  assert.equal(visited, 1);
+  await assert.rejects(log.withCompletedRemoteLogSegments(null), /callback must be a function/u);
+  await assert.rejects(log.fetch(0n, 1000, true, 0, log.logEndOffset, -1), /size limit must be non-negative/u);
+});
+
 test('remote fetch joins segments, respects byte limits and handles short reads', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'kafka-remote-fetch-'));
   const logDirectory = join(root, 'broker');

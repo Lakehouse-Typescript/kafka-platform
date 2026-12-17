@@ -93,3 +93,53 @@ test('consumer assignment preserves the first callback error while applying the 
   member.rebalanceListener = undefined;
   await member.close();
 });
+
+test('unsubscribe clears membership after callback and leave failures', async () => {
+  const callbackFailure = new Error('revocation failed');
+  const leaveFailure = new Error('leave failed');
+  const events = [];
+  const member = consumer({ rebalanceListener: {
+    onPartitionsRevoked(parts) {
+      events.push(['revoked', parts]);
+      assert.throws(() => member.unsubscribe(), /rebalance callback is running/u);
+      throw callbackFailure;
+    },
+  } });
+  member.currentAssignment = [partition('orders', 0)];
+  member.subscribedTopics = ['orders'];
+  member.memberId = 'member';
+  member.generationId = 4;
+  member.leaveGroup = async () => {events.push(['leave']); throw leaveFailure;};
+  const first = member.unsubscribe();
+  assert.equal(member.unsubscribe(), first);
+  await assert.rejects(first, (error) => error === callbackFailure);
+  assert.deepEqual(events, [['revoked', [partition('orders', 0)]], ['leave']]);
+  assert.deepEqual(member.assignment, []);
+  assert.deepEqual(member.subscribedTopics, []);
+  assert.equal(member.memberId, '');
+  assert.equal(member.generationId, -1);
+  assert.equal(member.needsRejoin, true);
+  await assert.rejects(member.unsubscribe(), (error) => error === leaveFailure);
+  member.leaveGroup = async () => {};
+  await member.close();
+});
+
+test('classic assignment applies the new partitions after both callbacks fail', async () => {
+  const revoked = new Error('revocation failed');
+  const assigned = new Error('assignment failed');
+  const events = [];
+  const member = consumer({ partitionAssignmentStrategy: 'cooperative-sticky', rebalanceListener: {
+    onPartitionsRevoked(parts) {events.push(['revoked', parts]); throw revoked;},
+    onPartitionsAssigned(parts) {events.push(['assigned', parts]); throw assigned;},
+  } });
+  member.startHeartbeats = () => {};
+  member.currentAssignment = [partition('orders', 0)];
+  const result = await member.applyClassicGroupAssignment(encodeConsumerAssignmentV0([
+    { topic: 'orders', partitions: [1] },
+  ]), member.currentAssignment);
+  assert.deepEqual(result, { failed: true, error: revoked });
+  assert.deepEqual(events, [['revoked', [partition('orders', 0)]], ['assigned', [partition('orders', 1)]]]);
+  assert.deepEqual(member.assignment, [partition('orders', 1)]);
+  member.rebalanceListener = undefined;
+  await member.close();
+});
