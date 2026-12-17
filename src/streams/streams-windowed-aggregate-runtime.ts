@@ -428,7 +428,8 @@ export class KafkaStreamsWindowedAggregateProcessor {
 
     if (previousRecordTimestamp !== undefined) {
       const previousRightStart = previousRecordTimestamp + 1n;
-      if (!windowStarts.has(previousRightStart.toString()) && previousRightStart + difference >= timestamp) {
+      if (previousRightStart !== timestamp - difference &&
+        !windowStarts.has(previousRightStart.toString()) && previousRightStart + difference >= timestamp) {
         const updated = await this.updateSlidingWindow(
           operation,
           this.slidingWindow(previousRightStart, previousRightStart + difference),

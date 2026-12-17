@@ -4,10 +4,10 @@ import { KafkaProtocolError } from '../dist/errors.js';
 import { KafkaStreamsBuilder, KafkaStreamsSlidingWindows, kafkaStreamsStringSerde } from '../dist/streams/index.js';
 import { KafkaStreamsWindowedAggregateProcessor } from '../dist/streams/streams-windowed-aggregate-runtime.js';
 
-function fixture() {
+function fixture(grace = 10) {
   const builder = new KafkaStreamsBuilder();
   builder.stream('input', { keySerde: kafkaStreamsStringSerde, valueSerde: kafkaStreamsStringSerde })
-    .groupByKey().windowedBy(KafkaStreamsSlidingWindows.ofTimeDifferenceAndGrace(5, 10))
+    .groupByKey().windowedBy(KafkaStreamsSlidingWindows.ofTimeDifferenceAndGrace(5, grace))
     .count({ storeName: 'sliding' }).toStream().to('output');
   const operation = builder.build().branches[0].operations.find(({ kind }) => kind === 'windowed-aggregate');
   const processor = new KafkaStreamsWindowedAggregateProcessor();
@@ -38,4 +38,28 @@ test('sliding windows include early and out-of-order records in each matching ra
   await assert.rejects(process(-1n), KafkaProtocolError);
   await assert.rejects(process(1n, 'k', 'v', 'other'), KafkaProtocolError);
   await assert.rejects(process(0x7fff_ffff_ffff_ffffn), KafkaProtocolError);
+});
+
+test('sliding windows count each record once at the right and left boundary', async () => {
+  let seed = 42;
+  const nextTimestamp = () => {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    return (seed >>> 16) % 18;
+  };
+  for (const timestamps of [[0, 0, 6], [7, 16, 1, 6, 13, 12, 3, 0],
+    ...Array.from({ length: 60 }, () => Array.from({ length: 8 }, nextTimestamp))]) {
+    const { operation, process, state } = fixture(100);
+    for (const timestamp of timestamps) {await process(BigInt(timestamp));}
+    const actual = [...state.get(operation.stateStore.name).get(0)].map(([key, { value }]) => {
+      const { window } = operation.stateStore.keySerde.deserialize(Buffer.from(key, 'hex'));
+      return [Number(window.start), Number(value)];
+    }).sort(([left], [right]) => left - right);
+    const starts = new Set(timestamps.map((timestamp) => Math.max(0, timestamp - 5)));
+    for (const timestamp of timestamps) {
+      if (timestamps.some((other) => other > timestamp && other <= timestamp + 6)) {starts.add(timestamp + 1);}
+    }
+    const expected = [...starts].sort((left, right) => left - right).map((start) =>
+      [start, timestamps.filter((timestamp) => timestamp >= start && timestamp <= start + 5).length]);
+    assert.deepEqual(actual, expected, `timestamps ${timestamps.join(', ')}`);
+  }
 });
