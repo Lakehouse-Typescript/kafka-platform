@@ -600,6 +600,48 @@ test('partition log rolls back append failures and reports rollback failures', a
   assert.equal(rollbackFailureLog.closed, true);
 });
 
+test('partition log cleans up rolled segments and reports cleanup failures', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'kafka-append-cleanup-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  for (const failCleanup of [false, true]) {
+    const log = await KafkaPartitionLog.open(options(join(root, `orders-${failCleanup}.log`), { logSegmentBytes: 1 }));
+    await log.append(batch('first', 'saved', 1), 1);
+    const create = log.createAppendOutputSegments;
+    const write = log.writeAppendOutputSegments;
+    const writeFailure = new Error('write failed');
+    const closeFailure = new Error('close failed');
+    log.createAppendOutputSegments = async function (...args) {
+      await create.apply(this, args);
+      const created = args[2];
+      assert.equal(created.length, 1);
+      const segment = created[0];
+      await unlink(segment.path);
+      if (failCleanup) {
+        await mkdir(segment.path);
+        const close = segment.file.close.bind(segment.file);
+        segment.file.close = async () => {await close(); throw closeFailure;};
+      }
+    };
+    log.writeAppendOutputSegments = async () => {throw writeFailure;};
+    try {
+      await assert.rejects(log.append(batch('second', 'retry', 2), 1), (error) => {
+        if (!failCleanup) {return error === writeFailure;}
+        assert.ok(error instanceof AggregateError);
+        assert.equal(error.errors[0], writeFailure);
+        assert.equal(error.errors[1], closeFailure);
+        assert.ok(['EISDIR', 'EPERM'].includes(error.errors[2]?.code));
+        return true;
+      });
+    } finally {
+      log.createAppendOutputSegments = create;
+      log.writeAppendOutputSegments = write;
+    }
+    assert.equal(log.closed, failCleanup);
+    if (!failCleanup) {assert.equal(await log.append(batch('second', 'retry', 2), 1), 1n);}
+    await log.close();
+  }
+});
+
 test('partition log rolls back a partial segment write after ENOSPC and resumes after space returns', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'kafka-partition-log-enospc-'));
   const log = await KafkaPartitionLog.open(options(join(root, 'enospc.log'), { logSegmentBytes: 1_000_000 }));
