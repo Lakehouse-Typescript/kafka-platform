@@ -184,3 +184,90 @@ test('telemetry validates registrations and handles broker retry and disable res
     assert.ok(subscriptions >= 2);
   } finally {reporter.stop();}
 });
+
+function captureSchedule(reporter) {
+  const scheduled = [];
+  reporter.schedule = (delay, operation) => {scheduled.push({ delay, operation });};
+  return async () => {
+    assert.equal(scheduled.length, 1);
+    const { delay, operation } = scheduled.shift();
+    await operation();
+    return delay;
+  };
+}
+
+test('telemetry reduces oversized pushes and skips a metric that cannot fit', async () => {
+  const sent = [];
+  const reporter = new KafkaClientTelemetryReporter({
+    getSubscriptions: async () => subscription({ requestedMetrics: ['app.'] }),
+    async push(request) {
+      sent.push(metrics(request).map(({ name }) => name));
+      return { throttleTimeMs: 0, errorCode: sent.length <= 3 ? telemetryTooLarge : 0 };
+    },
+  });
+  const runScheduled = captureSchedule(reporter);
+  for (const name of ['app.a', 'app.b', 'app.c', 'app.d']) {
+    reporter.registerMetric({ name, type: 'gauge', value: () => 1 });
+  }
+  reporter.start();
+  try {
+    await reporter.inFlight;
+    for (let index = 0; index < 5; index++) {await runScheduled();}
+    assert.deepEqual(sent, [
+      ['app.a', 'app.b', 'app.c', 'app.d'], ['app.a', 'app.b'], ['app.a'], ['app.b'], ['app.b', 'app.c'],
+    ]);
+  } finally {reporter.stop();}
+});
+
+test('telemetry handles invalid subscriptions and an empty rejected payload', async () => {
+  const logs = [];
+  let attempts = 0;
+  const reporter = new KafkaClientTelemetryReporter({
+    async getSubscriptions() {
+      attempts++;
+      if (attempts === 1) {return subscription({ clientInstanceId: '' });}
+      if (attempts === 2) {throw new Error('temporarily unavailable');}
+      if (attempts === 3) {return subscription({ errorCode: throttlingQuotaExceeded });}
+      return subscription({ requestedMetrics: ['app.'], telemetryMaxBytes: 0 });
+    },
+    async push(request) {
+      assert.equal(request.metrics.byteLength, 0);
+      return { throttleTimeMs: 0, errorCode: telemetryTooLarge };
+    },
+    onLog: ({ message }) => logs.push(message),
+  });
+  const runScheduled = captureSchedule(reporter);
+  reporter.registerMetric({ name: 'app.value', type: 'gauge', value: () => 1 });
+  reporter.start();
+  try {
+    await reporter.inFlight;
+    await runScheduled();
+    await runScheduled();
+    assert.equal(await runScheduled(), 20);
+    await runScheduled();
+    assert.equal(await reporter.clientInstanceId(), instanceId);
+    assert.equal(reporter.disabled, true);
+    assert.equal(logs.filter((message) => message.includes('subscription refresh failed')).length, 2);
+    assert.ok(logs.some((message) => message.includes('empty client telemetry payload')));
+  } finally {reporter.stop();}
+});
+
+test('telemetry limits custom registrations and releases their slots', () => {
+  const reporter = new KafkaClientTelemetryReporter({ getSubscriptions: async () => subscription(),
+    push: async () => ({ throttleTimeMs: 0, errorCode: 0 }) });
+  const metric = { name: 'app.value', type: 'counter', value: () => 1 };
+  const unregister = Array.from({ length: 256 }, () => reporter.registerMetric(metric));
+  assert.throws(() => reporter.registerMetric(metric), /256/u);
+  unregister[0]();
+  const remove = reporter.registerMetric(metric);
+  for (const invalid of [
+    { ...metric, description: 1 }, { ...metric, unit: 1 },
+    { ...metric, attributes: Object.fromEntries(Array.from({ length: 33 }, (_, index) => [`a${index}`, index])) },
+    { ...metric, attributes: { 'invalid key': 1 } }, { ...metric, attributes: { value: 'x'.repeat(1025) } },
+  ]) {
+    assert.throws(() => reporter.registerMetric(invalid));
+  }
+  remove();
+  unregister.forEach((stop) => stop());
+  reporter.stop();
+});
