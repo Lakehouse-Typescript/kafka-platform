@@ -67,3 +67,20 @@ test('Avro permits collection and scalar definitions in records named after comp
     assert.doesNotThrow(() => provider.validate(schema));
   }
 });
+
+test('Avro validates and locates wrapped unions and nested schema objects', () => {
+  for (const schema of [{ type: ['null', 'long'] }, { type: { type: 'string' } }]) {
+    const parsed = parse(schema);
+    assert.doesNotThrow(() => provider.validate(parsed));
+    assert.ok(['UNION', 'SCALAR'].includes(provider.locationTree(parsed).kind));
+  }
+  const wrapped = parse(record('Envelope', [
+    { name: 'value', type: { type: ['null', 'long'] }, default: null },
+  ]));
+  provider.validate(wrapped);
+  const location = provider.locationTree(wrapped).children[0];
+  assert.equal(location.kind, 'UNION');
+  assert.deepEqual(location.children.map(({ name }) => name), ['null', 'long']);
+  const infinite = parse({ type: record('Loop', [{ name: 'next', type: { type: 'Loop' } }]) });
+  assert.throws(() => provider.validate(infinite), /no finite value/u);
+});
