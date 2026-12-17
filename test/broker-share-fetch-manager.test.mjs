@@ -1061,12 +1061,12 @@ test('dead-letter queue writes deduplicate and retry archival after state failur
     manager.scheduleDeadLetterQueueWrite(runtime, lookup, {...batch, deliveryState: 4}, undefined);
     assert.equal(entries.length, 1);
     rejectWrite(new Error('queue unavailable'));
-    await Promise.all([...manager.deadLetterQueueTasks]);
+    await Promise.all(manager.deadLetterQueueTasks);
     assert.ok(runtime.stateBatches.some(({deliveryState}) => deliveryState === 3));
     stateClient.writeState = originalWrite;
     queue.enqueue = async (entry) => {entries.push(entry);};
     manager.scheduleDeadLetterQueueWrite(runtime, lookup, batch, undefined);
-    await Promise.all([...manager.deadLetterQueueTasks]);
+    await Promise.all(manager.deadLetterQueueTasks);
     assert.equal(entries.length, 2);
     assert.equal(runtime.startOffset, 1n);
     assert.equal(runtime.stateBatches.length, 0);
