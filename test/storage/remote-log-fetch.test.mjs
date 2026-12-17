@@ -3,6 +3,10 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { listOffsetsApiResponse } from '../../dist/broker/list-offsets-api-handler.js';
+import {
+  decodeListOffsetsResponse, encodeListOffsetsRequest, listOffsetsEarliestPendingUploadTimestamp, listOffsetsLatestTieredTimestamp,
+} from '../../dist/protocol/list-offsets.js';
 import { encodeRecordBatch } from '../../dist/protocol/produce.js';
 import { decodeRecordSetWithPosition, filterRecordBatchFromOffset } from '../../dist/protocol/record-batch.js';
 import { KafkaLogManager } from '../../dist/storage/log-manager.js';
@@ -74,7 +78,37 @@ test('remote fetch joins segments, respects byte limits and handles short reads'
     await log.append(encodeRecordBatch([{ value, timestamp: 1 }], 1_000_000), 1);
   }
   await log.advanceHighWatermark(4n);
+  const tieredOffset = async (timestamp) => {
+    const request = encodeListOffsetsRequest(11, { replicaId: -1, isolationLevel: 0,
+      topics: [{ name: 'tiered', partitions: [{ partitionIndex: 0, timestamp }] }] });
+    const response = await listOffsetsApiResponse({ nodeId: 1, logManager: manager, isAuthorized: () => true },
+      11, request, 'User:test', 'localhost');
+    return decodeListOffsetsResponse(11, response).topics[0].partitions[0];
+  };
+  for (const timestamp of [listOffsetsLatestTieredTimestamp, listOffsetsEarliestPendingUploadTimestamp]) {
+    assert.equal((await tieredOffset(timestamp)).offset, -1n);
+  }
+  const localSize = log.localLogSizeBytes;
+  assert.equal(log.localLogSizeBytesNotInRemoteSegments([]), localSize);
   await manager.offloadRemoteLogSegments('tiered', 0, log);
+  const ranges = [];
+  let copiedLogBytes = 0n;
+  await log.withCompletedRemoteLogSegments(async ({ baseOffset, endOffset, files }) => {
+    ranges.push({ baseOffset, endOffset });
+    copiedLogBytes += files.log.sizeBytes;
+  });
+  assert.equal(log.localLogSizeBytesNotInRemoteSegments(ranges), localSize - copiedLogBytes);
+  assert.equal(log.localLogSizeBytesNotInRemoteSegments([{ baseOffset: 0n, endOffset: 0n }]), localSize);
+  assert.deepEqual([(await tieredOffset(listOffsetsLatestTieredTimestamp)).offset,
+    (await tieredOffset(listOffsetsEarliestPendingUploadTimestamp)).offset], [2n, 3n]);
+  const list = provider.listSegments.bind(provider);
+  provider.listSegments = async (scope) => (await list(scope)).sort((a, b) => a.baseOffset < b.baseOffset ? -1 : 1).slice(0, 1);
+  try {
+    assert.deepEqual([(await tieredOffset(listOffsetsLatestTieredTimestamp)).offset,
+      (await tieredOffset(listOffsetsEarliestPendingUploadTimestamp)).offset], [1n, 2n]);
+  } finally {
+    provider.listSegments = list;
+  }
   await manager.cleanupRetentionOnce();
   assert.ok(log.localLogStartOffset >= 2n);
 
