@@ -7,7 +7,8 @@ import test from 'node:test';
 import { KafkaProtocolError } from '../dist/errors.js';
 import {
   kafkaStreamsLocalStateStoreSnapshotPath, loadKafkaStreamsLocalStateStoreSnapshot,
-  persistCommittedKafkaStreamsStateStoreSnapshots, writeKafkaStreamsLocalStateStoreSnapshot,
+  persistCommittedKafkaStreamsStateStoreSnapshots, prepareKafkaStreamsLocalStateStoreRestore,
+  writeKafkaStreamsLocalStateStoreSnapshot,
 } from '../dist/streams/streams-local-state-store.js';
 
 const serde = {
@@ -88,4 +89,54 @@ test('committed snapshots follow changelog offsets and checkpoint thresholds', a
   await persistCommittedKafkaStreamsStateStoreSnapshots({ ...options, force: true });
   assert.equal(snapshotOffsets.get(store.name).get(0), 6n);
   await assert.rejects(persistCommittedKafkaStreamsStateStoreSnapshots({ ...options, force: true, consumer: undefined }), KafkaProtocolError);
+});
+
+test('restore planning rebuilds snapshots outside the retained changelog', async (t) => {
+  const root = await tempDirectory(t);
+  const partitions = Array.from({ length: 8 }, (_, partition) => ({ topic: identity.changelogTopic, partition }));
+  const pathFor = (partition) => kafkaStreamsLocalStateStoreSnapshotPath(root, 'app', store.name, partition);
+  for (const [partition, offset] of [[0, 7n], [1, 11n], [2, 3n], [3, 7n]]) {
+    await writeKafkaStreamsLocalStateStoreSnapshot(pathFor(partition), { ...identity, partition }, offset, entries);
+  }
+  await writeFile(pathFor(3), '{');
+  const invalid = [];
+  const resume = new Map([[4, { nextOffset: 11n, values: entries }],
+    [5, { nextOffset: 3n, values: entries }], [6, { nextOffset: 8n, values: entries }]]);
+  const options = {
+    consumer: {
+      async endOffsets(input) {return input.map((partition) => ({ ...partition, offset: 10n }));},
+      async beginningOffsets(input) {return input.map((partition) => ({ ...partition, offset: 5n }));},
+    },
+    stateDirectory: root, applicationId: 'app', stateStore: store, changelogTopicId: 'id',
+    partitions, resumeState: resume, signal: new AbortController().signal,
+    onInvalidSnapshot: (...args) => invalid.push(args),
+  };
+  const plan = await prepareKafkaStreamsLocalStateStoreRestore(options);
+  assert.deepEqual(plan.restoreFromBeginning.map(({ partition }) => partition), [1, 2, 3, 4, 5, 7]);
+  assert.deepEqual([...plan.startOffsets], [[0, 7n], [6, 8n], [1, 5n], [2, 5n], [3, 5n], [4, 5n], [5, 5n], [7, 5n]]);
+  assert.deepEqual([...plan.snapshotOffsets], [[0, 7n], [6, 8n]]);
+  assert.deepEqual(plan.valuesByPartition.get(0), entries);
+  assert.equal(plan.valuesByPartition.get(6), entries);
+  assert.deepEqual(invalid, [
+    [1, 'checkpoint is ahead of the changelog end offset'],
+    [2, 'checkpoint is behind the retained changelog; rebuilding from its beginning'],
+    [3, 'snapshot JSON is malformed'],
+    [4, 'in-memory state is ahead of the changelog end offset'],
+    [5, 'in-memory state is behind the retained changelog; rebuilding from its beginning'],
+  ]);
+});
+
+test('snapshot decoding reports invalid payloads and serializer failures', async (t) => {
+  const root = await tempDirectory(t);
+  const path = kafkaStreamsLocalStateStoreSnapshotPath(root, 'app', store.name, 0);
+  await writeKafkaStreamsLocalStateStoreSnapshot(path, identity, 1n, entries);
+  for (const payload of ['null', '{']) {
+    await writeFile(path, JSON.stringify({ payload, sha256: createHash('sha256').update(payload).digest('hex') }));
+    assert.deepEqual(await loadKafkaStreamsLocalStateStoreSnapshot(path, identity),
+      { status: 'invalid', reason: 'snapshot contents are malformed' });
+  }
+  await writeKafkaStreamsLocalStateStoreSnapshot(path, identity, 1n, entries);
+  const broken = { ...store, valueSerde: { ...serde, deserialize() {throw new Error('invalid value');} } };
+  assert.deepEqual(await loadKafkaStreamsLocalStateStoreSnapshot(path, { ...identity, stateStore: broken }),
+    { status: 'invalid', reason: 'snapshot state value could not be decoded' });
 });

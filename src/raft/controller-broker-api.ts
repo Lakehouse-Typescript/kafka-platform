@@ -38,13 +38,16 @@ export class KafkaRaftControllerBrokerApi extends KafkaRaftControllerState {
       const committedOffset = await this.logManager.commitRemoteLogMetadataFromBroker(request);
       return encodeRemoteLogMetadataResponse({ errorCode: 0, committedOffset });
     } catch (cause) {
+      if (cause instanceof KafkaMetadataCommitTimeoutError) {
+        return failure(requestTimedOut);
+      }
       if (cause instanceof KafkaBrokerError) {
         return failure(cause.errorCode);
       }
       if (cause instanceof KafkaProtocolError) {
         return failure(invalidRequest);
       }
-      return failure(cause instanceof KafkaMetadataCommitTimeoutError ? requestTimedOut : unknownServerError);
+      return failure(unknownServerError);
     }
   }
 
