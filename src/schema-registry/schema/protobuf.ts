@@ -346,10 +346,38 @@ function protobufLogicalSchema(schema: ParsedSchema): LogicalSchema {
     }
     return { type: 'STRUCT', nullable: false, name: fullName, fields, ...protoMetadata(message.options, 'message') };
   };
-  const namedTypes: Record<string, LogicalType> = {};
-  for (const [name, enumeration] of enums) {namedTypes[name] = enumNode(enumeration, name);}
-  for (const [name, message] of messages) {namedTypes[name] = messageNode(message, name, new Set());}
   const rootFile = protoRootFile(parsed);
+  const rootMessages = new Map<string, ProtoMessage>();
+  const rootEnums = new Map<string, ProtoEnum>();
+  collectDeclarations(rootFile.declarations, rootFile.packageName ?? '', rootMessages, rootEnums);
+  const pending = new Set([...rootEnums.keys(), ...rootMessages.keys()]);
+  const included = new Map<string, LogicalType>();
+  const includeReferences = (type: LogicalType): void => {
+    if (type.type === 'NAMED_TYPE_REF') {
+      if (type.ref) {pending.add(type.ref);}
+      return;
+    }
+    for (const field of [...(type.fields ?? []), ...(type.branches ?? [])]) {includeReferences(field.schema);}
+    for (const child of [type.element, type.key, type.value]) {
+      if (child) {includeReferences(child);}
+    }
+  };
+  for (const name of pending) {
+    const enumeration = enums.get(name);
+    const message = messages.get(name);
+    let type: LogicalType | undefined;
+    if (enumeration) {type = enumNode(enumeration, name);}
+    else if (message) {type = messageNode(message, name, new Set());}
+    if (type) {
+      included.set(name, type);
+      includeReferences(type);
+    }
+  }
+  const namedTypes: Record<string, LogicalType> = {};
+  for (const name of [...enums.keys(), ...messages.keys()]) {
+    const type = included.get(name);
+    if (type) {namedTypes[name] = type;}
+  }
   const topMessages = rootFile.declarations.filter((declaration): declaration is ProtoMessage => declaration.kind === 'message');
   if (topMessages.length === 0) {
     const subject = rootFile === parsed.file ? 'Protocol Buffers schema' :
