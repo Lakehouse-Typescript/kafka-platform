@@ -289,8 +289,12 @@ async function runShell(tree: SnapshotFileTree): Promise<void> {
   const terminal = process.stdin.isTTY ?? false;
   const shell = createInterface({ input: process.stdin, output: process.stdout, terminal });
   let currentDirectory = '/';
+  let exited = false;
   shell.setPrompt('>> ');
   shell.on('line', (line) => {
+    if (exited) {
+      return;
+    }
     try {
       const result = runCommand(line, tree, currentDirectory);
       currentDirectory = result.currentDirectory;
@@ -298,6 +302,7 @@ async function runShell(tree: SnapshotFileTree): Promise<void> {
         process.stdout.write(result.output);
       }
       if (!result.continueShell) {
+        exited = true;
         shell.close();
         return;
       }
