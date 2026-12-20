@@ -617,6 +617,11 @@ all topics and an empty list requests none. The broker creates listed unknown
 topics when automatic creation is enabled in the broker and request settings,
 using the configured default partition and replication counts. Topic-ID lookups
 resolve the requested IDs, and all-topic requests return existing topics.
+New topic names contain 1 to 249 ASCII letters, digits, dots, underscores, or
+hyphens. A single or double dot is reserved. Metadata and produce requests
+validate names before automatic creation and return `INVALID_TOPIC_EXCEPTION`
+when a name falls outside these rules. Existing topics with legacy names remain
+accessible.
 
 DescribeTopicPartitions v0 returns topic IDs, partition leadership and replica
 metadata, internal-topic status, and topic authorization results. Its flexible
@@ -816,6 +821,8 @@ subscription patterns matched against complete topic names. The TypeScript clien
 With `group.consumer.rack.aware.assignment.enable` enabled, the broker uses
 member rack IDs and replica broker racks for rack-aware `uniform` and `range`
 assignment. The setting defaults to `false`.
+Uniform assignment balances partition counts while preserving rack locality
+where possible. Existing ownership is retained when balance and locality tie.
 
 ConsumerGroupDescribe v0–v1 reports modern group state, group and assignment
 epochs, assignor, member metadata and subscriptions, current assignments, and

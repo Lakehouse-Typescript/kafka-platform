@@ -6,6 +6,8 @@ Kafka Platform provides a Kafka broker and TypeScript tools for Kafka apps.
 Run one or more brokers, or connect an app to an existing Kafka cluster. The
 broker uses KRaft to manage cluster metadata.
 
+[Quick start](#quickstart) · [Guides](#guides) · [Development](#development) · [License](#license)
+
 ## Features
 
 - Run a single-node or multi-node broker with local or remote storage.
@@ -98,6 +100,23 @@ its data. Add `--volumes` to remove the data too.
 - Kafka Connect client and worker launcher: `kafka-platform/connect`
 - Schema Registry client: `kafka-platform/schema-registry`
 - Protocol and storage APIs: `kafka-platform/protocol`, `kafka-platform/storage`
+- Embedded single-broker test setup: `kafka-platform/testing`
+
+Create an isolated broker for integration tests with temporary storage and an
+allocated client port:
+
+```js
+import { createKafkaTestBroker } from 'kafka-platform/testing';
+
+const kafka = await createKafkaTestBroker();
+const client = kafka.client();
+try {
+  console.log(`Test broker ready at ${kafka.brokers[0]}`);
+} finally {
+  client.disconnect();
+  await kafka.close();
+}
+```
 
 To start Schema Registry for local development, run this from an app with the
 package installed:
@@ -124,11 +143,43 @@ The service listens at `0.0.0.0:8081`. See the
 
 ## Development
 
-Run `npm test`, `npm run lint`, and `npm run typecheck` to check the project.
-Run `npm run coverage` for a local coverage report.
-Run `npm run test:multi-broker` to test replication across three brokers.
-Run `npm run benchmark:producer-routing -- --partitions=10000` to measure
-producer routing with a large metadata snapshot. The benchmark runs in memory.
+Run the standard checks and generate a local coverage report:
+
+```sh
+npm test
+npm run lint
+npm run typecheck
+npm run coverage
+```
+
+Use `npm run coverage:lines -- --target=99` to compare shipped line coverage
+with a target. Add `--source` for mapped TypeScript lines or `--keep` to retain
+the shard reports and merged `lines.lcov` file.
+
+### Integration checks
+
+- Add `--local-integration` to coverage for crash recovery, multi-broker, and
+  multi-process suites.
+- Add `--interop` for KafkaJS, Apache Kafka, Kafka Connect, Kafka Streams, and
+  Confluent serializer checks. Set `KAFKA_TEST_BROKER` to include live broker
+  checks.
+- Set `KAFKA_JAVA_CLIENT_LIB_DIR` to Kafka 4.4's `libs` directory. Set
+  `KAFKA_JAVA_CLIENT_BIN_DIR` and `KAFKA_CONNECT_HOME` to use a local Kafka
+  distribution, or use Docker. Confluent serializer checks need Maven or
+  `CONFLUENT_SERDES_CLASSPATH`.
+- Add `--librdkafka` when Python's `confluent-kafka` package is installed to
+  check native idempotent production and readback.
+- Run `npm run test:multi-broker` for replication across three brokers,
+  `npm run test:chaos` for process crashes and rolling restarts,
+  `npm run test:kafkajs` for KafkaJS produce and consume, and
+  `npm run test:java-streams` for Java Streams state restoration.
+
+Producer routing and batching benchmarks run in memory:
+
+```sh
+npm run benchmark:producer-routing -- --partitions=10000
+npm run benchmark:producer-batching -- --partitions=10000
+```
 
 ## License
 

@@ -548,6 +548,11 @@ and `--group-share-max-sessions` (`KAFKA_GROUP_SHARE_MAX_SESSIONS`). The same
 values are available as `groupShareDeliveryCountLimit`,
 `groupShareRecordLockDurationMs`, `groupSharePartitionMaxRecordLocks`, and
 `groupShareMaxSessions` on `KafkaBrokerServerOptions`.
+Set the group configuration `share.auto.offset.reset` to `earliest`, `latest`,
+or `by_duration:<ISO-8601 duration>` to choose the initial offset for each
+share partition. The default is `latest`. Existing share offsets remain in use
+until they are reset or deleted. To read existing records with a new group, set
+the group configuration to `earliest` before joining.
 Set Streams standby counts with `--group-streams-num-standby-replicas` and
 `--group-streams-max-standby-replicas`; set default rack tags with
 `--group-streams-rack-aware-assignment-tags`. The `--group-streams-assignors`

@@ -19,6 +19,20 @@ The `client` entry point groups client classes, their option and result types,
 SASL options, and client-facing error classes. Use the storage entry point for
 direct log-manager and partition-log access.
 
+Client request and response types can also be imported from the client entry
+point. For example,
+
+```ts
+import type {
+  KafkaClientOptions,
+  KafkaDescribeProducersOptions,
+  KafkaDescribeProducersResponse,
+  KafkaProduceMessage,
+} from 'kafka-platform/client';
+```
+
+The package root exports the same client API.
+
 Use `KafkaConnectRestClient` from `kafka-platform/connect` to manage workers and
 connectors. It can inspect tasks, validate plugins, and manage offsets and log
 levels. See the [Kafka Connect guide](connect.md) for examples.
@@ -53,6 +67,11 @@ const kafka = new KafkaClient({
   clientId: 'orders-app',
 });
 ```
+
+`KafkaClientOptions` requires a `brokers` or `controllers` property. Supply at
+least one address across the two lists.
+Compose application options with a type such as
+`KafkaClientOptions & { readonly tenantId: string }` when adding your own fields.
 
 `KafkaClientOptions` also configures connection, request, and Produce delivery
 timeouts, the metadata refresh interval, frame size, compression, producer
@@ -159,8 +178,12 @@ with `kafka.admin.topics.createTopics(options)` and inspect a group with
 `kafka.admin.groups.describeGroups(options)`. `KafkaAdminClient` is available
 as a type when an application accepts the admin surface separately. The
 following signatures show its topic, group, security, and cluster namespaces.
-They include operations that inspect and change cluster resources. Option and
-response types come from the client and protocol entry points.
+Each namespace also has a type, such as `KafkaAdminTopics`, for applications
+that use one part of the admin API. Option and response types are available
+from the client and protocol entry points.
+
+Set `brokerId` in `KafkaDescribeProducersOptions` to inspect a specific
+broker. The client routes each partition to its leader by default.
 
 ```ts
 type KafkaAdminClient = Readonly<{
@@ -168,7 +191,7 @@ type KafkaAdminClient = Readonly<{
     fetchOffsetBounds(topic: string): Promise<readonly KafkaOffsetBounds[]>;
     listOffsets(options: KafkaListOffsetsOptions): Promise<KafkaListOffsetsResult>;
     describeTopicPartitions(request?: KafkaDescribeTopicPartitionsRequest): Promise<KafkaDescribeTopicPartitionsResponse>;
-    describeProducers(request: KafkaDescribeProducersRequest): Promise<KafkaDescribeProducersResponse>;
+    describeProducers(options: KafkaDescribeProducersOptions): Promise<KafkaDescribeProducersResponse>;
     describeLogDirs(request?: KafkaDescribeLogDirsOptions): Promise<readonly KafkaDescribeLogDirsBrokerResponse[]>;
     alterReplicaLogDirs(request: KafkaAlterReplicaLogDirsOptions): Promise<readonly KafkaAlterReplicaLogDirsBrokerResponse[]>;
     electLeaders(request?: KafkaElectLeadersOptions): Promise<KafkaElectLeadersResponse>;
@@ -183,13 +206,7 @@ type KafkaAdminClient = Readonly<{
   transactions: Readonly<{
     describeTransactions(request: KafkaDescribeTransactionsOptions): Promise<KafkaDescribeTransactionsResponse>;
     listTransactions(request?: KafkaListTransactionsOptions): Promise<KafkaListTransactionsResponse>;
-    abortTransaction(options: {
-      readonly topic: string;
-      readonly partition: number;
-      readonly producerId: bigint;
-      readonly producerEpoch: number;
-      readonly coordinatorEpoch: number;
-    }): Promise<void>;
+    abortTransaction(options: KafkaAbortAdminTransactionOptions): Promise<void>;
     forceTerminateTransaction(transactionalId: string): Promise<void>;
   }>;
   cluster: Readonly<{

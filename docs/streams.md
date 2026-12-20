@@ -1191,38 +1191,38 @@ global key, the stream value, and the table value, followed by the record
 context.
 
 ~~~ts
-interface Country {
+interface Category {
   readonly name: string;
 }
 
-interface CountryOrder extends Order {
-  readonly countryCode: string;
+interface CategoryOrder extends Order {
+  readonly categoryId: string;
 }
 
-const countrySerde = kafkaStreamsJsonSerde<Country>();
-const countryOrderSerde = kafkaStreamsJsonSerde<CountryOrder>();
+const categorySerde = kafkaStreamsJsonSerde<Category>();
+const categoryOrderSerde = kafkaStreamsJsonSerde<CategoryOrder>();
 const enrichedOrderSerde = kafkaStreamsJsonSerde<{
-  readonly order: CountryOrder;
-  readonly country: Country | null;
+  readonly order: CategoryOrder;
+  readonly category: Category | null;
 }>();
-const countries = builder.globalTable<string, Country>('countries', {
-  storeName: 'countries',
+const categories = builder.globalTable<string, Category>('categories', {
+  storeName: 'categories',
   keySerde: kafkaStreamsStringSerde,
-  valueSerde: countrySerde,
+  valueSerde: categorySerde,
 });
 
 builder
-  .stream<string, CountryOrder>('orders', {
+  .stream<string, CategoryOrder>('orders', {
     keySerde: kafkaStreamsStringSerde,
-    valueSerde: countryOrderSerde,
+    valueSerde: categoryOrderSerde,
   })
   .leftJoin(
-    countries,
-    (_orderId, order) => order.countryCode,
-    (_orderId, _countryCode, order, country) => ({ order, country }),
+    categories,
+    (_orderId, order) => order.categoryId,
+    (_orderId, _categoryId, order, category) => ({ order, category }),
     { valueSerde: enrichedOrderSerde },
   )
-  .to('orders-with-country');
+  .to('orders-with-category');
 ~~~
 
 Each global table exposes its local store name. Wait for the runtime's startup
@@ -1235,13 +1235,13 @@ record timestamp.
 
 ~~~ts
 const runtime = new KafkaStreams(builder.build(), {
-  applicationId: 'country-enricher',
+  applicationId: 'category-enricher',
   brokers: ['localhost:9092'],
 });
 const runTask = runtime.run();
 await runtime.waitUntilReady();
-const countryStore = runtime.store<string, Country>(countries.queryableStoreName());
-const germany = countryStore.get('DE')?.value;
+const categoryStore = runtime.store<string, Category>(categories.queryableStoreName());
+const category = categoryStore.get('category-1')?.value;
 await runtime.close();
 await runTask;
 ~~~

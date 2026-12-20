@@ -166,7 +166,9 @@ in separate requests.
 `flush()` waits for sends submitted before the call to settle. Each send
 provides its own delivery result.
 `send()` captures record keys, values, and headers at submission, so callers
-can reuse their buffers after calling it.
+can reuse their buffers after calling it. Headers are an array of
+`{ key: string, value: string | Uint8Array | null }` entries. The client
+validates this shape before sending.
 
 ## Consume records
 
