@@ -19,7 +19,7 @@ let client;
 const pythonProducer = String.raw`
 import os
 import sys
-from confluent_kafka import Producer, __version__, libversion
+from confluent_kafka import Consumer, Producer, TopicPartition, __version__, libversion
 
 print(f"confluent-kafka={__version__}")
 print(f"librdkafka={libversion()}")
@@ -30,6 +30,7 @@ config = {
     "bootstrap.servers": os.environ["KAFKA_BOOTSTRAP_SERVERS"],
     "client.id": "librdkafka-idempotence-interop",
     "enable.idempotence": True,
+    "compression.type": "snappy",
     "acks": "all",
     "request.timeout.ms": 30_000,
     "message.timeout.ms": 120_000,
@@ -52,6 +53,8 @@ def on_delivery(error, message):
             stats["first_errors"].append(str(error))
 
 producer = Producer(config)
+metadata = producer.list_topics(topic, timeout=30)
+assert topic in metadata.topics and not metadata.topics[topic].error
 for sequence in range(message_count):
     while True:
         try:
@@ -72,6 +75,19 @@ print(f"acknowledged={stats['acknowledged']}/{message_count}")
 print(f"delivery_errors={stats['errors']}; first_errors={stats['first_errors']}", file=sys.stderr)
 if remaining or stats["errors"] or stats["acknowledged"] != message_count:
     raise SystemExit(1)
+
+consumer = Consumer({
+    "bootstrap.servers": os.environ["KAFKA_BOOTSTRAP_SERVERS"],
+    "group.id": "librdkafka-snappy-reader",
+    "enable.auto.commit": False,
+})
+try:
+    consumer.assign([TopicPartition(topic, 0, 0)])
+    record = consumer.poll(30)
+    if record is None or record.error() or record.value() != b"message-0":
+        raise AssertionError(f"Unexpected first compressed record: {record}")
+finally:
+    consumer.close()
 `;
 
 try {

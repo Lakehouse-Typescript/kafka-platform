@@ -38,6 +38,10 @@
     "LICENSE"
   ],
   "exports": {
+    "./errors": {
+      "types": "./dist/error-catalog.d.ts",
+      "default": "./dist/error-catalog.js"
+    },
     ".": {
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
@@ -45,6 +49,10 @@
     "./client": {
       "types": "./dist/client/index.d.ts",
       "default": "./dist/client/index.js"
+    },
+    "./testing": {
+      "types": "./dist/testing/index.d.ts",
+      "default": "./dist/testing/index.js"
     },
     "./connect": {
       "types": "./dist/connect/index.d.ts",
@@ -131,14 +139,17 @@
     "build": "tsc -p tsconfig.json",
     "build:package": "node scripts/clean-dist.mjs && tsc -p tsconfig.json --sourceMap false --inlineSources false",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "lint": "oxlint . --disable-nested-config",
+    "lint": "oxlint . --disable-nested-config && npm run lint:errors",
+    "lint:errors": "node scripts/check-error-contracts.mjs",
     "start": "node dist/bin/kafka-server.js",
     "start:schema-registry": "node dist/schema-registry/bin/schema-registry.js",
     "coverage": "npm run build && node --test --experimental-test-coverage --test-concurrency=4 \"test/**/*.test.mjs\"",
+    "coverage:lines": "npm run build && node scripts/coverage-lines.mjs",
     "test": "npm run build && node --test --test-concurrency=4 \"test/**/*.test.mjs\"",
     "test:package": "node scripts/verify-package-install.mjs",
     "test:librdkafka-idempotence": "node scripts/test-librdkafka-idempotence.mjs",
-    "test:chaos": "npm run build && node --test test/compat/crash-recovery.integration.mjs",
+    "test:kafkajs": "npm run build && node --test test/compat/kafkajs.integration.mjs",
+    "test:chaos": "npm run build && node --test --test-concurrency=1 test/compat/crash-recovery.integration.mjs test/compat/multi-process-recovery.integration.mjs",
     "test:kafka4": "npm run build && node --test test/compat/kafka4.integration.mjs test/compat/kafka4-broker.integration.mjs test/compat/kafka-connect.integration.mjs",
     "test:java-streams": "npm run build && node --test test/compat/java-streams.integration.mjs",
     "test:typescript-streams": "npm run build && node --test test/compat/typescript-streams.integration.mjs",
@@ -147,15 +158,18 @@
     "test:multi-broker-tiered": "npm run build && node --test test/compat/multi-broker-tiered.integration.mjs",
     "benchmark:throughput": "npm run build && node scripts/benchmark-throughput.mjs",
     "benchmark:producer-routing": "npm run build && node scripts/benchmark-producer-routing.mjs",
+    "benchmark:producer-batching": "npm run build && node scripts/benchmark-producer-batching.mjs",
     "benchmark:streams-sinks": "npm run build && node scripts/benchmark-streams-sinks.mjs",
     "protocol:reference:update": "node scripts/update-kafka-api-reference.mjs",
     "protocol:wire-reference:update": "node scripts/update-kafka-wire-reference.mjs",
     "prepack": "npm run build:package"
   },
   "devDependencies": {
+    "@babel/parser": ">=7.29.21",
     "@types/lz4js": "^0.2.2",
     "@types/node": "^22.20.0",
     "@types/snappyjs": "^0.7.1",
+    "kafkajs": ">=2.2.4",
     "oxlint": "1.95.0",
     "typescript": "^5.9.3"
   },
