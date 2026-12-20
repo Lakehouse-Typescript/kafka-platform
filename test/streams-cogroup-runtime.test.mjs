@@ -9,7 +9,9 @@ import {
   kafkaStreamsStringSerde,
 } from '../dist/streams/index.js';
 import { processKafkaStreamsAggregate } from '../dist/streams/streams-aggregate-runtime.js';
-import { validateKafkaStreamsCoPartitionTopology } from '../dist/streams/streams-cogrouped-runtime.js';
+import {
+  validateKafkaStreamsCoPartitionedSources, validateKafkaStreamsCoPartitionTopology,
+} from '../dist/streams/streams-cogrouped-runtime.js';
 import { KafkaStreamsWindowedAggregateProcessor } from '../dist/streams/streams-windowed-aggregate-runtime.js';
 
 const serdes = { keySerde: kafkaStreamsStringSerde, valueSerde: kafkaStreamsStringSerde };
@@ -40,6 +42,26 @@ function topology(windowType) {
   table.toStream().to('out');
   return builder.build();
 }
+
+test('co-group source validation checks physical and repartitioned partition counts', async () => {
+  const built = topology('plain');
+  const signal = new AbortController().signal;
+  const calls = [];
+  let count = 2;
+  const consumer = { async partitionsFor(topic, options) {
+    calls.push([topic, options.signal]);
+    return Array.from({ length: count }, (_, partitionIndex) => ({ partitionIndex }));
+  } };
+  const validate = (repartitionCount) => validateKafkaStreamsCoPartitionedSources({
+    topology: built, consumer, physicalTopicName, signal,
+    repartitionPartitionCounts: new Map([['right', repartitionCount]]),
+  });
+  await validate(2);
+  assert.deepEqual(calls, [['physical-left', signal]]);
+  await assert.rejects(validate(3), /same partition count/u);
+  count = 0;
+  await assert.rejects(validate(2), /at least one partition/u);
+});
 
 test('co-group aggregates share state across their inputs and window types', async () => {
   for (const type of ['plain', 'time', 'sliding', 'session']) {
@@ -141,4 +163,22 @@ test('windowed co-groups align repartitioned inputs and share window state', asy
       assert.deepEqual(results, [1n, 11n]);
     }
   }
+});
+
+test('plain aggregates skip tombstones and reject keys their serde cannot encode', async () => {
+  const branch = topology('plain').branches.find((entry) => entry.sourceTopics.includes('left'));
+  const operation = branch.operations.find(({ kind }) => kind === 'aggregate');
+  const source = { topic: physicalTopicName('left'), partition: 0, offset: 0n };
+  const options = { operation, source, context: null, outputBatches: new Map(), stateValues: new Map(),
+    applicationId: 'app', physicalTopicName };
+  const record = { key: 'key', value: 'value', timestamp: 1n, headers: [] };
+  assert.deepEqual(await processKafkaStreamsAggregate({ ...options,
+    messages: [{ ...record, key: null }, { ...record, value: null }] }), []);
+  const invalid = { ...operation, stateStore: { ...operation.stateStore, keySerde: { serialize: () => null } } };
+  await assert.rejects(processKafkaStreamsAggregate({ ...options, operation: invalid, messages: [record] }),
+    /serialized a non-null key to null/u);
+  const tombstone = { ...operation, aggregate: () => null };
+  const output = await processKafkaStreamsAggregate({ ...options, operation: tombstone, messages: [record] });
+  assert.equal(output[0].value, null);
+  assert.equal(options.stateValues.get(operation.stateStore.name).get(0).size, 0);
 });

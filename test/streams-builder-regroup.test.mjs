@@ -52,3 +52,25 @@ test('table materialization retains its store through transformations', () => {
   mapped.toStream().to('out');
   assert.ok(builder.build().repartitionTopics.length > 0);
 });
+
+test('reduce uses the first value and passes later values and context to the reducer', async () => {
+  const builder = new KafkaStreamsBuilder();
+  const grouped = builder.stream('orders', serdes).groupBy((_key, value) => value, serdes);
+  assert.throws(() => grouped.reduce(null), KafkaProtocolError);
+  const calls = [];
+  grouped.reduce(async (previous, next, context) => {
+    calls.push({ previous, next, context });
+    return previous + next;
+  }, { storeName: 'combined' }).toStream().to('out');
+  const topology = builder.build();
+  assert.ok(topology.repartitionTopics.length > 0);
+  const operation = topology.branches.flatMap(({ operations }) => operations).find(({ kind }) => kind === 'aggregate');
+  assert.equal(operation.stateStore.name, 'combined');
+  assert.equal(await operation.initialize(), null);
+  const context = { timestamp: 12n };
+  const first = await operation.aggregate('customer', 'a', null, context);
+  assert.equal(first, 'a');
+  assert.deepEqual(calls, []);
+  assert.equal(await operation.aggregate('customer', 'b', first, context), 'ab');
+  assert.deepEqual(calls, [{ previous: 'a', next: 'b', context }]);
+});

@@ -1,8 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createKafkaBrokerServerRuntime } from '../dist/broker/server-runtime.js';
+import { dispatchTransactionApiRequest } from '../dist/broker/transaction-api-handler.js';
 import { KafkaBrokerError, KafkaProtocolError } from '../dist/errors.js';
-import { decodeAddPartitionsToTxnRequest, encodeAddPartitionsToTxnResponse } from '../dist/protocol/transaction.js';
+import {
+  decodeAddPartitionsToTxnRequest, decodeTxnOffsetCommitResponse, encodeAddPartitionsToTxnResponse,
+  encodeTxnOffsetCommitRequest, txnOffsetCommitApiKey,
+} from '../dist/protocol/transaction.js';
 
 function fixture() {
   const calls = [];
@@ -91,4 +95,45 @@ test('remote transaction partition requests negotiate versions and propagate err
   assert.equal(await ensure(), 15);
   setReply(() => {throw new Error('connection failed');});
   assert.equal(await ensure(), 15);
+});
+
+test('transactional offset commits report registration failures alongside invalid partitions', async () => {
+  const topicId = 'AQEBAQEBAQEBAQEBAQEBAQ';
+  const registrations = [];
+  const context = {
+    errors: { unknownTopicOrPartition: 3, unknownTopicId: 100 },
+    isAuthorized: () => true,
+    requireLogManager: () => ({
+      getTopicId: (name) => name === 'orders' ? topicId : undefined,
+      getTopicName: (id) => id === topicId ? 'orders' : undefined,
+      getTopicPartitionMetadata: () => [{ partition: 0 }, { partition: 1 }],
+      getFeatureLevel: () => 2,
+    }),
+    requireGroupCoordinator: () => ({
+      partitionForGroup: () => 4,
+      commitTransactionalOffsets: () => {throw new Error('Unexpected offset commit');},
+    }),
+    requireTransactionManager: () => {throw new Error('Unexpected transaction manager');},
+    ensureTransactionPartition: async (...args) => {registrations.push(args); return 15;},
+  };
+  for (const apiVersion of [5, 6]) {
+    const body = encodeTxnOffsetCommitRequest(apiVersion, {
+      transactionalId: 'txn', groupId: 'group', producerId: 9n, producerEpoch: 2,
+      generationIdOrMemberEpoch: 1, memberId: 'member', groupInstanceId: null,
+      topics: [{ ...(apiVersion === 6 ? { topicId } : { name: 'orders' }), partitions: [
+        { partitionIndex: 0, committedOffset: 10n, committedLeaderEpoch: 0, committedMetadata: null },
+        { partitionIndex: 8, committedOffset: 11n, committedLeaderEpoch: 0, committedMetadata: null },
+        { partitionIndex: 1, committedOffset: 12n, committedLeaderEpoch: 0, committedMetadata: null },
+      ] }],
+    });
+    const response = await dispatchTransactionApiRequest(context, { apiKey: txnOffsetCommitApiKey, apiVersion, body },
+      new AbortController().signal, 'broker', 'localhost', { principal: 'User:test' });
+    assert.deepEqual(decodeTxnOffsetCommitResponse(apiVersion, response).topics[0].partitions, [
+      { partitionIndex: 0, errorCode: 15 }, { partitionIndex: 8, errorCode: 3 },
+      { partitionIndex: 1, errorCode: 15 },
+    ]);
+  }
+  assert.deepEqual(registrations, [
+    ['txn', 9n, 2, '__consumer_offsets', 4], ['txn', 9n, 2, '__consumer_offsets', 4],
+  ]);
 });

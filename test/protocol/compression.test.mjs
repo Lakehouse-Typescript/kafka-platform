@@ -1,7 +1,17 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { compress as compressSnappy } from 'snappyjs';
 import { KafkaProtocolError } from '../../dist/errors.js';
 import { decodeKafkaLz4, encodeKafkaLz4 } from '../../dist/protocol/lz4.js';
+
+test('LZ4 higher compression levels find earlier, longer matches', () => {
+  const input = Buffer.from('abcd12345678901234567890ZabcdXabcd12345678901234567890Yendmark');
+  const frames = [1, 2, 9].map((level) => encodeKafkaLz4(input, level));
+  for (const frame of frames) {
+    assert.deepEqual(Buffer.from(decodeKafkaLz4(frame, input.length)), input);
+  }
+  assert.ok(frames[2].length < frames[0].length);
+});
 import { decodeKafkaSnappy, encodeKafkaSnappy } from '../../dist/protocol/snappy.js';
 
 const asBytes = (value) => new Uint8Array(Buffer.from(value));
@@ -320,13 +330,24 @@ test('Kafka Snappy Xerial frames round-trip empty input, repeated data, and mult
   );
 });
 
+test('Kafka Snappy accepts bounded raw blocks from native producers', () => {
+  for (const input of [new Uint8Array(), asBytes('a'), asBytes('native snappy '.repeat(10_000))]) {
+    const compressed = compressSnappy(input);
+    assert.deepEqual(decodeKafkaSnappy(compressed, input.byteLength), input);
+    if (input.byteLength > 0) {
+      assert.throws(() => decodeKafkaSnappy(compressed, input.byteLength - 1), /size limit/u);
+    }
+  }
+  assert.throws(() => decodeKafkaSnappy(Uint8Array.of(4, 1), 100), /incomplete copy offset/u);
+});
+
 test('Kafka Snappy rejects malformed Xerial headers and chunk framing', () => {
   const valid = encodeKafkaSnappy(asBytes('payload'));
-  assert.throws(() => decodeKafkaSnappy(new Uint8Array(15), 100), /incomplete Xerial header/);
+  assert.throws(() => decodeKafkaSnappy(valid.subarray(0, 15), 100), /incomplete Xerial header/);
 
   const badMagic = Uint8Array.from(valid);
   badMagic[0] ^= 1;
-  assert.throws(() => decodeKafkaSnappy(badMagic, 100), /invalid Xerial header/);
+  assert.throws(() => decodeKafkaSnappy(badMagic, 100), KafkaProtocolError);
 
   const badVersion = Uint8Array.from(valid);
   badVersion[11] = 0;

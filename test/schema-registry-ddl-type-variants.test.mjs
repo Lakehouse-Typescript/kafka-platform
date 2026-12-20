@@ -1,8 +1,24 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { logicalDdlToNative } from '../dist/schema-registry/schema/logical-ddl.js';
+import { ProtobufSchemaProvider } from '../dist/schema-registry/schema/protobuf.js';
 
 const compile = (ddl, format) => logicalDdlToNative(ddl, format, 'events');
+
+test('Protobuf DDL emits anonymous roots as messages', () => {
+  const provider = new ProtobufSchemaProvider();
+  for (const [ddl, fields] of [
+    ['TYPE ROW (id BIGINT NOT NULL, label STRING);', [['id', 'BIGINT', false], ['label', 'VARCHAR', true]]],
+    ['TYPE INT NOT NULL;', [['value', 'INT', false]]],
+    ['TYPE ARRAY<STRING NOT NULL> NOT NULL;', [['value', 'ARRAY', false]]],
+    ['TYPE MAP<STRING NOT NULL, INT NOT NULL> NOT NULL;', [['value', 'MAP', false]]],
+  ]) {
+    const native = compile(ddl, 'PROTOBUF');
+    const root = provider.toLogicalSchema(provider.parse(native)).root;
+    assert.equal(root.name, 'events');
+    assert.deepEqual(root.fields.map(({ name, schema }) => [name, schema.type, schema.nullable]), fields);
+  }
+});
 
 test('DDL preserves collection defaults as values in Avro and JSON', () => {
   const ddl = `TYPE ROW (

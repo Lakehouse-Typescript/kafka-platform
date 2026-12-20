@@ -275,6 +275,41 @@ test('transaction codecs validate versions, identities, epochs, topics, and resp
   }] }), /invalid partition result/u);
 });
 
+test('flexible transaction batches validate identities and reject repeated transactions on decode', () => {
+  const transaction = {
+    transactionalId: 'tx-a', producerId: 17n, producerEpoch: 2, verifyOnly: true, topics: partitionTopics,
+  };
+  for (const [change, message] of [
+    [{ transactionalId: '' }, /empty transactional ID/u],
+    [{ verifyOnly: undefined }, /verifyOnly must be a boolean/u],
+    [{ producerEpoch: -1 }, /producer identity/u],
+    [{ topics: [{ name: 'orders', partitions: [-1] }] }, /invalid topic partitions/u],
+  ]) {
+    assert.throws(() => encodeAddPartitionsToTxnRequest(4, { transactions: [{ ...transaction, ...change }] }), message);
+  }
+  assert.throws(() => encodeAddPartitionsToTxnRequest(4, transaction), /requires transactions/u);
+  const duplicate = encodeAddPartitionsToTxnRequest(4, { transactions: [transaction, transaction] });
+  assert.throws(() => decodeAddPartitionsToTxnRequest(4, duplicate), /repeats a transactional ID/u);
+  assert.throws(() => encodeAddPartitionsToTxnResponse(4, [{ transactionalId: '', topics: [] }]),
+    /requires a transactional ID/u);
+  const response = Buffer.from(encodeAddPartitionsToTxnResponse(4, [{ transactionalId: 'tx-a', topics: [] }]));
+  response.writeInt32BE(-1, 0);
+  assert.throws(() => decodeAddPartitionsToTxnResponse(4, response), /invalid fields/u);
+  const emptyId = new KafkaEncoder().writeCompactArray([''], (id, output) => {
+    output.writeCompactString(id).writeInt64(17n).writeInt16(2).writeBoolean(false)
+      .writeCompactArray([], () => {}).writeTaggedFields();
+  }).writeTaggedFields().toUint8Array();
+  assert.throws(() => decodeAddPartitionsToTxnRequest(4, emptyId), /invalid fields/u);
+  const legacy = new KafkaEncoder().writeCompactString('').writeInt64(17n).writeInt16(2)
+    .writeCompactArray([], () => {}).writeTaggedFields().toUint8Array();
+  assert.throws(() => decodeAddPartitionsToTxnRequest(3, legacy), /invalid fields/u);
+  assert.throws(() => encodeAddPartitionsToTxnRequest(3, { ...transaction, transactionalId: '' }),
+    /transactional ID must not be empty/u);
+  const legacyResponse = Buffer.from(encodeAddPartitionsToTxnResponse(3, []));
+  legacyResponse.writeInt32BE(-1, 0);
+  assert.throws(() => decodeAddPartitionsToTxnResponse(3, legacyResponse), /invalid fields/u);
+});
+
 test('transaction decoders reject incomplete, empty, and trailing payloads', () => {
   assert.throws(() => decodeAddPartitionsToTxnResponseV0(encodeAddPartitionsToTxnResponseV0([], 0).subarray(0, 3)));
   assert.throws(() => decodeAddOffsetsToTxnResponseV0(Uint8Array.from([

@@ -69,6 +69,59 @@ test('table transforms maintain state through updates and tombstones', async () 
   assert.ok(batches.size >= 3);
 });
 
+test('key-aware stream value mappings preserve keys, context, and record metadata', async () => {
+  const builder = new KafkaStreamsBuilder();
+  const calls = [];
+  builder.stream('orders', serdes)
+    .mapValuesWithKey(async (key, value, context) => {
+      calls.push(['map', key, value, context]);
+      return value === null ? null : `${key}:${value}`;
+    })
+    .flatMapValuesWithKey((key, value, context) => {
+      calls.push(['flatMap', key, value, context]);
+      return value === null ? [] : [value, key];
+    }).to('out');
+  const operations = builder.build().branches.find(({ sinkTopic }) => sinkTopic === 'out').operations;
+  const context = { topic: 'orders', partition: 0, offset: 2n };
+  const input = [record('a', 'one', 10n), record(null, null, 11n)];
+  let messages = input;
+  for (const operation of operations) {
+    messages = await processKafkaStreamsStatelessOperation(operation, messages, context, new Map());
+  }
+  assert.deepEqual(messages, [record('a', 'a:one', 10n), record('a', 'a', 10n)]);
+  assert.deepEqual(calls, [
+    ['map', 'a', 'one', context], ['map', null, null, context],
+    ['flatMap', 'a', 'a:one', context], ['flatMap', null, null, context],
+  ]);
+});
+
+test('table filterNot retracts matching values and validates asynchronous predicates', async () => {
+  const builder = new KafkaStreamsBuilder();
+  builder.table('orders', { ...serdes, storeName: 'orders-store' })
+    .filterNot(async (key, value) => {
+      assert.equal(key, 'a');
+      return value === 'invalid' ? undefined : value === 'skip';
+    }, { storeName: 'filtered' })
+    .toStream().to('out');
+  const operations = builder.build().branches.find(({ sinkTopic }) => sinkTopic === 'out').operations;
+  const processor = new KafkaStreamsTableGroupByProcessor();
+  const state = new Map();
+  const batches = new Map();
+  const process = async (value, offset) => {
+    let messages = [record('a', value, offset)];
+    for (const operation of operations) {
+      const result = await processor.process(operation, messages, { topic: 'orders', partition: 0, offset },
+        null, batches, state, 'app', (name) => name);
+      messages = result ?? await processKafkaStreamsStatelessOperation(operation, messages, null, new Map());
+    }
+    return messages.map(({ key, value: output }) => [key, output]);
+  };
+  assert.deepEqual(await process('keep', 1n), [['a', 'keep']]);
+  assert.deepEqual(await process('skip', 2n), [['a', null]]);
+  assert.deepEqual(await process(null, 3n), []);
+  await assert.rejects(process('invalid', 4n), /predicate must return a boolean/u);
+});
+
 test('stream joins use table state and global lookup keys', async () => {
   const builder = new KafkaStreamsBuilder();
   const stream = builder.stream('orders', serdes);
@@ -114,4 +167,21 @@ test('window joins and grouping register partitioned inputs', () => {
   assert.deepEqual(topology.repartitionTopics.map(({ name }) => name), ['joined-left-repartition', 'joined-right-repartition']);
   assert.deepEqual(topology.coPartitionGroups, [['joined-left-repartition', 'joined-right-repartition']]);
   assert.deepEqual(topology.stateStores.map(({ name }) => name), ['window-left', 'window-right', 'window-stream-time']);
+});
+
+test('stream filters and branches validate asynchronous predicates and shared routing', async () => {
+  const input = [record('a', 'one'), record('b', 'two')];
+  await assert.rejects(processKafkaStreamsStatelessOperation({ kind: 'filter', negate: false,
+    apply: async () => 'yes' }, input, null, new Map()), /filter must return a boolean/u);
+  const invalidRouter = { predicates: [async () => undefined], defaultBranchIndex: 1 };
+  await assert.rejects(processKafkaStreamsStatelessOperation({ kind: 'branch', router: invalidRouter, branchIndex: 0 },
+    input, null, new Map()), /branch predicate must return a boolean/u);
+  const router = { predicates: [async ({ key }) => key === 'a'], defaultBranchIndex: 1 };
+  const routed = new Map();
+  assert.deepEqual(await processKafkaStreamsStatelessOperation({ kind: 'branch', router, branchIndex: 0 },
+    input, null, routed), [input[0]]);
+  assert.deepEqual(await processKafkaStreamsStatelessOperation({ kind: 'branch', router, branchIndex: 1 },
+    input, null, routed), [input[1]]);
+  await assert.rejects(processKafkaStreamsStatelessOperation({ kind: 'branch', router, branchIndex: 1 },
+    input.slice(1), null, routed), /different record counts/u);
 });

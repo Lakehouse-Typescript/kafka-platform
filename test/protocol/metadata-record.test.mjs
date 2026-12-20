@@ -48,24 +48,34 @@ const records = [
   { type: 'topic-config', topicName: 'orders', name: 'retention.ms', value: null },
   { type: 'client-metrics-config', resourceName: 'client-a', name: 'metrics', value: 'bytes-in' },
   {
-    type: 'user-scram-credential', name: 'alice', mechanism: 1, salt: Uint8Array.of(1, 2, 3),
+    type: 'user-scram-credential', name: 'user03', mechanism: 1, salt: Uint8Array.of(1, 2, 3),
     storedKey: new Uint8Array(32).fill(4), serverKey: new Uint8Array(32).fill(5), iterations: 4096,
   },
-  { type: 'remove-user-scram-credential', name: 'alice', mechanism: 2 },
+  { type: 'remove-user-scram-credential', name: 'user03', mechanism: 2 },
   {
-    type: 'delegation-token', owner: 'User:alice', requester: 'User:admin', renewers: ['User:renewal'],
+    type: 'delegation-token', owner: 'User:user03', requester: 'User:admin', renewers: ['User:renewal'],
     issueTimestamp: 1n, maxTimestamp: 20n, expirationTimestamp: 10n, tokenId: 'token-1',
   },
   { type: 'remove-delegation-token', tokenId: 'token-1' },
   {
     type: 'access-control-entry', id: directoryId, resourceType: 2, resourceName: 'orders', patternType: 3,
-    principal: 'User:alice', host: '*', operation: 3, permissionType: 2,
+    principal: 'User:user03', host: '*', operation: 3, permissionType: 2,
   },
   { type: 'remove-access-control-entry', id: directoryId },
   { type: 'feature-level', name: 'metadata.version', featureLevel: 3 },
   {
-    type: 'client-quota', entity: [{ entityType: 'user', entityName: 'alice' }, { entityType: 'client-id', entityName: null }],
+    type: 'client-quota', entity: [{ entityType: 'user', entityName: 'user03' }, { entityType: 'client-id', entityName: null }],
     key: 'producer_byte_rate', value: 1000.5, remove: false,
+  },
+  {
+    type: 'remote-log-segment', clusterId: directoryId, topicId, partition: 0, segmentId: directoryId,
+    startOffset: 0n, endOffset: 9n, maxTimestampMs: 100n, brokerId: 1, eventTimestampMs: 101n,
+    segmentSizeBytes: 1024, segmentLeaderEpochs: [{ epoch: 1, startOffset: 0n }],
+    transactionIndexEmpty: true, customMetadata: Uint8Array.of(1, 2), state: 'COPY_SEGMENT_FINISHED',
+  },
+  {
+    type: 'remote-log-segment-update', clusterId: directoryId, topicId, partition: 0, segmentId: directoryId,
+    brokerId: 1, eventTimestampMs: 102n, customMetadata: null, state: 'DELETE_SEGMENT_STARTED',
   },
 ];
 
@@ -92,16 +102,37 @@ test('metadata record encoders validate identifiers and feature metadata', () =>
   assert.throws(() => encodeKafkaMetadataRecord({ type: 'client-metrics-config', resourceName: '', name: 'm', value: null }), /empty name/);
 });
 
-test('metadata decoders reject future versions for topology records', () => {
-  const topologyTypes = new Set(['topic', 'partition', 'partition-change', 'remove-topic', 'unregister-broker',
-    'producer-ids', 'broker-registration', 'broker-registration-change', 'controller-registration',
-    'unregister-controller', 'topic-config', 'client-metrics-config', 'feature-level']);
-  for (const record of records.filter(({ type }) => topologyTypes.has(type))) {
+test('feature level decoding rejects empty names and negative levels', () => {
+  for (const [name, level] of [['', 1], ['transaction.version', -1]]) {
+    const bytes = new KafkaEncoder().writeUnsignedVarInt(1).writeUnsignedVarInt(12).writeUnsignedVarInt(0)
+      .writeCompactString(name).writeInt16(level).writeTaggedFields().toUint8Array();
+    assert.throws(() => decodeKafkaMetadataRecord(bytes), /invalid feature metadata/u);
+  }
+});
+
+test('metadata decoders reject future versions for every record type', () => {
+  for (const record of records) {
     const encoded = encodeKafkaMetadataRecord(record);
     assert.equal(encoded[0], 1);
     const future = Uint8Array.from(encoded);
     future[2] = 127;
     assert.throws(() => decodeKafkaMetadataRecord(future), /unsupported version/u, record.type);
+  }
+});
+
+test('metadata decoders validate record fields and remote lifecycle transitions', () => {
+  const find = (type) => records.find((record) => record.type === type);
+  for (const [record, message] of [
+    [{ ...find('user-scram-credential'), iterations: 4095 }, /invalid credentials/u],
+    [{ ...find('remove-user-scram-credential'), mechanism: 0 }, /invalid credentials/u],
+    [{ ...find('delegation-token'), expirationTimestamp: 21n }, /invalid token metadata/u],
+    [{ ...find('remove-delegation-token'), tokenId: '' }, /empty token ID/u],
+    [{ ...find('access-control-entry'), principal: 'user03' }, /invalid ACL data/u],
+    [{ ...find('client-quota'), entity: [] }, /invalid quota metadata/u],
+    [{ ...find('remote-log-segment'), state: 'UNKNOWN' }, /unsupported lifecycle state/u],
+    [{ ...find('remote-log-segment-update'), state: 'COPY_SEGMENT_STARTED' }, /cannot return to the copy-started state/u],
+  ]) {
+    assert.throws(() => decodeKafkaMetadataRecord(encodeKafkaMetadataRecord(record)), message, record.type);
   }
 });
 

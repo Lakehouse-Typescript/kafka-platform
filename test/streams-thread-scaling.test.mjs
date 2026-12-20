@@ -190,6 +190,44 @@ test('scaling stops cleanly when shutdown begins during an operation', async () 
   assert.equal(removing.events.some(([kind]) => kind === 'close'), false);
 });
 
+test('failed worker startup rolls back the pool and preserves the startup error', async () => {
+  const { runtime, options, state, events } = scalingFixture();
+  const failure = new Error('worker startup failed');
+  options.threadRuntime.startWorker = () => {throw failure;};
+  const createConsumer = options.createConsumer;
+  options.createConsumer = (client, index) => {
+    const consumer = createConsumer(client, index);
+    consumer.close = async () => {throw new Error('close failed');};
+    return consumer;
+  };
+  await assert.rejects(runtime.addStreamThread(), (cause) => cause === failure);
+  await runtime.waitForPendingScaleChanges();
+  assert.equal(runtime.threadCount, 1);
+  assert.equal(options.consumers.length, 1);
+  assert.equal(options.producerClients.length, 1);
+  assert.equal(state.running, false);
+  assert.ok(events.some(([kind, index]) => kind === 'remove' && index === 1));
+  assert.ok(events.some(([kind, message]) => kind === 'failure' && message === failure.message));
+});
+
+test('shutdown during transaction client creation releases the unstarted worker', async () => {
+  const { runtime, options, state, events } = scalingFixture({ guarantee: 'exactly_once_v2' });
+  const createTransactionClient = options.createTransactionClient;
+  options.createTransactionClient = async (index) => {
+    const client = await createTransactionClient(index);
+    state.running = false;
+    return client;
+  };
+  assert.equal(await runtime.addStreamThread(), undefined);
+  await runtime.waitForPendingScaleChanges();
+  assert.equal(runtime.threadCount, 1);
+  assert.equal(options.transactionClients.size, 0);
+  assert.ok(events.some(([kind, name]) => kind === 'disconnect' && name === 'transaction-1'));
+  assert.deepEqual(events.find(([kind]) => kind === 'close'),
+    ['close', 1, { groupMembershipOperation: 'LEAVE_GROUP' }]);
+  assert.equal(events.some(([kind]) => kind === 'start'), false);
+});
+
 test('thread exception handling requests application shutdown and validates actions', () => {
   const { runtime, state, events } = scalingFixture();
   const failure = new Error('worker failed');
@@ -202,4 +240,30 @@ test('thread exception handling requests application shutdown and validates acti
   assert.equal(runtime.handleThreadException(failure, 0), 'REPLACE_THREAD');
   state.handler = () => 'invalid';
   assert.throws(() => runtime.handleThreadException(failure, 0), KafkaProtocolError);
+});
+
+test('queued scaling and transaction cleanup respect shutdown', async () => {
+  for (const operation of ['add', 'remove']) {
+    const {runtime, state, events} = scalingFixture();
+    const pending = operation === 'add' ? runtime.addStreamThread() : runtime.removeStreamThread();
+    state.running = false;
+    assert.equal(await pending, undefined);
+    await runtime.waitForPendingScaleChanges();
+    assert.deepEqual(events, []);
+  }
+
+  const {runtime, options, state, events} = scalingFixture();
+  options.abortTransaction = async () => {state.running = false;};
+  assert.equal(await runtime.removeStreamThread(), undefined);
+  assert.equal(runtime.threadCount, 1);
+  assert.deepEqual(events, [['stop', 0]]);
+});
+
+test('timed removal reports cleanup failures before its deadline', async () => {
+  const {runtime, state, events} = scalingFixture({protocol: 'streams'});
+  state.failClose = true;
+  await assert.rejects(runtime.removeStreamThread(60_000), /close failed/u);
+  await runtime.waitForPendingScaleChanges();
+  assert.equal(runtime.threadCount, 0);
+  assert.ok(events.some(([kind]) => kind === 'disconnect'));
 });

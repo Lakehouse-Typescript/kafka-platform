@@ -226,4 +226,9 @@ test('Metadata v1 controller response validates its broker list and controller m
     .writeArray([], () => {})
     .toUint8Array();
   assert.throws(() => decodeMetadataResponseV1(badBroker), /invalid broker address/);
+  const duplicateBroker = metadataResponse(1, { brokers: [
+    { nodeId: 1, host: 'broker-a', port: 9092 },
+    { nodeId: 1, host: 'broker-b', port: 9093 },
+  ] });
+  assert.throws(() => decodeMetadataResponseV1(duplicateBroker), /repeats broker 1/);
 });

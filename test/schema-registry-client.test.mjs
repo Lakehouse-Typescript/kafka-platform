@@ -83,7 +83,36 @@ test('registry client encodes query arrays and preserves HTTP error details', as
   response = () => new Response(null, { status: 204 });
   assert.equal(await client.deleteContext(':.example:'), undefined);
   await assert.rejects(client.getVersion('..', 1), /dot segments/u);
+  const requestCount = calls.length;
+  for (const subject of ['', null, 42]) {
+    await assert.rejects(client.getVersion(subject, 1), /non-empty strings/u);
+  }
+  assert.equal(calls.length, requestCount);
   const basic = new SchemaRegistryClient({ baseUrl: 'http://example.invalid', basicAuth: { username: 'user', password: 'pass' },
     fetch: async (_, options) => {assert.equal(options.headers.Authorization, 'Basic dXNlcjpwYXNz'); return Response.json([]);} });
   await basic.listSubjects();
+});
+
+test('registry client tags versions, reads provenance, and mutates association batches', async (t) => {
+  const service = new SchemaRegistryService({ store: new InMemoryRegistryStore(), modeMutability: true });
+  const server = new SchemaRegistryHttpServer({ service });
+  await server.listen(0, '127.0.0.1');
+  t.after(async () => {await server.close(); await service.close();});
+  const client = new SchemaRegistryClient({ baseUrl: `http://127.0.0.1:${server.server.address().port}` });
+  await client.registerSchema('orders/value', schema);
+  const tagged = await client.tagSchema('orders/value', 1, { metadata: { properties: { team: 'shipping' } } });
+  assert.equal(tagged.version, 2);
+  const provenance = await client.getProvenance('orders/value', {
+    fromVersion: '1', toVersion: '2', includeInterior: true, compatibilityPolicy: 'LOGICAL',
+  });
+  assert.deepEqual(provenance.versions.map(({ version }) => version), [1, 2]);
+
+  const request = { requests: [{ resourceName: 'orders', resourceNamespace: 'cluster', resourceId: 'resource-1',
+    associations: [{ opType: 'CREATE', associationType: 'value', subject: 'orders/value', lifecycle: 'WEAK' }] }] };
+  const dryRun = await client.mutateAssociations(request, true, '.');
+  assert.ok(dryRun.results[0].result);
+  assert.deepEqual(await client.getAssociationsByResourceId('resource-1'), []);
+  const changed = await client.mutateAssociations(request);
+  assert.equal(changed.results[0].result.associations[0].subject, 'orders/value');
+  assert.equal((await client.getAssociationsByResourceId('resource-1')).length, 1);
 });

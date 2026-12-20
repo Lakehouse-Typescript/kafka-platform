@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
+import childProcess from 'node:child_process';
 import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -50,5 +52,36 @@ test('Connect launches each worker with separate arguments and the requested env
     });
     assert.equal(code, 0);
     assert.deepEqual(output.trimEnd().split('\n'), [root, mode, config, 'with spaces', '$(literal)']);
+  }
+});
+
+test('Connect quotes Windows launch arguments and rejects unsupported characters', async (t) => {
+  const { root, config } = await workspace(t);
+  const windowsBin = join(root, 'bin', 'windows');
+  await mkdir(windowsBin);
+  const launcher = join(windowsBin, 'connect-distributed.bat');
+  const fallback = join(root, 'bin', 'connect-distributed.bat');
+  await writeFile(launcher, '');
+  await writeFile(fallback, '');
+  let invocation;
+  const spawn = t.mock.method(childProcess, 'spawn', (...args) => { invocation = args; return {}; });
+  const platform = Object.getOwnPropertyDescriptor(process, 'platform');
+  try {
+    syncBuiltinESMExports();
+    Object.defineProperty(process, 'platform', { ...platform, value: 'win32' });
+    launchKafkaConnectWorker({ mode: 'distributed', config, home: root, args: ['with spaces'] });
+    assert.equal(invocation[0], `"${launcher}" "${config}" "with spaces"`);
+    assert.equal(invocation[1].shell, true);
+    for (const argument of ['quote"', 'percent%', 'ampersand&', 'line\nbreak']) {
+      assert.throws(() => launchKafkaConnectWorker({ mode: 'distributed', config, home: root, args: [argument] }),
+        /cannot contain quotes, control characters, or cmd.exe metacharacters/u);
+    }
+    await rm(launcher);
+    launchKafkaConnectWorker({ mode: 'distributed', config, home: root });
+    assert.equal(invocation[0], `"${fallback}" "${config}"`);
+  } finally {
+    Object.defineProperty(process, 'platform', platform);
+    spawn.mock.restore();
+    syncBuiltinESMExports();
   }
 });

@@ -64,3 +64,42 @@ test('remote maintenance resumes matching copies and retires stale or deleting c
   assert.equal(copied.length, 3);
   assert.ok(copied.every(({ state }) => state === 'COPY_SEGMENT_FINISHED'));
 });
+
+test('remote copies wait while topic deletion is uncommitted and resume after truncation', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'kafka-remote-pending-delete-'));
+  const logDirectory = join(root, 'broker');
+  const clusterId = generateKafkaUuid();
+  await formatKafkaStorage({ logDirectory, clusterId, nodeId: 1 });
+  const storage = await KafkaFileSystemRemoteLogStorage.open({ rootDirectory: join(root, 'remote') });
+  const manager = await KafkaLogManager.open({ logDirectory, nodeId: 1, maxBatchBytes: 1_000_000,
+    defaultPartitions: 1, logSegmentBytes: 1, logRetentionCheckIntervalMs: 60_000,
+    remoteLogStorageProvider: storage, isMetadataLeader: () => true });
+  t.after(async () => { await manager.close(); await storage.close(); await rm(root, { recursive: true, force: true }); });
+
+  await manager.createTopicIfAbsent('orders', 1, 1000, 1, undefined,
+    new Map([['remote.storage.enable', 'true'], ['retention.ms', '-1']]));
+  const topicId = manager.getTopicId('orders');
+  const scope = { clusterId, topicId, partition: 0 };
+  const log = manager.getTopic('orders')[0];
+  for (const value of ['one', 'two']) {
+    await log.append(encodeRecordBatch([{ value, timestamp: 1 }], 1_000_000), 1);
+  }
+  await log.advanceHighWatermark(2n);
+
+  const local = manager.controllerVoters[0];
+  const remote = { nodeId: 2, directoryId: generateKafkaUuid(),
+    endpoints: [{ name: 'CONTROLLER', host: '127.0.0.1', port: 9094 }],
+    minSupportedKRaftVersion: 0, maxSupportedKRaftVersion: 1 };
+  manager.setMetadataLogHighWatermark(await manager.appendControllerVoterSet([local, remote]));
+  const beforeDelete = manager.metadataLogEndOffset;
+  assert.deepEqual(await manager.deleteTopic('orders', 0), { status: 'timeout', topicId });
+  assert.equal(await manager.isReady(scope), false);
+  await manager.offloadRemoteLogSegments('orders', 0, log);
+  assert.deepEqual(await storage.listSegments(scope), []);
+
+  await manager.truncateMetadataLog(beforeDelete);
+  assert.equal(await manager.isReady(scope), true);
+  await manager.appendControllerVoterSet([local]);
+  await manager.offloadRemoteLogSegments('orders', 0, manager.getTopic('orders')[0]);
+  assert.equal((await storage.listSegments(scope)).length, 1);
+});

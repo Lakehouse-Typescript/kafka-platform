@@ -30,9 +30,12 @@ KafkaClient.prototype.consumer = () => ({
     }
     const result = { ...sent, headers: [...sent.headers] };
     if (scenario === 'wrong-value') {result.value = null;}
+    if (scenario === 'wrong-value-length') {result.value = new Uint8Array();}
     if (scenario === 'wrong-key') {result.key = null;}
+    if (scenario === 'wrong-key-bytes') {result.key = Uint8Array.from(sent.key, (byte) => byte ^ 1);}
     if (scenario === 'wrong-header-count') {result.headers = [];}
     if (scenario === 'wrong-header') {result.headers[0] = { ...result.headers[0], key: 'different' };}
+    if (scenario === 'wrong-header-value') {result.headers[0] = { ...result.headers[0], value: Uint8Array.of(1) };}
     if (scenario === 'extra-record') {return [result, result];}
     return [result];
   },

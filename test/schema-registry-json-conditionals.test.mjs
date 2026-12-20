@@ -51,3 +51,16 @@ test('JSON Schema validates input and strict field names', () => {
     assert.equal(provider.formatSchema(value, 'JSON'), source);
   }
 });
+
+test('schema tag edits report malformed and non-schema source values', () => {
+  const additions = [fieldTag('object.id', 'review')];
+  for (const [schemaProvider, message] of [
+    [provider, /JSON Schema/u],
+    [new AvroSchemaProvider(), /Avro schema/u],
+  ]) {
+    for (const source of ['{', 'null', '42']) {
+      assert.throws(() => schemaProvider.updateSchemaTags(source, additions, []), message, source);
+    }
+    assert.equal(schemaProvider.updateSchemaTags('{', [], []), '{');
+  }
+});

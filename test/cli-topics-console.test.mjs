@@ -324,6 +324,7 @@ test('administrative commands validate conflicting and malformed options', { tim
 test('config commands validate resource selection and change syntax', { timeout: 180_000 }, async () => {
   const topic = ['--entity-type', 'topics', '--entity-name', 'orders'];
   const client = ['--entity-type', 'clients', '--entity-name', 'reader'];
+  const user = ['--scram', '--entity-type', 'users', '--entity-name', 'reader'];
   const cases = [
     [['extra', '--list'], /does not accept positional/u],
     [['--describe', '--broker-logger', '1', ...topic], /--broker-logger cannot be combined/u],
@@ -345,6 +346,18 @@ test('config commands validate resource selection and change syntax', { timeout:
     [['--alter', ...client, '--config-operation', 'SET'], /do not apply to quota changes/u],
     [['--alter', ...client], /--alter quotas requires/u],
     [['--alter', ...client, '--add-config', 'request_percentage='], /finite numeric/u],
+    [['--describe', ...client, '--config', 'request_percentage'], /Alter options cannot/u],
+    [['--list', ...user], /--list is available for config resources/u],
+    [['--describe', '--scram', '--entity-type', 'users', '--entity-default'], /--scram requires/u],
+    [['--describe', ...user, '--add-config', 'SCRAM-SHA-256=[password=x]'], /Alter options cannot/u],
+    [['--alter', ...user, '--validate-only'], /do not apply to SCRAM/u],
+    [['--alter', ...user], /requires SCRAM mechanism assignments/u],
+    [['--alter', ...user, '--add-config', 'SCRAM-SHA-123=[password=x]'], /Unsupported SCRAM mechanism/u],
+    [['--alter', ...user, '--add-config', 'SCRAM-SHA-256=[iterations=4096]'], /requires password/u],
+    [['--alter', ...user, '--add-config', 'SCRAM-SHA-256=[password=x,iterations=abc]'], /iterations must be an integer/u],
+    [['--alter', ...user, '--add-config', 'SCRAM-SHA-256=[password=x,other=y]'], /supports password and iterations/u],
+    [['--alter', ...user, '--add-config', 'SCRAM-SHA-256=[password=x]', '--delete-config', 'SCRAM-SHA-256'], /updated only once/u],
+    [['--alter', ...user, '--delete-config', 'other'], /Unsupported SCRAM mechanism/u],
   ];
   for (let index = 0; index < cases.length; index += 4) {
     await Promise.all(cases.slice(index, index + 4).map(async ([args, expected]) => {
@@ -353,4 +366,26 @@ test('config commands validate resource selection and change syntax', { timeout:
       assert.match(result.stderr, expected, args.join(' '));
     }));
   }
+});
+
+test('SCRAM password files report missing and empty passwords', { timeout: 180_000 }, async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'kafka-cli-password-'));
+  t.after(() => rm(root, {recursive: true, force: true}));
+  const empty = join(root, 'empty');
+  await writeFile(empty, '\r\n');
+  const user = ['--bootstrap-server', 'localhost:1', '--alter', '--scram', '--entity-type', 'users', '--entity-name', 'reader'];
+  const cases = [
+    [join(root, 'missing'), ['--add-config', 'SCRAM-SHA-256=[iterations=4096]'], /could not be read/u],
+    [empty, ['--add-config', 'SCRAM-SHA-256=[iterations=4096]'], /must contain a password/u],
+  ];
+  for (const [file, changes, expected] of cases) {
+    const result = await run('kafka-configs', [...user, '--password-file', file, ...changes]);
+    assert.equal(result.code, 1);
+    assert.match(result.stderr, expected);
+  }
+  const password = join(root, 'password');
+  await writeFile(password, 'temporary-test-password\n');
+  const deletion = await run('kafka-configs', [...user, '--password-file', password, '--delete-config', 'SCRAM-SHA-256']);
+  assert.equal(deletion.code, 1);
+  assert.match(deletion.stderr, /requires at least one SCRAM mechanism assignment/u);
 });

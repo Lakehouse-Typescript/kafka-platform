@@ -90,3 +90,20 @@ test('task metrics reject unknown tasks and invalid measurements', async () => {
     /not part of the current source record/u);
   await assert.rejects(runtime.measureTaskRecord(0, ['0_0'], async () => {}), /buffer count would become negative/u);
 });
+
+test('task metrics report an assignment removed during processing', async () => {
+  const { runtime, state } = fixture();
+  state.consumers = [{ assignment: [{ topic: 'orders', partition: 0 }] }];
+  runtime.syncAssignments();
+  runtime.beginRecordBatch(0, [['0_0']]);
+
+  let finish;
+  const processing = runtime.measureTaskRecord(0, ['0_0'], async (measure) => {
+    await measure('0_0', () => new Promise((resolve) => {finish = resolve;}));
+  });
+  state.consumers = [{ assignment: [] }];
+  runtime.syncAssignments();
+  finish();
+
+  await assert.rejects(processing, /task 0_0 metrics are not registered on thread 1/u);
+});

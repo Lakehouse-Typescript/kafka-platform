@@ -48,6 +48,10 @@ test('share consumers acknowledge, release and renew records across sessions', {
   const address = await broker.start();
   client = new KafkaClient({ brokers: [`${address.host}:${address.port}`] });
   await client.createTopics({ topics: [{ name: 'share-orders', numPartitions: 1, replicationFactor: 1 }] });
+  const reset = await client.incrementalAlterConfigs({ resources: ['share-explicit', 'share-renewing', 'share-implicit'].map((resourceName) => ({
+    resourceType: 32, resourceName, configs: [{ name: 'share.auto.offset.reset', operation: 0, value: 'earliest' }],
+  })) });
+  assert.deepEqual(reset.responses.map(({ errorCode }) => errorCode), [0, 0, 0]);
   await client.send({ topic: 'share-orders', messages: ['one', 'two', 'three', 'four'].map((value) => ({ value, partition: 0 })) });
 
   const explicit = client.shareConsumer({
@@ -96,4 +100,13 @@ test('share consumers acknowledge, release and renew records across sessions', {
   assert.throws(() => implicit.acknowledge(first[0]), /explicit/u);
   await implicit.commitSync();
   await implicit.close();
+
+  const latest = client.shareConsumer({ groupId: 'share-default-latest' });
+  consumers.push(latest);
+  await latest.subscribe(['share-orders']);
+  assert.deepEqual(await latest.poll({ maxWaitMs: 1_000 }), []);
+  await client.send({ topic: 'share-orders', messages: [{ value: 'new', partition: 0 }] });
+  const fresh = await latest.poll({ maxWaitMs: 1_000 });
+  assert.deepEqual(fresh.map(({ value }) => Buffer.from(value).toString()), ['new']);
+  await latest.close();
 });

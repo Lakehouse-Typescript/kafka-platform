@@ -38,7 +38,7 @@ test('Envelope principal preserves the token-authenticated flag', () => {
   const emptyType = new KafkaEncoder()
     .writeInt16(0)
     .writeCompactString('')
-    .writeCompactString('alice')
+    .writeCompactString('user03')
     .writeUInt8(0)
     .writeTaggedFields()
     .toUint8Array();
@@ -46,7 +46,7 @@ test('Envelope principal preserves the token-authenticated flag', () => {
   const invalidAuthenticationFlag = new KafkaEncoder()
     .writeInt16(0)
     .writeCompactString('User')
-    .writeCompactString('alice')
+    .writeCompactString('user03')
     .writeUInt8(2)
     .writeTaggedFields()
     .toUint8Array();

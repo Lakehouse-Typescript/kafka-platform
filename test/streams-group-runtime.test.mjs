@@ -28,6 +28,30 @@ test('Streams group declares changelog partitions as undefined', () => {
     ({ name, partitions, replicationFactor })), [{ name: 'app-counts-changelog', partitions: 0, replicationFactor: 2 }]);
 });
 
+test('Streams group copartitions repartitioned co-group inputs', () => {
+  const builder = new KafkaStreamsBuilder();
+  const serdes = { keySerde: kafkaStreamsStringSerde, valueSerde: kafkaStreamsStringSerde };
+  const left = builder.stream('left', serdes).selectKey(() => 'key').groupByKey();
+  const right = builder.stream('right', serdes).selectKey(() => 'key').groupByKey();
+  left.cogroup((_key, value, current) => current + value)
+    .cogroup(right, (_key, value, current) => current + value)
+    .aggregate(() => '', { storeName: 'combined', valueSerde: kafkaStreamsStringSerde }).toStream().to('out');
+  const topology = builder.build();
+  const physical = (name) => ['left', 'right'].includes(name) ? name : `app-${name}`;
+  const repartitionNames = topology.repartitionTopics.map(({ name }) => physical(name));
+  const info = new Map([...repartitionNames, 'app-combined-changelog'].map((name) => [name, {
+    name, partitions: 2, replicationFactor: 1, topicConfigs: [],
+  }]));
+  const group = createKafkaStreamsGroupTopology(topology, createKafkaStreamsSubtopologyMapping(topology),
+    'app', 0, physical, info);
+  const combined = group.subtopologies.find(({ repartitionSourceTopics }) => repartitionSourceTopics.length === 2);
+  assert.ok(combined);
+  assert.deepEqual(combined.repartitionSourceTopics.map(({ name }) => name), repartitionNames);
+  assert.deepEqual(combined.copartitionGroups, [{
+    sourceTopics: [], sourceTopicRegex: [], repartitionSourceTopics: [0, 1],
+  }]);
+});
+
 test('Streams group reuses the described epoch for configured changelog partitions and copartitioning', () => {
   const topic = { name: 'app-counts-changelog', partitions: 0, replicationFactor: 1, topicConfigs: [] };
   const subtopology = {
@@ -198,6 +222,32 @@ test('Streams groups explain an empty startup pattern snapshot', async () => {
   await assert.rejects(group.join(signal), /source patterns matched no topics/u);
 });
 
+test('resolved source patterns preserve copartition indexes and deduplicate overlapping topics', async () => {
+  const { group } = patternMembership(false);
+  const unchanged = { subtopologyId: '1', sourceTopics: ['fixed'], sourceTopicRegex: [],
+    stateChangelogTopics: [], repartitionSinkTopics: [], repartitionSourceTopics: [], copartitionGroups: [] };
+  const repartition = { name: 'internal', partitions: 2, replicationFactor: 1, topicConfigs: [] };
+  const topology = { epoch: 4, subtopologies: [{
+    ...unchanged, subtopologyId: '0', sourceTopics: ['orders-a', 'fixed'],
+    sourceTopicRegex: ['^orders-.+$', '.+-b$'],
+    copartitionGroups: [{ sourceTopics: [1], sourceTopicRegex: [0, 1], repartitionSourceTopics: [0] }],
+    repartitionSourceTopics: [repartition],
+  }, unchanged, {
+    ...unchanged, subtopologyId: '2', sourceTopics: [], sourceTopicRegex: ['^missing$'],
+    repartitionSourceTopics: [repartition],
+  }] };
+  const resolved = await group.resolvePatternTopics(topology, new AbortController().signal);
+  assert.deepEqual(resolved.subtopologies[0].sourceTopics, ['orders-a', 'fixed', 'orders-b']);
+  assert.deepEqual(resolved.subtopologies[0].sourceTopicRegex, []);
+  assert.deepEqual(resolved.subtopologies[0].copartitionGroups, [{
+    sourceTopics: [1, 0, 2], sourceTopicRegex: [], repartitionSourceTopics: [0],
+  }]);
+  assert.deepEqual(resolved.subtopologies[1], unchanged);
+  assert.deepEqual(resolved.subtopologies[2].sourceTopics, []);
+  assert.deepEqual(resolved.subtopologies[2].repartitionSourceTopics, [repartition]);
+  assert.deepEqual(topology.subtopologies[0].sourceTopicRegex, ['^orders-.+$', '.+-b$']);
+});
+
 test('Streams groups publish resolved sources in topology descriptions', async () => {
   const { group, descriptions } = patternMembership(false, null, true);
   const signal = new AbortController().signal;
@@ -248,6 +298,20 @@ function runtimeMembership(overrides = {}) {
   });
   return { group, groups, topology, consumer, requests, updates, assignments, metadata, logs };
 }
+
+test('Streams heartbeats stop before sending when cancellation arrives during preparation', async () => {
+  for (const duringPreparation of [false, true]) {
+    const controller = new AbortController();
+    const fixture = runtimeMembership({options: {readTaskOffsets: async () => {
+      controller.abort();
+      return {taskOffsets: [], taskEndOffsets: []};
+    }}});
+    await fixture.group.prepare(controller.signal);
+    if (!duringPreparation) {controller.abort();}
+    await fixture.group.sendHeartbeat(controller.signal);
+    assert.deepEqual(fixture.requests, []);
+  }
+});
 
 test('Streams heartbeats reuse offset snapshots only for the same task assignment', async () => {
   const failure = new Error('offsets unavailable');
@@ -313,6 +377,42 @@ test('Streams membership applies task assignments, refreshes them, and leaves', 
   assert.equal(fixture.metadata.at(-1), null);
 });
 
+test('dynamic Streams members can stop locally while remaining in the group', async () => {
+  const fixture = runtimeMembership();
+  const signal = new AbortController().signal;
+  await fixture.group.prepare(signal);
+  await fixture.group.join(signal);
+  const heartbeats = fixture.requests.length;
+  await fixture.group.leave('REMAIN_IN_GROUP');
+  assert.equal(fixture.requests.length, heartbeats);
+  assert.equal(fixture.group.isJoined, false);
+  assert.equal(fixture.group.assignedTaskIds.size, 0);
+  assert.equal(fixture.metadata.at(-1), null);
+});
+
+test('Streams worker metadata follows the current consumer across worker changes', async () => {
+  let current;
+  const fixture = runtimeMembership({ options: { getConsumer: () => current } });
+  const received = [];
+  const replacement = {
+    setStreamsGroupMetadata(id, epoch) {received.push([id, epoch]);},
+    clearStreamsGroupMetadata() {received.push(null);},
+  };
+  current = fixture.consumer;
+  const signal = new AbortController().signal;
+  fixture.group.refreshWorkerConsumerMetadata();
+  assert.equal(fixture.metadata.at(-1), null);
+  await fixture.group.prepare(signal);
+  await fixture.group.join(signal);
+  const joinedMetadata = fixture.metadata.at(-1);
+  assert.equal(joinedMetadata[1], 1);
+  current = replacement;
+  fixture.group.refreshWorkerConsumerMetadata();
+  assert.deepEqual(received, [joinedMetadata]);
+  await fixture.group.leave();
+  assert.deepEqual(received, [joinedMetadata, null]);
+});
+
 test('Streams membership fences, retries and recovers a heartbeat loop', async () => {
   const fixture = runtimeMembership();
   const controller = new AbortController();
@@ -334,6 +434,24 @@ test('Streams membership fences, retries and recovers a heartbeat loop', async (
   await fixture.group.startHeartbeatLoop(controller.signal);
   assert.equal(calls, 5);
   assert.ok(fixture.logs.some(({ message }) => message.includes('retry')));
+  fixture.group.throwHeartbeatError();
+});
+
+test('Streams heartbeat cancellation stops a failing in-flight request without retrying', async () => {
+  const fixture = runtimeMembership();
+  const controller = new AbortController();
+  await fixture.group.prepare(controller.signal);
+  await fixture.group.join(controller.signal);
+  fixture.group.heartbeatIntervalMs = 1;
+  let attempts = 0;
+  fixture.groups.streamsGroupHeartbeat = async () => {
+    attempts += 1;
+    controller.abort();
+    throw new Error('request cancelled');
+  };
+  await fixture.group.startHeartbeatLoop(controller.signal);
+  assert.equal(attempts, 1);
+  assert.equal(fixture.logs.some(({ message }) => message.includes('retry')), false);
   fixture.group.throwHeartbeatError();
 });
 
@@ -374,4 +492,83 @@ test('Streams membership handles topology publication failures and static leave'
   assert.equal(fixture.requests.at(-1).memberEpoch, -2);
   assert.equal(fixture.group.isJoined, false);
   await fixture.group.leave('REMAIN_IN_GROUP');
+});
+
+test('Streams membership rejoins after a fenced topology update and reports shutdown', async () => {
+  let shutdowns = 0;
+  const fixture = runtimeMembership({ options: {
+    topologyDescriptionPushEnabled: true, onApplicationShutdown: () => {shutdowns += 1;},
+  } });
+  fixture.group.heartbeatIntervalMs = 1;
+  const heartbeat = fixture.groups.streamsGroupHeartbeat;
+  fixture.groups.streamsGroupHeartbeat = async (request) => ({
+    ...await heartbeat(request), topologyDescriptionRequired: true, status: [{ statusCode: 4 }],
+  });
+  let updates = 0;
+  fixture.groups.streamsGroupTopologyDescriptionUpdate = async () => ({ errorCode: ++updates === 1 ? 25 : 0 });
+  const signal = new AbortController().signal;
+  await fixture.group.prepare(signal);
+  await fixture.group.join(signal);
+  assert.equal(updates, 2);
+  assert.deepEqual(fixture.requests.map(({ memberEpoch }) => memberEpoch), [0, 0]);
+  assert.equal(shutdowns, 2);
+  assert.equal(fixture.group.isJoined, true);
+});
+
+test('Streams membership retries connection and topology publication failures', async () => {
+  const fixture = runtimeMembership({ options: { topologyDescriptionPushEnabled: true } });
+  fixture.group.heartbeatIntervalMs = 1;
+  const heartbeat = fixture.groups.streamsGroupHeartbeat;
+  const connectionFailure = new Error('connection unavailable');
+  let calls = 0;
+  fixture.groups.streamsGroupHeartbeat = async (request) => {
+    if (++calls === 1) {throw connectionFailure;}
+    return { ...await heartbeat(request), topologyDescriptionRequired: true };
+  };
+  let updates = 0;
+  fixture.groups.streamsGroupTopologyDescriptionUpdate = async () => ({ errorCode: ++updates === 1 ? 30 : 0 });
+  const signal = new AbortController().signal;
+  await fixture.group.prepare(signal);
+  await fixture.group.join(signal);
+  assert.ok(fixture.logs.some(({ cause }) => cause === connectionFailure));
+  assert.ok(fixture.logs.some(({ cause }) => cause instanceof KafkaBrokerError && cause.errorCode === 30));
+  fixture.group.requestApplicationShutdown();
+  await fixture.group.sendHeartbeat(signal);
+  assert.equal(fixture.requests.at(-1).shutdownApplication, true);
+  assert.equal(updates, 2);
+  await fixture.group.sendHeartbeat(signal);
+  assert.equal(updates, 2);
+  await assert.rejects(membership(async () => []).prepare(signal), /omitted the application group/u);
+});
+
+test('Streams membership reports missing topology, process identity and invalid tasks', async () => {
+  const signal = new AbortController().signal;
+  let processId = '';
+  const fixture = runtimeMembership({ options: { getProcessId: () => processId } });
+  await assert.rejects(fixture.group.sendHeartbeat(signal), /topology has not been prepared/u);
+  await fixture.group.prepare(signal);
+  await assert.rejects(fixture.group.join(signal), /process identity is not initialized/u);
+  processId = 'worker';
+  await fixture.group.join(signal);
+  processId = '';
+  await assert.rejects(fixture.group.leave(), /process identity is not initialized/u);
+  processId = 'worker';
+
+  const heartbeat = fixture.groups.streamsGroupHeartbeat;
+  for (const task of [{ subtopologyId: '9', partitions: [0] }, { subtopologyId: '0', partitions: [-1] }]) {
+    fixture.groups.streamsGroupHeartbeat = async (request) => ({ ...await heartbeat(request), activeTasks: [task] });
+    await fixture.group.sendHeartbeat(signal);
+    await assert.rejects(fixture.group.applyAssignment(signal), /assigned invalid task/u);
+  }
+  fixture.groups.streamsGroupHeartbeat = heartbeat;
+  await fixture.group.leave();
+
+  const { topology, mapping } = topologyWithStore();
+  assert.throws(() => createKafkaStreamsGroupTopology(topology, mapping, 'app', 0, (name) => name, new Map()),
+    /missing metadata for internal topic app-counts-changelog/u);
+  const missing = runtimeMembership({ options: {
+    internalPhysicalTopicNames: new Set(['app-counts-changelog']),
+    client: { fetchMetadata: async () => ({ topics: [] }) },
+  } });
+  await assert.rejects(missing.group.prepare(signal), /could not read metadata for internal topic/u);
 });

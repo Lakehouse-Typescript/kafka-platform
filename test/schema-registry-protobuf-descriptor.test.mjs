@@ -85,6 +85,18 @@ test('Protobuf tag edits survive descriptor serialization', () => {
   assert.deepEqual(metadata(order.field[0].options, 'field_meta').tags, ['private', 'key']);
 });
 
+test('Protobuf metadata accepts named parameter aggregates', () => {
+  const descriptor = decode(`syntax = "proto3";
+    import "confluent/meta.proto";
+    message Order {
+      option (confluent.message_meta) = { params: { region: "eu" owner: "orders" } };
+      string id = 1;
+    }`);
+  assert.deepEqual({ ...metadata(descriptor.messageType[0].options, 'message_meta').params }, {
+    region: 'eu', owner: 'orders',
+  });
+});
+
 test('Protobuf descriptors retain nested standard options and repeated values', () => {
   const descriptor = decode(`syntax = "proto2";
     option java_package = "example";
@@ -108,4 +120,49 @@ test('Protobuf descriptors retain nested standard options and repeated values', 
     message Order { int32 count = 1 [features = { field_presence: IMPLICIT }]; }`);
   assert.equal(edition.options.features.fieldPresence, 1);
   assert.equal(edition.messageType[0].field[0].options.features.fieldPresence, 2);
+});
+
+test('Protobuf descriptors retain service methods and top-level enum options', () => {
+  const descriptor = decode(`syntax = "proto3";
+    package shop;
+    enum State {
+      option deprecated = true;
+      UNKNOWN = 0;
+      OPEN = 1 [deprecated = true];
+    }
+    message Order { State state = 1; }
+    service Orders {
+      option deprecated = true;
+      rpc Get (Order) returns (Order) { option deprecated = true; }
+      rpc Watch (stream Order) returns (stream Order);
+    }`);
+  assert.equal(descriptor.enumType[0].name, 'State');
+  assert.equal(descriptor.enumType[0].options.deprecated, true);
+  assert.equal(descriptor.enumType[0].value[1].options.deprecated, true);
+  const service = descriptor.service[0];
+  assert.equal(service.options.deprecated, true);
+  assert.equal(service.method[0].inputType, '.shop.Order');
+  assert.equal(service.method[0].options.deprecated, true);
+  assert.equal(service.method[1].clientStreaming, true);
+  assert.equal(service.method[1].serverStreaming, true);
+});
+
+test('Protobuf descriptors retain edition oneof options and escaped byte defaults', () => {
+  const edition = decode(`edition = "2023";
+    message Choice {
+      oneof value {
+        option features = { field_presence: EXPLICIT };
+        string text = 1;
+        int64 number = 2;
+      }
+    }`);
+  const choice = edition.messageType[0];
+  assert.equal(choice.oneofDecl[0].options.features.fieldPresence, 1);
+  assert.deepEqual(choice.field.map(({ oneofIndex }) => oneofIndex), [0, 0]);
+
+  const defaults = decode(String.raw`syntax = "proto2";
+    message Defaults {
+      optional bytes raw = 1 [default = "\t\n\r\042\047\134\000\177\377"];
+    }`);
+  assert.equal(defaults.messageType[0].field[0].defaultValue, String.raw`\t\n\r\"\'\\\000\177\377`);
 });

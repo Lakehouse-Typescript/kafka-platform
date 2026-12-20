@@ -24,6 +24,67 @@ function run(scenario, ...args) {
   });
 }
 
+test('group commands validate incompatible options before contacting a broker', { timeout: 90_000 }, async () => {
+  const reset = ['--reset-offsets', '--group', 'group'];
+  const cases = [
+    [['--list', '--describe'], /Choose exactly one/u],
+    [['--describe', '--group', 'group', '--group', 'group'], /non-empty and unique/u],
+    [['--list', '--group', 'group'], /--list accepts only/u],
+    [['--list', '--type', 'other'], /--type must be/u],
+    [['--describe'], /requires one or more/u],
+    [['--describe', '--group', 'group', '--topic', 'orders'], /does not accept offset-reset/u],
+    [['--describe', '--group', 'group', '--state', '--members'], /mutually exclusive/u],
+    [['--delete'], /requires at least one/u],
+    [['--delete', '--group', 'group', '--topic', 'orders'], /--delete accepts only/u],
+    [['--delete', '--group', 'group', '--type', 'classic'], /available with --list/u],
+    [['--delete-offsets', '--group', 'a', '--group', 'b'], /requires exactly one/u],
+    [['--delete-offsets', '--group', 'group'], /one or more --topic/u],
+    [[...reset, '--to-current'], /requires exactly one of/u],
+    [[...reset, '--topic', 'orders', '--all-topics', '--to-current'], /requires exactly one of/u],
+    [[...reset, '--topic', 'orders', '--from-file', 'offsets.csv'], /supplies its own/u],
+    [[...reset, '--all-topics', '--to-current', '--dry-run', '--execute'], /cannot be combined/u],
+    [[...reset, '--all-topics', '--to-current', '--export', '--execute'], /preview mode/u],
+    [[...reset, '--all-topics', '--to-current', '--all-groups'], /accepts one consumer group/u],
+    [[...reset, '--topic', 'orders:bad', '--to-current'], /Invalid --topic value/u],
+    [[...reset, '--all-topics', '--shift-by', 'bad'], /--shift-by must be an integer/u],
+    [[...reset, '--all-topics', '--shift-by', '9223372036854775808'], /--shift-by must be between/u],
+    [[...reset, '--all-topics', '--to-datetime', 'invalid'], /valid date and time/u],
+    [[...reset, '--all-topics', '--by-duration', 'invalid'], /ISO-8601 duration/u],
+    [[...reset, '--all-topics', '--by-duration', 'PT0S'], /positive, safe ISO-8601/u],
+  ];
+  for (let index = 0; index < cases.length; index += 4) {
+    await Promise.all(cases.slice(index, index + 4).map(async ([args, message]) => {
+      const result = await run('empty', ...args);
+      assert.equal(result.code, 1, args.join(' '));
+      assert.match(result.stderr, message, args.join(' '));
+    }));
+  }
+});
+
+test('group commands validate topic selections and offset ranges before connecting', { timeout: 90_000 }, async () => {
+  const reset = ['--reset-offsets', '--group', 'group'];
+  const cases = [
+    [[...reset, '--topic', '', '--to-current'], /topic values must include a topic name/u],
+    [[...reset, '--topic', 'orders', '--topic', 'orders', '--to-current'], /--topic repeats orders/u],
+    [[...reset, '--topic', 'orders:0', '--topic', 'orders:0', '--to-current'], /--topic repeats orders:0/u],
+    [[...reset, '--topic', 'orders:2147483648', '--to-current'], /--topic partition must be between/u],
+    [[...reset, '--all-topics', '--to-offset', 'invalid'], /--to-offset must be an integer/u],
+    [[...reset, '--all-topics', '--to-offset=-1'], /--to-offset must be between/u],
+    [[...reset, '--all-topics', '--to-offset', '9223372036854775808'], /--to-offset must be between/u],
+    [[...reset, '--all-topics', '--by-duration', 'P9999999D'], /invalid timestamp/u],
+    [[...reset, '--all-topics', '--to-datetime', '1969-12-31T00:00:00Z'], /valid date and time/u],
+    [['--list', '--bootstrap-server', ''], /requires --bootstrap-server/u],
+    [['--list', 'unexpected'], /does not accept positional arguments/u],
+  ];
+  for (let index = 0; index < cases.length; index += 4) {
+    await Promise.all(cases.slice(index, index + 4).map(async ([args, message]) => {
+      const result = await run('empty', ...args);
+      assert.equal(result.code, 1, args.join(' '));
+      assert.match(result.stderr, message, args.join(' '));
+    }));
+  }
+});
+
 test('group descriptions report individual failures and tolerate malformed assignments', async () => {
   const empty = await run('empty', '--describe', '--all-groups');
   assert.equal(empty.code, 0, empty.stderr);
@@ -49,6 +110,9 @@ test('offset descriptions show lag and continue after individual broker errors',
   const failed = await run('fetch-throw', '--describe', '--group', 'group');
   assert.equal(failed.code, 1);
   assert.match(failed.stderr, /Unable to fetch offsets for group group: GROUP_AUTHORIZATION_FAILED/u);
+  const unavailable = await run('fetch-error', '--describe', '--group', 'group', '--offsets');
+  assert.equal(unavailable.code, 1);
+  assert.match(unavailable.stderr, /Unable to fetch offsets for group group: COORDINATOR_NOT_AVAILABLE/u);
 });
 
 test('group and offset deletion report partial failures', async () => {

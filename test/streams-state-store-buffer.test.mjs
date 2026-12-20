@@ -34,6 +34,11 @@ test('state-store views expose transactional map operations and byte counts', as
   assert.equal(values.get('logged').get(0).get('01'), original);
   assert.equal(view.get('logged'), view.get('logged'));
   assert.equal(view.get('logged').get(0), partition);
+  for (const map of [view, view.get('logged'), partition]) {
+    assert.equal(Object.prototype.toString.call(map), '[object Map]');
+    assert.equal(map.toString(), '[object Map]');
+    assert.ok(map instanceof Map);
+  }
   assert.throws(() => buffer.begin(), /context is missing/u);
 
   await buffer.runInTransaction(async () => {
@@ -115,6 +120,28 @@ test('state-store transactions isolate concurrent work and release bytes on fail
   assert.equal(buffer.uncommittedBytes, 0);
 });
 
+test('replacing a value with the same serialized size keeps byte accounting stable', async () => {
+  const {buffer, values, partition} = setup();
+  const updates = [];
+  buffer.observeStoreBytes('logged', (bytes) => updates.push(bytes));
+
+  await buffer.runInTransaction(async () => {
+    buffer.begin();
+    partition.set('01', stored('one'));
+    const bytes = buffer.uncommittedBytes;
+    assert.ok(bytes > 0);
+    partition.set('01', stored('two'));
+    assert.equal(buffer.uncommittedBytes, bytes);
+    assert.equal(buffer.bytesForStore('logged'), bytes);
+    assert.deepEqual(updates, [bytes]);
+    buffer.commit();
+  });
+
+  assert.equal(values.get('logged').get(0).get('01').value, 'two');
+  assert.equal(buffer.uncommittedBytes, 0);
+  assert.equal(updates.at(-1), 0);
+});
+
 test('unlogged-only transactions buffer only unlogged stores', async () => {
   const {buffer, values, view, partition} = setup([store('logged'), store('unlogged', false)]);
   const unlogged = view.get('unlogged').get(0);
@@ -136,4 +163,18 @@ test('unlogged-only transactions buffer only unlogged stores', async () => {
     assert.equal(loggedOnly.buffer.uncommittedBytes, 0);
   });
   assert.equal(loggedOnly.values.get('logged').get(0).get('01').value, 'direct');
+});
+
+test('unregistered state maps remain directly accessible through the view', async () => {
+  const { buffer, view } = setup();
+  const external = new Map();
+  view.set('external', new Map([[0, external]]));
+  assert.equal(view.get('external').get(0), external);
+  await buffer.runInTransaction(async () => {
+    buffer.begin();
+    view.get('external').get(0).set('01', stored('external'));
+    assert.equal(buffer.uncommittedBytes, 0);
+    buffer.abort();
+  });
+  assert.equal(external.get('01').value, 'external');
 });

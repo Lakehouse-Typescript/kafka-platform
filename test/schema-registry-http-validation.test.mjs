@@ -74,6 +74,11 @@ test('registry HTTP validates and applies association batch operations', async (
   assert.ok(batch.body.results.slice(3).every(({ error }) => error.error_code === 42212));
   assert.deepEqual((await request('GET', '/associations/resources/orders-id')).body, []);
   assert.equal((await request('POST', '/associations:batchGet', { requests: [] })).status, 422);
+  for (const body of [{}, { requests: null }, { requests: [] }]) {
+    const invalidBatch = await request('POST', '/associations:batchMutate', body);
+    assert.equal(invalidBatch.status, 422);
+    assert.equal(invalidBatch.body.error_code, 42212);
+  }
   assert.equal((await request('POST', '/associations:batchGet', { requests: [{ lifecycle: 'invalid' }] })).status, 422);
   assert.equal((await request('POST', '/associations:batchGet', { requests: [{ associationTypes: [1] }] })).status, 422);
   assert.equal((await request('GET', '/associations/resources/orders-id?lifecycle=invalid')).status, 422);

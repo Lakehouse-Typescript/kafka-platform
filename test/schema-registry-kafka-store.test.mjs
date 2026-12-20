@@ -9,16 +9,26 @@ import { formatKafkaStorage, generateKafkaUuid } from '../dist/storage/storage-f
 import { controllerTestTls } from './fixtures/controller-tls.mjs';
 import { createTestBrokerServer } from './fixtures/broker-test-harness.mjs';
 
-async function reservePort() {
-  const server = createServer();
-  await new Promise((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(0, '127.0.0.1', resolve);
-  });
-  const address = server.address();
-  assert.ok(address && typeof address !== 'string');
-  await new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
-  return address.port;
+async function reservePorts(count) {
+  const servers = [];
+  try {
+    const ports = [];
+    for (let index = 0; index < count; index += 1) {
+      const server = createServer();
+      servers.push(server);
+      await new Promise((resolve, reject) => {
+        server.once('error', reject);
+        server.listen(0, '127.0.0.1', resolve);
+      });
+      const address = server.address();
+      assert.ok(address && typeof address !== 'string');
+      ports.push(address.port);
+    }
+    return ports;
+  } finally {
+    await Promise.all(servers.filter((server) => server.listening).map((server) =>
+      new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve()))));
+  }
 }
 
 test('Kafka-backed registry validates read consistency before connecting', async () => {
@@ -26,6 +36,13 @@ test('Kafka-backed registry validates read consistency before connecting', async
     KafkaRegistryStore.connect({ brokers: ['localhost:9092'], readConsistency: 'invalid' }),
     /readConsistency must be committed or local/,
   );
+});
+
+test('Kafka-backed registry requires brokers and distinct migration topics', async () => {
+  await assert.rejects(KafkaRegistryStore.connect({ brokers: [] }), /requires at least one broker/u);
+  await assert.rejects(KafkaRegistryStore.connect({
+    brokers: ['localhost:9092'], topic: 'schemas', legacyTopic: 'schemas',
+  }), /legacy snapshot topic/u);
 });
 
 test('Kafka-backed registries coordinate writes and recover their schemas after reopening', {
@@ -41,16 +58,18 @@ test('Kafka-backed registries coordinate writes and recover their schemas after 
     await broker?.close().catch(() => undefined);
     await rm(root, { recursive: true, force: true });
   });
+  const clusterId = generateKafkaUuid();
+  const [brokerPort, controllerPort] = await reservePorts(2);
   await formatKafkaStorage({
     logDirectory,
-    clusterId: generateKafkaUuid(),
+    clusterId,
     nodeId: 1,
-    controllerEndpoint: { name: 'CONTROLLER', host: '127.0.0.1', port: await reservePort() },
+    controllerEndpoint: { name: 'CONTROLLER', host: '127.0.0.1', port: controllerPort },
   });
   broker = createTestBrokerServer({
     host: '127.0.0.1',
     controllerBindHost: '127.0.0.1',
-    port: 0,
+    port: brokerPort,
     logDirectory,
     controllerTls: controllerTestTls,
   });
@@ -65,6 +84,9 @@ test('Kafka-backed registries coordinate writes and recover their schemas after 
   };
   const first = await open();
   const second = await open();
+  assert.equal(await stores[0].getKafkaClusterId(), clusterId);
+  assert.equal((await first.getClusterMetadata()).scope.clusters['kafka-cluster'],
+    process.env.SCHEMA_REGISTRY_KAFKA_CLUSTER_ID ?? clusterId);
   const order = {
     schemaType: 'AVRO',
     schema: JSON.stringify({ type: 'record', name: 'Order', fields: [{ name: 'id', type: 'string' }] }),
@@ -138,6 +160,9 @@ test('Kafka-backed registries coordinate writes and recover their schemas after 
   }
   assert.equal((await receiptRead).id, receiptVersion.id);
   await Promise.all([first.close(), second.close()]);
+  await assert.rejects(stores[0].read(() => {}), /not connected/u);
+  await assert.rejects(stores[0].transact(() => {}), /not connected/u);
+  await stores[0].close();
   const reopened = await open();
   assert.equal((await reopened.getVersion('orders', 'latest')).id, orderVersion.id);
   assert.equal((await reopened.getVersion('customers', 'latest')).id, customerVersion.id);

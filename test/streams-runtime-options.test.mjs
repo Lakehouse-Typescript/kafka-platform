@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { KafkaProtocolError } from '../dist/errors.js';
+import { createKafkaStreamsWorkerConsumer } from '../dist/streams/streams-worker-consumer-runtime.js';
 import {
   createKafkaStreamsConsumer, createKafkaStreamsControlConsumer, createKafkaStreamsStateRestoreConsumer,
   resolveKafkaStreamsGroupSettings, resolveKafkaStreamsThreadCount, streamsIsolationLevel,
@@ -27,6 +28,10 @@ test('Streams resolves group settings and validates application configuration', 
   assert.deepEqual(settings.clientTags, [{ key: 'rack', value: '3' }, { key: 'zone', value: 'west' }]);
   assert.deepEqual(settings.rackAwareAssignmentTags, ['zone', 'rack']);
   assert.ok(Object.isFrozen(settings.applicationConfig));
+  const reordered = resolveKafkaStreamsGroupSettings({ applicationConfig: {
+    'client.tag.rack': 3, 'client.tag.zone': 'west',
+  } });
+  assert.deepEqual(reordered.clientTags, settings.clientTags);
   assert.deepEqual(resolveKafkaStreamsGroupSettings({ applicationConfig: {
     'client.tag.rack': 'a', 'rack.aware.assignment.tags': [' rack '],
     'topology.description.push.enabled': true,
@@ -91,4 +96,35 @@ test('Streams creates consumers with the appropriate rebalance and restore setti
     autoOffsetReset: 'earliest', isolationLevel: 'read_committed',
   });
   assert.equal(calls.length, 4);
+});
+
+test('classic Streams workers use distinct static identities and report their assignments', async () => {
+  const events = [];
+  const assignment = Uint8Array.of(1, 2, 3);
+  const options = {
+    workerClient: { consumer: (config) => ({ ...config, assignmentUserData: assignment }) },
+    applicationId: 'app', groupProtocol: 'classic', consumerOptions: { groupInstanceId: 'instance' },
+    processingGuarantee: 'exactly_once_v2', classicAssignorOptions: {},
+    stateRuntime: { transition: (state) => events.push(['state', state]) },
+    clearQueryablePartitions: () => events.push(['clear']),
+    getProcessingControl: () => ({ applyPause: (partitions) => events.push(['pause', partitions]) }),
+    classicAssignmentMembership: {
+      updateThreadAssignment: (index, data) => events.push(['assigned', index, data]),
+      clearThreadAssignment: (index) => events.push(['revoked', index]),
+    },
+  };
+  const first = createKafkaStreamsWorkerConsumer({ ...options, threadIndex: 0 });
+  const third = createKafkaStreamsWorkerConsumer({ ...options, threadIndex: 2 });
+  assert.equal(first.groupInstanceId, 'instance-StreamThread-1');
+  assert.equal(third.groupInstanceId, 'instance-StreamThread-3');
+  assert.equal(first.isolationLevel, 'read_committed');
+  await first.rebalanceListener.onPartitionsAssigned([{ topic: 'orders', partition: 0 }]);
+  await first.rebalanceListener.onPartitionsRevoked([]);
+  assert.deepEqual(events, [
+    ['pause', [{ topic: 'orders', partition: 0 }]], ['state', 'rebalancing'], ['assigned', 0, assignment],
+    ['clear'], ['state', 'rebalancing'], ['revoked', 0],
+  ]);
+  const modern = createKafkaStreamsWorkerConsumer({ ...options, groupProtocol: 'streams', threadIndex: 2 });
+  assert.equal(modern.groupInstanceId, 'instance');
+  assert.equal(modern.groupProtocol, 'consumer');
 });

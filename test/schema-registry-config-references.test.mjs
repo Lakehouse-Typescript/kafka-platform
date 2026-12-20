@@ -53,6 +53,9 @@ test('reference formatting and reverse lookups respect contexts and deleted vers
   assert.deepEqual(await service.getReferencedBy(':team:base', 1), [teamParent.id]);
   const qualified = await service.getVersion(':team:orders', 1, {referenceFormat: 'qualified'});
   assert.equal(qualified.references[0].subject, ':team:base');
+  const resolved = await service.getVersion(':team:orders', 1, {format: 'RESOLVED', referenceFormat: 'qualified'});
+  assert.equal(JSON.parse(resolved.schema).fields[0].type.name, 'shop.Detail');
+  assert.equal(resolved.references[0].subject, ':team:base');
   assert.equal((await service.getVersion('orders', 1, {referenceFormat: 'qualified'})).references[0].subject, 'base');
   await service.deleteSubject(':team:orders');
   assert.deepEqual(await service.getReferencedBy(':team:base', 1), []);

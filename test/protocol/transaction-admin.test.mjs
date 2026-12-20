@@ -82,7 +82,7 @@ test('Transaction administration decoders reject unsupported versions and incomp
   assert.throws(() => encodeListTransactionsRequest(-1), /not supported/);
   assert.throws(() => encodeListTransactionsRequest(3), /not supported/);
   assert.throws(() => decodeListTransactionsRequest(3, new Uint8Array()), /not supported/);
-  assert.throws(() => decodeDescribeTransactionsRequest(Uint8Array.of(0)), /COMPACT_ARRAY cannot be null/);
+  assert.throws(() => decodeDescribeTransactionsRequest(Uint8Array.of(0)), /transactional IDs must not be null/);
   assert.throws(() => decodeDescribeTransactionsResponse(new Uint8Array()), /Kafka message ended/);
   assert.throws(() => decodeListTransactionsResponse(new Uint8Array()), /Kafka message ended/);
 
@@ -93,5 +93,5 @@ test('Transaction administration decoders reject unsupported versions and incomp
   }), 0]);
   assert.throws(() => decodeListTransactionsResponse(trailingResponse), /unread bytes/);
   const nullStateFilters = new KafkaEncoder().writeUnsignedVarInt(0).writeUnsignedVarInt(1).writeTaggedFields().toUint8Array();
-  assert.throws(() => decodeListTransactionsRequest(0, nullStateFilters), /COMPACT_ARRAY cannot be null/);
+  assert.throws(() => decodeListTransactionsRequest(0, nullStateFilters), /state filters must not be null/);
 });

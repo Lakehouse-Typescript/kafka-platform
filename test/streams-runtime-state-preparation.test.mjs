@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { KafkaStreams, KafkaStreamsBuilder, kafkaStreamsStringSerde as serde } from '../dist/streams/index.js';
+import { KafkaStreams, KafkaStreamsBuilder, KafkaStreamsJoinWindows, kafkaStreamsStringSerde as serde } from '../dist/streams/index.js';
 
 const signal = new AbortController().signal;
 const serdes = { keySerde: serde, valueSerde: serde };
@@ -113,5 +113,77 @@ test('Streams keeps transaction identities stable and rejects active identity ch
     assert.equal(await streams.createTransactionClient(0), producer);
   } finally {
     await streams.close();
+  }
+});
+
+test('Streams prepares unlogged stores without creating changelogs', async () => {
+  const builder = new KafkaStreamsBuilder();
+  builder.stream('orders', serdes).processValues(() => ({ process() {} }), {
+    stateStores: [{ name: 'local', ...serdes, loggingEnabled: false }],
+  }).to('output');
+  const streams = new KafkaStreams(builder.build(), { applicationId: 'app', brokers: ['localhost:9092'] });
+  const created = [];
+  const partitions = [{ partitionIndex: 0 }, { partitionIndex: 1 }];
+  streams.consumer.partitionsFor = async (topic) => topic === 'orders' || created.includes(topic) ? partitions : [];
+  streams.client.createTopics = async ({ topics }) => {
+    created.push(...topics.map(({ name }) => name));
+    return { topics: topics.map(({ name }) => ({ name, errorCode: 0 })) };
+  };
+  streams.client.describeConfigs = async ({ resources }) => ({ results: [{
+    resourceName: resources[0].resourceName, errorCode: 0, configs: [{ name: 'cleanup.policy', value: 'compact' }],
+  }] });
+  streams.client.fetchMetadata = async (topics) => {
+    assert.ok(topics.every((topic) => !topic.includes('-local-')));
+    return { topics: topics.map((name) => ({ name, errorCode: 0, topicId: 'id' })) };
+  };
+  try {
+    await streams.prepareStateStores(signal);
+    await streams.prepareStateStores(signal);
+    assert.equal(streams.stateStorePartitionCounts.get('local'), 2);
+    assert.equal(streams.stateStoreTopicIds.has('local'), false);
+    assert.equal(created.length, 1);
+  } finally {
+    await streams.close();
+  }
+});
+
+test('Streams rejects changelog names beyond the Kafka topic limit', async () => {
+  const builder = new KafkaStreamsBuilder();
+  builder.table('orders', { ...serdes, storeName: 'orders-store' }).toStream().to('output');
+  const streams = new KafkaStreams(builder.build(), { applicationId: 'a'.repeat(245), brokers: ['localhost:9092'] });
+  streams.consumer.partitionsFor = async () => [{ partitionIndex: 0 }];
+  try {
+    await assert.rejects(streams.prepareStateStores(signal), /changelog topic name.*is invalid/u);
+    assert.equal(streams.stateStorePartitionCounts.size, 0);
+  } finally {
+    await streams.close();
+  }
+});
+
+test('Streams checks join store counts for topologies without co-partition groups', async () => {
+  for (const type of ['table', 'stream']) {
+    const builder = new KafkaStreamsBuilder();
+    if (type === 'table') {
+      builder.table('a', { ...serdes, storeName: 'a-store' })
+        .leftJoin(builder.table('b', { ...serdes, storeName: 'b-store' }), (_key, a, b) => a + b,
+          { storeName: 'joined' }).toStream().to('output');
+    } else {
+      builder.stream('a', serdes).join(builder.stream('b', serdes), (_key, a, b) => a + b,
+        KafkaStreamsJoinWindows.ofTimeDifferenceWithNoGrace(10), { storeName: 'joined', valueSerde: serde }).to('output');
+    }
+    const topology = { ...builder.build(), coPartitionGroups: [] };
+    const streams = new KafkaStreams(topology, { applicationId: 'app', brokers: ['localhost:9092'] });
+    streams.stateStores = streams.stateStores.map((store) => ({ ...store, loggingEnabled: false }));
+    let count = 2;
+    streams.consumer.partitionsFor = async (topic) => Array.from({ length: topic === 'a' ? 1 : count },
+      (_, partitionIndex) => ({ partitionIndex }));
+    try {
+      await assert.rejects(streams.prepareStateStores(signal), type === 'table'
+        ? /table joins require both tables/u : /window joins require both input streams/u);
+      count = 1;
+      await streams.prepareStateStores(signal);
+    } finally {
+      await streams.close();
+    }
   }
 });

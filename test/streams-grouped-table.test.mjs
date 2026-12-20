@@ -65,6 +65,7 @@ test('grouped table validates options and repartitions multiple or patterned sou
     assert.throws(action, /requires/u);
   }
   const input = { builder, paths: [], keySerde: serde, valueSerde: serde, selector: select, options: {} };
+  assert.throws(() => createKafkaKGroupedTable({ ...input, selector: null }), /selector function/u);
   assert.throws(() => createKafkaKGroupedTable(input), /source topics/u);
   const multi = builder.stream(['one', 'two'], serdes).groupTableBy(select, { ...serdes, name: 'multi' });
   const pattern = builder.stream(/^events-/, serdes).groupTableBy(select, { ...serdes, name: 'pattern' });
@@ -73,4 +74,93 @@ test('grouped table validates options and repartitions multiple or patterned sou
   const topology = builder.build();
   assert.ok(topology.repartitionTopics.some(({ sourceTopics }) => sourceTopics.length === 2));
   assert.ok(topology.repartitionTopics.some(({ sourceTopicPatterns }) => sourceTopicPatterns.length > 0));
+});
+
+test('grouped table processing validates change records and custom serdes', async () => {
+  const builder = new KafkaStreamsBuilder();
+  builder.table('orders', serdes).groupBy((key, value) => ({ key, value }), { ...serdes, name: 'group' })
+    .count({ storeName: 'counts' }).toStream().to('out');
+  const topology = builder.build();
+  const mapping = topology.branches.find(({ internalSink }) => internalSink)
+    .operations.find(({ kind }) => kind === 'table-group-by');
+  const aggregate = topology.branches.find(({ sinkTopic }) => sinkTopic === 'out').operations.at(-1);
+  const processor = new KafkaStreamsTableGroupByProcessor();
+  const state = new Map();
+  const batches = new Map();
+  const source = { topic: aggregate.stateStore.sourceTopic, partition: 0, offset: 0n };
+  const message = (value) => ({ key: 'order', value, timestamp: 1n, headers: [] });
+  const process = (operation, values) => processor.processAggregate(operation, values, source, null,
+    batches, state, 'app', (topic) => topic);
+  for (const value of [42, {}, { oldValue: 'old' }, { newValue: 'new' }]) {
+    await assert.rejects(process(aggregate, [message(value)]), /invalid change value/u);
+  }
+  assert.deepEqual(await process(aggregate, [message(null), message({ oldValue: null, newValue: null })]), []);
+  const invalidSerde = { serialize: () => null };
+  for (const [field, error] of [['keySerde', /non-null key to null/u], ['valueSerde', /non-null value to null/u]]) {
+    const operation = { ...aggregate, stateStore: { ...aggregate.stateStore, [field]: invalidSerde } };
+    await assert.rejects(process(operation, [message({ oldValue: null, newValue: 'new' })]), error);
+  }
+  for (const field of ['groupKeySerde', 'groupValueSerde']) {
+    await assert.rejects(processor.processGroupBy({ ...mapping, [field]: invalidSerde }, [message('value')],
+      { ...source, topic: 'orders' }, null, batches, state, 'app'), /non-null value to null/u);
+  }
+});
+
+test('grouped table repartition serdes reject null encodings for non-null values', () => {
+  const failingSerde = { ...serde, serialize: (value) => value === 'invalid' ? null : serde.serialize(value) };
+  const builder = new KafkaStreamsBuilder();
+  builder.table('orders', serdes).groupBy((key, value) => ({ key, value }), {
+    keySerde: failingSerde, valueSerde: failingSerde, name: 'group',
+  }).count({ storeName: 'counts' }).toStream().to('out');
+  const mapping = builder.build().branches.find(({ internalSink }) => internalSink);
+  const mappingSerde = mapping.operations.find(({ kind }) => kind === 'table-group-by').stateStore.valueSerde;
+  for (const pair of [{ key: 'invalid', value: 'valid' }, { key: 'valid', value: 'invalid' }]) {
+    assert.throws(() => mappingSerde.serialize(pair), /serialized a non-null value to null/u);
+  }
+  assert.throws(() => mapping.sinkValueSerde.serialize({ oldValue: 'valid', newValue: 'invalid' }),
+    /serialized a non-null value to null/u);
+  const pair = { key: 'valid', value: 'valid' };
+  assert.deepEqual(mappingSerde.deserialize(mappingSerde.serialize(pair)), pair);
+});
+
+test('table updates, transforms and grouping ignore null keys without changing state', async () => {
+  const builder = new KafkaStreamsBuilder();
+  const table = builder.table('orders', { ...serdes, storeName: 'orders-store' });
+  table.mapValues((value) => value.toUpperCase(), { valueSerde: serde, storeName: 'upper' })
+    .toStream().to('upper-out');
+  table.groupBy((key, value) => ({ key, value }), { ...serdes, name: 'group' })
+    .count({ storeName: 'counts' }).toStream().to('counts-out');
+  const branches = builder.build().branches;
+  const transformBranch = branches.find(({ sinkTopic }) => sinkTopic === 'upper-out');
+  const update = transformBranch.operations.find(({ kind }) => kind === 'table-update');
+  const transform = transformBranch.operations.find(({ kind }) => kind === 'table-transform');
+  const group = branches.find(({ internalSink }) => internalSink).operations
+    .find(({ kind }) => kind === 'table-group-by');
+  const processor = new KafkaStreamsTableGroupByProcessor();
+  const state = new Map();
+  const batches = new Map();
+  const source = { topic: 'orders', partition: 0, offset: 0n };
+  const record = (key, value) => ({ key, value, timestamp: 1n, headers: [] });
+  const process = (operation, records) => processor.process(
+    operation, records, source, null, batches, state, 'app', (topic) => topic,
+  );
+  for (const operation of [update, transform, group]) {
+    assert.deepEqual(await process(operation, [record(null, 'ignored'), record(null, null)]), []);
+    assert.equal(batches.size, 0);
+    assert.equal(state.get(operation.stateStore.name)?.get(0)?.size, 0);
+  }
+  assert.deepEqual(await process(update, [record('order', 'one'), record('order', null)]),
+    [record('order', 'one'), record('order', null)]);
+  assert.deepEqual(await process(transform, [record('order', null)]), []);
+  assert.deepEqual(await process(transform, [record('order', 'one'), record('order', null)]),
+    [record('order', 'ONE'), record('order', null)]);
+  assert.deepEqual((await process(group, [record('order', 'one'), record('order', null)]))
+    .map(({ key, value }) => [key, value]), [
+    ['order', { oldValue: null, newValue: 'one' }],
+    ['order', { oldValue: 'one', newValue: null }],
+  ]);
+  for (const operation of [update, transform]) {
+    await assert.rejects(processor.process(operation, [], { ...source, topic: 'other' }, null,
+      batches, state, 'app', (topic) => topic), /received a record from other/u);
+  }
 });

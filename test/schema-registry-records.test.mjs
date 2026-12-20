@@ -81,3 +81,34 @@ test('versioned metadata and inherited rules survive Kafka record replay', async
   assert.equal((await restored.register('orders', next)).id, registered.id);
   assert.equal((await restored.getVersion('orders', 2)).ruleSet.domainRules[0].name, 'checkOrder');
 });
+
+test('Kafka record replay preserves contextual references and configuration overrides', async (t) => {
+  const store = new InMemoryRegistryStore();
+  const service = new SchemaRegistryService({ store, modeMutability: true });
+  t.after(() => service.close());
+  const detail = { type: 'record', name: 'Detail', namespace: 'shop', fields: [{ name: 'id', type: 'string' }] };
+  const order = { type: 'record', name: 'Order', fields: [{ name: 'detail', type: 'shop.Detail' }] };
+  const referenced = { schemaType: 'AVRO', schema: JSON.stringify(order),
+    references: [{ name: 'shop.Detail', subject: 'details', version: 1 }] };
+  await service.register(':team:details', { schemaType: 'AVRO', schema: JSON.stringify(detail) });
+  await service.putConfig({ compatibilityLevel: 'FULL', overrideRuleSet: { enableAt: 'SERVER',
+    domainRules: [{ name: 'checkOrder', type: 'CEL', expr: 'true' }] } }, ':team:orders');
+  const registered = await service.register(':team:orders', referenced);
+  await service.putMode('READONLY', ':team:');
+
+  const state = await store.read((value) => structuredClone(value));
+  const replayed = createRegistryState();
+  for (const { key, value } of recordsForRegistryState(state)) {
+    applyRegistryRecord(replayed, key, value ?? undefined, undefined);
+  }
+  const restored = new SchemaRegistryService({ store: new InMemoryRegistryStore(replayed), modeMutability: true });
+  t.after(() => restored.close());
+  const { createTs: restoredCreated, ...restoredVersion } = await restored.getVersion(':team:orders', 1);
+  const { createTs: originalCreated, ...originalVersion } = await service.getVersion(':team:orders', 1);
+  assert.deepEqual(restoredVersion, originalVersion);
+  assert.ok(Number.isSafeInteger(restoredCreated) && Number.isSafeInteger(originalCreated));
+  assert.deepEqual(await restored.getConfig(':team:orders'), await service.getConfig(':team:orders'));
+  assert.equal(await restored.getMode(':team:'), 'READONLY');
+  assert.equal((await restored.lookup(':team:orders', referenced)).id, registered.id);
+  assert.deepEqual(await restored.getReferencedBy(':team:details', 1), [registered.id]);
+});

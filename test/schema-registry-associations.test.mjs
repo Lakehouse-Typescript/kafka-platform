@@ -66,6 +66,43 @@ test('association updates validate lifecycle and protect frozen subjects', async
   await assert.rejects(service.deleteAssociations('id'), SchemaRegistryError);
 });
 
+test('association previews reject incompatible schemas without changing the registry', async (t) => {
+  const service = serviceFor(t);
+  const resource = { resourceName: 'orders', resourceNamespace: 'cluster', resourceId: 'id' };
+  const subject = ':.cluster:orders-value';
+  const original = await service.register(subject, schema);
+  const incompatible = { ...schema, schema: JSON.stringify({
+    type: 'record', name: 'Order', fields: [{ name: 'id', type: 'int' }],
+  }) };
+  await assert.rejects(
+    service.createAssociation({ ...resource, associations: [{ schema: incompatible }] }, { dryRun: true }),
+    (error) => error instanceof SchemaRegistryError && error.errorCode === 409,
+  );
+  assert.deepEqual(await service.getAssociationsByResourceId('id'), []);
+  assert.equal((await service.getVersion(subject, 'latest')).id, original.id);
+  assert.deepEqual(await service.listVersions(subject), [1]);
+});
+
+test('concurrent associations preserve resource and subject uniqueness', async (t) => {
+  const service = serviceFor(t);
+  for (const subject of ['one', 'two', 'shared', ':.cluster:orders-value']) {
+    await service.register(subject, schema);
+  }
+  const race = async (requests, code) => {
+    const results = await Promise.allSettled(requests.map((request) => service.createAssociation(request)));
+    assert.equal(results.filter(({ status }) => status === 'fulfilled').length, 1);
+    const failed = results.find(({ status }) => status === 'rejected');
+    assert.equal(failed.reason.errorCode, code);
+  };
+  const resource = { resourceName: 'orders', resourceNamespace: 'cluster' };
+  await race(['one', 'two'].map((subject) => ({ ...resource, resourceId: 'same',
+    associations: [{ subject, lifecycle: 'WEAK' }] })), 40903);
+  await race(['a', 'b'].map((resourceId) => ({ ...resource, resourceId,
+    associations: [{ subject: 'shared', lifecycle: 'WEAK' }] })), 40904);
+  await race(['c', 'd'].map((resourceId) => ({ ...resource, resourceId,
+    associations: [{ lifecycle: 'STRONG' }] })), 40905);
+});
+
 test('association lookups retain links to deleted versions without returning a missing schema', async (t) => {
   const service = serviceFor(t);
   await service.register('shared', schema);

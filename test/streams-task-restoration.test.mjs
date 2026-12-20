@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { kafkaStreamsStringSerde as serde } from '../dist/streams/serde.js';
 import { timestampedValue } from '../dist/streams/streams-runtime-utils.js';
+import {
+  kafkaStreamsLocalStateStoreSnapshotPath, restoreKafkaStreamsLocalStateStorePartitions,
+} from '../dist/streams/streams-local-state-store.js';
 import { KafkaStreamsRestoreListenerRuntime } from '../dist/streams/streams-restore-listener-runtime.js';
 import {
   prepareKafkaStreamsStateStoreRestoreWithLogging, refreshKafkaStreamsInactiveTaskState,
@@ -68,9 +71,11 @@ test('inactive tasks resume and update their own changelog partitions', async (t
     },
   };
   const options = {
-    applicationId: 'app', stateDirectory: directory, stateStores: [stateStore, { ...stateStore, name: 'unlogged', loggingEnabled: false }],
+    applicationId: 'app', stateDirectory: directory, stateStores: [
+      stateStore, { ...stateStore, name: 'unlogged', loggingEnabled: false }, { ...stateStore, name: 'unassigned' },
+    ],
     topology: { branches: [branch] }, mapping: { branchIds: [0] },
-    stateStoreSourceBranches: new Map([['counts', [branch]], ['unlogged', [branch]]]),
+    stateStoreSourceBranches: new Map([['counts', [branch]], ['unlogged', [branch]], ['unassigned', []]]),
     membership: { standbyTasks: new Set(['0_1']), warmupTasks: new Set(['0_2']), assignedTaskIds: new Set() },
     stateStoreChangelogOffsets: new Map([['counts', new Map([[1, 1n]])]]),
     stateStoreSnapshotOffsets: new Map(),
@@ -90,4 +95,97 @@ test('inactive tasks resume and update their own changelog partitions', async (t
   assert.equal(options.stateValues.get('counts').get(2).get('62').value, 'other');
   assert.deepEqual(actions.filter(([kind]) => kind === 'batch').map((entry) => entry.slice(1)),
     [[1, '0_1', 1n, 1n, 2n], [2, '0_2', 0n, 1n, 1n]]);
+});
+
+test('active and standby tasks restore from the changelog when local snapshots fail', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'kafka-restore-fallback-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  for (const standby of [false, true]) {
+    const stateDirectory = join(root, standby ? 'standby' : 'active');
+    const stateStore = { name: 'counts', sourceTopic: 'orders', keySerde: serde,
+      valueSerde: { ...serde, serialize: () => null } };
+    const path = kafkaStreamsLocalStateStoreSnapshotPath(stateDirectory, 'app', 'counts', 0);
+    await mkdir(dirname(path), { recursive: true });
+    await writeFile(path, '{');
+    const topic = 'app-counts-changelog';
+    const partition = { topic, partition: 0 };
+    let position = 0n;
+    const consumer = {
+      async endOffsets() { return [{ ...partition, offset: 1n }]; },
+      async beginningOffsets() { return [{ ...partition, offset: 0n }]; },
+      async assign() {},
+      async seekToBeginning() { position = 0n; },
+      async seek(_partition, offset) { position = offset; },
+      async position() { return position; },
+      async poll() {
+        position = 1n;
+        return [{ ...partition, offset: 0n, key: Buffer.from('a'),
+          value: timestampedValue(Buffer.from('value'), 5n), headers: [] }];
+      },
+    };
+    const branch = {};
+    const logs = [];
+    const options = {
+      applicationId: 'app', stateDirectory, stateStore, stateStores: [stateStore], partitions: [partition],
+      topology: { branches: [branch] }, mapping: { branchIds: [0] },
+      stateStoreSourceBranches: new Map([['counts', [branch]]]),
+      membership: { standbyTasks: new Set(['0_0']), warmupTasks: new Set(), assignedTaskIds: new Set() },
+      stateValues: new Map(), stateStoreChangelogOffsets: new Map(), stateStoreSnapshotOffsets: new Map(),
+      topicIds: new Map(), consumer, restoreListeners: new KafkaStreamsRestoreListenerRuntime(),
+      onLog: (event) => logs.push(event), physicalTopicName: (name) => name, signal: new AbortController().signal,
+    };
+    if (standby) {
+      await refreshKafkaStreamsInactiveTaskState(options, options.signal);
+    } else {
+      await restoreKafkaStreamsStateStoreWithLogging(options);
+    }
+    assert.equal(options.stateValues.get('counts').get(0).get('61').value, 'value');
+    assert.equal(options.stateStoreChangelogOffsets.get('counts').get(0), 1n);
+    assert.equal(logs.length, 2);
+    assert.match(logs[0].message, /snapshot JSON is malformed/u);
+    assert.match(logs[1].message, /could not write the local snapshot/u);
+    assert.match(logs[1].cause.message, /serialized a live snapshot value to null/u);
+  }
+});
+
+test('cancelled restoration suspends each active partition with its restored count', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'kafka-restore-cancel-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const partitions = [0, 1].map((partition) => ({ topic: 'app-counts-changelog', partition }));
+  const positions = new Map([[0, 0n], [1, 0n]]);
+  const controller = new AbortController();
+  const failure = new Error('restore cancelled');
+  const events = [];
+  const listeners = new KafkaStreamsRestoreListenerRuntime();
+  listeners.setStateRestoreListener({
+    onRestoreStart: ({ partition }) => events.push(['start', partition]),
+    onBatchRestored: ({ partition }, _store, _offset, count) => events.push(['batch', partition, count]),
+    onRestoreEnd: ({ partition }) => events.push(['end', partition]),
+    onRestoreSuspended: ({ partition }, _store, count) => events.push(['suspend', partition, count]),
+  });
+  let polls = 0;
+  const consumer = {
+    endOffsets: async (parts) => parts.map((part) => ({ ...part, offset: 2n })),
+    beginningOffsets: async (parts) => parts.map((part) => ({ ...part, offset: 0n })),
+    assign: async () => {},
+    seekToBeginning: async () => {},
+    position: async ({ partition }) => positions.get(partition),
+    poll: async () => {
+      if (polls++ > 0) {
+        controller.abort(failure);
+        throw failure;
+      }
+      positions.set(0, 1n);
+      return [{ ...partitions[0], offset: 0n, key: Buffer.from('a'),
+        value: timestampedValue(Buffer.from('value'), 1n), headers: [] }];
+    },
+  };
+  await assert.rejects(restoreKafkaStreamsLocalStateStorePartitions({
+    consumer, stateDirectory: directory, applicationId: 'app', stateStore: { name: 'counts', keySerde: serde, valueSerde: serde },
+    changelogTopicId: null, partitions, signal: controller.signal, restoreListeners: listeners,
+    onInvalidSnapshot: () => assert.fail('Unexpected invalid snapshot'),
+  }), (error) => error === failure);
+  assert.deepEqual(events, [
+    ['start', 0], ['start', 1], ['batch', 0, 1n], ['suspend', 0, 1n], ['suspend', 1, 0n],
+  ]);
 });

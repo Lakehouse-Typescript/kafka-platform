@@ -69,6 +69,21 @@ test('JSON Schema validates each supported dialect and reports invalid reference
     schemaType: 'JSON', schema: '42', references: [] }]), /Invalid JSON Schema reference/u);
 });
 
+test('JSON Schema references can be shared across dependencies when their definitions agree', () => {
+  const common = { name: 'common.json', subject: 'common', version: 1, schemaType: 'JSON', references: [],
+    schema: JSON.stringify({ type: 'string', maxLength: 10 }) };
+  const dependent = { name: 'order.json', subject: 'order', version: 1, schemaType: 'JSON', references: [common],
+    schema: JSON.stringify({ type: 'object', properties: { id: { $ref: 'common.json' } } }) };
+  const parsed = parse({ $ref: 'order.json' }, [dependent, common]);
+  const id = provider.toLogicalSchema(parsed, 'V2').root.fields[0].schema;
+  assert.equal(id.type, 'VARCHAR');
+  assert.equal(id.length, 10);
+
+  const conflicting = { ...common, subject: 'other-common', schema: JSON.stringify({ type: 'integer' }) };
+  assert.throws(() => parse({ $ref: 'order.json' }, [dependent, conflicting]),
+    /Conflicting JSON Schema references named 'common.json'/u);
+});
+
 test('JSON logical unions use unique discriminators and fall back to titles', () => {
   const branch = (title, properties) => ({ title, type: 'object', properties });
   const tagged = parse({ oneOf: [

@@ -1,9 +1,12 @@
 const kerberosOid = Buffer.from([0x2a, 0x86, 0x48, 0x86, 0xf7, 0x12, 0x01, 0x02, 0x02]);
 
 export const native = {
-  calls: [], handlers: new Map(), names: new Map(), contexts: new Map(), missing: new Set(), failLoads: false,
+  calls: [], libraries: [], handlers: new Map(), names: new Map(), contexts: new Map(), missing: new Set(),
+  unavailableLibraries: new Set(), failLoads: false,
   reset() {
     this.calls.length = 0;
+    this.libraries.length = 0;
+    this.unavailableLibraries.clear();
     this.handlers.clear();
     this.names.clear();
     this.contexts.clear();
@@ -86,8 +89,9 @@ function invoke(name, args) {
 }
 
 const runtime = {
-  load() {
-    if (native.failLoads) { throw new Error('Library unavailable'); }
+  load(name) {
+    native.libraries.push(name);
+    if (native.failLoads || native.unavailableLibraries.has(name)) { throw new Error('Library unavailable'); }
     return {
       func(name) {
         if (native.missing.has(name)) { throw new Error('Symbol unavailable'); }

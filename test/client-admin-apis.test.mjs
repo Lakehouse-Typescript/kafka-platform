@@ -820,7 +820,7 @@ test('Kafka client routes delegation-token APIs through bootstrap when metadata 
     throttleTimeMs: 0,
     errorCode: 0,
     principalType: 'User',
-    principalName: 'alice',
+    principalName: 'user03',
     requesterPrincipalType: 'User',
     requesterPrincipalName: 'admin',
     issueTimestampMs: 10n,
@@ -841,7 +841,7 @@ test('Kafka client routes delegation-token APIs through bootstrap when metadata 
     }) };}
     if (apiKey === 41) {return { body: encodeDescribeDelegationTokenResponse(apiVersion, {
       throttleTimeMs: 0, errorCode: 0, tokens: [{
-        principalType: 'User', principalName: 'alice',
+        principalType: 'User', principalName: 'user03',
         requesterPrincipalType: 'User', requesterPrincipalName: 'admin',
         issueTimestamp: 10n, expiryTimestamp: 20n, maxTimestamp: 30n,
         tokenId: 'token-a', hmac: Uint8Array.of(1, 2, 3), renewers: [],
@@ -853,14 +853,14 @@ test('Kafka client routes delegation-token APIs through bootstrap when metadata 
   assert.equal((await client.createDelegationToken({ renewers: [], maxLifetimeMs: 50n })).tokenId, 'token-a');
   assert.equal((await client.renewDelegationToken({ hmac: Uint8Array.of(1), renewPeriodMs: 10n })).expiryTimestampMs, 40n);
   assert.equal((await client.expireDelegationToken({ hmac: Uint8Array.of(1), expiryTimePeriodMs: 5n })).expiryTimestampMs, 15n);
-  assert.equal((await client.describeDelegationTokens()).tokens[0]?.principalName, 'alice');
+  assert.equal((await client.describeDelegationTokens()).tokens[0]?.principalName, 'user03');
   assert.deepEqual(requests.map(({ apiKey }) => apiKey), [3, 38, 3, 39, 3, 40, 3, 41]);
 
   await assert.rejects(client.alterUserScramCredentials({
     upsertions: [{ name: '', password: 'secret', mechanism: 'SCRAM-SHA-256' }],
   }), /credential name, password, or iteration count is invalid/u);
   await assert.rejects(client.alterUserScramCredentials({
-    upsertions: [{ name: 'alice', password: 'secret', mechanism: 'SCRAM-SHA-256', iterations: 4095 }],
+    upsertions: [{ name: 'user03', password: 'secret', mechanism: 'SCRAM-SHA-256', iterations: 4095 }],
   }), /credential name, password, or iteration count is invalid/u);
 });
 

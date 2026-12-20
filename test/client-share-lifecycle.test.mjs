@@ -39,6 +39,35 @@ test('share polls and record iteration cancel while waiting for an assignment', 
   assert.deepEqual(await consumer.poll({ maxWaitMs: 0 }), []);
 });
 
+test('closing a share consumer ends an active record iterator', async () => {
+  const { consumer } = fixture();
+  const metadata = consumer.client.fetchMetadata;
+  const started = Promise.withResolvers();
+  consumer.client.fetchMetadata = async (...args) => {
+    started.resolve();
+    return metadata(...args);
+  };
+  try {
+    await consumer.subscribe(['orders']);
+    const iterator = consumer.records({ maxWaitMs: 5_000 });
+    const next = iterator.next();
+    await started.promise;
+    await consumer.close();
+    assert.deepEqual(await next, { value: undefined, done: true });
+  } finally {
+    await consumer.close();
+  }
+});
+
+test('share polls return after the assignment wait expires', async (t) => {
+  const { consumer } = fixture();
+  t.after(() => consumer.close());
+  const metadata = t.mock.method(consumer.client, 'fetchMetadata');
+  await consumer.subscribe(['orders']);
+  assert.deepEqual(await consumer.poll({ maxWaitMs: 100 }), []);
+  assert.ok(metadata.mock.callCount() >= 2);
+});
+
 test('share consumers leave after the poll interval and rejoin on the next poll', async (t) => {
   const { consumer, requests, state } = fixture({ maxPollIntervalMs: 15 });
   t.after(() => consumer.close());
@@ -73,4 +102,59 @@ test('share membership errors propagate and a later poll retries the heartbeat',
   await consumer.unsubscribe();
   assert.deepEqual(consumer.subscription(), []);
   assert.equal(requests.at(-1).memberEpoch, -1);
+});
+
+test('background share heartbeat failures surface once and polling resumes', async (t) => {
+  const { consumer, requests, state } = fixture();
+  t.after(() => consumer.close());
+  state.interval = 20;
+  const heartbeat = consumer.client.shareGroupHeartbeat;
+  const failed = Promise.withResolvers();
+  consumer.client.shareGroupHeartbeat = async (request) => {
+    const response = await heartbeat(request);
+    if (response.errorCode !== 0) {failed.resolve();}
+    return response;
+  };
+  await consumer.subscribe(['orders']);
+  await consumer.poll({ maxWaitMs: 0 });
+  state.errors.push(29);
+  const watchdog = setTimeout(() => failed.reject(new Error('Heartbeat did not run')), 5_000);
+  try {
+    await failed.promise;
+    await consumer.heartbeatInFlight?.catch(() => undefined);
+    await assert.rejects(consumer.poll({ maxWaitMs: 0 }), (error) =>
+      error instanceof KafkaBrokerError && error.errorCode === 29);
+    assert.deepEqual(await consumer.poll({ maxWaitMs: 0 }), []);
+    assert.ok(requests.length >= 3);
+  } finally {
+    clearTimeout(watchdog);
+    consumer.client.shareGroupHeartbeat = heartbeat;
+  }
+});
+
+test('a failed share poll-timeout leave is retried before the next membership', async (t) => {
+  const { consumer, requests, state } = fixture({ maxPollIntervalMs: 15 });
+  t.after(() => consumer.close());
+  const left = Promise.withResolvers();
+  let leaves = 0;
+  state.onLeave = () => {
+    leaves += 1;
+    if (leaves === 2) {left.resolve();}
+  };
+  await consumer.subscribe(['orders']);
+  await consumer.poll({ maxWaitMs: 0 });
+  const original = requests[0].memberId;
+  state.errors.push(29, 0);
+  const watchdog = setTimeout(() => left.reject(new Error('Leave was not retried')), 5_000);
+  try {
+    await left.promise;
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(requests.slice(1).map(({ memberEpoch }) => memberEpoch), [-1, -1]);
+    await assert.rejects(consumer.poll({ maxWaitMs: 0 }), (error) =>
+      error instanceof KafkaBrokerError && error.errorCode === 29);
+    assert.deepEqual(await consumer.poll({ maxWaitMs: 0 }), []);
+    assert.notEqual(requests.at(-1).memberId, original);
+  } finally {
+    clearTimeout(watchdog);
+  }
 });

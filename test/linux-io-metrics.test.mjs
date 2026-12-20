@@ -1,9 +1,13 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import test from 'node:test';
 import { KafkaLinuxIoMetricsReporter } from '../dist/broker/linux-io-metrics.js';
+import { KafkaBrokerServer } from '../dist/broker/server.js';
+import { formatKafkaStorage } from '../dist/storage/storage-format.js';
 
 const sample = [
   'rchar: 10', 'wchar: 20', 'syscr: 3', 'syscw: 4', 'read_bytes: 50',
@@ -54,5 +58,35 @@ test('Linux I/O metrics handle collection, shutdown and invalid readings', {
   read = async () => { throw new Error('process I/O unavailable'); };
   reporter.start();
   await nextTurn();
+  assert.equal(reporter.enabled, false);
+});
+
+test('a broker publishes Linux I/O metrics and stops its reporter on close', {
+  skip: process.platform !== 'linux', timeout: 30_000,
+}, async (t) => {
+  try {await fs.access('/proc/self/io');} catch {t.skip('Process I/O metrics are unavailable'); return;}
+  const root = await fs.mkdtemp(join(tmpdir(), 'kafka-broker-metrics-'));
+  const logDirectory = join(root, 'store');
+  let broker;
+  t.after(async () => {await broker?.close(); await fs.rm(root, { recursive: true, force: true });});
+  await formatKafkaStorage({ logDirectory, clusterId: 'AQEBAQEBAQEBAQEBAQEBAQ', nodeId: 1 });
+  let received;
+  const metric = new Promise((resolve) => {received = resolve;});
+  broker = new KafkaBrokerServer({
+    logDirectory, nodeId: 1, host: '127.0.0.1', port: 0, controlledShutdownEnable: false,
+    onMetric: (event) => {if (event.name === 'linux-disk-rchar') {received(event);}},
+  });
+  await broker.start();
+  let timeout;
+  try {
+    const event = await Promise.race([metric, new Promise((_resolve, reject) => {
+      timeout = setTimeout(() => reject(new Error('Broker I/O metrics were not reported')), 5_000);
+    })]);
+    assert.equal(event.tags.brokerId, '1');
+    assert.ok(event.value >= 0);
+  } finally {clearTimeout(timeout);}
+  const reporter = broker.linuxIoMetricsReporter;
+  assert.equal(reporter.enabled, true);
+  await broker.close();
   assert.equal(reporter.enabled, false);
 });

@@ -67,7 +67,7 @@ import {
   encodeDescribeClusterRequest,
   describeClusterControllerEndpoint,
 } from '../dist/protocol/describe-cluster.js';
-import { decodeProduceResponse, encodeProduceRequest } from '../dist/protocol/produce.js';
+import { decodeProduceResponse, encodeProduceRequest, encodeRecordBatch } from '../dist/protocol/produce.js';
 import { controllerTestTls } from './fixtures/controller-tls.mjs';
 import {
   decodeHeartbeatResponse,
@@ -384,6 +384,24 @@ test('broker rejects duplicate startup and restarts after repeated shutdown', as
   await broker.close();
 });
 
+test('broker can restart after shutdown reports a lifecycle failure', async (t) => {
+  const { broker, createClient } = await startBroker(t);
+  const stop = broker.runtime.stopBrokerLifecycle.bind(broker.runtime);
+  const failure = new Error('controlled shutdown failed');
+  broker.runtime.stopBrokerLifecycle = async () => {throw failure;};
+  try {
+    await assert.rejects(broker.close(), (error) => error === failure);
+    assert.equal(broker.address, undefined);
+    assert.equal(broker.controllerAddress, undefined);
+  } finally {
+    broker.runtime.stopBrokerLifecycle = stop;
+  }
+
+  const address = await broker.start();
+  const client = createClient({ brokers: [`${address.host}:${address.port}`] });
+  assert.ok(await client.fetchMetadata());
+});
+
 test('broker reports request traffic and failure details through its request observer', async (t) => {
   const events = [];
   const { address, client } = await startBroker(t, {
@@ -422,6 +440,28 @@ test('broker reports request traffic and failure details through its request obs
   assert.equal(failedEvent.responseBytes, 0);
   assert.equal(failedEvent.succeeded, false);
   assert.ok(failedEvent.failure instanceof Error);
+});
+
+test('request logging continues when request observers fail', async (t) => {
+  const logs = [];
+  let observed = 0;
+  const { broker, client } = await startBroker(t, {
+    onLog: (event) => logs.push(event),
+    onRequest(event) {
+      if (event.apiKey !== 3) {return;}
+      observed += 1;
+      if (observed === 1) {throw new Error('observer failed');}
+      if (observed === 2) {return Promise.reject(new Error('observer rejected'));}
+    },
+  });
+  broker.brokerLoggerManager.apply([{ name: 'kafka.request.logger', operation: 0, value: 'DEBUG' }]);
+  for (let index = 0; index < 3; index += 1) {
+    assert.ok(await client.fetchMetadata());
+  }
+  assert.ok(observed >= 3);
+  const requests = logs.filter(({ loggerName, message }) => loggerName === 'kafka.request.logger' && /API 3 v/u.test(message));
+  assert.equal(requests.length, observed);
+  assert.ok(requests.every(({ message, level }) => level === 'debug' && /completed.*request \d+ B, response \d+ B/u.test(message)));
 });
 
 test('controller traffic remains available while the broker drains', async (t) => {
@@ -1799,10 +1839,14 @@ test('broker records follower progress, advances the high watermark, and removes
   const isrUpdates = [];
   const originalSubmit = broker.submitInSyncReplicaChange;
   const originalMetadataLookup = logManager.getTopicPartitionMetadata.bind(logManager);
+  const originalPartitionMetadataLookup = logManager.getTopicPartitionMetadataForPartition.bind(logManager);
   const key = broker.replicaPartitionKey('replica-progress', 0, logManager);
   logManager.getTopicPartitionMetadata = (topic) => topic === 'replica-progress'
     ? [metadata]
     : originalMetadataLookup(topic);
+  logManager.getTopicPartitionMetadataForPartition = (topic, partition) => topic === 'replica-progress' && partition === 0
+    ? metadata
+    : originalPartitionMetadataLookup(topic, partition);
   broker.partitionLeaderEpochs.set(key, metadata.leaderEpoch);
   broker.partitionFirstSeenAt.set(key, Date.now() - broker.replicaLagTimeMaxMs - 1);
   broker.replicaLastCaughtUpTimes.set(key, new Map([[2, Date.now() - broker.replicaLagTimeMaxMs - 1]]));
@@ -1824,6 +1868,7 @@ test('broker records follower progress, advances the high watermark, and removes
   } finally {
     broker.submitInSyncReplicaChange = originalSubmit;
     logManager.getTopicPartitionMetadata = originalMetadataLookup;
+    logManager.getTopicPartitionMetadataForPartition = originalPartitionMetadataLookup;
   }
 });
 
@@ -1850,10 +1895,14 @@ test('broker lets an out-of-sync follower rejoin ISR while writes continue', asy
   const isrUpdates = [];
   const originalSubmit = broker.submitInSyncReplicaChange;
   const originalMetadataLookup = logManager.getTopicPartitionMetadata.bind(logManager);
+  const originalPartitionMetadataLookup = logManager.getTopicPartitionMetadataForPartition.bind(logManager);
   const originalRegistration = logManager.getBrokerRegistration.bind(logManager);
   logManager.getTopicPartitionMetadata = (topic) => topic === 'replica-rejoin'
     ? [metadata]
     : originalMetadataLookup(topic);
+  logManager.getTopicPartitionMetadataForPartition = (topic, partition) => topic === 'replica-rejoin' && partition === 0
+    ? metadata
+    : originalPartitionMetadataLookup(topic, partition);
   broker.submitInSyncReplicaChange = async (_topic, _topicId, _partition, _metadata, newIsr) => {
     isrUpdates.push([...newIsr]);
   };
@@ -1861,7 +1910,7 @@ test('broker lets an out-of-sync follower rejoin ISR while writes continue', asy
     ? { fenced: false, inControlledShutdown: false }
     : originalRegistration(brokerId);
   try {
-    await broker.recordFollowerFetch('replica-rejoin', 0, 2, -1n, 9n, 0n, metadata, log, logManager);
+    await broker.recordFollowerFetch('replica-rejoin', 0, 2, -1n, 8n, 0n, metadata, log, logManager);
     assert.equal(log.highWatermark, 10n);
     assert.deepEqual(isrUpdates, []);
 
@@ -1872,6 +1921,7 @@ test('broker lets an out-of-sync follower rejoin ISR while writes continue', asy
   } finally {
     broker.submitInSyncReplicaChange = originalSubmit;
     logManager.getTopicPartitionMetadata = originalMetadataLookup;
+    logManager.getTopicPartitionMetadataForPartition = originalPartitionMetadataLookup;
     logManager.getBrokerRegistration = originalRegistration;
   }
 });
@@ -1919,6 +1969,7 @@ test('broker offset wait helpers honor replica progress, aborts, and deadlines',
   const logManager = {
     getTopicId: () => topicId,
     getTopicPartitionMetadata: () => [{ isr: [1, 2] }],
+    getTopicPartitionMetadataForPartition: () => ({ isr: [1, 2] }),
     dataGeneration: 8,
     async waitForDataAfter(generation) {
       assert.equal(generation, 8);
@@ -2009,6 +2060,28 @@ test('broker submits ISR changes to the controller and skips missing voter or pa
     };
     await broker.submitInSyncReplicaChange('isr-submit-orders', topicId, 0, metadata, metadata.isr, [], logManager);
     assert.equal(requests.length, 3);
+
+    const originalLookup = logManager.getTopicPartitionMetadataForPartition;
+    const originalWait = logManager.waitForDataAfter;
+    let replayed = false;
+    let waits = 0;
+    logManager.getTopicPartitionMetadataForPartition = function lookupAfterReplay(...args) {
+      return replayed ? originalLookup.apply(this, args) : undefined;
+    };
+    logManager.waitForDataAfter = async function waitForMetadataReplay(generation, timeoutMs) {
+      assert.equal(generation, this.dataGeneration);
+      assert.ok(timeoutMs > 0 && timeoutMs <= 5_000);
+      waits += 1;
+      replayed = true;
+    };
+    try {
+      await broker.submitInSyncReplicaChange('isr-submit-orders', topicId, 0, metadata, metadata.isr, [], logManager);
+      assert.equal(waits, 1);
+      assert.equal(requests.length, 4);
+    } finally {
+      logManager.getTopicPartitionMetadataForPartition = originalLookup;
+      logManager.waitForDataAfter = originalWait;
+    }
   } finally {
     KafkaRaftPeerClient.prototype.alterPartition = originalAlterPartition;
   }
@@ -2858,20 +2931,21 @@ test('Produce handler reports authorization, topic, leader, and storage outcomes
   }
 
   const originalRefreshInSyncReplicas = broker.refreshInSyncReplicas;
-  let metadataReads = 0;
+  const originalPartitionMetadata = logManager.getTopicPartitionMetadataForPartition;
+  let partitionMetadataReads = 0;
   broker.refreshInSyncReplicas = async () => {};
-  logManager.getTopicPartitionMetadata = (topicName) => {
-    if (topicName !== 'produce-coverage') {return originalMetadata.call(logManager, topicName);}
-    const current = originalMetadata.call(logManager, topicName)[0];
+  logManager.getTopicPartitionMetadataForPartition = (topicName, partition) => {
+    const current = originalPartitionMetadata.call(logManager, topicName, partition);
+    if (topicName !== 'produce-coverage') {return current;}
     assert.ok(current);
-    metadataReads += 1;
-    return metadataReads === 1 ? [current] : [{ ...current, leaderId: 42 }];
+    partitionMetadataReads += 1;
+    return { ...current, leaderId: 42 };
   };
   try {
     assert.equal((await invoke(9))?.topics[0]?.partitions[0]?.errorCode, 6);
-    assert.equal(metadataReads, 2);
+    assert.equal(partitionMetadataReads, 1);
   } finally {
-    logManager.getTopicPartitionMetadata = originalMetadata;
+    logManager.getTopicPartitionMetadataForPartition = originalPartitionMetadata;
     broker.refreshInSyncReplicas = originalRefreshInSyncReplicas;
   }
 
@@ -3304,6 +3378,11 @@ test('broker bounds Fetch reads before loading data when maxBytes is large', asy
 test('single-node broker acquires and acknowledges share records through the share state service', async (t) => {
   const { client } = await startBroker(t);
   await client.connect();
+  const reset = await client.incrementalAlterConfigs({ resources: [{
+    resourceType: 32, resourceName: 'share-readers',
+    configs: [{ name: 'share.auto.offset.reset', operation: 0, value: 'earliest' }],
+  }] });
+  assert.equal(reset.responses[0]?.errorCode, 0);
   await client.createTopics({ topics: [{ name: 'orders', numPartitions: 1, replicationFactor: 1 }] });
   await client.send({ topic: 'orders', messages: [{ key: 'order-2', value: 'ready', partition: 0 }] });
   const joined = await client.shareGroupHeartbeat({
@@ -3667,6 +3746,129 @@ test('FindCoordinator routes transactional IDs to their transaction-state partit
   const groupCoordinator = decodeFindCoordinatorResponse(6, groupResponse.body).coordinators[0];
   assert.equal(groupCoordinator?.errorCode, 0);
   assert.equal(groupCoordinator?.nodeId, 2);
+});
+
+test('FindCoordinator requests missing internal topics with the broker configuration', async (t) => {
+  const { broker, client } = await startBroker(t, {
+    offsetsTopicPartitions: 2,
+    transactionStateTopicPartitions: 3,
+  });
+  await client.connect();
+  const logManager = broker.logManager;
+  assert.ok(logManager);
+  const internalTopics = new Set(['__consumer_offsets', '__transaction_state', '__share_group_state']);
+  const getTopic = logManager.getTopic;
+  const getPartitions = logManager.getTopicPartitionMetadata;
+  const createTopicIfAbsent = logManager.createTopicIfAbsent;
+  const creations = [];
+  logManager.getTopic = function (name) {
+    return internalTopics.has(name) ? undefined : getTopic.call(this, name);
+  };
+  logManager.getTopicPartitionMetadata = function (name) {
+    return internalTopics.has(name) ? [] : getPartitions.call(this, name);
+  };
+  logManager.createTopicIfAbsent = async function (...args) {
+    creations.push(args);
+    return { committed: true };
+  };
+  try {
+    const topicId = Buffer.alloc(16, 1).toString('base64url');
+    for (const [keyType, key] of [[0, 'group'], [1, 'transaction'], [2, `group:${topicId}:0`]]) {
+      const response = await client.requestBootstrapBroker(
+        10, { minimum: 6, maximum: 6 }, encodeFindCoordinatorRequest(6, { keys: [key], keyType }),
+      );
+      assert.equal(decodeFindCoordinatorResponse(6, response.body).coordinators[0]?.errorCode, 15);
+    }
+    assert.deepEqual(creations.map((args) => args.slice(0, 4)), [
+      ['__consumer_offsets', 2, 10_000, 1],
+      ['__transaction_state', 3, 10_000, 1],
+      ['__share_group_state', 50, 10_000, 1],
+    ]);
+    assert.deepEqual(creations[2][5], new Map([['cleanup.policy', 'delete'], ['retention.ms', '-1']]));
+  } finally {
+    logManager.getTopic = getTopic;
+    logManager.getTopicPartitionMetadata = getPartitions;
+    logManager.createTopicIfAbsent = createTopicIfAbsent;
+  }
+});
+
+test('local fetches retain transactional records across a broker restart', async (t) => {
+  const { broker, client, createClient } = await startBroker(t);
+  const topic = 'restart-fetch-isolation';
+  await client.connect();
+  const created = await client.createTopics({ topics: [{ name: topic, numPartitions: 1, replicationFactor: 1 }] });
+  assert.equal(created.topics[0]?.errorCode, 0);
+  const producer = createClient({ transactionalId: 'restart-fetch-producer' });
+  await producer.connect();
+  producer.beginTransaction();
+  await producer.send({ topic, messages: [
+    { value: 'committed-1', partition: 0 }, { value: 'committed-2', partition: 0 },
+  ] });
+  await producer.commitTransaction();
+  producer.beginTransaction();
+  await producer.send({ topic, messages: [{ value: 'aborted', partition: 0 }] });
+  await producer.abortTransaction();
+
+  async function checkFetch(reader, phase) {
+    const body = encodeFetchRequest(12, {
+      maxWaitMs: 0, minBytes: 0, maxBytes: 1_000_000,
+      topics: [{ name: topic, partitions: [{ partitionIndex: 0, fetchOffset: 0n, maxBytes: 1_000_000 }] }],
+    });
+    const response = await reader.requestBootstrapBroker(1, { minimum: 12, maximum: 12 }, body);
+    const partition = decodeFetchResponse(12, response.body).topics[0]?.partitions[0];
+    assert.equal(partition?.errorCode, 0);
+    assert.equal(partition?.preferredReadReplica, -1);
+    assert.ok(partition?.records?.byteLength);
+
+    for (const isolationLevel of ['read_uncommitted', 'read_committed']) {
+      const expected = ['committed-1', 'committed-2', ...(isolationLevel === 'read_uncommitted' ? ['aborted'] : [])];
+      const consumer = reader.consumer({
+        groupId: `${topic}-${phase}-${isolationLevel}`, isolationLevel, autoOffsetReset: 'earliest',
+        enableAutoCommit: false, fetchMaxWaitMs: 50,
+      });
+      try {
+        consumer.subscribe([topic]);
+        const values = [];
+        const deadline = Date.now() + 15_000;
+        while (values.length < expected.length && Date.now() < deadline) {
+          values.push(...(await consumer.poll()).map(({ value }) => Buffer.from(value ?? []).toString()));
+        }
+        assert.deepEqual(values, expected);
+        assert.deepEqual(await consumer.poll(), []);
+      } finally {
+        await consumer.close();
+      }
+    }
+  }
+
+  await checkFetch(client, 'before');
+  producer.disconnect();
+  client.disconnect();
+  await broker.close();
+  const address = await broker.start();
+  const restartedClient = createClient({ brokers: [`${address.host}:${address.port}`] });
+  await restartedClient.connect();
+  await checkFetch(restartedClient, 'after');
+});
+
+test('the broker accepts legacy transactional produce for an active partition', async (t) => {
+  const { broker, client, createClient } = await startBroker(t, { transactionPartitionVerificationEnabled: true });
+  await client.connect();
+  await client.createTopics({ topics: [{ name: 'legacy-transaction', numPartitions: 1, replicationFactor: 1 }] });
+  const producer = createClient({ transactionalId: 'legacy-produce' });
+  await producer.connect();
+  producer.beginTransaction();
+  await producer.send({ topic: 'legacy-transaction', messages: [{ value: 'first', partition: 0 }] });
+
+  const recordSet = encodeRecordBatch([{ value: 'second' }], 1_000_000, {
+    producerId: producer.producerId, producerEpoch: producer.producerEpoch, baseSequence: 1, isTransactional: true,
+  });
+  const body = encodeProduceRequest(9, { transactionalId: 'legacy-produce', acks: -1, timeoutMs: 10_000,
+    topics: [{ name: 'legacy-transaction', partitions: [{ partitionIndex: 0, recordSet }] }] });
+  const response = await broker.produceResponse(9, body, new AbortController().signal,
+    'User:legacy-produce', '127.0.0.1', 'legacy-produce', { throttleTimeMs: 0, awaitedWaitMs: 0 });
+  assert.equal(decodeProduceResponse(9, response).topics[0].partitions[0].errorCode, 0);
+  await producer.commitTransaction();
 });
 
 test('single-node broker commits and aborts transactions for read-committed consumers', async (t) => {
@@ -5192,7 +5394,7 @@ test('single-node broker stores ACLs and client quotas through admin requests', 
     resourceType: 2,
     resourceName: 'orders',
     patternType: 3,
-    principal: 'User:alice',
+    principal: 'User:user03',
     host: '*',
     operation: 3,
     permissionType: 3,
@@ -5207,7 +5409,7 @@ test('single-node broker stores ACLs and client quotas through admin requests', 
   try {
     broker.logManager.alterAclRecords = async () => 'timeout';
     assert.equal((await client.createAcls({
-      creations: [{ ...binding, principal: 'User:bob' }],
+      creations: [{ ...binding, principal: 'User:user06' }],
     })).results[0]?.errorCode, 7);
     broker.logManager.alterAclRecords = async () => { throw new Error('ACL storage unavailable'); };
     const aclStorageFailure = await client.createAcls({
@@ -5227,12 +5429,12 @@ test('single-node broker stores ACLs and client quotas through admin requests', 
     operation: 1,
     permissionType: 1,
   });
-  assert.equal(describedAcls.resources[0]?.acls[0]?.principal, 'User:alice');
+  assert.equal(describedAcls.resources[0]?.acls[0]?.principal, 'User:user03');
   const deletedAcls = await client.deleteAcls({ filters: [{
     resourceType: 2,
     resourceName: 'orders',
     patternType: 3,
-    principal: 'User:alice',
+    principal: 'User:user03',
     host: null,
     operation: 3,
     permissionType: 3,
@@ -5249,13 +5451,13 @@ test('single-node broker stores ACLs and client quotas through admin requests', 
     entries: [
       { entity: [], ops: [] },
       { entity: [{ entityType: 'unsupported', entityName: 'value' }], ops: [] },
-      { entity: [{ entityType: 'user', entityName: 'alice' }, { entityType: 'user', entityName: 'bob' }], ops: [] },
+      { entity: [{ entityType: 'user', entityName: 'user03' }, { entityType: 'user', entityName: 'user06' }], ops: [] },
       { entity: [{ entityType: 'user', entityName: '' }], ops: [] },
       { entity: [
         { entityType: 'ip', entityName: '127.0.0.1' },
         { entityType: 'client-id', entityName: 'coverage-client' },
       ], ops: [] },
-      { entity: [{ entityType: 'user', entityName: 'alice' }],
+      { entity: [{ entityType: 'user', entityName: 'user03' }],
         ops: [{ key: 'producer_byte_rate', value: 1.5, remove: false }] },
       { entity, ops: [{ key: 'request_percentage', value: 0, remove: false }] },
       { entity, ops: [{ key: 'unknown_quota', value: 1, remove: false }] },
@@ -5317,7 +5519,7 @@ test('single-node broker stores ACLs and client quotas through admin requests', 
     entries: [{ entity, ops: [{ key: 'request_percentage', value: 400, remove: false }] }],
     validateOnly: false,
   });
-  assert.equal(decodeAlterClientQuotasResponse(0, await broker.performAlterClientQuotasResponse(
+  assert.equal(decodeAlterClientQuotasResponse(0, await broker.securityApiHandler.performAlterClientQuotasResponse(
     0, quotaBody, 'controller', false, quotaContext,
   )).entries[0]?.errorCode, 31);
   const controller = broker.controller;
@@ -5326,7 +5528,7 @@ test('single-node broker stores ACLs and client quotas through admin requests', 
   Object.defineProperty(controller, 'leaderId', { configurable: true, value: -1 });
   Object.defineProperty(controller, 'hasCurrentMetadataLeader', { configurable: true, value: false });
   try {
-    assert.equal(decodeAlterClientQuotasResponse(0, await broker.performAlterClientQuotasResponse(
+    assert.equal(decodeAlterClientQuotasResponse(0, await broker.securityApiHandler.performAlterClientQuotasResponse(
       0, quotaBody, 'controller', true, quotaContext,
     )).entries[0]?.errorCode, 41);
   } finally {
@@ -5354,7 +5556,7 @@ test('DescribeAcls validates filters and returns deterministically grouped ACLs'
   const logManager = broker.logManager;
   assert.ok(logManager);
   const invoke = (filter, authorized = true) => decodeDescribeAclsResponse(2,
-    broker.describeAclsResponse(2, encodeDescribeAclsRequest(2, { filter }), authorized));
+    broker.securityApiHandler.describeAclsResponse(2, encodeDescribeAclsRequest(2, { filter }), authorized));
   const anyFilter = {
     resourceType: 1,
     resourceName: null,
@@ -5365,7 +5567,7 @@ test('DescribeAcls validates filters and returns deterministically grouped ACLs'
     permissionType: 1,
   };
 
-  const malformed = decodeDescribeAclsResponse(2, broker.describeAclsResponse(2, new Uint8Array(), true));
+  const malformed = decodeDescribeAclsResponse(2, broker.securityApiHandler.describeAclsResponse(2, new Uint8Array(), true));
   assert.equal(malformed.errorCode, 42);
   assert.deepEqual(malformed.resources, []);
   assert.equal(invoke(anyFilter, false).errorCode, 31);
@@ -5379,14 +5581,14 @@ test('DescribeAcls validates filters and returns deterministically grouped ACLs'
   }
 
   const records = [
-    { resourceType: 2, resourceName: 'alpha', patternType: 3, principal: 'User:alice', host: '*', operation: 3, permissionType: 3 },
-    { resourceType: 2, resourceName: 'alpha', patternType: 3, principal: 'User:bob', host: '*', operation: 3, permissionType: 3 },
-    { resourceType: 2, resourceName: 'alpha', patternType: 3, principal: 'User:alice', host: '127.0.0.1', operation: 3, permissionType: 3 },
-    { resourceType: 2, resourceName: 'alpha', patternType: 3, principal: 'User:alice', host: '*', operation: 4, permissionType: 3 },
-    { resourceType: 2, resourceName: 'alpha', patternType: 3, principal: 'User:alice', host: '*', operation: 3, permissionType: 2 },
-    { resourceType: 2, resourceName: 'alpha', patternType: 4, principal: 'User:alice', host: '*', operation: 3, permissionType: 3 },
-    { resourceType: 2, resourceName: 'zeta', patternType: 3, principal: 'User:alice', host: '*', operation: 3, permissionType: 3 },
-    { resourceType: 3, resourceName: 'transactions', patternType: 3, principal: 'User:alice', host: '*', operation: 3, permissionType: 3 },
+    { resourceType: 2, resourceName: 'alpha', patternType: 3, principal: 'User:user03', host: '*', operation: 3, permissionType: 3 },
+    { resourceType: 2, resourceName: 'alpha', patternType: 3, principal: 'User:user06', host: '*', operation: 3, permissionType: 3 },
+    { resourceType: 2, resourceName: 'alpha', patternType: 3, principal: 'User:user03', host: '127.0.0.1', operation: 3, permissionType: 3 },
+    { resourceType: 2, resourceName: 'alpha', patternType: 3, principal: 'User:user03', host: '*', operation: 4, permissionType: 3 },
+    { resourceType: 2, resourceName: 'alpha', patternType: 3, principal: 'User:user03', host: '*', operation: 3, permissionType: 2 },
+    { resourceType: 2, resourceName: 'alpha', patternType: 4, principal: 'User:user03', host: '*', operation: 3, permissionType: 3 },
+    { resourceType: 2, resourceName: 'zeta', patternType: 3, principal: 'User:user03', host: '*', operation: 3, permissionType: 3 },
+    { resourceType: 3, resourceName: 'transactions', patternType: 3, principal: 'User:user03', host: '*', operation: 3, permissionType: 3 },
   ].map((binding, index) => ({
     type: 'access-control-entry',
     id: Buffer.alloc(16, index + 1).toString('base64url'),
@@ -5405,16 +5607,16 @@ test('DescribeAcls validates filters and returns deterministically grouped ACLs'
   ]);
   assert.deepEqual(described.resources[0]?.acls.map(({ principal, host, operation, permissionType }) =>
     [principal, host, operation, permissionType]), [
-    ['User:alice', '*', 3, 2],
-    ['User:alice', '*', 3, 3],
-    ['User:alice', '*', 4, 3],
-    ['User:alice', '127.0.0.1', 3, 3],
-    ['User:bob', '*', 3, 3],
+    ['User:user03', '*', 3, 2],
+    ['User:user03', '*', 3, 3],
+    ['User:user03', '*', 4, 3],
+    ['User:user03', '127.0.0.1', 3, 3],
+    ['User:user06', '*', 3, 3],
   ]);
   assert.equal(invoke({ ...anyFilter, resourceType: 2, resourceName: 'alpha', patternType: 3 }).resources[0]?.acls.length, 5);
   assert.equal(invoke({ ...anyFilter, resourceType: 2, resourceName: 'alpha', patternType: 4 }).resources.length, 1);
   assert.equal(invoke({ ...anyFilter, resourceType: 2, resourceName: 'alpha', patternType: 4,
-    principal: 'User:alice', host: '*', operation: 3, permissionType: 3 }).resources[0]?.acls.length, 1);
+    principal: 'User:user03', host: '*', operation: 3, permissionType: 3 }).resources[0]?.acls.length, 1);
 });
 
 test('ListConfigResources returns resources by version, filter, and authorization', async (t) => {
@@ -5502,7 +5704,7 @@ test('DescribeClientQuotas validates filters, authorization, and sorted matches'
         ],
       },
       {
-        entity: [{ entityType: 'user', entityName: 'alice' }],
+        entity: [{ entityType: 'user', entityName: 'user03' }],
         ops: [{ key: 'request_percentage', value: 125, remove: false }],
       },
     ],
@@ -5510,13 +5712,13 @@ test('DescribeClientQuotas validates filters, authorization, and sorted matches'
   });
 
   const invoke = (request, authorized = true) => decodeDescribeClientQuotasResponse(0,
-    broker.describeClientQuotasResponse(
+    broker.securityApiHandler.describeClientQuotasResponse(
       0,
       encodeDescribeClientQuotasRequest(0, request),
       authorized,
     ));
   assert.equal(decodeDescribeClientQuotasResponse(0,
-    broker.describeClientQuotasResponse(0, new Uint8Array(), true)).errorCode, 42);
+    broker.securityApiHandler.describeClientQuotasResponse(0, new Uint8Array(), true)).errorCode, 42);
   assert.equal(invoke({ components: [], strict: false }, false).errorCode, 31);
   for (const components of [
     [{ entityType: 'unsupported', matchType: 0, match: 'value' }],
@@ -5526,7 +5728,7 @@ test('DescribeClientQuotas validates filters, authorization, and sorted matches'
     ],
     [{ entityType: 'client-id', matchType: 0, match: null }],
     [{ entityType: 'user', matchType: 7, match: null }],
-    [{ entityType: 'user', matchType: 1, match: 'alice' }],
+    [{ entityType: 'user', matchType: 1, match: 'user03' }],
   ]) {
     assert.equal(invoke({ components, strict: false }).errorCode, 42);
   }
@@ -5555,7 +5757,7 @@ test('DeleteAcls handler validates filters and maps authorization and metadata f
     tokenAuthenticated: false,
   };
   const invoke = async (filters, authorized = true) => decodeDeleteAclsResponse(2,
-    await broker.performDeleteAclsResponse(
+    await broker.securityApiHandler.performDeleteAclsResponse(
       2,
       encodeDeleteAclsRequest(2, { filters }),
       'controller',
@@ -5566,7 +5768,7 @@ test('DeleteAcls handler validates filters and maps authorization and metadata f
     resourceType: 2,
     resourceName: 'acl-delete-coverage',
     patternType: 3,
-    principal: 'User:alice',
+    principal: 'User:user03',
     host: '*',
     operation: 3,
     permissionType: 3,
@@ -5577,7 +5779,7 @@ test('DeleteAcls handler validates filters and maps authorization and metadata f
     ...filter,
   };
   const decodedMalformed = decodeDeleteAclsResponse(2,
-    await broker.performDeleteAclsResponse(2, new Uint8Array(), 'controller', true, forwardContext));
+    await broker.securityApiHandler.performDeleteAclsResponse(2, new Uint8Array(), 'controller', true, forwardContext));
   assert.deepEqual(decodedMalformed.filterResults, []);
   assert.deepEqual((await invoke([filter], false)).filterResults.map(({ errorCode }) => errorCode), [31]);
   assert.deepEqual((await invoke([])).filterResults, []);
@@ -5647,6 +5849,39 @@ test('broker applies request quota throttle time at the OffsetDelete response fi
   }
 });
 
+test('broker includes request quota throttle time in Produce responses', async (t) => {
+  const { broker, client } = await startBroker(t);
+  await client.connect();
+  await client.createTopics({ topics: [{ name: 'throttled-produce', numPartitions: 1, replicationFactor: 1 }] });
+  const quotaManager = broker.clientQuotaManager;
+  const originalRecordRequestTime = quotaManager.recordRequestTime;
+  quotaManager.recordRequestTime = () => 2;
+  try {
+    for (const apiVersion of [3, 9]) {
+      const response = await client.connection.request({
+        apiKey: 0,
+        apiVersion,
+        body: encodeProduceRequest(apiVersion, {
+          acks: 1,
+          timeoutMs: 1_000,
+          topics: [{ name: 'throttled-produce', partitions: [{
+            partitionIndex: 0,
+            records: [{ value: `version-${apiVersion}` }],
+          }] }],
+        }),
+        requestHeaderVersion: requestHeaderVersionForApi(0, apiVersion),
+        responseHeaderVersion: responseHeaderVersionForApi(0, apiVersion),
+      });
+      const decoded = decodeProduceResponse(apiVersion, response.body);
+      assert.equal(decoded.throttleTimeMs, 2);
+      assert.equal(decoded.topics[0]?.partitions[0]?.errorCode, 0);
+      assert.equal(decoded.topics[0]?.partitions[0]?.baseOffset, apiVersion === 3 ? 0n : 1n);
+    }
+  } finally {
+    quotaManager.recordRequestTime = originalRecordRequestTime;
+  }
+});
+
 test('broker applies ACL denials to produce, metadata, and configuration requests', async (t) => {
   const { client } = await startBroker(t, {
     aclAuthorizer: { allowEveryoneIfNoAclFound: true },
@@ -5703,7 +5938,7 @@ test('InitProducerId falls back to topic write authorization when cluster access
       resourceType: 2,
       resourceName: 'producer-id-access',
       patternType: 3,
-      principal: 'User:BOB',
+      principal: 'User:USER06',
       host: '*',
       operation: 4,
       permissionType: 2,
@@ -5730,7 +5965,7 @@ test('InitProducerId falls back to topic write authorization when cluster access
     assert.equal(allowed.errorCode, 0);
     assert.ok(allowed.producerId >= 0n);
 
-    session.principal = 'User:BOB';
+    session.principal = 'User:USER06';
     const denied = decodeInitProducerIdResponseV0(await dispatchInitProducerId());
     assert.equal(denied.errorCode, 31);
     assert.equal(denied.producerId, -1n);
@@ -5971,7 +6206,7 @@ test('broker creates, filters, renews, and expires delegation tokens for authent
   session.authenticated = true;
   session.tlsEncrypted = true;
   session.selectedMechanism = 'SCRAM-SHA-256';
-  session.principal = 'User:alice';
+  session.principal = 'User:user03';
   const dispatch = (apiKey, apiVersion, body) => broker.dispatch({
     apiKey,
     apiVersion,
@@ -5983,7 +6218,7 @@ test('broker creates, filters, renews, and expires delegation tokens for authent
     awaitedWaitMs: 0,
   });
   const createRequestBody = encodeCreateDelegationTokenRequest(3, {
-    renewers: [{ principalType: 'User', principalName: 'alice' }],
+    renewers: [{ principalType: 'User', principalName: 'user03' }],
     maxLifetimeMs: 60_000n,
   });
   const renewRequestBody = (hmac) => encodeRenewDelegationTokenRequest(2, { hmac, renewPeriodMs: 1_000n });
@@ -5997,10 +6232,10 @@ test('broker creates, filters, renews, and expires delegation tokens for authent
 
   const created = decodeCreateDelegationTokenResponse(3, await dispatch(38, 3,
     encodeCreateDelegationTokenRequest(3, {
-      renewers: [{ principalType: 'User', principalName: 'alice' }],
+      renewers: [{ principalType: 'User', principalName: 'user03' }],
       maxLifetimeMs: 60_000n,
     })));
-  assert.equal(created.principalName, 'alice');
+  assert.equal(created.principalName, 'user03');
   assert.equal(created.errorCode, 0);
   assert.equal(created.hmac.byteLength, 64);
 
@@ -6074,7 +6309,7 @@ test('broker creates, filters, renews, and expires delegation tokens for authent
 
   const describe = async (owners) => decodeDescribeDelegationTokenResponse(3, await dispatch(41, 3,
     encodeDescribeDelegationTokenRequest(3, { owners })));
-  assert.equal((await describe([{ principalType: 'User', principalName: 'alice' }])).tokens.length, 1);
+  assert.equal((await describe([{ principalType: 'User', principalName: 'user03' }])).tokens.length, 1);
   assert.deepEqual((await describe([{ principalType: 'User', principalName: 'other' }])).tokens, []);
   assert.equal((await describe([{ principalType: '', principalName: 'invalid' }])).errorCode, 67);
 
@@ -6084,13 +6319,13 @@ test('broker creates, filters, renews, and expires delegation tokens for authent
   assert.equal(unknownToken.errorCode, 62);
   assert.equal(decodeExpireDelegationTokenResponse(2, await dispatch(40, 2,
     encodeExpireDelegationTokenRequest(2, { hmac: invalidHmac, expiryTimePeriodMs: -1n }))).errorCode, 62);
-  session.principal = 'User:bob';
+  session.principal = 'User:user06';
   const wrongOwner = decodeRenewDelegationTokenResponse(2, await dispatch(39, 2,
     encodeRenewDelegationTokenRequest(2, { hmac: created.hmac, renewPeriodMs: 1_000n })));
   assert.equal(wrongOwner.errorCode, 63);
   assert.equal(decodeExpireDelegationTokenResponse(2, await dispatch(40, 2,
     encodeExpireDelegationTokenRequest(2, { hmac: created.hmac, expiryTimePeriodMs: -1n }))).errorCode, 63);
-  session.principal = 'User:alice';
+  session.principal = 'User:user03';
 
   const renewed = decodeRenewDelegationTokenResponse(2, await dispatch(39, 2,
     encodeRenewDelegationTokenRequest(2, { hmac: created.hmac, renewPeriodMs: 60_000n })));
@@ -6644,7 +6879,7 @@ test('broker share offset mutations map authorization and coordinator outcomes',
 test('SCRAM credential handler reports authorization, validation, duplicate, timeout, and storage failures', async (t) => {
   const { broker } = await startBroker(t);
   const invoke = async (request, authorized = true) => decodeAlterUserScramCredentialsResponse(0,
-    await broker.performAlterUserScramCredentialsResponse(
+    await broker.securityApiHandler.performAlterUserScramCredentialsResponse(
       encodeAlterUserScramCredentialsRequest(0, request),
       authorized,
     ));

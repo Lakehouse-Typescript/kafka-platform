@@ -8,6 +8,39 @@ import { KafkaLogManager } from '../../dist/storage/log-manager.js';
 import { KafkaFileSystemRemoteLogStorage } from '../../dist/storage/remote-log-storage.js';
 import { formatKafkaStorage, generateKafkaUuid } from '../../dist/storage/storage-format.js';
 
+test('remote operations leave local logs alone when storage or the topic is unavailable', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'kafka-remote-unavailable-'));
+  const provider = await KafkaFileSystemRemoteLogStorage.open({ rootDirectory: join(root, 'remote') });
+  const managers = [];
+  t.after(async () => {
+    for (const manager of managers) {await manager.close();}
+    await provider.close();
+    await rm(root, { recursive: true, force: true });
+  });
+  for (const configured of [false, true]) {
+    const logDirectory = join(root, configured ? 'tiered' : 'local');
+    await formatKafkaStorage({ logDirectory, clusterId: generateKafkaUuid(), nodeId: 1 });
+    const manager = await KafkaLogManager.open({ logDirectory, nodeId: 1, maxBatchBytes: 1_000_000,
+      defaultPartitions: 1, logRetentionCheckIntervalMs: 60_000,
+      ...(configured ? { remoteLogStorageProvider: provider } : {}) });
+    managers.push(manager);
+    await manager.createTopicIfAbsent('orders', 1, 1000);
+    const log = manager.getTopic('orders')[0];
+    const options = { offset: 0n, maxOffset: 0n, maxBytes: 1000, allowOversizedFirstBatch: true,
+      isolationLevel: 0, maxFirstBatchBytes: 1000, log };
+    assert.equal(await manager.fetchRemotePartition(configured ? 'missing' : 'orders', 0, options), undefined);
+    await manager.cleanupRemoteLocalSegments('missing', 0, log);
+    await manager.cleanupExpiredRemoteLogSegments('missing', 0, log);
+    await manager.offloadRemoteLogSegments('missing', 0, log);
+    if (configured) {
+      await manager.offloadRemoteLogSegments('orders', 1, log);
+      assert.deepEqual(await provider.listSegments({ clusterId: manager.clusterId,
+        topicId: manager.getTopicId('orders'), partition: 1 }), []);
+    }
+    assert.equal(log.logEndOffset, 0n);
+  }
+});
+
 test('tiered retention reuses copies and removes expired and deleted topic segments', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'kafka-tiered-retention-'));
   const logDirectory = join(root, 'broker');
@@ -41,6 +74,12 @@ test('tiered retention reuses copies and removes expired and deleted topic segme
   await manager.offloadRemoteLogSegments('orders', 0, orders.log);
   assert.deepEqual((await manager.listRemoteLogSegments(orders.scope)).map(({ segmentId }) => segmentId),
     copied.map(({ segmentId }) => segmentId));
+  assert.equal(await manager.alterTopicConfigs('orders', new Map([['local.retention.ms', '9000000000000']])), 'updated');
+  await manager.cleanupRetentionOnce();
+  assert.equal(orders.log.localLogStartOffset, 0n);
+  assert.deepEqual((await manager.listRemoteLogSegments(orders.scope)).map(({ segmentId }) => segmentId),
+    copied.map(({ segmentId }) => segmentId));
+  assert.equal(await manager.alterTopicConfigs('orders', new Map([['local.retention.ms', '0']])), 'updated');
   await manager.cleanupRetentionOnce();
   assert.equal(orders.log.localLogStartOffset, 3n);
   assert.equal(orders.log.logStartOffset, 0n);

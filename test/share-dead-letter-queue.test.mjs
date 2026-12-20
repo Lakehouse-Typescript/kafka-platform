@@ -146,3 +146,181 @@ test('topic discovery retries a temporary broker error', async () => {
   assert.equal(state.sent.length, 1);
   await queue.close();
 });
+
+test('topic discovery handles incomplete and unsuccessful broker responses', async () => {
+  for (const [topics, expected] of [
+    [[], /omitted dead-letter queue topic/u],
+    [[{ name: 'dlq.orders', errorCode: 42, partitions: [] }], /no available partitions/u],
+  ]) {
+    const { queue, state, entry } = queueFixture();
+    queue.client.admin.topics.describeTopicPartitions = async () => ({ topics });
+    await assert.rejects(queue.enqueue(entry), expected);
+    assert.equal(state.sent.length, 0);
+    await queue.close();
+  }
+
+  const { queue, state, entry } = queueFixture();
+  let attempts = 0;
+  queue.client.admin.topics.describeTopicPartitions = async () => ({ topics: [{
+    name: 'dlq.orders', errorCode: attempts++ === 1 ? 5 : 0,
+    partitions: attempts > 2 ? [{}, {}] : [],
+  }] });
+  await queue.enqueue(entry);
+  assert.equal(attempts, 3);
+  assert.equal(state.sent.length, 1);
+  await queue.close();
+});
+
+test('topic creation retries broker responses and accepts an existing topic', async () => {
+  for (const existing of [false, true]) {
+    const { queue, state, entry } = queueFixture();
+    state.exists = false;
+    state.autoCreate = 'true';
+    let attempts = 0;
+    queue.client.admin.topics.createTopics = async ({ topics }) => {
+      attempts += 1;
+      let errorCode = existing ? 36 : 0;
+      if (attempts === 1) {errorCode = 5;}
+      return { topics: [{ name: topics[0].name, errorCode }] };
+    };
+    await queue.enqueue(entry);
+    assert.equal(attempts, 2);
+    assert.equal(state.sent.length, 1);
+    await queue.close();
+  }
+});
+
+test('topic creation reports missing responses and permanent errors without retrying', async () => {
+  for (const response of [
+    { topics: [] },
+    { topics: [{ name: 'dlq.orders', errorCode: 42, errorMessage: 'Invalid request' }] },
+  ]) {
+    const { queue, state, entry } = queueFixture();
+    state.exists = false;
+    state.autoCreate = 'true';
+    let attempts = 0;
+    queue.client.admin.topics.createTopics = async () => {attempts += 1; return response;};
+    await assert.rejects(queue.enqueue(entry), response.topics.length === 0 ? /omitted/u : /Invalid request/u);
+    assert.equal(attempts, 1);
+    assert.equal(state.sent.length, 0);
+    await queue.close();
+  }
+});
+
+test('the queue bounds concurrent writes and drains accepted entries on close', async () => {
+  const { queue, state, entry } = queueFixture();
+  const gate = Promise.withResolvers();
+  const failure = new Error('write failed');
+  let active = 0;
+  let peak = 0;
+  let completed = 0;
+  queue.writeEntry = async ({ firstOffset }) => {
+    active += 1;
+    peak = Math.max(peak, active);
+    try {
+      await gate.promise;
+      if (firstOffset === 6n) {throw failure;}
+    } finally {
+      active -= 1;
+      completed += 1;
+    }
+  };
+
+  const writes = Array.from({ length: 10_000 }, (_, index) =>
+    queue.enqueue({ ...entry, firstOffset: BigInt(index) }));
+  const settled = Promise.allSettled(writes);
+  assert.equal(active, 4);
+  await assert.rejects(queue.enqueue(entry), /at capacity/u);
+  const closing = queue.close();
+  await assert.rejects(queue.enqueue(entry), /closed/u);
+  assert.equal(state.disconnected, undefined);
+  gate.resolve();
+  const results = await settled;
+  await closing;
+  assert.equal(completed, writes.length);
+  assert.equal(peak, 4);
+  assert.deepEqual(results.filter(({ status }) => status === 'rejected'), [{ status: 'rejected', reason: failure }]);
+  assert.equal(state.logs.length, 1);
+  assert.equal(state.logs[0].cause, failure);
+  assert.equal(state.disconnected, true);
+});
+
+test('dead letters split batches at record and byte limits', async () => {
+  const { queue, state, entry } = queueFixture();
+  state.copy = 'false';
+  await queue.enqueue({ ...entry, lastOffset: 1010n });
+  assert.deepEqual(state.sent.map(({ messages }) => messages.length), [1000, 1]);
+  assert.deepEqual(state.sent.flatMap(({ messages }) => messages.map(({ headers }) =>
+    headers.find(({ key }) => key === '__dlq.errors.offset').value)),
+  Array.from({ length: 1001 }, (_, index) => String(index + 10)));
+
+  state.sent.length = 0;
+  await queue.enqueue({ ...entry, message: 'x'.repeat(600_000) });
+  assert.deepEqual(state.sent.map(({ messages }) => messages.length), [1, 1]);
+  await queue.close();
+});
+
+test('unavailable source records still produce offset metadata', async () => {
+  const { queue, state, entry } = queueFixture();
+  entry.sourceLog.fetch = async () => {throw new Error('source unavailable');};
+  await queue.enqueue(entry);
+  assert.deepEqual(state.sent[0].messages.map(({ key, value, headers }) => [
+    key, value, headers.find(({ key: name }) => name === '__dlq.errors.offset').value,
+  ]), [[null, null, '10'], [null, null, '11']]);
+  assert.deepEqual(state.logs, []);
+  await queue.close();
+});
+
+test('dead letters copy successive batches across the remote and local log boundary', async () => {
+  const { queue, state, entry } = queueFixture();
+  const batch = (baseOffset, value) => encodeRecordBatch([{ key: value, value }], 1_000_000, { baseOffset });
+  const reads = [];
+  entry.sourceLog.localLogStartOffset = 11n;
+  entry.sourceLog.highWatermark = 13n;
+  entry.lastOffset = 12n;
+  queue.options.logManager.fetchRemotePartition = async (_, __, { offset }) => {
+    reads.push(['remote', offset]);
+    return { records: batch(offset, 'remote') };
+  };
+  entry.sourceLog.fetch = async (offset) => {
+    reads.push(['local', offset]);
+    return { records: batch(offset, `local-${offset}`) };
+  };
+
+  await queue.enqueue(entry);
+  assert.deepEqual(reads, [['remote', 10n], ['local', 11n], ['local', 12n]]);
+  assert.deepEqual(state.sent[0].messages.map(({ value }) => Buffer.from(value).toString()),
+    ['remote', 'local-11', 'local-12']);
+  await queue.close();
+});
+
+test('dead letters retain offsets when a later source batch is unavailable', async () => {
+  for (const unavailable of [null, { records: null }, { records: new Uint8Array() }, { oversizedBatch: true }]) {
+    const { queue, state, entry } = queueFixture();
+    const first = encodeRecordBatch([{ value: 'first' }], 1_000_000, { baseOffset: 10n });
+    entry.sourceLog.fetch = async (offset) => offset === 10n ? { records: first } : unavailable;
+    await queue.enqueue(entry);
+    assert.deepEqual(state.sent[0].messages.map(({ value, headers }) => [
+      value === null ? null : Buffer.from(value).toString(),
+      headers.find(({ key }) => key === '__dlq.errors.offset').value,
+    ]), [['first', '10'], [null, '11']]);
+    await queue.close();
+  }
+});
+
+test('dead letters stop reading when the source fails or returns an earlier batch', async () => {
+  const earlierBatch = encodeRecordBatch([{ value: 'earlier' }], 1_000_000, { baseOffset: 9n });
+  for (const fetch of [
+    async () => {throw new Error('source unavailable');},
+    async () => ({ records: earlierBatch }),
+  ]) {
+    const { queue, state, entry } = queueFixture();
+    let reads = 0;
+    entry.sourceLog.fetch = async () => {reads += 1; return fetch();};
+    await queue.enqueue(entry);
+    assert.equal(reads, 1);
+    assert.deepEqual(state.sent[0].messages.map(({ value, headers }) => [value,
+      headers.find(({ key }) => key === '__dlq.errors.offset').value]), [[null, '10'], [null, '11']]);
+    await queue.close();
+  }
+});

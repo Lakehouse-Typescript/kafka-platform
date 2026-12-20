@@ -79,3 +79,19 @@ test('producer ID codecs reject invalid versions and producer fields', () => {
     ongoingTxnProducerId: 8n, ongoingTxnProducerEpoch: -1,
   }), /invalid fields/);
 });
+
+test('producer ID allocation validates response bounds in both directions', () => {
+  const response = { throttleTimeMs: 0, errorCode: 0, producerIdStart: 1n, producerIdLen: 10 };
+  for (const invalid of [
+    { throttleTimeMs: -1 }, { throttleTimeMs: 0x8000_0000 }, { errorCode: 0x8000 },
+    { producerIdStart: -2n }, { producerIdStart: 0x8000_0000_0000_0000n },
+    { producerIdLen: -1 }, { producerIdLen: 0x8000_0000 },
+  ]) {
+    assert.throws(() => encodeAllocateProducerIdsResponse({ ...response, ...invalid }), /invalid fields/u);
+  }
+  for (const [throttle, start, length] of [[-1, 1n, 10], [0, -2n, 10], [0, 1n, -1]]) {
+    const bytes = new KafkaEncoder().writeInt32(throttle).writeInt16(1)
+      .writeInt64(start).writeInt32(length).writeTaggedFields().toUint8Array();
+    assert.throws(() => decodeAllocateProducerIdsResponse(bytes), /invalid fields/u);
+  }
+});

@@ -66,3 +66,29 @@ test('classic group metadata decoders reject malformed keys, versions, and leade
     }],
   }), /missing its protocol or leader/u);
 });
+
+test('classic group metadata validates member state and version-specific fields', () => {
+  const member = {
+    memberId: 'member-a', groupInstanceId: null, clientId: 'orders-app', clientHost: '/127.0.0.1',
+    rebalanceTimeoutMs: 5_000, sessionTimeoutMs: 3_000,
+    subscription: Uint8Array.of(1), assignment: Uint8Array.of(2),
+  };
+  const value = { protocolType: 'consumer', generationId: 1, protocolName: 'range',
+    leaderId: member.memberId, currentStateTimestamp: -1n, members: [member] };
+  for (const changes of [
+    { protocolType: '' }, { generationId: -1 }, { generationId: 2 ** 31 },
+    { members: [{ ...member, memberId: '' }] },
+    { members: [{ ...member, sessionTimeoutMs: 0 }] },
+    { members: [{ ...member, rebalanceTimeoutMs: 0 }] },
+    { members: [member, member] },
+  ]) {
+    assert.throws(() => encodeKafkaClassicGroupMetadataValue({ ...value, ...changes }), /invalid member or generation/u);
+  }
+  assert.throws(() => encodeKafkaClassicGroupMetadataValue({ ...value, protocolName: null }), /missing its protocol or leader/u);
+  const staticMember = { ...value, members: [{ ...member, groupInstanceId: 'orders-a' }] };
+  assert.throws(() => encodeKafkaClassicGroupMetadataValue(staticMember, 2), /cannot encode static members/u);
+  assert.deepEqual(decodeKafkaClassicGroupMetadataValue(encodeKafkaClassicGroupMetadataValue(staticMember, 3)), staticMember);
+  const timestamped = { ...value, currentStateTimestamp: 123n };
+  assert.throws(() => encodeKafkaClassicGroupMetadataValue(timestamped, 1), /cannot encode its state timestamp/u);
+  assert.deepEqual(decodeKafkaClassicGroupMetadataValue(encodeKafkaClassicGroupMetadataValue(timestamped, 2)), timestamped);
+});

@@ -49,6 +49,9 @@ test('Foreign-key join indexes serialize deterministically and reject corrupt st
   const single = Buffer.from(index.serialize(new Map([['61', rows.get('61')]])));
   const duplicate = Buffer.concat([Buffer.from([0, 0, 0, 2]), single.subarray(4), single.subarray(4)]);
   assert.throws(() => index.deserialize(duplicate), /duplicate row key/u);
+  const truncated = Buffer.from(index.serialize(new Map([['6162636465666768696a', { key: 'abcdefghij', value: '' }]])));
+  truncated.writeUInt32BE(2, 0);
+  assert.throws(() => index.deserialize(truncated), /truncated entry header/u);
   assert.throws(() => index.deserialize(Buffer.concat([bytes, Buffer.of(0)])), /trailing bytes/u);
   assert.throws(() => kafkaStreamsForeignKeyJoinIndexSerde({ deserialize: () => null }, text).deserialize(single), /null row/u);
   const value = kafkaStreamsForeignKeyJoinValueSerde(index, text);
@@ -62,4 +65,34 @@ test('Foreign-key join indexes serialize deterministically and reject corrupt st
   assert.equal(kafkaStreamsSerializedValuesEqual(null, bytes), false);
   assert.equal(kafkaStreamsSerializedValuesEqual(Uint8Array.of(1), Uint8Array.of(2)), false);
   assert.equal(kafkaStreamsSerializedValuesEqual(bytes, bytes.slice()), true);
+});
+
+test('Foreign-key join serdes enforce custom serializer contracts', () => {
+  const missing = { serialize: () => null, deserialize: () => null };
+  const row = { key: 'a', value: 'one' };
+  const rows = new Map([['61', row]]);
+  const validRow = kafkaStreamsForeignKeyJoinRowSerde(text, text);
+  const rowBytes = validRow.serialize(row);
+  assert.throws(() => kafkaStreamsForeignKeyJoinRowSerde(missing, text).serialize(row), /row key serde/u);
+  assert.throws(() => kafkaStreamsForeignKeyJoinRowSerde(text, missing).serialize(row), /row value serde/u);
+  assert.throws(() => kafkaStreamsForeignKeyJoinRowSerde(missing, text).deserialize(rowBytes), /decoded a null/u);
+  assert.throws(() => kafkaStreamsForeignKeyJoinRowSerde(text, missing).deserialize(rowBytes), /decoded a null/u);
+
+  const validIndex = kafkaStreamsForeignKeyJoinIndexSerde(text, text);
+  const indexBytes = validIndex.serialize(rows);
+  assert.throws(() => kafkaStreamsForeignKeyJoinIndexSerde(missing, text).serialize(rows), /row key serde/u);
+  assert.throws(() => kafkaStreamsForeignKeyJoinIndexSerde(text, missing).serialize(rows), /row value serde/u);
+  assert.throws(() => kafkaStreamsForeignKeyJoinIndexSerde(text, missing).deserialize(indexBytes), /null row/u);
+
+  const value = { rows, rightValue: 'right' };
+  const validValue = kafkaStreamsForeignKeyJoinValueSerde(validIndex, text);
+  const valueBytes = validValue.serialize(value);
+  assert.equal(validValue.serialize(null), null);
+  assert.throws(() => kafkaStreamsForeignKeyJoinValueSerde(missing, text).serialize(value), /index serde/u);
+  assert.throws(() => kafkaStreamsForeignKeyJoinValueSerde(validIndex, missing).serialize(value), /right value serde/u);
+  assert.throws(() => kafkaStreamsForeignKeyJoinValueSerde(missing, text).deserialize(valueBytes), /invalid row set/u);
+  assert.throws(() => kafkaStreamsForeignKeyJoinValueSerde(validIndex, missing).deserialize(valueBytes), /invalid row set/u);
+
+  const tagged = kafkaStreamsTaggedForeignKeySerde(missing);
+  assert.throws(() => tagged.serialize({ kind: 'value', value: 'a' }), /key serde/u);
 });

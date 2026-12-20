@@ -83,3 +83,17 @@ test('remote metadata commit reports its deadline', async (t) => {
   await assert.rejects(fixture.run(), KafkaMetadataCommitTimeoutError);
   assert.equal(fixture.calls.length, 0);
 });
+
+test('topic creation reports an uncommitted metadata change', async () => {
+  const manager = Object.create(KafkaLogManager.prototype);
+  manager.options = { defaultPartitions: 1 };
+  const calls = [];
+  manager.createTopicOperation = async (...args) => {
+    calls.push(args);
+    return { committed: false, partitions: [] };
+  };
+  for (const operation of [manager.ensureTopic('orders', 1, 0), manager.createTopic('payments', 2)]) {
+    await assert.rejects(operation, KafkaMetadataCommitTimeoutError);
+  }
+  assert.deepEqual(calls, [['orders', 1, true, 0], ['payments', 2, false, 30_000]]);
+});

@@ -56,6 +56,10 @@ test('cluster, feature, log directory and election commands inspect a broker', {
   assert.match(await election('--topic', 'operations-cli', '--partition', '0'), /Valid replica already elected.*operations-cli-0/u);
   const root = await mkdtemp(join(tmpdir(), 'kafka-cli-operations-'));
   t.after(() => rm(root, {recursive: true, force: true}));
+  const clientConfig = join(root, 'client.properties');
+  await writeFile(clientConfig, 'request.timeout.ms=30000\n');
+  assert.match(await command('kafka-cluster', ['cluster-id', '--config', clientConfig]),
+    /Option --config is deprecated[\s\S]*Cluster ID: AQEBAQEBAQEBAQEBAQEBAQ/u);
   const electionFile = join(root, 'election.json');
   await writeFile(electionFile, JSON.stringify({partitions: [
     {topic: 'operations-cli', partition: 1}, {topic: 'operations-cli', partition: 0}, {topic: 'operations-cli', partition: 1},
@@ -64,7 +68,7 @@ test('cluster, feature, log directory and election commands inspect a broker', {
   assert.equal(await election('--all-topic-partitions'), '');
 
   const offsets = join(root, 'offsets.json');
-  await writeFile(offsets, '{"version":1,"partitions":[{"topic":"operations-cli","partition":0,"offset":1},' +
+  await writeFile(offsets, '{"version":1,"partitions":[{"topic":"operations-cli","partition":0,"offset":1e0},' +
     '{"topic":"operations-cli","partition":1,"offset":"-1"}]}');
   const deleted = await command('kafka-delete-records', ['--offset-json-file', offsets]);
   assert.match(deleted, /partition: operations-cli-0\s+low_watermark: 1/u);
@@ -128,6 +132,8 @@ test('operations commands reject invalid selections and documents', { timeout: 1
     ['{"partitions":[{"topic":"","partition":0,"offset":0}]}', /non-empty/u],
     ['{"partitions":[{"topic":"a","partition":-1,"offset":0}]}', /partition indexes/u],
     ['{"partitions":[{"topic":"a","partition":0,"offset":-2}]}', /valid INT64/u],
+    ['{"partitions":[{"topic":"a","partition":0,"offset":1.5}]}', /exact 64-bit integers/u],
+    ['{"partitions":[{"topic":"a","partition":0,"offset":"1.5"}]}', /valid INT64/u],
     ['{"partitions":[{"topic":"a","partition":0,"offset":9223372036854775808}]}', /valid INT64/u],
     ['{"partitions":[{"topic":"a","partition":0,"offset":0},{"topic":"a","partition":0,"offset":1}]}', /duplicate topic partition/u],
   ];
@@ -224,15 +230,25 @@ test('ACL commands validate resource and permission combinations', { timeout: 18
     [[], /Choose exactly one/u],
     [['--list', '--add'], /Choose exactly one/u],
     [['--list', '--allow-principal', 'user'], /list uses/u],
+    [['--list', '--principal', ':bad'], /PrincipalType:name/u],
+    [['--list', '--resource-pattern-type', 'other'], /literal, prefixed, any, or match/u],
+    [['--add'], /requires at least one ACL resource/u],
+    [['--add', '--topic', ''], /values must not be empty/u],
     [['--add', '--topic', 'a', '--topic', 'a'], /selections must be unique/u],
     [['--add', '--topic', 'a', '--resource-pattern-type', 'any'], /literal or prefixed/u],
     [['--add', '--topic', 'a'], /requires --allow-principal/u],
     [['--add', '--topic', 'a', '--allow-principal', ':bad'], /PrincipalType:name/u],
     [['--add', '--topic', 'a', '--deny-principal', 'user', '--allow-host', 'host'], /allow-host requires/u],
+    [['--add', '--topic', 'a', '--allow-principal', 'user', '--deny-host', 'host'], /deny-host requires/u],
     [['--add', '--topic', 'a', '--allow-principal', 'user', '--operation', 'other'], /Unsupported ACL operation/u],
     [['--add', '--producer', '--consumer', '--topic', 'a', '--allow-principal', 'user'], /cannot be combined/u],
+    [['--add', '--producer', '--topic', 'a', '--allow-principal', 'user', '--operation', 'Read'], /Role shortcuts/u],
+    [['--add', '--producer', '--topic', 'a'], /require --allow-principal/u],
+    [['--add', '--consumer', '--topic', 'a', '--allow-principal', 'user', '--idempotent'], /requires --producer/u],
     [['--add', '--consumer', '--topic', 'a', '--allow-principal', 'user'], /requires at least one --topic and one --group/u],
     [['--add', '--producer', '--group', 'g', '--allow-principal', 'user'], /accepts --topic/u],
+    [['--add', '--consumer', '--cluster', '--allow-principal', 'user'], /accepts --topic and --group/u],
+    [['--remove', '--topic', 'a', '--principal', 'user'], /principal is a list filter/u],
     [['--add', '--topic', 'a', '--allow-principal', 'user', '--force'], /force applies/u],
     [['--remove', '--topic', 'a', '--idempotent'], /requires --producer/u],
     [['--add', '--topic', 'a', '--allow-principal', 'user', '--allow-host', ''], /must not be empty/u],
@@ -340,6 +356,8 @@ test('offset commands select topic ranges and validate timestamp modes', { timeo
   };
   assert.equal(await success('--topic-partitions', 'offset-alpha:0-2,offset-beta:1'),
     'offset-alpha:0:2\noffset-alpha:1:1\noffset-beta:1:1\n');
+  assert.equal(await success('--topic-partitions', 'offset-alpha'),
+    'offset-alpha:0:2\noffset-alpha:1:1\noffset-alpha:2:0\n');
   assert.equal(await success('--topic-partitions', 'offset-alpha:1-,offset-beta:-1', '--time', 'earliest'),
     'offset-alpha:1:0\noffset-alpha:2:0\noffset-beta:0:0\n');
   assert.equal(await success('--topic', 'offset-(alpha|beta)', '--partitions', '0,2', '--time=-1'),

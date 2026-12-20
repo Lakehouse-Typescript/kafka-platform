@@ -46,6 +46,64 @@ test('Streams standby assignment uses recovery lag and separates processes', () 
   assert.equal(assign({ members: [] }).size, 0);
 });
 
+test('Streams standby assignment prefers a known offset when the other candidate has none', () => {
+  for (const candidate of ['b', 'c']) {
+    const assignments = assign({ states: {
+      a: { activeTasks: [task] },
+      [candidate]: { taskOffsets: offset(25) },
+    } });
+    assert.deepEqual(assignments.get(candidate).standbyTasks, [task]);
+    assert.deepEqual(assignments.get(candidate === 'b' ? 'c' : 'b').standbyTasks, []);
+  }
+});
+
+test('Streams keeps active and standby tasks on distinct processes as members leave', () => {
+  const processes = new Map([['a-1', 'a'], ['a-2', 'a'], ['b-1', 'b'], ['c-1', 'c'], ['d-1', 'd']]);
+  const tags = new Map([
+    ['a-1', ['east', 'rack-1']], ['a-2', ['east', 'rack-1']], ['b-1', ['west', 'rack-2']],
+    ['c-1', ['east', 'rack-3']], ['d-1', ['north', 'rack-4']],
+  ]);
+  const topology = {
+    subtopologies: () => ['orders', 'payments', 'events'],
+    maxNumInputPartitions: (id) => id === 'orders' ? 4 : 2,
+    isStateful: (id) => id !== 'events',
+  };
+  const assignor = new KafkaStreamsStickyTaskAssignor();
+  let previous = new Map();
+  for (const members of [[...processes.keys()], ['d-1', 'c-1', 'b-1', 'a-2']]) {
+    const spec = {
+      memberIds: () => members,
+      memberMetadata: (memberId) => ({ memberId, processId: processes.get(memberId), instanceId: null, rackId: null,
+        clientTags: tags.get(memberId).map((value, index) => ({ key: index ? 'rack' : 'client.tag.zone', value })) }),
+      memberAssignmentState: (memberId) => ({ activeTasks: [], standbyTasks: [], taskOffsets: [], taskEndOffsets: [],
+        ...previous.get(memberId) }),
+      configs: () => ({ numStandbyReplicas: 2, rackAwareAssignmentTags: ['client.tag.zone', 'rack'] }),
+    };
+    const assignments = assignor.assign(spec, topology).members;
+    const tasks = new Map();
+    for (const [memberId, { activeTasks, standbyTasks }] of assignments) {
+      for (const [role, entries] of [['active', activeTasks], ['standby', standbyTasks]]) {
+        for (const { subtopologyId, partitions } of entries) {
+          for (const partition of partitions) {
+            const key = `${subtopologyId}:${partition}`;
+            const owners = tasks.get(key) ?? { active: [], standby: [] };
+            owners[role].push(processes.get(memberId));
+            tasks.set(key, owners);
+          }
+        }
+      }
+    }
+    assert.equal(tasks.size, 8);
+    for (const [key, { active, standby }] of tasks) {
+      assert.equal(active.length, 1, key);
+      assert.equal(standby.length, key.startsWith('events:') ? 0 : 2, key);
+      assert.equal(new Set([...active, ...standby]).size, active.length + standby.length, key);
+    }
+    previous = assignments;
+    assert.deepEqual(assignor.assign(spec, topology).members, assignments);
+  }
+});
+
 test('Streams group settings validate assignors, plugins and replica limits', () => {
   const settings = { ...createKafkaStreamsGroupAssignmentSettings({}), streamsGroupHeartbeatIntervalMs: 1,
     streamsGroupSessionTimeoutMs: 1, streamsGroupMaxSize: 1, streamsGroupInternalTopicCreationTimeoutMs: 0,

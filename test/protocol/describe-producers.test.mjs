@@ -23,7 +23,7 @@ test('DescribeProducers v0 request and response round trip active producers', ()
 test('DescribeProducers rejects null compact arrays and invalid response fields', () => {
   const nullArray = (encoder) => encoder.writeCompactNullableArray(null, () => {});
   assert.throws(() => decodeDescribeProducersRequest(0,
-    nullArray(new KafkaEncoder()).writeTaggedFields().toUint8Array()), /cannot be null/u);
+    nullArray(new KafkaEncoder()).writeTaggedFields().toUint8Array()), /null topic list/u);
   const nullPartitions = new KafkaEncoder()
     .writeCompactArray([{ name: 'orders' }], (topic, output) => {
       output.writeCompactString(topic.name);
@@ -31,10 +31,10 @@ test('DescribeProducers rejects null compact arrays and invalid response fields'
     })
     .writeTaggedFields()
     .toUint8Array();
-  assert.throws(() => decodeDescribeProducersRequest(0, nullPartitions), /cannot be null/u);
+  assert.throws(() => decodeDescribeProducersRequest(0, nullPartitions), /null partition list/u);
 
   assert.throws(() => decodeDescribeProducersResponse(0,
-    new KafkaEncoder().writeInt32(0).writeCompactNullableArray(null, () => {}).writeTaggedFields().toUint8Array()), /cannot be null/u);
+    new KafkaEncoder().writeInt32(0).writeCompactNullableArray(null, () => {}).writeTaggedFields().toUint8Array()), /invalid throttle time or topic list/u);
   const nullProducerList = new KafkaEncoder()
     .writeInt32(0)
     .writeCompactArray([{ name: 'orders' }], (topic, output) => {
@@ -48,7 +48,7 @@ test('DescribeProducers rejects null compact arrays and invalid response fields'
     })
     .writeTaggedFields()
     .toUint8Array();
-  assert.throws(() => decodeDescribeProducersResponse(0, nullProducerList), /cannot be null/u);
+  assert.throws(() => decodeDescribeProducersResponse(0, nullProducerList), /null producer list/u);
   assert.throws(() => decodeDescribeProducersResponse(0,
     new KafkaEncoder().writeInt32(-1).writeCompactArray([], () => {}).writeTaggedFields().toUint8Array()), /invalid throttle/u);
 });

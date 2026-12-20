@@ -49,7 +49,11 @@ function readCreateTopicsResponse(body, version) {
   return { throttleTimeMs, topics };
 }
 
-function handlerFor({ describeAllowed = true, createAllowed = true } = {}) {
+function handlerFor({
+  describeAllowed = true,
+  createAllowed = true,
+  recordControllerMutation = () => ({ exceeded: false, throttleTimeMs: 0 }),
+} = {}) {
   let created = false;
   const logManager = {
     getTopic: () => undefined,
@@ -71,7 +75,7 @@ function handlerFor({ describeAllowed = true, createAllowed = true } = {}) {
       }
       return createAllowed;
     },
-    clientQuotaManager: { recordControllerMutation: () => ({ exceeded: false, throttleTimeMs: 0 }) },
+    clientQuotaManager: { recordControllerMutation },
   });
   return { handler, wasCreated: () => created };
 }
@@ -80,7 +84,7 @@ test('topic creation returns sorted effective configs with their sources', async
   for (const version of [5, 7]) {
     const { handler, wasCreated } = handlerFor();
     const response = await handler.createTopicsResponse(
-      version, createTopicsRequest(false), 'User:alice', 'localhost', null, { throttleTimeMs: 0 },
+      version, createTopicsRequest(false), 'User:user03', 'localhost', null, { throttleTimeMs: 0 },
     );
     const [topic] = readCreateTopicsResponse(response, version).topics;
     assert.equal(wasCreated(), true);
@@ -101,7 +105,7 @@ test('topic creation returns sorted effective configs with their sources', async
 test('validate-only returns configs without creating a topic', async () => {
   const { handler, wasCreated } = handlerFor();
   const response = await handler.createTopicsResponse(
-    7, createTopicsRequest(true), 'User:alice', 'localhost', null, { throttleTimeMs: 0 },
+    7, createTopicsRequest(true), 'User:user03', 'localhost', null, { throttleTimeMs: 0 },
   );
   const [topic] = readCreateTopicsResponse(response, 7).topics;
   assert.equal(wasCreated(), false);
@@ -112,7 +116,7 @@ test('validate-only returns configs without creating a topic', async () => {
 test('topic creation hides configs when describe authorization is denied', async () => {
   const { handler, wasCreated } = handlerFor({ describeAllowed: false });
   const response = await handler.createTopicsResponse(
-    7, createTopicsRequest(false), 'User:alice', 'localhost', null, { throttleTimeMs: 0 },
+    7, createTopicsRequest(false), 'User:user03', 'localhost', null, { throttleTimeMs: 0 },
   );
   const [topic] = readCreateTopicsResponse(response, 7).topics;
   assert.equal(wasCreated(), true);
@@ -121,4 +125,25 @@ test('topic creation hides configs when describe authorization is denied', async
   assert.equal(topic.numPartitions, -1);
   assert.equal(topic.replicationFactor, -1);
   assert.deepEqual(topic.configs, []);
+});
+
+test('topic creation reports controller throttling without creating the topic', async () => {
+  const calls = [];
+  const { handler, wasCreated } = handlerFor({
+    recordControllerMutation: (...args) => {
+      calls.push(args);
+      return { exceeded: true, throttleTimeMs: 250 };
+    },
+  });
+  const quota = { throttleTimeMs: 10 };
+  const response = await handler.createTopicsResponse(
+    7, createTopicsRequest(false), 'User:user03', 'localhost', 'admin', quota,
+  );
+  const { throttleTimeMs, topics: [topic] } = readCreateTopicsResponse(response, 7);
+  assert.deepEqual(calls, [['User:user03', 'admin', 2, true]]);
+  assert.equal(wasCreated(), false);
+  assert.equal(throttleTimeMs, 250);
+  assert.equal(quota.throttleTimeMs, 250);
+  assert.equal(topic.errorCode, 89);
+  assert.equal(topic.errorMessage, 'The controller mutation quota has been exceeded.');
 });

@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { mkdir, mkdtemp, readFile, rm, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, stat, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { decodeRecordSetWithPosition } from '../../dist/protocol/record-batch.js';
 import { encodeRecordBatch } from '../../dist/protocol/produce.js';
 import { KafkaLogManager } from '../../dist/storage/log-manager.js';
+import { encodeKafkaMetadataSnapshot } from '../../dist/storage/metadata-snapshot.js';
 import { KafkaPartitionLog } from '../../dist/storage/partition-log.js';
 import { encodeLogTruncationMarker } from '../../dist/storage/partition-log-format.js';
 import { formatKafkaStorage, loadKafkaStorageDirectoryIdentity } from '../../dist/storage/storage-format.js';
@@ -24,6 +25,25 @@ async function openManager(root, overrides = {}) {
     ...overrides,
   });
 }
+
+test('log manager validates remote copy lag against effective local retention', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'kafka-log-manager-copy-lag-'));
+  const logDirectory = join(root, 'store');
+  await formatKafkaStorage({ logDirectory, clusterId, nodeId: 1 });
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const options = { logDirectory, nodeId: 1, maxBatchBytes: 1_000_000, defaultPartitions: 1,
+    logRetentionCheckIntervalMs: 60_000 };
+  for (const settings of [
+    { logRetentionMs: 100n, logLocalRetentionMs: -2n, logRemoteCopyLagMs: 101n },
+    { logRetentionBytes: 100n, logLocalRetentionBytes: -2n, logRemoteCopyLagBytes: 101n },
+    { logRetentionMs: 100n, logLocalRetentionMs: 50n, logRemoteCopyLagMs: 51n },
+  ]) {
+    await assert.rejects(KafkaLogManager.open({ ...options, ...settings }), /remote copy lag must fit/u);
+  }
+  const manager = await KafkaLogManager.open({ ...options, logRetentionMs: -1n,
+    logLocalRetentionMs: -2n, logRemoteCopyLagMs: 101n });
+  await manager.close();
+});
 
 test('log manager accounts for metadata-log bytes and rejects gaps in the offset sequence', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'kafka-log-manager-metadata-bytes-'));
@@ -348,7 +368,7 @@ test('log manager commits topic lifecycle changes and exposes the committed meta
   assert.throws(() => manager.createTopicIfAbsent('closed', 1), /closed/u);
 });
 
-test('log manager rejects invalid topic names by type, emptiness, UTF-8 length, and reserved values', async (t) => {
+test('log manager accepts Kafka topic names and rejects invalid names', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'kafka-log-manager-topic-names-'));
   const manager = await openManager(root);
   t.after(async () => {
@@ -356,12 +376,12 @@ test('log manager rejects invalid topic names by type, emptiness, UTF-8 length, 
     await rm(root, { recursive: true, force: true });
   });
 
-  for (const name of [null, '', '.', '..', 'x'.repeat(250), '🌍'.repeat(63)]) {
+  for (const name of [null, '', '.', '..', 'x'.repeat(250), '🌍', 'bad name', 'path/name']) {
     assert.throws(() => manager.createTopicIfAbsent(name, 1),
-      /topic name must contain between 1 and 249 UTF-8 bytes/u);
+      /topic name must contain 1 to 249 ASCII/u);
   }
-  const validUnicode = await manager.createTopicIfAbsent('🌍', 1);
-  assert.equal(validUnicode.created, true);
+  const validName = await manager.createTopicIfAbsent('orders.v1_test-1', 1);
+  assert.equal(validName.created, true);
 });
 
 test('log manager data waiters resolve on generation changes, aborts, timeouts, and close', async (t) => {
@@ -396,6 +416,46 @@ test('log manager data waiters resolve on generation changes, aborts, timeouts, 
   await manager.close();
   await closeWait;
   await manager.waitForDataAfter(manager.dataGeneration, 30_000);
+});
+
+test('topic reconciliation runs when a commit arrives as the wait times out', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'kafka-topic-commit-race-'));
+  const manager = await openManager(root);
+  t.after(async () => {await manager.close(); await rm(root, {recursive: true, force: true});});
+
+  const wait = manager.waitForMetadataHighWatermark;
+  const openPartitions = manager.openLocalTopicPartitions;
+  let opens = 0;
+  manager.waitForMetadataHighWatermark = async function (offset, timeout) {
+    assert.equal(await wait.call(this, offset, timeout), true);
+    return false;
+  };
+  manager.openLocalTopicPartitions = async function () {
+    opens += 1;
+    return openPartitions.call(this);
+  };
+  try {
+    const result = await manager.createTopicIfAbsent('orders', 1, 100);
+    assert.equal(result.committed, false);
+    await manager.topicCreationTail;
+    assert.ok(manager.getTopic('orders')?.[0]);
+    assert.equal(opens, 2);
+  } finally {
+    manager.waitForMetadataHighWatermark = wait;
+    manager.openLocalTopicPartitions = openPartitions;
+  }
+});
+
+test('closing releases metadata commit waiters before their deadline', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'kafka-metadata-close-wait-'));
+  const manager = await openManager(root);
+  t.after(async () => {await manager.close(); await rm(root, {recursive: true, force: true});});
+  await manager.createTopicIfAbsent('orders', 1, 100);
+  const offset = manager.metadataLogEndOffset;
+  manager.metadataLogHighWatermarkValue = offset - 1n;
+  const waiting = manager.waitForMetadataHighWatermark(offset, 30_000);
+  await manager.close();
+  assert.equal(await waiting, false);
 });
 
 test('log manager replays follower metadata batches and truncates uncommitted entries', async (t) => {
@@ -709,17 +769,9 @@ test('log manager validates proposed controller voter identities before appendin
   assert.throws(() => manager.appendControllerVoterSet([voters[0], { ...voters[1], directoryId: voters[0].directoryId }]),
     /repeats a voter/u);
   assert.throws(() => manager.appendControllerVoterSet([]), /at least one controller voter/u);
-  const metadataLog = manager.metadataLog;
-  assert.ok(metadataLog);
-  const originalAppend = metadataLog.append;
-  metadataLog.append = (recordSet) => metadataLog.appendInternalControlBatch(recordSet);
-  try {
-    const endOffset = await manager.appendControllerVoterSet(voters);
-    assert.equal(endOffset, manager.metadataLogEndOffset);
-    assert.equal(manager.voterSetRecordOffset, endOffset - 1n);
-  } finally {
-    metadataLog.append = originalAppend;
-  }
+  const endOffset = await manager.appendControllerVoterSet(voters);
+  assert.equal(endOffset, manager.metadataLogEndOffset);
+  assert.equal(manager.voterSetRecordOffset, endOffset - 1n);
   assert.equal(manager.controllerVoters.some(({ nodeId }) => nodeId === 2), true);
   assert.throws(() => manager.applyControllerVoterSet([
     voters[0], { ...voters[1], directoryId: dataDirectoryIdentity.directoryId },
@@ -886,6 +938,7 @@ test('topic defaults resolve dynamic broker scopes once and preserve override pr
   const created = await manager.createTopicIfAbsent('orders', 1, 100, 1, undefined,
     new Map([['retention.ms', '5000']]));
   assert.equal(created.committed, true);
+  assert.equal((await manager.createTopicIfAbsent('events', 1, 100)).committed, true);
   assert.equal(await manager.alterDynamicConfigs(4, '', new Map([['log.retention.ms', '10000']])), 'updated');
   assert.equal(await manager.alterDynamicConfigs(4, '1', new Map([['log.retention.ms', '20000']])), 'updated');
 
@@ -902,10 +955,52 @@ test('topic defaults resolve dynamic broker scopes once and preserve override pr
     manager.getDynamicConfigs = getDynamicConfigs;
   }
   assert.equal(manager.getTopicConfigValues('orders').get('retention.ms'), '5000');
+  assert.equal(manager.getTopicConfigSource('orders', 'retention.ms'), 1);
+  assert.equal(manager.getTopicConfigSource('events', 'retention.ms'), 2);
   assert.equal(await manager.alterDynamicConfigs(4, '1', new Map([['log.retention.ms', null]])), 'updated');
   assert.equal(manager.getTopicDefaultConfigValues('orders').get('retention.ms'), '10000');
+  assert.equal(manager.getTopicConfigSource('events', 'retention.ms'), 3);
   assert.equal(await manager.alterDynamicConfigs(4, '', new Map([['log.retention.ms', null]])), 'updated');
   assert.equal(manager.getTopicDefaultConfigValues('orders').get('retention.ms'), '30000');
+  assert.equal(manager.getTopicConfigSource('events', 'retention.ms'), 4);
+  assert.equal(await manager.alterDynamicConfigs(4, '', new Map([['log.cleanup.policy', 'delete']])), 'updated');
+  assert.equal(manager.getTopicConfigSource('events', 'cleanup.policy'), 3);
+  assert.equal(manager.getTopicConfigSource('__consumer_offsets', 'cleanup.policy'), 5);
+  assert.equal(manager.getTopicConfigValues('__consumer_offsets').get('cleanup.policy'), 'compact');
+});
+
+test('dynamic topic defaults report refresh failures and allow later updates', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'kafka-log-manager-refresh-'));
+  const events = [];
+  const manager = await openManager(root, { onLog: (event) => events.push(event), logRetentionMs: 30_000n });
+  t.after(async () => {
+    await manager.close();
+    await rm(root, { recursive: true, force: true });
+  });
+  await manager.createTopicIfAbsent('inherited', 1, 100);
+  await manager.createTopicIfAbsent('configured', 1, 100, 1, undefined, new Map([['retention.ms', '5000']]));
+
+  const refresh = manager.updateLocalTopicRuntimeConfig.bind(manager);
+  const calls = [];
+  const failure = new Error('refresh failed');
+  let fail = true;
+  manager.updateLocalTopicRuntimeConfig = async (name) => {
+    calls.push(name);
+    if (fail) {throw failure;}
+    await refresh(name);
+  };
+  try {
+    await assert.rejects(manager.alterDynamicConfigs(4, '', new Map([['log.retention.ms', '10000']])),
+      (error) => error === failure);
+    assert.ok(events.some(({ cause }) => cause === failure));
+    fail = false;
+    assert.equal(await manager.alterDynamicConfigs(4, '', new Map([['log.retention.ms', '20000']])), 'updated');
+    assert.deepEqual(calls, ['inherited', 'inherited']);
+    assert.equal(manager.getTopic('inherited')[0].runtimeConfig.retentionMs, 20_000n);
+    assert.equal(manager.getTopic('configured')[0].runtimeConfig.retentionMs, 5_000n);
+  } finally {
+    manager.updateLocalTopicRuntimeConfig = refresh;
+  }
 });
 
 test('topic log runtime configuration rejects invalid integer and ratio values', async (t) => {
@@ -925,6 +1020,10 @@ test('topic log runtime configuration rejects invalid integer and ratio values',
     ['retention.bytes', 'not-a-number'],
     ['min.cleanable.dirty.ratio', 'NaN'],
     ['min.cleanable.dirty.ratio', '1.1'],
+    ['index.interval.bytes', '-1'],
+    ['index.interval.bytes', '2147483648'],
+    ['max.message.bytes', '1e3'],
+    ['max.message.bytes', '2147483648'],
     ['min.compaction.lag.ms', '-1'],
     ['max.compaction.lag.ms', '0'],
   ]) {
@@ -938,6 +1037,8 @@ test('topic log runtime configuration rejects invalid integer and ratio values',
     ['segment.bytes', '1048576'],
     ['segment.ms', '1'],
     ['min.cleanable.dirty.ratio', '0'],
+    ['index.interval.bytes', '0'],
+    ['max.message.bytes', '2147483647'],
     ['min.compaction.lag.ms', '0'],
     ['max.compaction.lag.ms', '1'],
   ])).logSegmentBytes, 1_048_576);
@@ -952,6 +1053,8 @@ test('log manager reports closed metadata-log operations and skips scheduled cle
   });
 
   await manager.close();
+  await assert.rejects(manager.fetchMetadataLog(0n, 1024), /metadata log is not open/u);
+  await assert.rejects(manager.appendMetadataLogAsFollower(new Uint8Array(), 0), /metadata log is not open/u);
   await assert.rejects(manager.appendLeaderChangeRecord({ epoch: 1 }), /metadata log is not open/u);
   await assert.rejects(manager.truncateMetadataLog(0n), /metadata log is not open/u);
   await assert.rejects(manager.replayMetadataLogFrom(0n), /metadata log is not open/u);
@@ -1187,6 +1290,20 @@ test('log manager creates, streams, and installs committed metadata snapshots', 
       return chunk;
     }, () => true), /batches do not match the requested snapshot epoch/u);
 
+  const writeChunk = target.writeMetadataSnapshotChunk.bind(target);
+  const stalledWrite = t.mock.method(target, 'writeMetadataSnapshotChunk', (_file, records, position) =>
+    writeChunk({ write: async () => ({ bytesWritten: 0 }) }, records, position));
+  try {
+    await assert.rejects(target.installMetadataSnapshot(snapshot, async (position) => {
+      const chunk = await source.readMetadataSnapshotChunk(snapshot, position, 32);
+      assert.ok(chunk);
+      return chunk;
+    }, () => true), /snapshot chunk could not be written completely/u);
+    assert.equal(target.latestMetadataSnapshot, undefined);
+  } finally {
+    stalledWrite.mock.restore();
+  }
+
   let installChecks = 0;
   await target.installMetadataSnapshot(snapshot, async (position) => {
     const chunk = await source.readMetadataSnapshotChunk(snapshot, position, 32);
@@ -1197,6 +1314,16 @@ test('log manager creates, streams, and installs committed metadata snapshots', 
     return installChecks === 1;
   });
   assert.equal(target.latestMetadataSnapshot, undefined);
+
+  installChecks = 0;
+  await target.installMetadataSnapshot(snapshot, async (position) => {
+    const chunk = await source.readMetadataSnapshotChunk(snapshot, position, 32);
+    assert.ok(chunk);
+    return chunk;
+  }, () => ++installChecks < 3);
+  assert.equal(installChecks, 3);
+  assert.equal(target.latestMetadataSnapshot, undefined);
+  assert.equal(target.getTopicId('snapshot-orders'), undefined);
 
   await target.installMetadataSnapshot(snapshot, async (position) => {
     const chunk = await source.readMetadataSnapshotChunk(snapshot, position, 32);
@@ -1258,9 +1385,20 @@ test('log manager rejects metadata snapshots that do not match the retained meta
   assert.ok(snapshot);
   await manager.close();
 
+  const snapshotBytes = await readFile(snapshot.path);
+  await writeFile(snapshot.path, Buffer.from('incomplete snapshot'));
+  await assert.rejects(KafkaLogManager.open(options), (error) =>
+    /could not be loaded/u.test(error.message) && error.cause !== undefined);
+  await writeFile(snapshot.path, encodeKafkaMetadataSnapshot({
+    kraftVersion: 0, controllerVoters: [], records: [], featureLevels: new Map([['metadata.version', 33]]),
+    leaderEpoch: snapshot.epoch, lastContainedLogTimestamp: 1, maxBatchBytes: 1_000_000,
+  }));
+  await assert.rejects(KafkaLogManager.open(options), /does not match formatted storage/u);
+  await writeFile(snapshot.path, snapshotBytes);
+
   const mismatchedEpochPath = snapshot.path.replace(/-(\d{10})\.checkpoint$/u, (_match, epoch) =>
     `-${String(Number(epoch) + 1).padStart(10, '0')}.checkpoint`);
-  await writeFile(mismatchedEpochPath, await readFile(snapshot.path));
+  await writeFile(mismatchedEpochPath, snapshotBytes);
   await assert.rejects(KafkaLogManager.open(options), /does not match its snapshot epoch/u);
 
   await rm(mismatchedEpochPath);
@@ -1282,6 +1420,17 @@ test('log manager creates a metadata snapshot when the configured interval elaps
   await manager.createTopicIfAbsent('interval-orders', 1, 100);
   assert.equal(await manager.maybeCreateMetadataSnapshot(), false);
   manager.metadataSnapshotCheckStartedAt = BigInt(Date.now() - 60_001);
+  const failure = new Error('snapshot storage unavailable');
+  const write = t.mock.method(manager, 'writeMetadataSnapshot', async () => {throw failure;});
+  try {
+    const first = manager.maybeCreateMetadataSnapshot();
+    assert.equal(manager.maybeCreateMetadataSnapshot(), first);
+    await assert.rejects(first, (error) => error === failure);
+    assert.equal(write.mock.callCount(), 1);
+    assert.equal(manager.latestMetadataSnapshot, undefined);
+  } finally {
+    write.mock.restore();
+  }
   const snapshotResults = await Promise.all([
     manager.maybeCreateMetadataSnapshot(),
     manager.maybeCreateMetadataSnapshot(),
@@ -1537,6 +1686,48 @@ test('log manager cancels and recovers directory promotion failures around sourc
   assert.equal(manager.localDirectoryAssignments.get(key)?.directoryId, destination.directoryId);
 });
 
+test('directory promotion keeps the old files when the assignment cannot be saved', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'kafka-directory-promotion-checkpoint-'));
+  const primary = join(root, 'primary');
+  const secondary = join(root, 'secondary');
+  await formatKafkaStorage({ logDirectory: primary, logDirectories: [secondary], clusterId, nodeId: 1 });
+  const logs = [];
+  const manager = await KafkaLogManager.open({ logDirectory: primary, logDirectories: [secondary], nodeId: 1,
+    maxBatchBytes: 1_000_000, defaultPartitions: 1, logRetentionCheckIntervalMs: 60_000,
+    onLog: (event) => logs.push(event) });
+  t.after(async () => {await manager.close(); await rm(root, { recursive: true, force: true });});
+  await manager.createTopicIfAbsent('orders', 1, 100);
+  const source = manager.getTopic('orders')[0];
+  const oldFile = source.segments[0].path;
+  await source.append(encodeRecordBatch([{ value: 'preserved', timestamp: 1 }], 1_000_000), 1);
+  await source.advanceHighWatermark(1n);
+  const startMove = manager.startDirectoryMove;
+  manager.startDirectoryMove = () => {};
+  try {
+    assert.equal(await manager.alterReplicaLogDirectory('orders', 0, secondary), 0);
+  } finally {
+    manager.startDirectoryMove = startMove;
+  }
+  const key = `${manager.getTopicId('orders')}\u00000`;
+  const move = manager.pendingDirectoryMoves.get(key);
+  const future = manager.futureLogs.get(key);
+  assert.ok(move && future);
+  const persist = manager.persistDirectoryState;
+  const failure = new Error('assignment storage unavailable');
+  manager.persistDirectoryState = async () => {throw failure;};
+  try {
+    await manager.promoteDirectoryMove(key, move, source, future);
+  } finally {
+    manager.persistDirectoryState = persist;
+  }
+  assert.equal(manager.getTopic('orders')[0], future);
+  assert.ok((await stat(oldFile)).isFile());
+  assert.equal(logs.filter(({ cause }) => cause === failure).length, 1);
+  assert.deepEqual(decodeRecordSetWithPosition((await source.fetch(0n, 1_000_000)).records)
+    .records.map(({ value }) => Buffer.from(value).toString()), ['preserved']);
+  await manager.persistDirectoryState();
+});
+
 test('log manager cancels a pending move when the replica is requested in its current directory', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'kafka-log-manager-directory-move-cancel-'));
   const primaryDirectory = join(root, 'primary');
@@ -1599,16 +1790,19 @@ test('log manager synchronizes future replicas across offsets, watermarks, and r
 
   const truncatedFuture = {
     logStartOffset: 0n,
+    localLogStartOffset: 0n,
     logEndOffset: 4n,
     highWatermark: 4n,
     async truncateTo(offset) { this.logEndOffset = offset; },
     async resetHighWatermark(offset) { this.highWatermark = offset; },
     async advanceHighWatermark(offset) { this.highWatermark = offset; },
     async advanceLogStartOffset(offset) { this.logStartOffset = offset; },
+    async advanceLocalLogStartOffset(offset) { this.localLogStartOffset = offset; },
   };
   let synchronizedTransactions = 0;
   const source = {
     logStartOffset: 1n,
+    localLogStartOffset: 2n,
     logEndOffset: 3n,
     highWatermark: 2n,
     lastFetchedEpoch: 7,
@@ -1618,9 +1812,11 @@ test('log manager synchronizes future replicas across offsets, watermarks, and r
   assert.equal(truncatedFuture.logEndOffset, 3n);
   assert.equal(truncatedFuture.highWatermark, 2n);
   assert.equal(truncatedFuture.logStartOffset, 1n);
+  assert.equal(truncatedFuture.localLogStartOffset, 2n);
 
   const appendedFuture = {
     logStartOffset: 0n,
+    localLogStartOffset: 0n,
     logEndOffset: 1n,
     highWatermark: 0n,
     async appendAsFollower(records, leaderEpoch) {
@@ -1631,6 +1827,7 @@ test('log manager synchronizes future replicas across offsets, watermarks, and r
     async resetHighWatermark(offset) { this.highWatermark = offset; },
     async advanceHighWatermark(offset) { this.highWatermark = offset; },
     async advanceLogStartOffset(offset) { this.logStartOffset = offset; },
+    async advanceLocalLogStartOffset(offset) { this.localLogStartOffset = offset; },
   };
   const copyingSource = {
     ...source,
@@ -1649,6 +1846,7 @@ test('log manager synchronizes future replicas across offsets, watermarks, and r
   assert.equal(appendedFuture.logEndOffset, 4n);
   assert.equal(appendedFuture.highWatermark, 3n);
   assert.equal(appendedFuture.logStartOffset, 1n);
+  assert.equal(appendedFuture.localLogStartOffset, 2n);
   assert.equal(synchronizedTransactions, 2);
 
   let closedInitialFuture = false;
@@ -1812,7 +2010,7 @@ test('log manager stores and removes ACL, SCRAM, token, quota, and configuration
 
   const token = {
     type: 'delegation-token',
-    owner: 'User:alice',
+    owner: 'User:user03',
     requester: 'User:admin',
     renewers: ['User:renewal'],
     issueTimestamp: 1n,
@@ -1833,7 +2031,7 @@ test('log manager stores and removes ACL, SCRAM, token, quota, and configuration
     resourceType: 2,
     resourceName: 'orders',
     patternType: 3,
-    principal: 'User:alice',
+    principal: 'User:user03',
     host: '*',
     operation: 3,
     permissionType: 2,
@@ -1847,7 +2045,7 @@ test('log manager stores and removes ACL, SCRAM, token, quota, and configuration
 
   const credential = {
     type: 'user-scram-credential',
-    name: 'alice',
+    name: 'user03',
     mechanism: 1,
     salt: Uint8Array.of(1, 2, 3),
     storedKey: new Uint8Array(32).fill(4),
@@ -1855,18 +2053,18 @@ test('log manager stores and removes ACL, SCRAM, token, quota, and configuration
     iterations: 4096,
   };
   assert.equal(await manager.alterScramCredentialRecords([credential]), 'updated');
-  assert.deepEqual(manager.getScramCredential('alice', 1), credential);
+  assert.deepEqual(manager.getScramCredential('user03', 1), credential);
   assert.deepEqual(manager.getScramCredentials(), [credential]);
-  assert.deepEqual(manager.getScramCredentials(['bob']), []);
+  assert.deepEqual(manager.getScramCredentials(['user06']), []);
   assert.equal(await manager.alterScramCredentialRecords([
-    { type: 'remove-user-scram-credential', name: 'alice', mechanism: 1 },
+    { type: 'remove-user-scram-credential', name: 'user03', mechanism: 1 },
   ]), 'updated');
-  assert.equal(manager.getScramCredential('alice', 1), undefined);
+  assert.equal(manager.getScramCredential('user03', 1), undefined);
   assert.deepEqual(manager.getScramCredentials(), []);
 
   const quota = {
     type: 'client-quota',
-    entity: [{ entityType: 'user', entityName: 'alice' }],
+    entity: [{ entityType: 'user', entityName: 'user03' }],
     key: 'producer_byte_rate',
     value: 1000,
     remove: false,
@@ -1881,9 +2079,9 @@ test('log manager stores and removes ACL, SCRAM, token, quota, and configuration
   try {
     assert.equal(manager.getTopicId('orders'), undefined);
     assert.deepEqual(manager.getTopicConfigs('orders'), new Map());
-    assert.equal(manager.getScramCredential('alice', 1), undefined);
+    assert.equal(manager.getScramCredential('user03', 1), undefined);
     assert.deepEqual(manager.getScramCredentials(), []);
-    assert.deepEqual(manager.getScramCredentials(['alice']), []);
+    assert.deepEqual(manager.getScramCredentials(['user03']), []);
     assert.equal(manager.getAcl(acl.id), undefined);
     assert.deepEqual(manager.getAcls(), []);
     assert.deepEqual(manager.getClientQuotaRecords(), []);
@@ -2141,6 +2339,30 @@ test('log manager imports legacy topic metadata and rejects invalid snapshots', 
     topics: [{ name: 'legacy-archive-conflict', partitionCount: 1 }],
   }));
   await assert.rejects(KafkaLogManager.open(managerOptions), /metadata archive already exists/u);
+});
+
+test('log manager reports an unreadable legacy metadata path and can reopen after it is corrected', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'kafka-log-manager-legacy-path-'));
+  const logDirectory = join(root, 'store');
+  const metadataPath = join(logDirectory, 'metadata.json');
+  const options = { logDirectory, nodeId: 1, maxBatchBytes: 1_000_000, defaultPartitions: 1 };
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await formatKafkaStorage({ logDirectory, clusterId, nodeId: 1 });
+  await mkdir(metadataPath);
+
+  await assert.rejects(KafkaLogManager.open(options), (error) => {
+    assert.match(error.message, /metadata at .* could not be read/u);
+    assert.equal(error.cause?.code, 'EISDIR');
+    return true;
+  });
+
+  await rm(metadataPath, { recursive: true });
+  const manager = await KafkaLogManager.open(options);
+  try {
+    assert.deepEqual(manager.listTopics(), []);
+  } finally {
+    await manager.close();
+  }
 });
 
 test('log manager rejects malformed persisted replica directory state', async (t) => {
@@ -2458,15 +2680,19 @@ test('log manager preserves eligible leader replicas when a broker unregisters',
     name: 'eligible.leader.replicas.version',
     featureLevel: 1,
   }], 100);
-  await manager.createTopicIfAbsent('elr-orders', 2, 100);
+  await manager.createTopicIfAbsent('elr-orders', 4, 100);
   const topicId = manager.getTopicId('elr-orders');
   assert.ok(topicId);
   const partitions = manager.partitionMetadata.get('elr-orders');
   assert.ok(partitions);
   const first = partitions.get(0);
   const second = partitions.get(1);
+  const third = partitions.get(2);
+  const fourth = partitions.get(3);
   assert.ok(first);
   assert.ok(second);
+  assert.ok(third);
+  assert.ok(fourth);
   partitions.set(0, {
     ...first,
     replicas: [1, 2],
@@ -2483,6 +2709,23 @@ test('log manager preserves eligible leader replicas when a broker unregisters',
     eligibleLeaderReplicas: [3],
     lastKnownElr: [],
   });
+  partitions.set(2, {
+    ...third,
+    replicas: [1, 2, 3],
+    directories: [],
+    isr: [1, 2],
+    eligibleLeaderReplicas: [3],
+    lastKnownElr: [4],
+  });
+  partitions.set(3, {
+    ...fourth,
+    replicas: [2],
+    directories: [],
+    leader: 2,
+    isr: [2],
+    eligibleLeaderReplicas: [],
+    lastKnownElr: [],
+  });
 
   assert.equal(await manager.unregisterBroker(1, 100), 'unregistered');
   const promoted = manager.getPartitionRecord(topicId, 0);
@@ -2495,6 +2738,14 @@ test('log manager preserves eligible leader replicas when a broker unregisters',
   assert.deepEqual(offline?.isr, []);
   assert.deepEqual(offline?.eligibleLeaderReplicas, [3]);
   assert.deepEqual(offline?.lastKnownElr, [1]);
+  const inSync = manager.getPartitionRecord(topicId, 2);
+  assert.equal(inSync?.leader, 2);
+  assert.deepEqual(inSync?.isr, [2]);
+  assert.deepEqual(inSync?.eligibleLeaderReplicas, []);
+  assert.deepEqual(inSync?.lastKnownElr, []);
+  const unaffected = manager.partitionMetadata.get('elr-orders').get(3);
+  assert.equal(unaffected?.leader, 2);
+  assert.deepEqual(unaffected?.isr, [2]);
 });
 
 test('log manager waits for pending topic deletion before recreating the topic', async (t) => {
@@ -2583,7 +2834,36 @@ test('log manager rejects malformed replayed registration, topic, and partition 
   };
   assert.throws(() => manager.applyMetadataRecord({ ...partition, partitionId: 2 }), /expected 1/u);
   assert.throws(() => manager.applyMetadataRecord({ ...partition, isr: [2] }), /invalid replica metadata/u);
+  assert.throws(() => manager.applyMetadataRecord({ type: 'partition-change', topicId, partitionId: 99,
+    isr: null, leader: -2 }), /changes unknown partition/u);
   manager.applyMetadataRecord(partition);
   manager.partitionCounts.set(topic, 1);
   assert.throws(() => manager.applyMetadataRecord(partition), /repeats partition/u);
+});
+
+test('replaying a controller removal without an earlier registration keeps it absent', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'kafka-controller-removal-replay-'));
+  const manager = await openManager(root);
+  t.after(async () => {await manager.close(); await rm(root, {recursive: true, force: true});});
+  manager.applyMetadataRecord({ type: 'unregister-controller', controllerId: 7 });
+  assert.equal(manager.getControllerRegistration(7), undefined);
+  assert.deepEqual(manager.getControllerRegistrations(), []);
+});
+
+test('replaying a legacy kraft feature record keeps the storage identity authoritative', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'kafka-legacy-kraft-feature-'));
+  const options = { logDirectory: join(root, 'store'), nodeId: 1, maxBatchBytes: 1_000_000,
+    defaultPartitions: 1, logRetentionCheckIntervalMs: 60_000 };
+  let manager = await openManager(root);
+  t.after(async () => {await manager.close(); await rm(root, {recursive: true, force: true});});
+  const kraftVersion = manager.getFinalizedFeatureLevels().get('kraft.version');
+  assert.ok(kraftVersion === 0 || kraftVersion === 1);
+  await manager.appendFeatureLevelRecords([
+    { type: 'feature-level', name: 'kraft.version', featureLevel: 1 - kraftVersion },
+    { type: 'feature-level', name: 'transaction.version', featureLevel: 2 },
+  ], 100);
+  await manager.close();
+  manager = await KafkaLogManager.open(options);
+  assert.equal(manager.getFinalizedFeatureLevels().get('kraft.version'), kraftVersion);
+  assert.equal(manager.getFinalizedFeatureLevels().get('transaction.version'), 2);
 });

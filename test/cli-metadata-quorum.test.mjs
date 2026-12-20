@@ -112,6 +112,10 @@ test('metadata quorum CLI validates connection and controller options', { timeou
     assert.match(result.stderr, message);
   }
   for (const [lines, message] of [
+    [properties.map((line) => line === 'node.id=2' ? '' : line), /node.id is missing or invalid/u],
+    [properties.map((line) => line === 'node.id=2' ? 'node.id=invalid' : line), /node.id is missing or invalid/u],
+    [properties.map((line) => line === 'node.id=2' ? 'node.id=2147483648' : line), /node.id must be a non-negative INT32/u],
+    [properties.map((line) => line.startsWith('metadata.log.dir=') ? '' : line), /Neither metadata.log.dir nor log.dirs/u],
     [properties.map((line) => line === 'node.id=2' ? 'node.id=3' : line), /does not match meta.properties/u],
     [properties.map((line) => line === 'process.roles=controller' ? 'process.roles=broker' : line), /must include 'controller'/u],
     [properties.map((line) => line.startsWith('controller.listener.names') ? '' : line), /missing or empty/u],
@@ -122,5 +126,23 @@ test('metadata quorum CLI validates connection and controller options', { timeou
     const result = await invoke(['add-controller', '--command-config', config, '--dry-run']);
     assert.equal(result.code, 1);
     assert.match(result.stderr, message);
+  }
+  await writeFile(config, properties.map((line) => line.startsWith('metadata.log.dir=')
+    ? `log.dirs=${root}/metadata,${root}/other` : line).join('\n'));
+  const logDirectory = await invoke(['add-controller', '--command-config', config, '--dry-run']);
+  assert.equal(logDirectory.code, 0, logDirectory.stderr);
+  assert.match(logDirectory.stdout, /DRY RUN of adding controller 2/u);
+});
+
+test('metadata quorum CLI accepts a directory ID that starts with a dash', async () => {
+  const directoryId = Buffer.alloc(16, 0xf8).toString('base64url');
+  assert.ok(directoryId.startsWith('-'));
+  for (const option of [
+    ['--controller-directory-id', directoryId], ['-d', directoryId], [`--controller-directory-id=${directoryId}`],
+  ]) {
+    const result = await run([...connection, 'remove-controller', '--controller-id', '2', ...option, '--unregister', '--dry-run']);
+    assert.equal(result.code, 0, result.stderr);
+    assert.match(result.stdout, /DRY RUN of unregistering KRaft controller 2/u);
+    assert.ok(result.stdout.includes(directoryId));
   }
 });

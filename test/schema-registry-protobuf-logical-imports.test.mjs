@@ -41,6 +41,20 @@ test('Protobuf public-import wrappers retain the referenced root and its depende
   assert.equal(logical.root.fields.length, 3);
 });
 
+test('Protobuf logical conversion reports ambiguous public imports and missing message roots', () => {
+  const other = { ...reference, name: 'other.proto', subject: 'other', schema: 'syntax = "proto3"; message Other {}' };
+  const ambiguous = provider.parse('syntax = "proto3"; import public "common.proto"; import public "other.proto";',
+    false, [reference, other]);
+  assert.throws(() => provider.toLogicalSchema(ambiguous), /exactly one public import/u);
+  const wrapper = { ...reference, name: 'wrapper.proto', subject: 'wrapper',
+    schema: 'syntax = "proto3"; import public "common.proto";', references: [reference] };
+  const nested = provider.parse('syntax = "proto3"; import public "wrapper.proto";', false, [wrapper]);
+  assert.throws(() => provider.toLogicalSchema(nested), /re-exports another file/u);
+  const enumOnly = provider.parse('syntax = "proto3"; enum State { UNKNOWN = 0; }');
+  assert.deepEqual(provider.locationTree(enumOnly), { name: null, kind: 'STRUCT', children: [] });
+  assert.throws(() => provider.toLogicalSchema(enumOnly), /no top-level messages/u);
+});
+
 test('Protobuf logical references are followed through collections, unions and cycles', () => {
   const types = {
     ...reference,

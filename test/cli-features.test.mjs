@@ -53,12 +53,49 @@ test('Feature CLI reports release updates and partial failures', async () => {
   assert.match(metadata.stdout, /deprecated[\s\S]*metadata\.version can be upgraded/u);
 });
 
+test('Feature CLI maps releases and explains feature dependencies', async () => {
+  const mapping = await run('', 'version-mapping', '--release-version', '3.8');
+  assert.equal(mapping.code, 0, mapping.stderr);
+  assert.match(mapping.stdout, /metadata\.version=20 \(3\.8\)/u);
+  assert.match(mapping.stdout, /transaction\.version=0/u);
+  const latest = await run('', 'version-mapping');
+  assert.equal(latest.code, 0, latest.stderr);
+  assert.match(latest.stdout, /metadata\.version=33 \(4\.4-IV2\)/u);
+  const dependencies = await run('', 'feature-dependencies', '--feature', 'eligible.leader.replicas.version=1',
+    '--feature', 'metadata.version=33', '--feature', 'streams.version=1');
+  assert.equal(dependencies.code, 0, dependencies.stderr);
+  assert.match(dependencies.stdout, /eligible\.leader\.replicas\.version=1 requires:\n\s+metadata\.version=23/u);
+  assert.match(dependencies.stdout, /metadata\.version=33 \(4\.4-IV2\) has no dependencies/u);
+  assert.match(dependencies.stdout, /streams\.version=1 has no dependencies/u);
+});
+
+test('Release upgrades omit features that were not enabled in that release', async () => {
+  const connection = ['--bootstrap-server', 'localhost:9092', '--release-version', '3.8', '--dry-run'];
+  const upgrade = await run('release', 'upgrade', ...connection);
+  assert.equal(upgrade.code, 0, upgrade.stderr);
+  assert.match(upgrade.stdout, /metadata\.version can be upgraded to 20/u);
+  assert.doesNotMatch(upgrade.stdout, /transaction\.version|share\.version/u);
+  const downgrade = await run('release', 'downgrade', ...connection);
+  assert.equal(downgrade.code, 0, downgrade.stderr);
+  assert.match(downgrade.stdout, /transaction\.version/u);
+  assert.match(downgrade.stdout, /share\.version/u);
+});
+
 test('Feature CLI rejects conflicting connection and update options', async () => {
   for (const [args, message] of [
     [[], /Usage: kafka-features/u],
     [['disable', '--release-version', '4.4'], /not supported by disable|without release version/u],
+    [['disable', '--metadata', '4.4'], /--metadata is not supported by disable/u],
+    [['disable', '--feature', 'share.version', '--feature', 'share.version'], /specified more than once/u],
     [['upgrade', '--release-version', '4.4', '--metadata', '4.4'], /cannot be combined/u],
     [['upgrade', '--feature', 'a=01'], /invalid INT16/u],
+    [['feature-dependencies'], /requires at least one --feature/u],
+    [['feature-dependencies', '--feature', 'missing'], /must use feature=level/u],
+    [['feature-dependencies', '--feature', 'share.version=32768'], /invalid INT16/u],
+    [['feature-dependencies', '--feature', 'unknown=1'], /Unknown feature/u],
+    [['version-mapping', '--release-version', 'unknown'], /Unsupported Kafka 4\.4 release/u],
+    [['upgrade', '--feature', 'invalid name=1'], /Invalid Kafka feature name/u],
+    [['upgrade', '--feature', 'share.version=1', '--feature', 'share.version=2'], /specified more than once/u],
     [['describe', '--bootstrap-server', 'localhost:9092', '--bootstrap-controller', 'localhost:9093'], /exactly one/u],
     [['describe', '--bootstrap-server', 'localhost:9092,'], /empty address/u],
     [['describe', '--bootstrap-server', 'localhost:9092', '--node-id', '2147483648'], /INT32/u],

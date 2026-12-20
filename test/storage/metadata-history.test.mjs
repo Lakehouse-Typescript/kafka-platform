@@ -43,6 +43,7 @@ test('metadata history exposes topic state only through the requested commit off
 
 test('metadata history returns committed partitions in order and isolates recreated topics', () => {
   const history = new KafkaTopicPartitionMetadataHistory();
+  assert.deepEqual(history.getCommittedPartitions('missing', 'old-topic-id', 10n), []);
   const oldPartitionOne = partitionRecord('old-topic-id', 1);
   const oldPartitionZero = partitionRecord('old-topic-id', 0);
   const newPartitionZero = partitionRecord('new-topic-id', 0, 1);
@@ -57,6 +58,8 @@ test('metadata history returns committed partitions in order and isolates recrea
   assert.equal(history.getCommittedPartition('events', 0, 'new-topic-id', 19n), undefined);
   assert.equal(history.getCommittedPartition('events', 0, 'new-topic-id', 20n), newPartitionZero);
   assert.deepEqual(history.getCommittedPartitions('events', 'new-topic-id', 20n), [newPartitionZero]);
+  history.clear();
+  assert.deepEqual(history.getCommittedPartitions('events', 'new-topic-id', 20n), []);
 });
 
 test('metadata history compaction preserves the latest committed and later uncommitted versions', () => {

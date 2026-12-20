@@ -21,6 +21,10 @@ import { policyViolation } from '../dist/protocol/error-codes.js';
 import { KafkaLogManager } from '../dist/storage/log-manager.js';
 import { formatKafkaStorage } from '../dist/storage/storage-format.js';
 import { KafkaProduceError } from '../dist/errors.js';
+import { KafkaStreamsStickyTaskAssignor } from '../dist/broker/streams-group-assignor.js';
+import { newConsumerGroupMemberState, newConsumerGroupState } from '../dist/broker/consumer-group-state.js';
+import { newShareGroupMemberState, newShareGroupState } from '../dist/broker/share-group-state.js';
+import { newStreamsGroupMemberState, newStreamsGroupState, streamsGroupMetadataWrite } from '../dist/broker/streams-group-state.js';
 
 const clusterId = 'AQEBAQEBAQEBAQEBAQEBAQ';
 const broker = { nodeId: 1, host: 'localhost', port: 9092 };
@@ -93,6 +97,32 @@ function consumerHeartbeat(groupId, overrides = {}) {
     ...overrides,
   };
 }
+
+test('consumer heartbeat retries the previous epoch only for still-owned partitions', async (t) => {
+  const { coordinator, logManager } = await createFixture(t, {}, [['payments', 1, 1]]);
+  const groupId = 'consumer-previous-epoch';
+  const heartbeat = (overrides) => coordinator.consumerGroupHeartbeat(1,
+    consumerHeartbeat(groupId, { memberId: 'member', serverAssignor: 'range', ...overrides }), 'client', 'localhost');
+  const joined = await heartbeat({});
+  assert.equal(joined.errorCode, 0);
+  const original = joined.assignment?.topicPartitions;
+  assert.ok(original);
+  const updated = await heartbeat({ memberEpoch: joined.memberEpoch, subscribedTopicNames: ['orders', 'payments'],
+    topicPartitions: original });
+  assert.equal(updated.errorCode, 0);
+  assert.ok(updated.memberEpoch > joined.memberEpoch);
+
+  const retry = await heartbeat({ memberEpoch: joined.memberEpoch, subscribedTopicNames: null, topicPartitions: original });
+  assert.equal(retry.errorCode, 0);
+  assert.equal(retry.memberEpoch, updated.memberEpoch);
+  const unknownTopic = logManager.getTopicId('payments');
+  assert.ok(unknownTopic);
+  const rejected = await heartbeat({ memberEpoch: joined.memberEpoch, subscribedTopicNames: null,
+    topicPartitions: [{ topicId: unknownTopic, partitions: [99] }] });
+  assert.equal(rejected.errorCode, 110);
+  assert.equal((await heartbeat({ memberEpoch: joined.memberEpoch, subscribedTopicNames: null, topicPartitions: null }))
+    .errorCode, 110);
+});
 
 test('group coordinator validates heartbeat, assignment, and topology settings', async () => {
   const logManager = { getTopic: () => [] };
@@ -793,6 +823,42 @@ test('group record reducers restore each record shape and apply tombstones', asy
     type: 'streams-group-current-assignment', groupId: 'orphan-streams-member', memberId: 'missing-member',
   }, null);
   assert.equal(coordinator.streamsGroups.get('orphan-streams-member')?.members.size, 0);
+});
+
+test('group metadata tombstones cancel remaining member timers during replay', async (t) => {
+  const { coordinator } = await createFixture(t);
+  const groups = [
+    { map: coordinator.consumerGroups, create: newConsumerGroupState,
+      member: () => newConsumerGroupMemberState('consumer', 'member'), type: 'group-metadata',
+      apply: (key) => coordinator.applyConsumerGroupRecord(key, null), id: 'consumer' },
+    { map: coordinator.shareGroups, create: newShareGroupState,
+      member: () => newShareGroupMemberState('member'), type: 'share-group-metadata',
+      apply: (key) => coordinator.applyShareGroupRecord(key, null), id: 'share' },
+    { map: coordinator.streamsGroups, create: newStreamsGroupState,
+      member: newStreamsGroupMemberState, type: 'streams-group-metadata',
+      apply: (key) => coordinator.applyStreamsGroupRecord(key, null), id: 'streams' },
+  ];
+  const timers = [];
+  const clear = t.mock.method(globalThis, 'clearTimeout');
+  try {
+    for (const { map, create, member, type, apply, id } of groups) {
+      const group = create(id);
+      const active = member();
+      active.heartbeatTimer = setTimeout(() => {}, 60_000);
+      timers.push(active.heartbeatTimer);
+      group.members.set('member', active);
+      group.members.set('untimed', member());
+      map.set(id, group);
+      apply({ type, groupId: id });
+      assert.equal(map.has(id), false);
+      assert.ok(clear.mock.calls.some(({ arguments: args }) => args[0] === active.heartbeatTimer));
+      apply({ type, groupId: id });
+      assert.equal(map.has(id), false);
+    }
+  } finally {
+    clear.mock.restore();
+    for (const timer of timers) {clearTimeout(timer);}
+  }
 });
 
 test('group coordinator rechecks ownership after refreshing heartbeat state', async (t) => {
@@ -1524,6 +1590,25 @@ test('pending consumer assignments retry when the coordinator is unavailable', a
   assert.equal(restored.assignmentEpoch, restored.groupEpoch);
 });
 
+test('closing the coordinator cancels pending consumer assignments', async (t) => {
+  const { coordinator } = await createFixture(t);
+  const groupId = 'pending-assignment-close';
+  const joined = await coordinator.consumerGroupHeartbeat(1, consumerHeartbeat(groupId, {
+    memberId: 'member',
+  }), 'client', 'localhost');
+  assert.equal(joined.errorCode, 0);
+  const group = coordinator.consumerGroups.get(groupId);
+  group.assignmentEpoch = group.groupEpoch - 1;
+  const runtime = coordinator.consumerGroupCoordinator;
+  runtime.schedulePendingConsumerGroupAssignment(groupId, 60_000);
+  const pending = runtime.pendingAssignments.get(groupId);
+  assert.ok(pending?.timer);
+
+  await coordinator.close();
+  assert.equal(pending.timer, undefined);
+  assert.equal(runtime.pendingAssignments.size, 0);
+});
+
 test('classic members in modern groups retry expired join and sync deadlines', async (t) => {
   const { coordinator } = await createFixture(t, { initialRebalanceDelayMs: 0 });
   const runtime = coordinator.consumerGroupCoordinator;
@@ -1567,6 +1652,131 @@ test('classic members in modern groups retry expired join and sync deadlines', a
     assert.equal(coordinator.consumerGroups.get(groupId).members.has(classic.memberId), false);
     assert.equal(coordinator.consumerGroups.get(groupId).members.has(modern.memberId), true);
   }
+});
+
+test('empty modern groups retain their records until classic conversion succeeds', async (t) => {
+  let deleteFailure = true;
+  const deleted = [];
+  const plugin = {
+    async setTopology() {},
+    async getTopology() { return null; },
+    async deleteTopology(groupId) {
+      deleted.push(groupId);
+      if (deleteFailure) { throw new Error('topology storage unavailable'); }
+    },
+  };
+  const { coordinator } = await createFixture(t, {
+    initialRebalanceDelayMs: 0,
+    streamsGroupTopologyDescriptionPlugin: plugin,
+  });
+  for (const kind of ['consumer', 'streams']) {
+    const groupId = `empty-${kind}-to-classic`;
+    const partition = coordinator.partitionFor(groupId);
+    const modernGroups = kind === 'consumer' ? coordinator.consumerGroups : coordinator.streamsGroups;
+    if (kind === 'consumer') {
+      assert.equal(await coordinator.appendConsumerGroupRecords(partition, [{
+        key: { type: 'group-metadata', groupId },
+        value: { type: 'group-metadata', groupEpoch: 1, metadataHash: 1n },
+      }, {
+        key: { type: 'target-assignment', groupId, memberId: 'departed' },
+        value: { type: 'target-assignment', partitions: [] },
+      }]), true);
+    } else {
+      const group = newStreamsGroupState(groupId);
+      group.storedDescriptionTopologyEpoch = 1;
+      assert.equal(await coordinator.appendStreamsGroupRecords(partition, [streamsGroupMetadataWrite(group), {
+        key: { type: 'streams-group-target-assignment', groupId, memberId: 'departed' },
+        value: { type: 'streams-group-target-assignment', activeTasks: [], standbyTasks: [], warmupTasks: [] },
+      }]), true);
+    }
+    assert.ok(modernGroups.has(groupId));
+    assert.equal(modernGroups.get(groupId).targetAssignments.has('departed'), true);
+    const request = {
+      groupId, apiVersion: 1, memberId: '', sessionTimeoutMs: 60_000, rebalanceTimeoutMs: 10_000,
+      protocolType: 'consumer', protocols: [{ name: 'range', metadata: encodeConsumerSubscriptionV0(['orders']) }],
+    };
+    if (kind === 'streams') {
+      assert.equal((await coordinator.joinGroup(request)).errorCode, 15);
+      assert.equal(modernGroups.get(groupId).storedDescriptionTopologyEpoch, -2);
+      deleteFailure = false;
+    }
+    const append = t.mock.method(coordinator, 'appendOffsetLogBatch', async () => {
+      throw new Error('offset log unavailable');
+    });
+    try {
+      assert.equal((await coordinator.joinGroup(request)).errorCode, 15);
+      assert.ok(modernGroups.has(groupId));
+      assert.equal(modernGroups.get(groupId).targetAssignments.has('departed'), true);
+      assert.equal(coordinator.groups.has(groupId), false);
+    } finally {
+      append.mock.restore();
+    }
+    const joined = await coordinator.joinGroup(request);
+    assert.equal(joined.errorCode, 0);
+    assert.equal(modernGroups.has(groupId), false);
+    assert.ok(coordinator.groups.get(groupId).members.has(joined.memberId));
+  }
+  assert.deepEqual(deleted, Array(3).fill('empty-streams-to-classic'));
+});
+
+test('a classic leave follows a group migrated while the request waits', async (t) => {
+  const { coordinator } = await createFixture(t, { initialRebalanceDelayMs: 0 });
+  const groupId = 'classic-leave-during-migration';
+  const joined = await coordinator.joinGroup({
+    groupId, apiVersion: 1, memberId: '', sessionTimeoutMs: 60_000, rebalanceTimeoutMs: 10_000,
+    protocolType: 'consumer', protocols: [{ name: 'range', metadata: encodeConsumerSubscriptionV0(['orders']) }],
+  });
+  assert.equal(joined.errorCode, 0);
+  assert.equal((await coordinator.syncGroup({
+    groupId, generationId: joined.generationId, memberId: joined.memberId,
+    assignments: [{ memberId: joined.memberId, assignment: encodeConsumerAssignmentV0([{ topic: 'orders', partitions: [0, 1] }]) }],
+  })).errorCode, 0);
+
+  let entered;
+  let release;
+  const ready = new Promise((resolve) => { entered = resolve; });
+  const held = coordinator.withOffsetPartitionMutation(coordinator.partitionFor(groupId), () => new Promise((resolve) => {
+    release = resolve;
+    entered();
+  }));
+  await ready;
+  const migrating = coordinator.consumerGroupHeartbeat(1,
+    consumerHeartbeat(groupId, { memberId: 'modern' }), 'modern', 'host');
+  const leaving = coordinator.leaveGroup({ groupId, members: [{ memberId: joined.memberId }] });
+  release();
+  await held;
+  assert.equal((await migrating).errorCode, 0);
+  const left = await leaving;
+  assert.equal(left.errorCode, 0);
+  assert.equal(left.members[0].errorCode, 0);
+  assert.equal(coordinator.consumerGroups.get(groupId).members.has(joined.memberId), false);
+  assert.equal(coordinator.consumerGroups.get(groupId).members.has('modern'), true);
+});
+
+test('closing the coordinator clears pending classic member reservations', async (t) => {
+  const { coordinator } = await createFixture(t);
+  const request = {
+    groupId: 'pending-classic-members',
+    apiVersion: 4,
+    memberId: '',
+    sessionTimeoutMs: 60_000,
+    rebalanceTimeoutMs: 10_000,
+    protocolType: 'consumer',
+    protocols: [{ name: 'range', metadata: encodeConsumerSubscriptionV0(['orders']) }],
+  };
+  const first = await coordinator.joinGroup(request);
+  const second = await coordinator.joinGroup(request);
+  assert.equal(first.errorCode, 79);
+  assert.equal(second.errorCode, 79);
+  assert.notEqual(first.memberId, second.memberId);
+  const classic = coordinator.classicGroupCoordinator;
+  assert.equal(coordinator.pendingClassicMemberIds.size, 2);
+  assert.equal(classic.pendingClassicMemberIdsExpiryTimer.hasRef(), false);
+
+  await coordinator.close();
+  assert.equal(coordinator.pendingClassicMemberIds.size, 0);
+  assert.equal(classic.pendingClassicMemberIdsExpiryTimer, undefined);
+  assert.equal(classic.pendingClassicMemberIdsExpiryAt, undefined);
 });
 
 test('group coordinator migrates classic groups and rejects incompatible share and Streams protocols', async (t) => {
@@ -2279,6 +2489,18 @@ test('group coordinator persists offsets and reports per-topic commit and deleti
   } finally {
     subscribedClassicMember.protocols.set('range', subscriptionMetadata);
   }
+  const protocolName = subscribedClassicGroup.protocolName;
+  try {
+    for (const unavailableProtocol of ['', 'unavailable']) {
+      subscribedClassicGroup.protocolName = unavailableProtocol;
+      assert.equal((await coordinator.deleteOffsets({
+        groupId: subscribedDeleteGroup.groupId,
+        topics: [{ name: 'orders', partitions: [0] }],
+      })).topics[0]?.partitions[0]?.errorCode, 86);
+    }
+  } finally {
+    subscribedClassicGroup.protocolName = protocolName;
+  }
   const deleteFailureGroup = 'delete-offset-failures';
   await commitSingle(deleteFailureGroup, {});
   const deleteOffsetPartition = coordinator.partitionForGroup(deleteFailureGroup);
@@ -2403,6 +2625,9 @@ test('group coordinator persists offsets and reports per-topic commit and deleti
     'offsets-modern',
     'subscribed-delete-group',
   ]);
+  assert.equal(coordinator.groups.get(subscribedDeleteGroup.groupId)?.state, 'empty');
+  assert.deepEqual((await coordinator.deleteGroups([subscribedDeleteGroup.groupId])).map(({ errorCode }) => errorCode), [0]);
+  assert.equal(coordinator.groups.has(subscribedDeleteGroup.groupId), false);
 });
 
 test('offset operations skip sparse entries and report a missing offset partition', async (t) => {
@@ -2526,6 +2751,112 @@ test('modern offset commits validate assigned and pending partition epochs', asy
   } finally {
     logManager.getTopicId = originalGetTopicId;
   }
+});
+
+test('Streams offset commits respect task ownership and assignment epochs across subtopologies', async (t) => {
+  const { coordinator } = await createFixture(t, {}, [['audit', 2, 1], ['other', 1, 1]]);
+  const subtopology = (id, topic) => ({ subtopologyId: id, sourceTopics: [topic], sourceTopicRegex: [],
+    stateChangelogTopics: [], repartitionSinkTopics: [], repartitionSourceTopics: [], copartitionGroups: [] });
+  const groupId = 'streams-offset-epochs';
+  const joined = await coordinator.streamsGroupHeartbeat(1, {
+    groupId, memberId: 'member', memberEpoch: 0, endpointInformationEpoch: -1, instanceId: null, rackId: null,
+    rebalanceTimeoutMs: 10_000, topology: { epoch: 1, subtopologies: [subtopology('orders', 'orders'),
+      subtopology('audit', 'audit')] }, activeTasks: null, standbyTasks: null, warmupTasks: null,
+    processId: null, userEndpoint: null, clientTags: null, taskOffsets: null, taskEndOffsets: null,
+    shutdownApplication: false,
+  }, 'streams-client', '127.0.0.1');
+  assert.equal(joined.errorCode, 0);
+  const member = coordinator.streamsGroups.get(groupId).members.get('member');
+  assert.ok(member.currentAssignment);
+  member.currentAssignment = { ...member.currentAssignment, memberEpoch: 5,
+    activeTasks: [
+      { subtopologyId: 'audit', partitions: [0], assignmentEpochs: [1] },
+      { subtopologyId: 'orders', partitions: [0], assignmentEpochs: [2] },
+    ],
+    activeTasksPendingRevocation: [{ subtopologyId: 'orders', partitions: [1], assignmentEpochs: [1] }],
+  };
+  const commit = (generationId) => coordinator.commitOffsets({ groupId, generationId, memberId: 'member', apiVersion: 9,
+    topics: ['orders', 'audit', 'other'].map((name) => ({ name,
+      partitions: (name === 'other' ? [0] : [0, 1]).map((partitionIndex) => ({ partitionIndex, committedOffset: 10n })) })) });
+  const errors = (response) => response.map(({ partitions }) => partitions.map(({ errorCode }) => errorCode));
+  assert.deepEqual(errors(await commit(1)), [[113, 0], [0, 113], [113]]);
+  assert.deepEqual(errors(await commit(2)), [[0, 0], [0, 113], [113]]);
+  assert.deepEqual(errors(await commit(6)), [[113, 113], [113, 113], [113]]);
+
+  const topics = [{ name: 'orders', partitions: [{ partitionIndex: 0, committedOffset: 10n }] }];
+  const commitError = async (request) => (await coordinator.commitOffsets(request))[0].partitions[0].errorCode;
+  assert.equal(await commitError({ groupId, generationId: 5, memberId: 'member', apiVersion: 8, topics }), 35);
+  assert.equal(await commitError({ groupId, generationId: 5, memberId: 'missing', apiVersion: 9, topics }), 25);
+
+  const transactional = {
+    transactionalId: 'txn', groupId, producerId: 10n, producerEpoch: 0,
+    generationIdOrMemberEpoch: -1, memberId: '', groupInstanceId: null, apiVersion: 5,
+    topics: [{ name: 'missing', partitions: [{ partitionIndex: 0, committedOffset: 10n }] }],
+  };
+  const transactionError = async (request) =>
+    (await coordinator.commitTransactionalOffsets(request, undefined))[0].partitions[0].errorCode;
+  assert.equal(await transactionError(transactional), 3);
+  assert.equal(await transactionError({ ...transactional, memberId: 'member', generationIdOrMemberEpoch: 6 }), 22);
+  assert.equal(await transactionError({ ...transactional, memberId: 'member', generationIdOrMemberEpoch: 6,
+    apiVersion: 6 }), 113);
+});
+
+test('offset operations distinguish Share, classic, consumer, and Streams membership', async (t) => {
+  const { coordinator } = await createFixture(t, { initialRebalanceDelayMs: 0 });
+  const consumerGroup = 'offset-consumer-membership';
+  const classicGroup = 'offset-classic-membership';
+  const shareGroup = 'offset-share-membership';
+  const streamsGroup = 'offset-streams-membership';
+  const consumer = await coordinator.consumerGroupHeartbeat(1,
+    consumerHeartbeat(consumerGroup, { memberId: 'consumer' }), 'client', '127.0.0.1');
+  const share = await coordinator.shareGroupHeartbeat(1, {
+    groupId: shareGroup, memberId: 'share', memberEpoch: 0, rackId: null, subscribedTopicNames: ['orders'],
+  }, 'client', '127.0.0.1');
+  const classic = await coordinator.joinGroup({
+    groupId: classicGroup, apiVersion: 1, memberId: '', sessionTimeoutMs: 10_000,
+    rebalanceTimeoutMs: 10_000, protocolType: 'consumer',
+    protocols: [{ name: 'range', metadata: encodeConsumerSubscriptionV0(['orders']) }],
+  });
+  const streams = await coordinator.streamsGroupHeartbeat(1, {
+    groupId: streamsGroup, memberId: 'streams', memberEpoch: 0, endpointInformationEpoch: -1,
+    instanceId: null, rackId: null, rebalanceTimeoutMs: 10_000,
+    topology: { epoch: 1, subtopologies: [{ subtopologyId: 'source', sourceTopics: ['orders'], sourceTopicRegex: [],
+      stateChangelogTopics: [], repartitionSinkTopics: [], repartitionSourceTopics: [], copartitionGroups: [] }] },
+    activeTasks: null, standbyTasks: null, warmupTasks: null, processId: null, userEndpoint: null,
+    clientTags: null, taskOffsets: null, taskEndOffsets: null, shutdownApplication: false,
+  }, 'client', '127.0.0.1');
+  assert.deepEqual([consumer.errorCode, share.errorCode, classic.errorCode, streams.errorCode], [0, 0, 0, 0]);
+  assert.equal((await coordinator.syncGroup({ groupId: classicGroup, generationId: classic.generationId,
+    memberId: classic.memberId, assignments: [] })).errorCode, 0);
+
+  const topics = [{ name: 'orders', partitions: [{ partitionIndex: 0, committedOffset: 1n }] }];
+  const commit = async (groupId, apiVersion, generationId = -1, memberId = '') =>
+    (await coordinator.commitOffsets({ groupId, apiVersion, generationId, memberId, topics }))[0].partitions[0].errorCode;
+  const transaction = async (groupId, apiVersion) =>
+    (await coordinator.commitTransactionalOffsets({
+      transactionalId: 'txn', groupId, producerId: 1n, producerEpoch: 0, apiVersion,
+      generationIdOrMemberEpoch: -1, memberId: '', groupInstanceId: null,
+      topics: [{ name: 'missing', partitions: [{ partitionIndex: 0, committedOffset: 1n }] }],
+    }, undefined))[0].partitions[0].errorCode;
+  assert.equal(await commit(shareGroup, 8, 0, share.memberId), 22);
+  assert.equal(await commit(shareGroup, 9, 0, share.memberId), 69);
+  assert.equal(await transaction(shareGroup, 5), 22);
+  assert.equal(await transaction(shareGroup, 6), 69);
+  assert.equal((await coordinator.deleteOffsets({ groupId: shareGroup, topics: [] })).errorCode, 69);
+  assert.equal(await commit(classicGroup, 9), 25);
+  assert.equal(await transaction(classicGroup, 5), 3);
+  assert.equal(await transaction(consumerGroup, 5), 3);
+  assert.equal(await transaction(streamsGroup, 5), 3);
+  const fetch = (memberId, memberEpoch) => coordinator.fetchOffsetsResult(streamsGroup,
+    [{ name: 'orders', partitions: [0] }], { apiVersion: 9, memberId, memberEpoch });
+  assert.equal((await fetch('missing', streams.memberEpoch)).errorCode, 25);
+  assert.equal((await fetch('streams', streams.memberEpoch + 1)).errorCode, 113);
+  assert.equal((await fetch('streams', streams.memberEpoch)).errorCode, 0);
+  const missingTopicId = await coordinator.commitTransactionalOffsets({
+    transactionalId: 'txn', groupId: streamsGroup, producerId: 1n, producerEpoch: 0, apiVersion: 6,
+    generationIdOrMemberEpoch: -1, memberId: '', groupInstanceId: null, topics,
+  }, undefined);
+  assert.equal(missingTopicId[0].partitions[0].errorCode, 100);
 });
 
 test('group coordinator replays committed offsets, tombstones, and expired entries after reopening', async (t) => {
@@ -2746,6 +3077,33 @@ test('group coordinator retains only offsets covered by active consumer subscrip
     orders: 12n,
     audit: 12n,
   });
+});
+
+test('a departed static member no longer retains its subscribed offsets', async (t) => {
+  const { coordinator } = await createFixture(t, {}, [['audit-events', 1, 1]]);
+  const groupId = 'offset-retention-static-leave';
+  const topics = ['orders', 'audit-events'];
+  const committed = await coordinator.commitOffsets({ groupId, generationId: -1, memberId: '', apiVersion: 2,
+    topics: topics.map((name) => ({name, partitions: [{partitionIndex: 0, committedOffset: 12n}]})) });
+  assert.deepEqual(committed.map(({partitions}) => partitions[0].errorCode), [0, 0]);
+  const heartbeat = (overrides) => coordinator.consumerGroupHeartbeat(1, consumerHeartbeat(groupId, overrides),
+    'client', '127.0.0.1');
+  assert.equal((await heartbeat({memberId: 'orders-member'})).errorCode, 0);
+  const staticMember = await heartbeat({memberId: 'audit-member', instanceId: 'audit-instance',
+    subscribedTopicNames: [], subscribedTopicRegex: 'audit-.*'});
+  assert.equal(staticMember.errorCode, 0);
+  const committedAt = BigInt(Date.now() - 120_000);
+  for (const name of topics) {
+    const offsets = coordinator.offsets.get(groupId).get(name);
+    offsets.set(0, {...offsets.get(0), committedAt, retentionMs: 60_000n, expiresAt: committedAt + 60_000n});
+  }
+  const fetch = async () => (await coordinator.fetchOffsetsResult(groupId,
+    topics.map((name) => ({name, partitions: [0]})))).topics.map(({partitions}) => partitions[0].committedOffset);
+  assert.deepEqual(await fetch(), [12n, 12n]);
+  const left = await heartbeat({memberId: staticMember.memberId, instanceId: 'audit-instance', memberEpoch: -2,
+    subscribedTopicNames: null, subscribedTopicRegex: null, topicPartitions: null});
+  assert.equal(left.errorCode, 0);
+  assert.deepEqual(await fetch(), [12n, -1n]);
 });
 
 test('group coordinator handles stable-offset boundaries and aborted batches during recovery', async (t) => {
@@ -3816,13 +4174,20 @@ test('classic SyncGroup resolves waiting followers when the leader submits assig
 
 test('classic heartbeat timeout retains the empty group after its final member leaves', async (t) => {
   const { coordinator } = await createFixture(t);
+  const waitFor = async (condition) => {
+    const deadline = Date.now() + 5_000;
+    while (!condition()) {
+      if (Date.now() >= deadline) {throw new Error('Group member did not expire');}
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+  };
   const groupId = 'classic-timeout-group';
   const joined = await coordinator.joinGroup({
     groupId,
     apiVersion: 1,
     memberId: '',
-    sessionTimeoutMs: 100,
-    rebalanceTimeoutMs: 20,
+    sessionTimeoutMs: 60_000,
+    rebalanceTimeoutMs: 60_000,
     protocolType: 'consumer',
     protocols: [{ name: 'range', metadata: encodeConsumerSubscriptionV0(['orders']) }],
   });
@@ -3832,7 +4197,7 @@ test('classic heartbeat timeout retains the empty group after its final member l
   assert.ok(group && member);
   member.sessionTimeoutMs = 5;
   coordinator.refreshMemberTimer(group, member);
-  await new Promise((resolve) => setTimeout(resolve, 20));
+  await waitFor(() => group.state === 'empty');
   assert.equal(group.members.size, 0);
   assert.equal(coordinator.groups.get(groupId)?.state, 'empty');
 
@@ -3841,8 +4206,8 @@ test('classic heartbeat timeout retains the empty group after its final member l
     groupId: leaderTimeoutGroupId,
     apiVersion: 1,
     memberId: '',
-    sessionTimeoutMs: 100,
-    rebalanceTimeoutMs: 20,
+    sessionTimeoutMs: 60_000,
+    rebalanceTimeoutMs: 60_000,
     protocolType: 'consumer',
     protocols: [{ name: 'range', metadata: encodeConsumerSubscriptionV0(['orders']) }],
   };
@@ -3857,7 +4222,7 @@ test('classic heartbeat timeout retains the empty group after its final member l
   assert.ok(leaderTimeoutGroup && expiredLeader);
   expiredLeader.sessionTimeoutMs = 5;
   coordinator.refreshMemberTimer(leaderTimeoutGroup, expiredLeader);
-  await new Promise((resolve) => setTimeout(resolve, 20));
+  await waitFor(() => leaderTimeoutGroup.members.size === 1 && leaderTimeoutGroup.leaderId === follower.memberId);
   assert.equal(leaderTimeoutGroup.members.size, 1);
   assert.equal(leaderTimeoutGroup.leaderId, follower.memberId);
 });
@@ -6038,13 +6403,15 @@ test('consumer groups downgrade to classic when the last modern member leaves', 
         memberId: modern.memberId, memberEpoch: -1, subscribedTopicNames: null,
       }), 'modern', 'host')
       : coordinator.leaveGroup({ groupId, members: [{ memberId: modern.memberId }] });
-    const complete = coordinator.completeConsumerGroupDowngrade;
-    coordinator.completeConsumerGroupDowngrade = async () => false;
+    const append = t.mock.method(coordinator, 'appendOffsetLogBatch', async () => {
+      throw new Error('group metadata unavailable');
+    });
     try {
       assert.equal((await leave()).errorCode, 15);
+      assert.equal(append.mock.callCount(), 1);
       assert.equal(coordinator.consumerGroups.get(groupId).members.size, 2);
     } finally {
-      coordinator.completeConsumerGroupDowngrade = complete;
+      append.mock.restore();
     }
     assert.equal((await leave()).errorCode, 0);
     assert.equal(coordinator.consumerGroups.has(groupId), false);
@@ -6064,13 +6431,15 @@ test('a classic static replacement downgrades only after the group change commit
     rebalanceTimeoutMs: 10_000, protocolType: 'consumer',
     protocols: [{ name: 'range', metadata: encodeConsumerSubscriptionV0(['orders']) }],
   };
-  const complete = coordinator.completeConsumerGroupDowngrade;
-  coordinator.completeConsumerGroupDowngrade = async () => false;
+  const append = t.mock.method(coordinator, 'appendOffsetLogBatch', async () => {
+    throw new Error('group metadata unavailable');
+  });
   try {
     assert.equal((await coordinator.joinGroup(request)).errorCode, 15);
+    assert.equal(append.mock.callCount(), 1);
     assert.equal(coordinator.consumerGroups.get(groupId).members.has(modern.memberId), true);
   } finally {
-    coordinator.completeConsumerGroupDowngrade = complete;
+    append.mock.restore();
   }
   const classic = await coordinator.joinGroup(request);
   assert.equal(classic.errorCode, 0);
@@ -6242,5 +6611,352 @@ test('classic initial rebalance extends its delay when another member joins', as
   } finally {
     globalThis.setTimeout = originalTimeout;
     for (const {timer} of delays) {clearTimeout(timer);}
+  }
+});
+
+test('Streams assignment uses configured tags, standby counts and assignors', async (t) => {
+  const sticky = new KafkaStreamsStickyTaskAssignor();
+  const observed = [];
+  const alternate = {
+    name: 'alternate',
+    assign(spec, topology) {
+      observed.push(spec.configs());
+      return sticky.assign(spec, topology);
+    },
+  };
+  const { coordinator, logManager } = await createFixture(t, {
+    streamsGroupAssignors: [sticky, alternate],
+    streamsGroupNumStandbyReplicas: 1,
+    streamsGroupRackAwareAssignmentTags: ['zone'],
+  });
+  const topology = { epoch: 1, subtopologies: [{ subtopologyId: 'source', sourceTopics: ['orders'],
+    sourceTopicRegex: [], stateChangelogTopics: [], repartitionSinkTopics: [], repartitionSourceTopics: [],
+    copartitionGroups: [] }] };
+  const cases = [
+    { id: 'default', values: [], tags: ['zone'], standby: 1, assignor: 'sticky' },
+    { id: 'custom', values: [['streams.assignor.name', 'alternate'], ['streams.num.standby.replicas', '0'],
+      ['streams.rack.aware.assignment.tags', ' zone, rack ']], tags: ['zone', 'rack'], standby: 0, assignor: 'alternate' },
+    { id: 'empty', values: [['streams.rack.aware.assignment.tags', '']], tags: [], standby: 1, assignor: 'sticky' },
+    { id: 'legacy', values: [['streams.assignor.name', 'removed'], ['streams.num.standby.replicas', '3'],
+      ['streams.rack.aware.assignment.tags', 'zone,zone']], tags: ['zone'], standby: 1, assignor: 'sticky' },
+    { id: 'legacy-empty-tag', values: [['streams.num.standby.replicas', 'invalid'],
+      ['streams.rack.aware.assignment.tags', 'zone,']], tags: ['zone'], standby: 1, assignor: 'sticky' },
+  ];
+  for (const entry of cases) {
+    await logManager.alterDynamicConfigs(32, entry.id, new Map(entry.values));
+    const response = await coordinator.streamsGroupHeartbeat(1, {
+      groupId: entry.id, memberId: 'member', memberEpoch: 0, endpointInformationEpoch: -1,
+      instanceId: null, rackId: 'rack', rebalanceTimeoutMs: 10_000, topology, activeTasks: null,
+      standbyTasks: null, warmupTasks: null, processId: 'process', userEndpoint: null, clientTags: null,
+      taskOffsets: null, taskEndOffsets: null, shutdownApplication: false,
+    }, 'client', 'localhost');
+    assert.equal(response.errorCode, 0);
+    assert.deepEqual(coordinator.streamsGroups.get(entry.id).lastAssignmentConfigs, [
+      { key: 'streams.assignor.name', value: entry.assignor },
+      { key: 'streams.num.standby.replicas', value: String(entry.standby) },
+      { key: 'streams.rack.aware.assignment.tags', value: entry.tags.join(',') },
+    ]);
+  }
+  assert.ok(observed.some(({ numStandbyReplicas, rackAwareAssignmentTags }) =>
+    numStandbyReplicas === 0 && rackAwareAssignmentTags.join(',') === 'zone,rack'));
+});
+
+test('share group deletion resumes after state persistence and partition failures', async (t) => {
+  let outcome = 'protocol-error';
+  const attempts = [];
+  const { coordinator, logManager } = await createFixture(t, {
+    initializeShareGroupState: async (_groupId, partitions) =>
+      partitions.map(({ topicId, partition }) => ({ topicId, partition, errorCode: 0 })),
+    deleteShareGroupOffsetsState: async (_groupId, partitions) => {
+      attempts.push(partitions);
+      if (outcome === 'protocol-error') {throw new KafkaProduceError(56, 'partition unavailable');}
+      if (outcome === 'storage-error') {throw new Error('storage unavailable');}
+      if (outcome === 'missing') {return [];}
+      return partitions.map(({ topicId, partition }) => ({ topicId, partition,
+        errorCode: outcome === 'partition-error' ? 6 : 0 }));
+    },
+  });
+  const groupId = 'delete-share-retry';
+  const heartbeat = { groupId, memberId: 'member', memberEpoch: 0, rackId: null,
+    subscribedTopicNames: ['orders'] };
+  assert.equal((await coordinator.shareGroupHeartbeat(1, heartbeat, 'client', 'localhost')).errorCode, 0);
+  assert.equal((await coordinator.shareGroupHeartbeat(1, { ...heartbeat, memberEpoch: -1 }, 'client', 'localhost')).errorCode, 0);
+  const persist = t.mock.method(coordinator, 'persistShareGroupStateMetadata', async () => false);
+  assert.equal((await coordinator.deleteGroups([groupId]))[0].errorCode, 15);
+  assert.equal(attempts.length, 0);
+  persist.mock.restore();
+  for (const [mode, errorCode, message] of [
+    ['protocol-error', 56, 'partition unavailable'], ['storage-error', 15, 'storage unavailable'],
+    ['missing', 15], ['partition-error', 6],
+  ]) {
+    outcome = mode;
+    const result = (await coordinator.deleteGroups([groupId]))[0];
+    assert.equal(result.errorCode, errorCode);
+    assert.equal(result.errorMessage, message);
+    const group = coordinator.shareGroups.get(groupId);
+    assert.equal(group.initializedTopicPartitions.size, 0);
+    assert.equal(group.deletingTopics.get(logManager.getTopicId('orders')), 'orders');
+  }
+  outcome = 'success';
+  assert.equal((await coordinator.deleteGroups([groupId]))[0].errorCode, 0);
+  assert.equal(coordinator.shareGroups.has(groupId), false);
+  assert.equal(attempts.length, 5);
+  assert.ok(attempts.every((partitions) => partitions.length === 2));
+});
+
+test('pending consumer assignment retries a failed write and completes after recovery', async (t) => {
+  const { coordinator } = await createFixture(t);
+  const groupId = 'assignment-write-recovery';
+  const joined = await coordinator.consumerGroupHeartbeat(1, consumerHeartbeat(groupId, {
+    memberId: 'member',
+  }), 'client', 'localhost');
+  assert.equal(joined.errorCode, 0);
+  const group = coordinator.consumerGroups.get(groupId);
+  group.assignmentEpoch = group.groupEpoch - 1;
+  const runtime = coordinator.consumerGroupCoordinator;
+  runtime.schedulePendingConsumerGroupAssignment(groupId);
+  const pending = runtime.pendingAssignments.get(groupId);
+  clearTimeout(pending.timer);
+  pending.timer = undefined;
+  const append = t.mock.method(coordinator, 'appendConsumerGroupRecords', async () => false);
+  try {
+    await runtime.completePendingConsumerGroupAssignment(groupId, pending);
+    assert.equal(coordinator.consumerGroups.get(groupId).assignmentEpoch, group.groupEpoch - 1);
+    assert.equal(pending.retryDelayMs, 2000);
+    assert.ok(pending.timer);
+  } finally {
+    append.mock.restore();
+  }
+  clearTimeout(pending.timer);
+  pending.timer = undefined;
+  await runtime.completePendingConsumerGroupAssignment(groupId, pending);
+  assert.equal(runtime.pendingAssignments.has(groupId), false);
+  const recovered = coordinator.consumerGroups.get(groupId);
+  assert.equal(recovered.assignmentEpoch, recovered.groupEpoch);
+});
+
+test('classic join rejects a member removed after its metadata was persisted', async (t) => {
+  const { coordinator } = await createFixture(t);
+  const groupId = 'join-removed-after-write';
+  const modern = await coordinator.consumerGroupHeartbeat(1, consumerHeartbeat(groupId, {
+    memberId: 'modern',
+  }), 'modern', 'host');
+  assert.equal(modern.errorCode, 0);
+  const persist = coordinator.appendConsumerGroupRecords.bind(coordinator);
+  const append = t.mock.method(coordinator, 'appendConsumerGroupRecords', async (...args) => {
+    const persisted = await persist(...args);
+    assert.equal(persisted, true);
+    const memberId = args[1].find(({ key, value }) => key.type === 'member-metadata' && value !== null)?.key.memberId;
+    assert.ok(memberId);
+    const group = coordinator.consumerGroups.get(groupId);
+    const member = group.members.get(memberId);
+    if (member?.heartbeatTimer) {clearTimeout(member.heartbeatTimer);}
+    assert.equal(group.members.delete(memberId), true);
+    group.targetAssignments.delete(memberId);
+    return persisted;
+  });
+  try {
+    const joined = await coordinator.joinGroup({
+      groupId, apiVersion: 1, memberId: '', groupInstanceId: 'classic-instance',
+      sessionTimeoutMs: 60_000, rebalanceTimeoutMs: 10_000, protocolType: 'consumer',
+      protocols: [{ name: 'range', metadata: encodeConsumerSubscriptionV0(['orders']) }],
+    });
+    assert.equal(joined.errorCode, 15);
+    assert.equal(append.mock.callCount(), 1);
+    assert.equal(coordinator.consumerGroups.get(groupId).members.has(modern.memberId), true);
+  } finally {
+    append.mock.restore();
+  }
+});
+
+test('replaying classic metadata cancels the previous rebalance and member timers', async (t) => {
+  const { coordinator } = await createFixture(t, { initialRebalanceDelayMs: 0 });
+  const groupId = 'classic-metadata-replay';
+  const joined = await coordinator.joinGroup({
+    groupId, apiVersion: 1, memberId: '', sessionTimeoutMs: 60_000, rebalanceTimeoutMs: 10_000,
+    protocolType: 'consumer', protocols: [{ name: 'range', metadata: encodeConsumerSubscriptionV0(['orders']) }],
+  });
+  assert.equal(joined.errorCode, 0);
+  const group = coordinator.groups.get(groupId);
+  const memberTimer = group.members.get(joined.memberId).heartbeatTimer;
+  assert.ok(memberTimer);
+  const rebalanceTimer = setTimeout(() => {}, 60_000);
+  rebalanceTimer.unref();
+  group.rebalanceTimer = rebalanceTimer;
+  const clear = t.mock.method(globalThis, 'clearTimeout');
+  try {
+    coordinator.applyClassicGroupMetadata(groupId, {
+      protocolType: 'consumer', generationId: joined.generationId, protocolName: null, leaderId: null,
+      currentStateTimestamp: BigInt(Date.now()), members: [],
+    });
+    assert.ok(clear.mock.calls.some(({ arguments: args }) => args[0] === rebalanceTimer));
+    assert.ok(clear.mock.calls.some(({ arguments: args }) => args[0] === memberTimer));
+    assert.equal(group.rebalanceTimer, undefined);
+    assert.equal(group.members.size, 0);
+    assert.equal(group.state, 'empty');
+  } finally {
+    clear.mock.restore();
+    clearTimeout(rebalanceTimer);
+  }
+});
+
+test('classic sync rejects a group removed after its assignment was persisted', async (t) => {
+  const { coordinator } = await createFixture(t, { initialRebalanceDelayMs: 0 });
+  const groupId = 'sync-removed-after-write';
+  const joined = await coordinator.joinGroup({
+    groupId, apiVersion: 1, memberId: '', sessionTimeoutMs: 60_000, rebalanceTimeoutMs: 10_000,
+    protocolType: 'consumer', protocols: [{ name: 'range', metadata: encodeConsumerSubscriptionV0(['orders']) }],
+  });
+  assert.equal(joined.errorCode, 0);
+  const persist = coordinator.appendClassicGroupMetadata.bind(coordinator);
+  const append = t.mock.method(coordinator, 'appendClassicGroupMetadata', async (...args) => {
+    const persisted = await persist(...args);
+    assert.equal(persisted, true);
+    coordinator.removeGroup(coordinator.groups.get(groupId), false);
+    return persisted;
+  });
+  try {
+    const synced = await coordinator.syncGroup({
+      groupId, generationId: joined.generationId, memberId: joined.memberId,
+      assignments: [{ memberId: joined.memberId, assignment: encodeConsumerAssignmentV0([]) }],
+    });
+    assert.equal(synced.errorCode, 15);
+    assert.equal(coordinator.groups.has(groupId), false);
+  } finally {
+    append.mock.restore();
+  }
+});
+
+test('classic leave waits for a concurrent group tombstone', async (t) => {
+  const { coordinator } = await createFixture(t, { initialRebalanceDelayMs: 0 });
+  for (const persistTombstone of [true, false]) {
+    const groupId = 'classic-leave-tombstone-' + persistTombstone;
+    const joined = await coordinator.joinGroup({
+      groupId, apiVersion: 1, memberId: '', sessionTimeoutMs: 60_000, rebalanceTimeoutMs: 10_000,
+      protocolType: 'consumer', protocols: [{ name: 'range', metadata: encodeConsumerSubscriptionV0(['orders']) }],
+    });
+    assert.equal(joined.errorCode, 0);
+    assert.equal((await coordinator.syncGroup({
+      groupId, generationId: joined.generationId, memberId: joined.memberId,
+      assignments: [{ memberId: joined.memberId, assignment: encodeConsumerAssignmentV0([]) }],
+    })).errorCode, 0);
+
+    const appendMetadata = coordinator.appendClassicGroupMetadata.bind(coordinator);
+    const append = coordinator.appendOffsetLogBatch.bind(coordinator);
+    const metadata = t.mock.method(coordinator, 'appendClassicGroupMetadata', async (group, assignments) => {
+      const result = await appendMetadata(group, assignments);
+      if (result && group.groupId === groupId && group.state === 'empty') {
+        coordinator.removeGroup(group);
+      }
+      return result;
+    });
+    const tombstone = t.mock.method(coordinator, 'appendOffsetLogBatch', async (...args) => {
+      if (!persistTombstone && !coordinator.groups.has(groupId)) {throw new Error('tombstone unavailable');}
+      return append(...args);
+    });
+    try {
+      const left = await coordinator.leaveGroup({ groupId, members: [{ memberId: joined.memberId }] });
+      assert.equal(left.errorCode, persistTombstone ? 0 : 15);
+      assert.equal(left.members[0].errorCode, 0);
+      assert.equal(coordinator.groups.has(groupId), false);
+    } finally {
+      metadata.mock.restore();
+      tombstone.mock.restore();
+    }
+  }
+});
+
+test('expired classic member reservations allow a waiting member to finish rebalancing', async (t) => {
+  const {coordinator} = await createFixture(t, {initialRebalanceDelayMs: 0});
+  const groupId = 'classic-expiring-reservation';
+  const request = {groupId, apiVersion: 4, memberId: '', sessionTimeoutMs: 60_000, rebalanceTimeoutMs: 30_000,
+    protocolType: 'consumer', protocols: [{name: 'range', metadata: encodeConsumerSubscriptionV0(['orders'])}]};
+  const joined = await coordinator.joinGroup({...request, groupInstanceId: 'static'});
+  assert.equal(joined.errorCode, 0);
+  assert.equal((await coordinator.syncGroup({groupId, generationId: joined.generationId, memberId: joined.memberId,
+    assignments: [{memberId: joined.memberId, assignment: encodeConsumerAssignmentV0([])}]})).errorCode, 0);
+  const reserved = await coordinator.joinGroup({...request, sessionTimeoutMs: 1_200});
+  assert.equal(reserved.errorCode, 79);
+  const rejoining = coordinator.joinGroup({...request, memberId: joined.memberId, groupInstanceId: 'static'});
+  const group = coordinator.groups.get(groupId);
+  const deadline = setTimeout(() => {coordinator.close();}, 10_000);
+  t.after(() => clearTimeout(deadline));
+  const result = await rejoining;
+  clearTimeout(deadline);
+  assert.equal(result.errorCode, 0);
+  assert.equal(group.state, 'completing');
+  assert.equal(group.pendingJoinMemberIds.size, 0);
+  assert.equal(coordinator.pendingClassicMemberIds.size, 0);
+  assert.equal((await coordinator.joinGroup({...request, memberId: reserved.memberId})).errorCode, 25);
+});
+
+test('classic member deadlines ignore cancellations and missing members during recovery', async (t) => {
+  const { coordinator } = await createFixture(t, { initialRebalanceDelayMs: 0 });
+  const runtime = coordinator.consumerGroupCoordinator;
+  for (const kind of ['Join', 'Sync']) {
+    const groupId = `classic-${kind.toLowerCase()}-cancelled-deadline`;
+    const classic = await coordinator.joinGroup({
+      groupId, apiVersion: 1, memberId: '', sessionTimeoutMs: 60_000, rebalanceTimeoutMs: 10_000,
+      protocolType: 'consumer', protocols: [{ name: 'range', metadata: encodeConsumerSubscriptionV0(['orders']) }],
+    });
+    assert.equal(classic.errorCode, 0);
+    assert.equal((await coordinator.syncGroup({
+      groupId, generationId: classic.generationId, memberId: classic.memberId,
+      assignments: [{ memberId: classic.memberId, assignment: encodeConsumerAssignmentV0([]) }],
+    })).errorCode, 0);
+    const modern = await coordinator.consumerGroupHeartbeat(1, consumerHeartbeat(groupId, { memberId: 'modern' }),
+      'modern', 'localhost');
+    assert.equal(modern.errorCode, 0);
+
+    const cancel = (memberId) => runtime[`cancelClassic${kind}Timeout`](groupId, memberId);
+    const schedule = (memberId) => {
+      const method = kind === 'Join' ? 'scheduleClassicJoinTimeoutIfAbsent' : 'scheduleClassicSyncTimeout';
+      runtime[method](groupId, memberId, 60_000);
+      const timeout = runtime[`classic${kind}Timeouts`].get(groupId).get(memberId);
+      clearTimeout(timeout.timer);
+      timeout.timer = undefined;
+      return timeout;
+    };
+    const expire = (memberId, timeout) => runtime[`expireClassic${kind}Timeout`](groupId, memberId, timeout);
+
+    cancel(classic.memberId);
+    const cancelled = schedule(classic.memberId);
+    cancel(classic.memberId);
+    await expire(classic.memberId, cancelled);
+
+    const queued = schedule(classic.memberId);
+    const mutate = coordinator.withOffsetPartitionMutation.bind(coordinator);
+    const cancelBeforeMutation = t.mock.method(coordinator, 'withOffsetPartitionMutation', (partition, operation) =>
+      mutate(partition, async () => {
+        cancel(classic.memberId);
+        return operation();
+      }));
+    try {
+      await expire(classic.memberId, queued);
+      assert.equal(cancelBeforeMutation.mock.callCount(), 1);
+    } finally {
+      cancelBeforeMutation.mock.restore();
+    }
+
+    const recovering = schedule(classic.memberId);
+    const refresh = coordinator.refreshOffsetLogPartition.bind(coordinator);
+    const refreshDuringCancellation = t.mock.method(coordinator, 'refreshOffsetLogPartition', async (partition) => {
+      await refresh(partition);
+      cancel(classic.memberId);
+    });
+    try {
+      await expire(classic.memberId, recovering);
+      assert.equal(refreshDuringCancellation.mock.callCount(), 1);
+    } finally {
+      refreshDuringCancellation.mock.restore();
+    }
+    assert.equal(coordinator.consumerGroups.get(groupId).members.has(classic.memberId), true);
+
+    const missing = schedule('missing');
+    await expire('missing', missing);
+    const modernTimeout = schedule(modern.memberId);
+    await expire(modern.memberId, modernTimeout);
+    assert.equal(runtime[`classic${kind}Timeouts`].get(groupId)?.size ?? 0, 0);
+    assert.equal(coordinator.consumerGroups.get(groupId).members.has(modern.memberId), true);
   }
 });

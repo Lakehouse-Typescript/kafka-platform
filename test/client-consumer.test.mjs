@@ -119,6 +119,7 @@ function makeConsumer({
   groupInstanceId,
   autoCommitIntervalMs,
   enableAutoCommit,
+  rebalanceListener,
 } = {}) {
   const requests = [];
   const metadataValue = metadata(partitionCount);
@@ -268,6 +269,7 @@ function makeConsumer({
     ...(groupInstanceId === undefined ? {} : { groupInstanceId }),
     ...(autoCommitIntervalMs === undefined ? {} : { autoCommitIntervalMs }),
     ...(enableAutoCommit === undefined ? {} : { enableAutoCommit }),
+    ...(rebalanceListener === undefined ? {} : { rebalanceListener }),
     autoOffsetReset: 'earliest',
     fetchMaxWaitMs: 0,
   });
@@ -386,6 +388,39 @@ test('consumer merges large leader fetches after a replica returns an out-of-ran
   assert.equal(result.nextOffsets.get('orders\u00000'), 150_000n);
 });
 
+test('consumer combines leader retry results for divergent and out-of-range partitions', async (t) => {
+  const metadataValue = metadata(3);
+  const replica = {nodeId: 2, host: 'replica', port: 9092};
+  metadataValue.brokers.push(replica);
+  const {consumer, client} = makeAssignedConsumer({metadataValue});
+  t.after(() => consumer.close({timeoutMs: 0}));
+  const brokers = [];
+  client.requestBrokerWithVersion = async (target, apiKey) => {
+    assert.equal(apiKey, 1);
+    brokers.push(target.nodeId);
+    const partitions = [0, 1, 2].map((partitionIndex) => ({
+      partitionIndex, errorCode: target.nodeId === 2 || partitionIndex === 1 ? 1 : 0,
+      highWatermark: 3n, lastStableOffset: 3n, abortedTransactions: null, records: null,
+      ...(target.nodeId === 1 && partitionIndex === 0 ? {divergingEpoch: {epoch: 4, endOffset: 2n}} : {}),
+      ...(target.nodeId === 1 && partitionIndex === 2 ? {records: encodeRecordBatch([{value: 'visible'}], 4096,
+        {baseOffset: 0n, partitionLeaderEpoch: 5, baseTimestamp: 1})} : {}),
+    }));
+    return {apiVersion: 16, response: {body: encodeFetchResponse(16, [{topicId, partitions}])}};
+  };
+  const requested = [0, 1, 2].map((partition) => ({topic: 'orders', partition, fetchOffset: 0n,
+    currentLeaderId: 1, currentLeaderEpoch: 5, lastFetchedEpoch: -1}));
+  const revisions = new Map(requested.map(({partition}) => [`orders\u0000${partition}`, 0]));
+  for (const key of revisions.keys()) {consumer.preferredReadReplicas.set(key, {nodeId: 2, expiresAt: Infinity});}
+  const result = await consumer.fetchPartitionsFromBroker(replica, requested, metadataValue,
+    new Map([['orders', metadataValue.topics[0]]]), revisions, 1);
+  assert.deepEqual(brokers, [2, 1]);
+  assert.deepEqual(result.resetPartitions, [{topic: 'orders', partition: 1}]);
+  assert.equal(result.nextOffsets.get('orders\u00000'), 2n);
+  assert.equal(result.nextLeaderEpochs.get('orders\u00000'), 4);
+  assert.deepEqual(result.records.map(({partition, value}) => [partition, Buffer.from(value).toString()]), [[2, 'visible']]);
+  assert.equal(consumer.preferredReadReplicas.size, 0);
+});
+
 test('polling rotates across uneven and paused partition buffers', async (t) => {
   const { consumer } = makeAssignedConsumer();
   t.after(() => consumer.close({ timeoutMs: 0 }));
@@ -409,6 +444,36 @@ test('polling rotates across uneven and paused partition buffers', async (t) => 
   assert.equal(consumer.positions.get(key(2)), 2n);
   consumer.pausedPartitions.delete(key(3));
   assert.deepEqual(offsets(), [[3, 0n], [3, 1n], [3, 2n]]);
+  assert.equal(consumer.pendingPartitionFetches.size, 0);
+});
+
+test('fetch buffers discard obsolete results and retain offsets from returned records', async (t) => {
+  const { consumer } = makeAssignedConsumer();
+  t.after(() => consumer.close({ timeoutMs: 0 }));
+  const first = 'orders\u00000';
+  const second = 'orders\u00001';
+  const record = { topic: 'orders', partition: 0, offset: 5n, leaderEpoch: 7,
+    timestamp: 0n, key: null, value: null, headers: [] };
+  const batch = {
+    records: [record, { ...record, partition: 1 }], nextOffsets: new Map(), nextLeaderEpochs: new Map(),
+    assignmentRevision: 1, seekRevisionsAtFetch: new Map([[first, 0], [second, 0]]), resetPartitions: [],
+  };
+  consumer.bufferFetchedPartitions({ ...batch, assignmentRevision: 0 });
+  assert.equal(consumer.pendingPartitionFetches.size, 0);
+  consumer.bufferFetchedPartitions(batch);
+  assert.deepEqual([...consumer.pendingPartitionFetches.keys()], [first]);
+  consumer.bufferFetchedPartitions({ ...batch, records: [{ ...record, offset: 99n }] });
+  assert.deepEqual(consumer.collectPolledRecords(), [record]);
+  assert.equal(consumer.positions.get(first), 6n);
+  assert.equal(consumer.positionLeaderEpochs.get(first), 7);
+
+  consumer.bufferFetchedPartitions(batch);
+  consumer.seekRevisions.set(first, 1);
+  consumer.preferredReadReplicas.set(second, { nodeId: 2, expiresAt: Infinity });
+  consumer.discardStalePartitionFetches();
+  assert.equal(consumer.pendingPartitionFetches.size, 0);
+  assert.equal(consumer.preferredReadReplicas.has(second), false);
+  consumer.bufferFetchedPartitions(batch);
   assert.equal(consumer.pendingPartitionFetches.size, 0);
 });
 
@@ -501,6 +566,30 @@ function makePositionLoader({
 function offsetFetchGroupResponse(topics, errorCode = 0, groupId = 'group-a') {
   return encodeOffsetFetchResponse(10, [], 0, 0, [{ groupId, topics, errorCode }]);
 }
+
+test('position loading discards coordinator and stable-offset results after reassignment', async () => {
+  const discovering = makePositionLoader();
+  discovering.consumer.currentCoordinator = undefined;
+  discovering.consumer.findCoordinator = async () => {
+    discovering.consumer.assignmentRevision += 1;
+    return broker;
+  };
+  await discovering.consumer.loadPositions();
+  assert.equal(discovering.consumer.currentCoordinator, undefined);
+  assert.equal(discovering.offsetFetchCount(), 0);
+
+  const unstable = makePositionLoader({ responses: [offsetFetchGroupResponse([{
+    topicId, partitions: [{ partitionIndex: 0, committedOffset: 3n, committedLeaderEpoch: 4,
+      metadata: null, errorCode: 88 }],
+  }])] });
+  unstable.consumer.waitForStableOffsetRetry = async () => {
+    unstable.consumer.assignmentRevision += 1;
+    return true;
+  };
+  await unstable.consumer.loadPositions();
+  assert.equal(unstable.offsetFetchCount(), 1);
+  assert.equal(unstable.consumer.positions.size, 0);
+});
 
 test('consumer validates options, subscription changes, poll state, and closure', async () => {
   const client = { async connect() {} };
@@ -665,6 +754,37 @@ test('classic rebalance listener can commit the previous assignment before it is
   assert.ok(requests.some(({ apiKey }) => apiKey === 8));
   initialRevocation = false;
   await consumer.close();
+});
+
+test('rebalance listeners can seek and query positions while poll is running', async () => {
+  let consumer;
+  const positions = [];
+  const rebalanceListener = {
+    async onPartitionsAssigned(partitions) {
+      let timeout;
+      try {
+        await Promise.race([
+          (async () => {
+            await consumer.seekToEnd(partitions);
+            for (const partition of partitions) {positions.push(await consumer.position(partition));}
+          })(),
+          new Promise((_, reject) => {
+            timeout = setTimeout(() => reject(new Error('Rebalance offset operations did not finish')), 5_000);
+          }),
+        ]);
+      } finally {
+        clearTimeout(timeout);
+      }
+    },
+  };
+  ({ consumer } = makeConsumer({ rebalanceListener, enableAutoCommit: false }));
+  try {
+    consumer.subscribe(['orders']);
+    await consumer.poll();
+    assert.deepEqual(positions, [10n, 10n]);
+  } finally {
+    await consumer.close();
+  }
 });
 
 test('consumer protocol listener reports incremental assignment changes and lost partitions', async () => {
@@ -1262,6 +1382,24 @@ test('consumer heartbeat synchronization retries coordinator and membership erro
   assert.deepEqual(assigned.currentAssignment, [{ topic: 'orders', partition: 0 }]);
   assigned.stopHeartbeats();
 
+  const deferred = makeGroupConsumer();
+  let deferredAttempts = 0;
+  deferred.requestConsumerGroupHeartbeat = async () => {
+    deferredAttempts += 1;
+    return deferredAttempts === 1
+      ? { ...success, assignment: { topicPartitions: [{ topicId, partitions: [0] }] } }
+      : success;
+  };
+  await deferred.runConsumerGroupHeartbeats(false);
+  await deferred.runConsumerGroupHeartbeats(false);
+  assert.equal(deferredAttempts, 1);
+  assert.deepEqual(deferred.currentAssignment, []);
+  await deferred.drainPendingRebalanceCallbacks();
+  assert.deepEqual(deferred.currentAssignment, [{ topic: 'orders', partition: 0 }]);
+  await deferred.runConsumerGroupHeartbeats();
+  assert.equal(deferredAttempts, 2);
+  deferred.stopHeartbeats();
+
   const unresolved = makeGroupConsumer();
   unresolved.unresolvedConsumerGroupAssignment = [{ topicId, partitions: [0] }];
   unresolved.requestConsumerGroupHeartbeat = async () => success;
@@ -1404,6 +1542,14 @@ test('consumer loads committed positions across topic ID, retry, assignment, and
   assert.equal(unknownTopicRetry.metadataFetchCount(), 1);
   assert.equal(unknownTopicRetry.consumer.positions.get('orders\u00000'), 12n);
 
+  const reassignedDuringRefresh = makePositionLoader({
+    responses: [offsetFetchGroupResponse([responseTopic(10, { partitionError: 100 })])],
+    onMetadataFetch: (consumer) => {consumer.assignmentRevision += 1;},
+  });
+  await reassignedDuringRefresh.consumer.loadPositions();
+  assert.equal(reassignedDuringRefresh.offsetFetchCount(), 1);
+  assert.equal(reassignedDuringRefresh.consumer.positions.size, 0);
+
   const missingGroup = makePositionLoader({ responses: [offsetFetchGroupResponse([], 0, 'other-group')] });
   await assert.rejects(missingGroup.consumer.loadPositions(), /omitted group group-a/u);
 
@@ -1543,6 +1689,28 @@ test('consumer retains aborted transaction markers beyond the fetched records', 
   assert.equal(fetched.length, 1);
   assert.equal(Buffer.from(fetched[0].key).toString(), 'visible');
   assert.equal(consumer.abortedProducerOffsets.get('orders\u00000')?.get(42n), 2n);
+});
+
+test('consumer sorts aborted transaction offsets before filtering fetched batches', async () => {
+  const batch = (offset, producerId) => encodeRecordBatch([{ value: `record-${offset}` }], 4096, {
+    partitionLeaderEpoch: 5, baseOffset: BigInt(offset), baseTimestamp: 1,
+    ...(producerId === undefined ? {} : { producerId, producerEpoch: 0, baseSequence: 0, isTransactional: true }),
+  });
+  const records = Buffer.concat([batch(0, 9n), batch(1), batch(2, 10n), batch(3), batch(4, 11n), batch(5)]);
+  const { consumer } = makeAssignedConsumer({
+    isolationLevel: 'read_committed',
+    fetchResponse: () => encodeFetchResponse(16, [{ topicId, partitions: [{
+      partitionIndex: 0, errorCode: 0, highWatermark: 6n, lastStableOffset: 6n,
+      abortedTransactions: [
+        { producerId: 10n, firstOffset: 2n }, { producerId: 9n, firstOffset: 0n },
+        { producerId: 11n, firstOffset: 4n },
+      ], records,
+    }] }]),
+  });
+  const fetched = await consumer.fetchAssignedPartitions();
+  assert.deepEqual(fetched.map(({ offset, value }) => [offset, Buffer.from(value).toString()]),
+    [[1n, 'record-1'], [3n, 'record-3'], [5n, 'record-5']]);
+  assert.deepEqual(consumer.abortedProducerOffsets.get('orders\u00000'), new Map([[9n, 0n], [10n, 2n], [11n, 4n]]));
 });
 
 test('consumer clears all group assignment state when the target assignment is empty', async () => {
@@ -2147,6 +2315,27 @@ test('consumer retries transient coordinator lookup errors within the session ti
   await transportReset.close();
 });
 
+test('coordinator lookup preserves permanent failures and expired retry deadlines', async () => {
+  const permanent = new Error('invalid response');
+  const transport = new KafkaTransportError('connection reset');
+  const scenarios = [
+    [async () => {throw permanent;}, (cause) => cause === permanent],
+    [async () => {throw transport;}, (cause) => cause === transport],
+    [async () => ({body: encodeFindCoordinatorResponseV0(broker, 42)}),
+      (cause) => cause instanceof KafkaBrokerError && cause.errorCode === 42],
+    [async () => ({body: encodeFindCoordinatorResponseV0(broker, 15)}),
+      (cause) => cause instanceof KafkaBrokerError && cause.errorCode === 15],
+  ];
+  for (const [requestBootstrapBroker, expected] of scenarios) {
+    const consumer = new KafkaConsumer({async connect() {}, requestBootstrapBroker}, {groupId: 'lookup-deadline'});
+    try {
+      await assert.rejects(consumer.findCoordinator(Date.now() - 1), expected);
+    } finally {
+      await consumer.close();
+    }
+  }
+});
+
 test('consumer heartbeat and coordinator helpers handle edge paths', async () => {
   const pollConsumer = new KafkaConsumer({ async connect() {} }, { groupId: 'poll-position-error' });
   pollConsumer.subscribe(['orders']);
@@ -2347,4 +2536,87 @@ test('consumer retries transient JoinGroup membership errors', async () => {
       await consumer.close({ timeoutMs: 100, groupMembershipOperation: 'REMAIN_IN_GROUP' }).catch(() => undefined);
     }
   }
+});
+
+test('committed offset queries join subscriptions and surface coordinator and partition errors', async () => {
+  const partitions = [{ topic: 'orders', partition: 0 }];
+  const response = (errorCode = 0, partitionError = 0, committedOffset = 7n) => offsetFetchGroupResponse([{
+    topicId, partitions: [{ partitionIndex: 0, committedOffset, committedLeaderEpoch: 4,
+      metadata: 'checkpoint', errorCode: partitionError }],
+  }], errorCode);
+  for (const [responses, errorCode, attempts] of [
+    [[response(16)], 16, 1],
+    [[response(0, 16)], 16, 1],
+    [[response(0, 100), response(0, 100)], 100, 2],
+  ]) {
+    const { consumer, offsetFetchCount, metadataFetchCount } = makePositionLoader({ responses });
+    let joins = 0;
+    consumer.subscribedTopics = ['orders'];
+    consumer.ensureGroupAssignment = async () => {joins += 1;};
+    try {
+      await assert.rejects(consumer.committed(partitions), (error) =>
+        error instanceof KafkaBrokerError && error.errorCode === errorCode);
+      assert.equal(joins, 1);
+      assert.equal(offsetFetchCount(), attempts);
+      assert.equal(metadataFetchCount(), attempts - 1);
+      if (errorCode === 16) {assert.equal(consumer.currentCoordinator, undefined);}
+    } finally {
+      await consumer.close({ groupMembershipOperation: 'REMAIN_IN_GROUP' });
+    }
+  }
+
+  const { consumer } = makePositionLoader({ responses: [response(0, 0, -1n)] });
+  try {
+    assert.deepEqual(await consumer.committed(partitions), [{ ...partitions[0],
+      offset: null, leaderEpoch: null, metadata: null }]);
+  } finally {
+    await consumer.close({ groupMembershipOperation: 'REMAIN_IN_GROUP' });
+  }
+});
+
+test('consumer falls back from unavailable and out-of-range preferred replicas', async (t) => {
+  const metadataValue = metadata(1);
+  const replica = { nodeId: 2, host: 'broker-b', port: 9092 };
+  metadataValue.brokers.push(replica);
+  let response = { errorCode: 0, preferredReadReplica: 2 };
+  const { consumer, client, requests } = makeAssignedConsumer({
+    metadataValue,
+    fetchResponse: () => encodeFetchResponse(16, [{ topicId, partitions: [{
+      partitionIndex: 0, highWatermark: 0n, lastStableOffset: 0n,
+      abortedTransactions: null, records: null, ...response,
+    }] }]),
+  });
+  t.after(() => consumer.close({ timeoutMs: 0 }));
+  const key = 'orders\u00000';
+  assert.deepEqual(await consumer.fetchAssignedPartitions(), []);
+  assert.equal(consumer.preferredReadReplicas.get(key).nodeId, 2);
+  response = { errorCode: 1, preferredReadReplica: -1 };
+  const request = client.requestBrokerWithVersion;
+  client.requestBrokerWithVersion = async (...args) => {
+    if (args[0].nodeId === 1) {
+      response = { errorCode: 0, preferredReadReplica: -1 };
+    }
+    return request(...args);
+  };
+  assert.deepEqual(await consumer.fetchAssignedPartitions(), []);
+  assert.deepEqual(requests.map(({ coordinator }) => coordinator.nodeId), [1, 2, 1]);
+  assert.equal(consumer.preferredReadReplicas.has(key), false);
+  client.requestBrokerWithVersion = request;
+
+  for (const preferred of [
+    { nodeId: 2, expiresAt: -1 },
+    { nodeId: 1, expiresAt: Infinity },
+    { nodeId: 9, expiresAt: Infinity },
+  ]) {
+    consumer.preferredReadReplicas.set(key, preferred);
+    assert.deepEqual(await consumer.fetchAssignedPartitions(), []);
+    assert.equal(requests.at(-1).coordinator.nodeId, 1);
+    assert.equal(consumer.preferredReadReplicas.has(key), false);
+  }
+
+  consumer.preferredReadReplicas.set(key, { nodeId: 2, expiresAt: Infinity });
+  const failure = new KafkaProtocolError('replica response failed');
+  client.requestBrokerWithVersion = async () => { throw failure; };
+  await assert.rejects(consumer.fetchAssignedPartitions(), (cause) => cause === failure);
+  assert.equal(consumer.preferredReadReplicas.has(key), false);
 });

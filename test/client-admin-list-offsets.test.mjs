@@ -25,6 +25,9 @@ function fixture() {
       if (state.mode === 'no-topic') {topics = [];}
       if (state.mode === 'no-partition') {topics[0].partitions = [];}
       if (state.mode === 'duplicate') {topics[0].partitions.push(topics[0].partitions[0]);}
+      if (state.mode === 'cross-broker-duplicate' && broker.nodeId === 2) {
+        topics[0].partitions = [{ ...topics[0].partitions[0], partitionIndex: 0 }];
+      }
       return { apiVersion, response: { body: encodeListOffsetsResponse(apiVersion, { throttleTimeMs: broker.nodeId, topics }) } };
     },
   });
@@ -40,6 +43,14 @@ test('list offsets routes partitions to their leaders and merges responses', asy
   assert.deepEqual(state.requests.map(({ broker }) => broker.nodeId), [2, 1]);
   assert.ok(state.requests.every(({ request }) => request.isolationLevel === 1));
   assert.deepEqual(await admin.fetchOffsetsAtTimestamp('orders', 50n), [{ partition: 0, offset: 10n }, { partition: 1, offset: 11n }]);
+});
+
+test('list offsets rejects a partition repeated by different brokers', async () => {
+  const { admin, state } = fixture();
+  state.mode = 'cross-broker-duplicate';
+  await assert.rejects(admin.listOffsets({ partitions: [part(0), part(1)] }),
+    /ListOffsets response repeats orders partition 0/u);
+  assert.deepEqual(state.requests.map(({ broker }) => broker.nodeId), [1, 2]);
 });
 
 test('list offsets validates requests, metadata and incomplete responses', async () => {
@@ -62,4 +73,23 @@ test('list offsets validates requests, metadata and incomplete responses', async
   await assert.rejects(admin.fetchOffsetsAtTimestamp('orders', 0n), KafkaProtocolError);
   state.metadata = { brokers, topics: [] };
   await assert.rejects(admin.listOffsets({ partitions: [part(0)] }), KafkaBrokerError);
+});
+
+test('offset lookups preserve topic and partition metadata errors', async () => {
+  const { admin, state } = fixture();
+  const expectCode = (code) => (error) => error instanceof KafkaBrokerError && error.errorCode === code;
+  for (const [topic, code] of [
+    [undefined, 3],
+    [{ name: 'orders', errorCode: 29, partitions: [] }, 29],
+    [{ name: 'orders', errorCode: 0, partitions: [{ partitionIndex: 0, errorCode: 6, leaderId: 1 }] }, 6],
+    [{ name: 'orders', errorCode: 0, partitions: [{ partitionIndex: 0, errorCode: 0, leaderId: -1 }] }, 5],
+  ]) {
+    state.metadata = { brokers, topics: topic ? [topic] : [] };
+    await assert.rejects(admin.listOffsets({ partitions: [part(0)] }), expectCode(code));
+    await assert.rejects(admin.fetchOffsetsAtTimestamp('orders', 0n), expectCode(code));
+  }
+  state.metadata = { brokers, topics: [{ name: 'orders', errorCode: 0, partitions: [] }] };
+  await assert.rejects(admin.listOffsets({ partitions: [part(0)] }), expectCode(3));
+  assert.deepEqual(await admin.fetchOffsetsAtTimestamp('orders', 0n), []);
+  assert.deepEqual(state.requests, []);
 });

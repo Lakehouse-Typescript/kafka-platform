@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { createServer } from 'node:net';
 import test from 'node:test';
 import { KafkaClient } from '../dist/client/kafka-client.js';
+import { KafkaBrokerConnectionError } from '../dist/client/kafka-client-shared.js';
 import { KafkaBrokerError, KafkaProtocolError, KafkaTransportError } from '../dist/errors.js';
 import { decodeProduceRequest, encodeProduceResponse } from '../dist/protocol/produce.js';
 import { decodeRecordSetWithPosition } from '../dist/protocol/record-batch.js';
@@ -188,12 +189,14 @@ test('preparing a transaction drains offsets already submitted', async (t) => {
   client.idempotentSendTail = new Promise((resolve) => { release = resolve; });
   const offsets = client.sendOffsetsToTransaction('group-a', [{ topic: 'events', partition: 0, offset: 1n }]);
   const prepared = client.prepareTransaction();
+  await assert.rejects(client.send({ topic: 'events', messages: [{ value: 'late' }] }), /being prepared/u);
   const settled = Promise.allSettled([offsets, prepared]);
   release();
   const results = await settled;
   assert.deepEqual(results.map((result) => result.status), ['fulfilled', 'fulfilled']);
   assert.deepEqual(requests.map(({ apiKey }) => apiKey), [25, 28]);
   assert.equal(client.transactionPrepared, true);
+  await assert.rejects(client.send({ topic: 'events', messages: [{ value: 'late' }] }), /prepared Kafka transaction/u);
 });
 
 test('client send chooses explicit, keyed, and round-robin partitions and routes leaders', async (t) => {
@@ -761,6 +764,42 @@ test('client coalesces lingered sends and preserves per-call offsets', async (t)
   assert.deepEqual(secondMetadata, [{ topic: 'events', partition: 0, baseOffset: 102n }]);
 });
 
+test('buffered sends with different acknowledgement settings use separate batches', async (t) => {
+  const { client, requests } = connectedClient([partition(0)], { idempotent: false, lingerMs: 60_000 });
+  t.after(() => client.disconnect());
+  const sends = [
+    client.send({ topic: 'events', acks: 1, timeoutMs: 100, messages: [{ value: 'first' }] }),
+    client.send({ topic: 'events', acks: 0, timeoutMs: 100, messages: [{ value: 'second' }] }),
+    client.send({ topic: 'events', acks: 1, timeoutMs: 200, messages: [{ value: 'third' }] }),
+  ];
+  await client.flush();
+  const results = await Promise.all(sends);
+  assert.deepEqual(requests.map(({ request, expectResponse }) => [request.acks, request.timeoutMs, expectResponse]),
+    [[1, 100, true], [0, 100, false], [1, 200, true]]);
+  assert.deepEqual(results.map(([metadata]) => metadata.baseOffset), [100n, null, 100n]);
+});
+
+test('buffered sends preserve per-call offsets when topics and partitions change', async (t) => {
+  const { client, requests } = connectedClient([partition(0), partition(1)], { idempotent: false, lingerMs: 60_000 });
+  t.after(() => client.disconnect());
+  client.metadataValue.topics.push({ ...client.metadataValue.topics[0], name: 'audit' });
+  client.topicMetadata = async (name) => client.metadataValue.topics.find((topic) => topic.name === name);
+  const sends = [
+    client.send({ topic: 'events', messages: [
+      { partition: 1, value: 'a' }, { partition: 0, value: 'b' }, { partition: 1, value: 'c' },
+    ] }),
+    client.send({ topic: 'events', messages: [{ partition: 0, value: 'd' }, { partition: 1, value: 'e' }] }),
+    client.send({ topic: 'audit', messages: [{ partition: 0, value: 'f' }] }),
+    client.send({ topic: 'events', messages: [{ partition: 1, value: 'g' }] }),
+  ];
+  await client.flush();
+  const results = await Promise.all(sends);
+  assert.deepEqual(requests.map(({ request }) => request.topics[0].name), ['events', 'audit', 'events']);
+  assert.deepEqual(results.map((entries) => entries.map(({ partition, baseOffset }) => [partition, baseOffset])), [
+    [[1, 101n], [0, 100n]], [[0, 101n], [1, 103n]], [[0, 100n]], [[1, 101n]],
+  ]);
+});
+
 test('client flushes a full per-partition producer batch before the linger timer', async (t) => {
   const { client, requests } = connectedClient([partition(0)], {
     batchSizeBytes: 890,
@@ -1192,6 +1231,7 @@ test('client send validates topic, messages, timeout, partitions, and metadata l
 
   await assert.rejects(client.send({ topic: '', messages: [{ value: 'v' }] }), KafkaProtocolError);
   await assert.rejects(client.send({ topic: 'events', messages: [] }), KafkaProtocolError);
+  await assert.rejects(client.send({ topic: 'events', acks: 2, messages: [{ value: 'v' }] }), /acknowledgements/u);
   await assert.rejects(client.send({ topic: 'events', timeoutMs: -1, messages: [{ value: 'v' }] }), KafkaProtocolError);
   await assert.rejects(client.send({ topic: 'events', messages: [{ value: 'v', partition: -1 }] }), KafkaProtocolError);
   await assert.rejects(client.send({ topic: 'events', messages: [{ value: 'v', partition: 1 }] }), KafkaProtocolError);
@@ -1245,6 +1285,32 @@ test('client send reports missing topic metadata and preserves transactional fai
   await assert.rejects(transactionalClient.send({ topic: 'events', messages: [{ value: 'next' }] }), failure);
 });
 
+test('a send waiting for a connection observes an earlier transaction failure', async (t) => {
+  const { client } = connectedClient([partition(0)], { lingerMs: 0, transactionalId: 'transaction-a' });
+  t.after(() => client.disconnect());
+  const gate = Promise.withResolvers();
+  const failure = new Error('first produce failed');
+  let connections = 0;
+  let produces = 0;
+  client.connectForDeliveryDeadline = async () => {
+    connections += 1;
+    if (connections === 2) {await gate.promise;}
+  };
+  client.sendIdempotently = async () => {produces += 1; throw failure;};
+  client.beginTransaction();
+  const first = client.send({ topic: 'events', messages: [{ value: 'first' }] });
+  const second = client.send({ topic: 'events', messages: [{ value: 'second' }] });
+  const settled = Promise.allSettled([first, second]);
+  try {
+    await assert.rejects(first, (cause) => cause === failure);
+  } finally {
+    gate.resolve();
+  }
+  const results = await settled;
+  assert.ok(results.every((result) => result.status === 'rejected' && result.reason === failure));
+  assert.equal(produces, 1);
+});
+
 test('client validates idempotent and transactional send preconditions', async (t) => {
   assert.throws(() => new KafkaClient({ brokers: ['broker-a:9092'], compression: 'invalid' }),
     /compression codec must be none, gzip, snappy, lz4, or zstd/u);
@@ -1279,8 +1345,39 @@ test('client validates idempotent and transactional send preconditions', async (
   await assert.rejects(unconfigured.commitTransaction(), /Configure transactionalId/u);
 });
 
+test('transactional sends recheck state after connecting', async (t) => {
+  for (const [change, expected] of [
+    [(client) => {client.transactionActive = false;}, /Begin a Kafka transaction/u],
+    [(client) => {client.transactionPrepared = true;}, /prepared Kafka transaction/u],
+    [(client) => {client.transactionFailure = new Error('transaction failed');}, /transaction failed/u],
+  ]) {
+    const { client, requests } = connectedClient([partition(0)], { transactionalId: 'transaction-a' });
+    t.after(() => client.disconnect());
+    client.beginTransaction();
+    let connected;
+    client.connectForDeliveryDeadline = () => new Promise((resolve) => {connected = resolve;});
+    const sending = client.send({ topic: 'events', messages: [{ value: 'v' }] });
+    change(client);
+    connected();
+    await assert.rejects(sending, expected);
+    assert.equal(requests.length, 0);
+    client.transactionPreparing = false;
+    client.transactionPrepared = false;
+  }
+});
+
+test('non-idempotent sends reject a topic without partitions before sending a request', async (t) => {
+  for (const lingerMs of [0, 5]) {
+    const { client, requests } = connectedClient([], { idempotent: false, lingerMs });
+    t.after(() => client.disconnect());
+    await assert.rejects(client.send({ topic: 'events', messages: [{ value: 'v' }] }),
+      (error) => error instanceof KafkaBrokerError && error.errorCode === 3);
+    assert.equal(requests.length, 0);
+  }
+});
+
 test('idempotent sends reject empty topics and queued transactional offsets recheck active state', async (t) => {
-  const { client } = connectedClient([]);
+  const { client } = connectedClient([], { idempotent: true, lingerMs: 0 });
   client.idempotent = true;
   client.ensureProducerIdentity = async () => {};
   t.after(() => client.disconnect());
@@ -1371,6 +1468,43 @@ test('client routes metadata errors and rejects incomplete idempotent Produce ex
       response ? /omitted events partition 0/u : /no Produce response/u);
     assert.equal(client.producerId, undefined);
   }
+});
+
+test('non-idempotent sends require a response only when acknowledgements are requested', async (t) => {
+  const { client } = connectedClient([partition(0)], { idempotent: false, lingerMs: 0 });
+  t.after(() => client.disconnect());
+  const expected = [];
+  client.requestToBrokerWithVersion = async (_broker, _key, _versions, _encode, expectResponse) => {
+    expected.push(expectResponse);
+    return { apiVersion: 9, response: undefined };
+  };
+  assert.deepEqual(await client.send({ topic: 'events', acks: 0, messages: [{ value: 'first' }] }), [
+    { topic: 'events', partition: 0, baseOffset: null },
+  ]);
+  await assert.rejects(client.send({ topic: 'events', acks: 1, messages: [{ value: 'second' }] }),
+    /no Produce response/u);
+  assert.deepEqual(expected, [false, true]);
+});
+
+test('non-idempotent sends report terminal partition errors without retrying', async (t) => {
+  const { client } = connectedClient([partition(0)], { idempotent: false, lingerMs: 0 });
+  t.after(() => client.disconnect());
+  let attempts = 0;
+  client.requestToBrokerWithVersion = async (_broker, _apiKey, _versions, bodyForVersion) => {
+    const request = decodeProduceRequest(9, bodyForVersion(9));
+    attempts += 1;
+    return { apiVersion: 9, response: { body: encodeProduceResponse(9, {
+      throttleTimeMs: 0, topics: request.topics.map(({ name, partitions }) => ({
+        name, partitions: partitions.map(({ partitionIndex }) => ({
+          partitionIndex, errorCode: 10, baseOffset: -1n, logAppendTimeMs: -1n,
+          logStartOffset: 0n, recordErrors: [], errorMessage: null,
+        })),
+      })),
+    }) } };
+  };
+  await assert.rejects(client.send({ topic: 'events', acks: 1, messages: [{ value: 'order' }] }),
+    (error) => error instanceof KafkaBrokerError && error.errorCode === 10);
+  assert.equal(attempts, 1);
 });
 
 test('idempotent Produce flush retries broker errors and resets terminal failures', async (t) => {
@@ -1541,6 +1675,86 @@ test('non-idempotent Produce stops on a terminal metadata error after a retry', 
     }] });
     await assert.rejects(client.send({ topic: 'events', messages: [{ partition: 0, value: 'retry' }] }),
       (error) => error instanceof KafkaBrokerError && error.errorCode === 10);
+  }
+});
+
+test('non-idempotent Produce retries only the broker whose connection failed', async (t) => {
+  const { client } = connectedClient([partition(0, 1), partition(1, 2)], { idempotent: false, deliveryTimeoutMs: 5_000 });
+  t.after(() => client.disconnect());
+  const attempts = [];
+  client.fetchMetadata = async () => client.metadataValue;
+  client.requestToBrokerWithVersion = async (broker, _key, _versions, bodyForVersion) => {
+    const request = decodeProduceRequest(9, bodyForVersion(9));
+    const partitions = request.topics[0].partitions.map(({ partitionIndex }) => partitionIndex);
+    attempts.push([broker.nodeId, partitions]);
+    if (broker.nodeId === 1 && attempts.length === 1) {
+      throw new KafkaBrokerConnectionError(1, new Error('connection closed'));
+    }
+    return { apiVersion: 9, response: { body: encodeProduceResponse(9, {
+      throttleTimeMs: 0, topics: [{ name: 'events', partitions: partitions.map((partitionIndex) => ({
+        partitionIndex, errorCode: 0, baseOffset: BigInt(100 + partitionIndex), logAppendTimeMs: -1n,
+        logStartOffset: 0n, recordErrors: [], errorMessage: null,
+      })) }],
+    }) } };
+  };
+  const result = await client.send({ topic: 'events', messages: [
+    { partition: 0, value: 'retry' }, { partition: 1, value: 'accepted' },
+  ] });
+  assert.deepEqual(attempts, [[1, [0]], [2, [1]], [1, [0]]]);
+  assert.deepEqual(result.map(({ partition: index, baseOffset }) => [index, baseOffset]), [[0, 100n], [1, 101n]]);
+
+  const failure = new KafkaProtocolError('invalid response');
+  client.requestToBrokerWithVersion = async () => {throw failure;};
+  await assert.rejects(client.send({ topic: 'events', messages: [{ partition: 0, value: 'next' }] }), (error) => error === failure);
+});
+
+test('non-idempotent Produce waits for a partition leader without resending accepted records', async (t) => {
+  const { client } = connectedClient([partition(0), partition(1)], { idempotent: false, deliveryTimeoutMs: 5_000 });
+  t.after(() => client.disconnect());
+  const sent = [];
+  let refreshes = 0;
+  client.requestToBrokerWithVersion = async (_broker, _key, _versions, bodyForVersion) => {
+    const request = decodeProduceRequest(9, bodyForVersion(9));
+    const partitions = request.topics[0].partitions.map(({ partitionIndex }) => partitionIndex);
+    sent.push(partitions);
+    return { apiVersion: 9, response: { body: encodeProduceResponse(9, {
+      throttleTimeMs: 0, topics: [{ name: 'events', partitions: partitions.map((partitionIndex) => ({
+        partitionIndex, errorCode: sent.length === 1 && partitionIndex === 0 ? 6 : 0,
+        baseOffset: BigInt(100 + partitionIndex), logAppendTimeMs: -1n, logStartOffset: 0n,
+        recordErrors: [], errorMessage: null,
+      })) }],
+    }) } };
+  };
+  client.fetchMetadata = async () => {
+    refreshes += 1;
+    let first = partition(0);
+    if (refreshes === 1) {first = partition(0, 1, 6);}
+    if (refreshes === 2) {first = partition(0, -1);}
+    return { brokers, topics: [{ name: 'events', errorCode: 0, partitions: [first, partition(1)] }] };
+  };
+  const result = await client.send({ topic: 'events', messages: [
+    { partition: 0, value: 'retry' }, { partition: 1, value: 'accepted' },
+  ] });
+  assert.deepEqual(sent, [[0, 1], [0]]);
+  assert.equal(refreshes, 3);
+  assert.deepEqual(result.map(({ partition: index, baseOffset }) => [index, baseOffset]), [[0, 100n], [1, 101n]]);
+});
+
+test('non-idempotent Produce reports incomplete metadata after a retry', async (t) => {
+  for (const [partitions, expected] of [
+    [[], /metadata omitted partition 0/u],
+    [[partition(0, 99)], /no address for leader 99/u],
+  ]) {
+    const { client } = connectedClient([partition(0)], { idempotent: false, deliveryTimeoutMs: 5_000 });
+    t.after(() => client.disconnect());
+    client.requestToBrokerWithVersion = async () => ({ apiVersion: 9, response: { body: encodeProduceResponse(9, {
+      throttleTimeMs: 0, topics: [{ name: 'events', partitions: [{
+        partitionIndex: 0, errorCode: 6, baseOffset: -1n, logAppendTimeMs: -1n,
+        logStartOffset: 0n, recordErrors: [], errorMessage: null,
+      }] }],
+    }) } });
+    client.fetchMetadata = async () => ({ brokers, topics: [{ name: 'events', errorCode: 0, partitions }] });
+    await assert.rejects(client.send({ topic: 'events', messages: [{ partition: 0, value: 'retry' }] }), expected);
   }
 });
 
@@ -2173,4 +2387,116 @@ test('an existing transaction keeps its protocol after it has performed operatio
   await client.ensureProducerIdentity();
   assert.equal(client.transactionV2ForCurrentTransaction, false);
   assert.equal(client.producerEpoch, 2);
+});
+
+test('producer identity retries transport failures and preserves terminal errors', async (t) => {
+  const client = new KafkaClient({ brokers: ['broker-a:9092'], deliveryTimeoutMs: 5_000 });
+  t.after(() => client.disconnect());
+  let attempts = 0;
+  const body = Uint8Array.of(1);
+  const response = { body: encodeInitProducerIdResponse(6, { throttleTimeMs: 0, errorCode: 0,
+    producerId: 7n, producerEpoch: 0, ongoingTxnProducerId: -1n, ongoingTxnProducerEpoch: -1 }) };
+  client.requestBootstrapBroker = async (_apiKey, _versions, request) => {
+    assert.equal(request, body);
+    if (++attempts === 1) {throw new KafkaTransportError('connection closed');}
+    return response;
+  };
+  assert.equal(await client.requestIdempotentProducerIdentity(6, body, Date.now() + 5_000), response);
+  assert.equal(attempts, 2);
+
+  const failure = new Error('invalid response');
+  client.requestBootstrapBroker = async () => {throw failure;};
+  await assert.rejects(client.requestIdempotentProducerIdentity(6, body, Date.now() + 5_000),
+    (error) => error === failure);
+  await assert.rejects(client.requestIdempotentProducerIdentity(6, body, Date.now() - 1),
+    /identity delivery deadline expired/u);
+  await assert.rejects(client.sendIdempotently({ topic: 'events', messages: [] }, 1, Date.now() - 1),
+    /produce delivery deadline expired/u);
+  await assert.rejects(client.bumpTransactionalProducerEpoch(), /identity is not initialized/u);
+});
+
+test('producer reports metadata lost between lookup and request construction', async (t) => {
+  const { client } = connectedClient([partition(0)], { idempotent: false, lingerMs: 0 });
+  t.after(() => client.disconnect());
+  client.topicMetadata = async () => {
+    const metadata = client.metadataValue.topics[0];
+    client.metadataValue = undefined;
+    return metadata;
+  };
+  await assert.rejects(client.preparePartitionedProduce({ topic: 'events', messages: [{ value: 'v' }] },
+    Date.now() + 1_000), /metadata is unavailable for Produce/u);
+  assert.throws(() => client.createProduceMetadataInPartitionOrder('events', [1], new Map()),
+    /omitted events partition 1/u);
+});
+
+test('an expired Produce batch returns its partitions without contacting the broker', async (t) => {
+  const { client, requests } = connectedClient([partition(0)], { idempotent: false });
+  t.after(() => client.disconnect());
+  const partitions = [{ partition: 0, messages: [{ value: 'order' }] }];
+  const result = await client.sendProduceBrokerBatch({ topic: 'events', messages: [] },
+    { name: 'events' }, { broker: brokers[0], partitions }, 1_000, 1, Date.now() - 1);
+  assert.equal(result.partitions, partitions);
+  assert.deepEqual(result.results, []);
+  assert.ok(result.retry instanceof KafkaTransportError);
+  assert.match(result.retry.message, /delivery deadline expired/u);
+  assert.deepEqual(requests, []);
+});
+
+test('idempotent sends stop before new partitions when the delivery deadline expires', async (t) => {
+  let now = 1_700_000_000_000;
+  t.mock.method(Date, 'now', () => now);
+  const single = connectedClient([partition(0)], {idempotent: true, lingerMs: 0, deliveryTimeoutMs: 1_000});
+  t.after(() => single.client.disconnect());
+  single.client.producerId = 7n;
+  single.client.producerEpoch = 2;
+  const metadata = single.client.topicMetadata;
+  single.client.topicMetadata = async (...args) => {
+    const result = await metadata(...args);
+    now += 1_001;
+    return result;
+  };
+  await assert.rejects(single.client.send({topic: 'events', messages: [{value: 'first', partition: 0}]}),
+    (error) => error instanceof KafkaTransportError && /delivery deadline expired/u.test(error.message));
+  assert.deepEqual(single.requests, []);
+
+  const distributed = distributedClient(6);
+  const {client, requests} = distributed;
+  t.after(() => client.disconnect());
+  client.idempotent = true;
+  client.deliveryTimeoutMs = 1_000;
+  client.producerId = 7n;
+  client.producerEpoch = 2;
+  const produce = client.requestToBrokerWithVersion;
+  client.requestToBrokerWithVersion = async (...args) => {
+    const result = await produce(...args);
+    now += 1_001;
+    return result;
+  };
+  await assert.rejects(client.send({topic: 'events', messages: Array.from({length: 6}, (_, partition) =>
+    ({value: 'record', partition}))}),
+  (error) => error instanceof KafkaTransportError && /delivery deadline expired/u.test(error.message));
+  assert.deepEqual(requests.map(({broker}) => broker.nodeId).sort(), [1, 2, 3, 4, 5]);
+});
+
+test('idempotent sends stop when metadata lookup consumes the delivery deadline', async (t) => {
+  let now = 1_700_000_000_000;
+  t.mock.method(Date, 'now', () => now);
+  const {client, requests} = connectedClient([partition(0)], {idempotent: true, lingerMs: 0, deliveryTimeoutMs: 1_000});
+  t.after(() => client.disconnect());
+  client.producerId = 7n;
+  client.producerEpoch = 2;
+  const metadata = client.topicMetadata;
+  let lookups = 0;
+  client.topicMetadata = async (...args) => {
+    const result = await metadata(...args);
+    if (++lookups === 2) {now += 1_001;}
+    return result;
+  };
+
+  await assert.rejects(client.send({topic: 'events', messages: [{value: 'first', partition: 0}]}),
+    (error) => error instanceof KafkaTransportError && /delivery deadline expired/u.test(error.message));
+  assert.equal(lookups, 2);
+  assert.deepEqual(requests, []);
+  assert.equal(client.producerId, undefined);
+  assert.equal(client.pendingIdempotentBatches.size, 0);
 });

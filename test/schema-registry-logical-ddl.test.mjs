@@ -150,6 +150,61 @@ test('DDL preserves boolean and null defaults across native schema formats', () 
   assert.deepEqual(['enabled', 'active', 'note'].map((name) => json.$defs.Flags.properties[name].default), [false, true, null]);
 });
 
+test('DDL accepts typed literals, explicit nullability and shorthand comments', () => {
+  const ddl = `;;; STRUCT Event (
+    at STRING NULL DEFAULT TIMESTAMP '2020-01-01T00:00:00Z' 'event time',
+    duration STRING DEFAULT INTERVAL '2' DAY, raw BYTES DEFAULT X'00ff', amount INT DEFAULT +2
+  );; TYPE Event;;;`;
+  const fields = JSON.parse(logicalDdlToNative(ddl, 'AVRO', 'events')).fields;
+  assert.deepEqual(fields.map(({ default: value }) => value), ['2020-01-01T00:00:00Z', '2', '00ff', 2]);
+  assert.equal(fields[0].doc, 'event time');
+  assert.deepEqual(JSON.parse(logicalDdlToNative('TYPE STRING ARRAY NULL;', 'AVRO', 'values')).items,
+    ['null', 'string']);
+});
+
+test('DDL rejects incomplete literals and comments and preserves nested checks', () => {
+  for (const ddl of [
+    'STRUCT Item (count INT DEFAULT unknown); TYPE Item;',
+    'STRUCT Item (count INT COMMENT 123); TYPE Item;',
+    'STRUCT Item (count INT CHECK ((count > 0)',
+  ]) {
+    assert.equal(logicalDdlToNative(ddl, 'AVRO', 'items'), undefined);
+  }
+  const ddl = "STRUCT Item (count INT CHECK ((count > 0) AND (count < 10)) MESSAGE 'range'); TYPE Item;";
+  const rule = JSON.parse(logicalDdlToNative(ddl, 'AVRO', 'items')).fields[0]['confluent:rules'][0];
+  assert.equal(rule.doc, 'range');
+  assert.equal(rule.sql, '(count > 0) AND (count < 10)');
+});
+
+test('DDL limits nested logical types', () => {
+  const nested = (depth) => `TYPE ${'ARRAY<'.repeat(depth)}INT${'>'.repeat(depth)};`;
+  assert.equal(typeof logicalDdlToNative(nested(100), 'JSON', 'nested'), 'string');
+  assert.throws(() => logicalDdlToNative(nested(101), 'JSON', 'nested'), /maximum nesting depth of 100/u);
+});
+
+test('Avro DDL preserves date and time logical types and their units', () => {
+  const ddl = `STRUCT Clock (day DATE NOT NULL, millis TIME(3) NOT NULL, micros TIME(6) NOT NULL,
+    local TIMESTAMP(6) WITHOUT TIME ZONE NOT NULL, utc TIMESTAMP(6) WITH LOCAL TIME ZONE NOT NULL,
+    raw VARBINARY(32)); TYPE Clock;`;
+  const native = logicalDdlToNative(ddl, 'AVRO', 'clock');
+  const fields = JSON.parse(native).fields;
+  assert.deepEqual(fields.map(({ type }) => type), [
+    { type: 'int', logicalType: 'date' },
+    { type: 'int', logicalType: 'time-millis' },
+    { type: 'long', logicalType: 'time-micros' },
+    { type: 'long', logicalType: 'local-timestamp-micros' },
+    { type: 'long', logicalType: 'timestamp-micros' },
+    ['null', 'bytes'],
+  ]);
+  const provider = new AvroSchemaProvider();
+  const logical = provider.toLogicalSchema(provider.parse(native), 'V2');
+  assert.deepEqual(logical.root.fields.slice(0, 5).map(({ schema }) => [schema.type, schema.precision]), [
+    ['DATE', undefined], ['TIME', 3], ['TIME', 6], ['TIMESTAMP', 6], ['TIMESTAMP_LTZ', 6],
+  ]);
+  assert.equal(logical.root.fields[5].schema.type, 'VARBINARY');
+  assert.equal(logical.root.fields[5].schema.nullable, true);
+});
+
 test('DDL preserves field comments, tags, parameters and rules across formats', () => {
   const ddl = `STRUCT Order (id BIGINT NOT NULL CHECK (id > 0) MESSAGE 'positive'
     COMMENT 'order id' TAGS ('key', 'public') WITH ('owner' = 'sales')); TYPE Order;`;
@@ -162,4 +217,43 @@ test('DDL preserves field comments, tags, parameters and rules across formats', 
     assert.equal(field.rules[0].doc, 'positive', format);
     assert.equal(field.rules[0].sql, 'id > 0', format);
   }
+});
+
+test('inferred roots follow named types through arrays and map keys and values', () => {
+  const ddl = `NAMESPACE shop;
+    STRUCT Item (id INT NOT NULL);
+    STRUCT Key (id BIGINT NOT NULL);
+    STRUCT Value (label STRING NOT NULL);
+    STRUCT Order (items ARRAY<Item> NOT NULL, pairs MAP<Key, Value> NOT NULL);`;
+  const avro = JSON.parse(logicalDdlToNative(ddl, 'AVRO', 'orders'));
+  assert.equal(avro.name, 'Order');
+  assert.equal(avro.namespace, 'shop');
+  assert.equal(avro.fields[0].type.items[1].name, 'Item');
+  const entry = avro.fields[1].type.items;
+  assert.deepEqual(entry.fields.map(({type}) => type[1].name), ['Key', 'Value']);
+  assert.doesNotThrow(() => new AvroSchemaProvider().validate(new AvroSchemaProvider().parse(JSON.stringify(avro))));
+
+  const json = JSON.parse(logicalDdlToNative(
+    `STRUCT Item (id INT NOT NULL); STRUCT Value (label STRING NOT NULL);
+     STRUCT Order (items ARRAY<Item> NOT NULL, values MAP<STRING, Value> NOT NULL);`, 'JSON', 'orders'));
+  assert.equal(json.$ref, '#/$defs/Order');
+  assert.equal(json.$defs.Order.properties.items.items.anyOf[0].$ref, '#/$defs/Item');
+  assert.equal(json.$defs.Order.properties.values.additionalProperties.anyOf[0].$ref, '#/$defs/Value');
+});
+
+test('DDL resolves nested local types and fully qualified types from another namespace', () => {
+  const ddl = `NAMESPACE shop;
+    STRUCT external.catalog.Item (sku STRING NOT NULL);
+    STRUCT Item (id INT NOT NULL);
+    STRUCT Item.Detail (description STRING NOT NULL);
+    STRUCT Order (local Item.Detail NOT NULL, remote external.catalog.Item NOT NULL);
+    TYPE Order;`;
+  const json = JSON.parse(logicalDdlToNative(ddl, 'JSON', 'orders'));
+  assert.equal(json.$defs['shop.Order'].properties.local.$ref, '#/$defs/shop.Item.Detail');
+  assert.equal(json.$defs['shop.Order'].properties.remote.$ref, '#/$defs/external.catalog.Item');
+  const avro = JSON.parse(logicalDdlToNative(ddl, 'AVRO', 'orders'));
+  assert.deepEqual(avro.fields.map(({ type }) => [type.namespace, type.name]),
+    [['shop.Item', 'Detail'], ['external.catalog', 'Item']]);
+  const provider = new AvroSchemaProvider();
+  assert.doesNotThrow(() => provider.validate(provider.parse(JSON.stringify(avro))));
 });

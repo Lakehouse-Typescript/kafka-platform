@@ -38,10 +38,30 @@ test('Streams sensors record rates, totals, latency, values and sums', () => {
   assert.equal(rate, registry.addRateTotalSensor('task', '0_0', 'process', 'INFO', 'thread-id', 'thread-1'));
 });
 
+test('rolling rates handle out-of-order samples and inclusive window boundaries', () => {
+  const registry = new KafkaStreamsMetricsRegistry({
+    'metrics.sample.window.ms': 1000, 'metrics.num.samples': 1,
+  });
+  const rate = registry.addRateTotalSensor('task', '0_0', 'process', 'INFO');
+  const weighted = registry.addWeightedRateTotalSensor('task', '0_0', 'bytes', 'INFO');
+  for (const [timestamp, value] of [[3000, 7], [2500, 5], [2000, 3], [1999, 2], [3000, 11]]) {
+    rate.record(value, timestamp);
+    weighted.record(value, timestamp);
+  }
+  assert.deepEqual([values(registry, 2500)['process-rate'], values(registry, 2500)['bytes-rate']], [2, 8]);
+  assert.deepEqual([values(registry, 3000)['process-rate'], values(registry, 3000)['bytes-rate']], [4, 26]);
+  rate.record(13, 4000);
+  weighted.record(13, 4000);
+  assert.deepEqual([values(registry, 3999)['process-rate'], values(registry, 3999)['bytes-rate']], [2, 18]);
+  assert.deepEqual([values(registry, 4000)['process-rate'], values(registry, 4000)['bytes-rate']], [3, 31]);
+});
+
 test('Streams sensor parents, gauges and removal retain independent metrics', () => {
   const registry = new KafkaStreamsMetricsRegistry({ 'metrics.recording.level': 'INFO' });
   const parent = registry.addSensor('parent', 'INFO');
   const child = registry.addSensor('child', 'INFO', parent);
+  assert.equal(parent.name(), 'parent');
+  assert.equal(child.name(), 'child');
   const stat = () => ({ count: 0, record(value) {this.count += value;}, measure() {return this.count;} });
   const name = new KafkaStreamsMetricName('total', 'group', 'total', { b: '2', a: '1' });
   const equivalent = new KafkaStreamsMetricName('total', 'group', '', { a: '1', b: '2' });
@@ -63,6 +83,21 @@ test('Streams sensor parents, gauges and removal retain independent metrics', ()
   assert.throws(() => child.record(), KafkaProtocolError);
   current = NaN;
   assert.throws(() => values(registry, 10), KafkaProtocolError);
+});
+
+test('a shared sensor parent records each value once', () => {
+  const registry = new KafkaStreamsMetricsRegistry({ 'metrics.recording.level': 'INFO' });
+  const root = registry.addSensor('root', 'INFO');
+  const left = registry.addSensor('left', 'INFO', root);
+  const right = registry.addSensor('right', 'INFO', root);
+  const child = registry.addSensor('child', 'INFO', left, right);
+  const total = new KafkaStreamsMetricName('total', 'group');
+  let count = 0;
+  root.add(total, { record(value) {count += value;}, measure: () => count });
+
+  child.record(3, 10);
+  child.record(5, 20);
+  assert.equal(values(registry, 20).total, 8);
 });
 
 test('Streams metrics reject invalid configuration and sensor operations', async () => {

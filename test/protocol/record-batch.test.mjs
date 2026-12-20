@@ -3,10 +3,11 @@ import test from 'node:test';
 import { gzipSync, zstdCompressSync } from 'node:zlib';
 import { KafkaCorruptMessageError } from '../../dist/errors.js';
 import { crc32c } from '../../dist/protocol/crc32c.js';
-import { KafkaEncoder } from '../../dist/protocol/codec.js';
+import { KafkaDecoder, KafkaEncoder } from '../../dist/protocol/codec.js';
 import { encodeKafkaLz4 } from '../../dist/protocol/lz4.js';
 import { encodeKafkaSnappy } from '../../dist/protocol/snappy.js';
 import {
+  compressRecords,
   decodeRecordSet,
   decodeRecordSetWithPosition,
   filterRecordBatchByRemovedOffsets,
@@ -355,6 +356,40 @@ test('Record set compression preserves records and control batches across codecs
   assert.throws(() => rewriteRecordSetCompression(batch(), 'unsupported'), /compression.type/u);
   const corrupt = rewriteBatch(withCompression(batch(), 1), (bytes) => bytes.fill(0, 61));
   assert.throws(() => rewriteRecordSetCompression(corrupt, 'uncompressed'), /invalid gzip/u);
+});
+
+test('decompressed record limits apply to individual records across codecs', () => {
+  const original = batch();
+  const records = new KafkaDecoder(original.subarray(61));
+  const lengths = [];
+  while (records.remaining > 0) {
+    const length = records.readVarInt();
+    lengths.push(length);
+    records.readRawBytesView(length);
+  }
+  const limit = Math.max(...lengths);
+  for (const codec of [0, 1, 2, 3, 4]) {
+    const encoded = codec === 0 ? original : withCompression(original, codec);
+    assert.equal(decodeRecordSetWithPosition(encoded, { maxDecompressedMessageBytes: limit }).records.length, 3);
+    assert.throws(() => decodeRecordSetWithPosition(encoded, { maxDecompressedMessageBytes: limit - 1 }),
+      /exceeds the configured decompressed record limit/u);
+  }
+  for (const limit of [0, -1, 1.5, NaN, Infinity, 2_147_483_640]) {
+    assert.throws(() => decodeRecordSetWithPosition(original, { maxDecompressedMessageBytes: limit }),
+      /maximum decompressed record size must be a positive INT32/u);
+  }
+});
+
+test('unsupported codecs and compression failures preserve the error context', () => {
+  const payload = Uint8Array.of(1, 2, 3);
+  assert.throws(() => compressRecords(99, payload), /unsupported compression codec 99/u);
+  assert.throws(() => compressRecords(1, payload, { compressionGzipLevel: 100 }),
+    (error) => /could not be re-encoded with compression codec 1/u.test(error.message) && error.cause instanceof Error);
+  const unsupported = rewriteBatch(batch(), (bytes) => bytes.writeInt16BE(7, 21));
+  for (const skipOrdinaryRecordParsing of [false, true]) {
+    assert.throws(() => decodeRecordSetWithPosition(unsupported, { skipOrdinaryRecordParsing }),
+      /unsupported compression codec 7/u);
+  }
 });
 
 test('LogAppendTime rewrites ordinary batches and keeps control records intact', () => {

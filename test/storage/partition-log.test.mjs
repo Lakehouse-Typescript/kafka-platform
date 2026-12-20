@@ -757,6 +757,37 @@ test('partition log falls back to full recovery when a batch index is corrupt', 
   await assert.rejects(readFile(path + '.clean'), { code: 'ENOENT' });
 });
 
+test('partition log restores batch indexes spanning multiple chunks', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'kafka-partition-log-index-chunks-'));
+  const path = join(root, 'orders-0.log');
+  const logOptions = options(path, { logSegmentBytes: 1_000_000 });
+  let log = await KafkaPartitionLog.open(logOptions);
+  t.after(async () => {
+    await log.close().catch(() => undefined);
+    await rm(root, { recursive: true, force: true });
+  });
+
+  const batches = Array.from({ length: 513 }, (_, index) => batch(String(index), String(index), 100 + index));
+  const offsets = await Promise.all(batches.map((recordSet) => log.append(recordSet, 1)));
+  assert.deepEqual(offsets, Array.from({ length: batches.length }, (_, index) => BigInt(index)));
+  await log.advanceHighWatermark(log.logEndOffset);
+  await log.close();
+
+  const recover = t.mock.method(KafkaPartitionLog.prototype, 'recover', async () => {
+    throw new Error('Full recovery ran during a clean start');
+  });
+  try {
+    log = await KafkaPartitionLog.open(logOptions);
+    assert.equal(log.logEndOffset, 513n);
+    const fetched = await log.fetch(510n, 1_000_000);
+    assert.deepEqual(decodeRecordSetWithPosition(fetched.records).records
+      .map(({ value }) => Buffer.from(value).toString()), ['510', '511', '512']);
+    assert.equal(recover.mock.callCount(), 0);
+  } finally {
+    recover.mock.restore();
+  }
+});
+
 test('partition log recovers from damaged clean-start indexes and markers', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'kafka-partition-log-index-recovery-'));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -2444,6 +2475,49 @@ test('partition log removes temporary index files after a failed replacement', a
   await log.persistSegmentIndexes(segment);
   const fetched = await log.fetch(0n, 1_000_000);
   assert.equal(decodeRecordSetWithPosition(fetched.records).records.length, 1);
+});
+
+test('partition log restores delayed indexes or retains them for cleanup after replacement fails', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'kafka-delayed-index-'));
+  const log = await KafkaPartitionLog.open(options(join(root, 'orders.log')));
+  t.after(async () => {await log.close(); await rm(root, { recursive: true, force: true });});
+  await log.append(batch('key', 'value', 100));
+  const segment = log.segments[0];
+  await log.persistBatchIndex(segment);
+  for (const kind of ['checkpoint', 'batch']) {
+    for (const failRestore of [false, true]) {
+      const path = kind === 'batch' ? log.batchIndexPath(segment) : join(root, `checkpoint-${failRestore}`);
+      if (kind === 'checkpoint') {await writeFile(path, 'previous');}
+      const previous = await readFile(path);
+      const originalRename = fsPromises.rename;
+      const failure = new Error('replacement failed');
+      let delayedPath;
+      fsPromises.rename = async (from, to) => {
+        if (String(from).startsWith(`${path}.tmp.`) && to === path) {throw failure;}
+        if (from === path && String(to).startsWith(`${path}.deleted.`)) {
+          await originalRename(from, to);
+          delayedPath = to;
+          return;
+        }
+        if (from === delayedPath && to === path && failRestore) {throw new Error('restore failed');}
+        return originalRename(from, to);
+      };
+      syncBuiltinESMExports();
+      try {
+        const replace = kind === 'batch'
+          ? log.persistBatchIndex(segment, 60_000n)
+          : log.replaceAtomicFile(path, Buffer.from('new'), 'Checkpoint', 60_000n);
+        await assert.rejects(replace, (error) => error instanceof KafkaProtocolError && error.cause === failure);
+        assert.ok(delayedPath);
+        assert.deepEqual(await readFile(failRestore ? delayedPath : path), previous);
+        assert.equal((await readdir(root)).some((entry) => entry.includes('.tmp.')), false);
+      } finally {
+        fsPromises.rename = originalRename;
+        syncBuiltinESMExports();
+        if (failRestore && delayedPath) {await originalRename(delayedPath, path).catch(() => undefined);}
+      }
+    }
+  }
 });
 
 test('partition log restores or closes safely when a delayed compaction replacement fails', async (t) => {

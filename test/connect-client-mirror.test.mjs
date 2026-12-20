@@ -96,6 +96,27 @@ test('Connect handles health states, errors and invalid requests', async () => {
   }
 });
 
+test('Connect preserves unexpected health failures and rejects unserializable bodies', async () => {
+  const responses = [
+    Response.json({ status: 'starting', message: 'starting' }),
+    Response.json({ status: 'invalid', message: 'bad response' }, { status: 503 }),
+    Response.json({ status: 'unhealthy', message: 'wrong status' }, { status: 503 }),
+    new Response(null, { status: 500, statusText: 'Internal Server Error' }),
+  ];
+  let requests = 0;
+  const client = new KafkaConnectRestClient({ baseUrl: 'http://connect.example', fetch: async () => {
+    requests += 1;
+    return responses.shift();
+  } });
+  await assert.rejects(client.getWorkerHealth(), /unexpected worker health status/u);
+  await assert.rejects(client.getWorkerHealth(), (error) => error instanceof KafkaConnectRestError && error.status === 503);
+  await assert.rejects(client.getWorkerHealth(), (error) => error instanceof KafkaConnectRestError && error.status === 503);
+  await assert.rejects(client.getWorkerHealth(), (error) =>
+    error instanceof KafkaConnectRestError && error.message.includes('HTTP 500 Internal Server Error'));
+  await assert.rejects(client.replaceConnectorConfig('orders', Symbol('invalid')), /serialize to JSON/u);
+  assert.equal(requests, 4);
+});
+
 test('MirrorMaker builds complete connector configurations and validates options', () => {
   const requests = buildKafkaMirrorMaker2ConnectorRequests({ ...clusters, tasksMax: 4, initialState: 'PAUSED',
     topics: 'orders.*', groups: 'billing.*', offsetSyncsTopicLocation: 'target', replicationPolicySeparator: '_',

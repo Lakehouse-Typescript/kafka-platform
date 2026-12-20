@@ -2,7 +2,9 @@ import assert from 'node:assert/strict';
 import { createServer } from 'node:net';
 import test from 'node:test';
 import { KafkaClient, parseBrokerAddress } from '../dist/client/kafka-client.js';
+import { KafkaBrokerConnectionError } from '../dist/client/kafka-client-shared.js';
 import { KafkaProtocolError, KafkaTransportError } from '../dist/errors.js';
+import { KafkaConnection } from '../dist/network/kafka-connection.js';
 import { KafkaDecoder, KafkaEncoder } from '../dist/protocol/codec.js';
 import {
   KafkaFrameDecoder,
@@ -667,4 +669,80 @@ test('client reports failed bootstrap routes and missing broker responses', asyn
   await assert.rejects(lostBrokerConnection.requestBrokerWithVersion(broker, 55, { minimum: 0, maximum: 0 }, () => new Uint8Array()),
     /connection closed/u);
   assert.equal(lostBrokerConnection.nodeConnections.has(broker.nodeId), false);
+});
+
+test('bootstrap stops when the client closes or the deadline passes during address resolution', async (t) => {
+  for (const scenario of ['closed', 'deadline']) {
+    await t.test(scenario, async (subtest) => {
+      let now = Date.now();
+      subtest.mock.method(Date, 'now', () => now);
+      const client = new KafkaClient({ brokers: ['127.0.0.1:9092'], metadataRefreshIntervalMs: 0 });
+      subtest.after(() => client.disconnect());
+      client.resolveBootstrapTargets = async () => {
+        if (scenario === 'closed') {client.disconnect();}
+        else {now += 1001;}
+        return [{ bootstrapAddress: { host: '127.0.0.1', port: 9092 }, connectHost: '127.0.0.1' }];
+      };
+      await assert.rejects(client.connectInternal(now + 1000), (error) => scenario === 'closed'
+        ? error instanceof KafkaTransportError && /closed during connection setup/u.test(error.message)
+        : error instanceof AggregateError && /deadline expired/u.test(error.errors[0]?.message));
+      assert.equal(client.connected, false);
+    });
+  }
+});
+
+test('bootstrap discards a completed handshake after close or delivery deadline', async (t) => {
+  for (const scenario of ['closed', 'deadline']) {
+    await t.test(scenario, async (subtest) => {
+      const fixture = metadataApiServer((correlationId, port, topics) => metadataResponse(correlationId, port, topics));
+      const port = await listen(fixture.server);
+      fixture.setPort(port);
+      const client = new KafkaClient({ brokers: [`127.0.0.1:${port}`], bootstrapResolveTimeoutMs: 0,
+        metadataRefreshIntervalMs: 0 });
+      subtest.after(async () => {
+        client.disconnect();
+        await closeServer(fixture.server);
+      });
+      let now = Date.now();
+      subtest.mock.method(Date, 'now', () => now);
+      const request = KafkaConnection.prototype.request;
+      subtest.mock.method(KafkaConnection.prototype, 'request', async function (options) {
+        const response = await request.call(this, options);
+        if (options.apiKey === 3) {
+          if (scenario === 'closed') {client.disconnect();}
+          else {now += 10_001;}
+        }
+        return response;
+      });
+      await assert.rejects(client.connectInternal(now + 10_000), (error) => scenario === 'closed'
+        ? error instanceof KafkaTransportError && /closed during connection setup/u.test(error.message)
+        : error instanceof AggregateError && /deadline expired/u.test(error.errors[0]?.message));
+      assert.equal(client.connected, false);
+      assert.equal(client.metadataSnapshot, undefined);
+    });
+  }
+});
+
+test('broker requests preserve cancellation and distinguish connection failures', async (t) => {
+  const client = new KafkaClient({ brokers: ['localhost:9092'], metadataRefreshIntervalMs: 0 });
+  t.after(() => client.disconnect());
+  const broker = { nodeId: 2, host: 'localhost', port: 9093 };
+  const request = (signal) => client.requestToBrokerWithVersion(broker, 3, { minimum: 0, maximum: 1 },
+    () => new Uint8Array(), true, signal ? { signal } : {});
+  const cancellation = new AbortController();
+  const cancelled = new Error('request cancelled');
+  let release;
+  client.connectionForBroker = () => new Promise((resolve) => {release = resolve;});
+  const pending = request(cancellation.signal);
+  cancellation.abort(cancelled);
+  await assert.rejects(pending, (error) => error === cancelled);
+  release({});
+
+  const unavailable = new KafkaTransportError('connection lost');
+  client.connectionForBroker = async () => {throw unavailable;};
+  await assert.rejects(request(), (error) => error instanceof KafkaBrokerConnectionError &&
+    error.brokerId === broker.nodeId && error.cause === unavailable);
+  const invalid = new KafkaProtocolError('invalid broker response');
+  client.connectionForBroker = async () => {throw invalid;};
+  await assert.rejects(request(), (error) => error === invalid);
 });

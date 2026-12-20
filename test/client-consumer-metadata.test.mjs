@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { KafkaClient } from '../dist/client/kafka-client.js';
 import { KafkaConsumer } from '../dist/client/kafka-consumer.js';
 import { KafkaProtocolError, KafkaTransportError } from '../dist/errors.js';
 
@@ -13,6 +14,27 @@ function createConsumer(options = {}) {
   const client = { registerBuiltinTelemetryMetric: () => () => {}, getMetadataRefreshIntervalMs: () => 0 };
   return { client, consumer: new KafkaConsumer(client, { groupId: 'group', enableAutoCommit: false, ...options }) };
 }
+
+test('pattern subscriptions use the client metadata refresh interval', async () => {
+  for (const [interval, expectedCalls] of [[0, 2], [60_000, 1]]) {
+    const client = new KafkaClient({ brokers: ['localhost:9092'], metadataRefreshIntervalMs: interval });
+    const consumer = client.consumer({ groupId: 'pattern-group', enableAutoCommit: false });
+    let calls = 0;
+    let topics = [topic('orders.a')];
+    client.fetchMetadata = async () => {calls += 1; return { topics };};
+    try {
+      consumer.subscribePattern('orders\\..*');
+      await consumer.refreshLocalTopicPattern();
+      topics = [topic('orders.b')];
+      await consumer.refreshLocalTopicPattern();
+      assert.equal(calls, expectedCalls);
+      assert.deepEqual(consumer.subscription(), [interval === 0 ? 'orders.b' : 'orders.a']);
+    } finally {
+      await consumer.close();
+      client.disconnect();
+    }
+  }
+});
 
 test('Classic pattern subscriptions refresh only when metadata changes', async () => {
   const { client, consumer } = createConsumer();
@@ -104,4 +126,21 @@ test('Consumer validates group metadata, seeking and rebalances', async () => {
   await assert.rejects(consumer.seek(partition, 1n, -2), KafkaProtocolError);
   await assert.rejects(consumer.seek({ ...partition, partition: 1 }, 1n), /unassigned/u);
   await consumer.close();
+});
+
+test('manual reassignment preserves pauses only for partitions still assigned', async () => {
+  const { consumer } = createConsumer();
+  const partitions = [0, 1, 2].map((partition) => ({topic: 'orders', partition}));
+  try {
+    await consumer.assign(partitions.slice(0, 2));
+    consumer.pause(partitions.slice(0, 2));
+    await consumer.assign(partitions.slice(1));
+    assert.deepEqual(consumer.paused, [partitions[1]]);
+    await consumer.assign(partitions);
+    assert.deepEqual(consumer.paused, [partitions[1]]);
+    consumer.resume([partitions[1]]);
+    assert.deepEqual(consumer.paused, []);
+  } finally {
+    await consumer.close();
+  }
 });

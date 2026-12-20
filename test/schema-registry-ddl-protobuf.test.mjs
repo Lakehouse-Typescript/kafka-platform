@@ -6,6 +6,28 @@ import { ProtobufSchemaProvider } from '../dist/schema-registry/schema/protobuf.
 const provider = new ProtobufSchemaProvider();
 const compile = (ddl, references = []) => logicalDdlToNative(ddl, 'PROTOBUF', 'orders', references);
 
+test('Protobuf DDL retains message checks, enum parameters and scalar roots', () => {
+  const native = compile(`ENUM State ('OPEN', 'CLOSED') WITH ('owner' = 'ops');
+    STRUCT Event (id BIGINT NOT NULL, state State NOT NULL,
+      CONSTRAINT positive CHECK (id > 0) MESSAGE 'positive') WITH ('owner' = 'sales'); TYPE Event;`);
+  const logical = provider.toLogicalSchema(provider.parse(native));
+  assert.deepEqual(logical.namedTypes.State.params, { owner: 'ops' });
+  assert.deepEqual(logical.root.params, { owner: 'sales' });
+  assert.deepEqual(logical.root.rules.map(({ name, doc, sql }) => ({ name, doc, sql })),
+    [{ name: 'positive', doc: 'positive', sql: 'id > 0' }]);
+  const scalar = compile('TYPE VARIANT;');
+  assert.match(scalar, /import "confluent\/type\/variant.proto"/u);
+  assert.equal(provider.toLogicalSchema(provider.parse(scalar)).root.fields[0].schema.type, 'VARIANT');
+});
+
+test('Protobuf DDL preserves field checks without other field metadata', () => {
+  const native = compile('STRUCT Order (quantity INT CHECK (quantity > 0)); TYPE Order;');
+  assert.match(native, /\(confluent\.field_meta\) = \{ rules:/u);
+  const field = provider.toLogicalSchema(provider.parse(native)).root.fields[0];
+  assert.equal(field.name, 'quantity');
+  assert.equal(field.rules[0].sql, 'quantity > 0');
+});
+
 test('Protobuf DDL preserves field numbers, metadata, logical scalars and collection wrappers', () => {
   const ddl = `NAMESPACE shop;
     ENUM State ('OPEN' COMMENT 'open' WITH ('protobuf.enum.number' = '0'),

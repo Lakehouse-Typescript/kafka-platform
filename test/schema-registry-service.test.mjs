@@ -2,9 +2,9 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { InMemoryRegistryStore, SchemaRegistryError, SchemaRegistryService } from '../dist/schema-registry/index.js';
 
-function createService(t) {
+function createService(t, options = {}) {
   const store = new InMemoryRegistryStore();
-  const service = new SchemaRegistryService({ store });
+  const service = new SchemaRegistryService({ store, ...options });
   t.after(() => service.close());
   return { service, store };
 }
@@ -12,6 +12,19 @@ function createService(t) {
 const avro = (fields) => ({
   schemaType: 'AVRO',
   schema: JSON.stringify({ type: 'record', name: 'Order', fields }),
+});
+
+test('imported registrations preserve the original schema ID and version', async (t) => {
+  const { service } = createService(t, { modeMutability: true });
+  const schema = avro([{ name: 'id', type: 'string' }]);
+  await service.putMode('IMPORT', 'orders');
+  const original = await service.register('orders', { ...schema, id: 40, version: 5 });
+  assert.deepEqual(await service.register('orders', { ...schema, id: 40, version: 5 }), original);
+  for (const requested of [{ id: 41, version: 5 }, { id: 40, version: 6 }]) {
+    await assert.rejects(service.register('orders', { ...schema, ...requested }),
+      (error) => error instanceof SchemaRegistryError && error.status === 409 && error.errorCode === 409);
+  }
+  assert.deepEqual(await service.listVersions('orders'), [5]);
 });
 
 test('registry round trips schemas and deduplicates concurrent registrations', async (t) => {

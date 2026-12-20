@@ -50,6 +50,25 @@ const resource = (resourceType, resourceName, configs) => ({ resourceType, resou
 const set = (name, value) => ({ name, value, operation: 0 });
 const remove = (name) => ({ name, value: null, operation: 1 });
 
+test('broker logger updates validate each resource before applying changes', async (t) => {
+  const { context, incremental } = await fixture(t);
+  const logger = resource(8, '1', [set('kafka.server', 'DEBUG')]);
+  const result = await incremental([
+    logger, logger,
+    resource(8, '1', [set('kafka.server', 'DEBUG'), set('kafka.server', 'INFO')]),
+    resource(8, '1', [set('kafka.server', null)]),
+    resource(8, 'invalid', []), resource(8, '2', []),
+  ]);
+  assert.deepEqual(result.responses.map(({ errorCode }) => errorCode), [42, 42, 42, 42, 42, 42]);
+  const duplicate = await incremental([resource(8, '1', [set('kafka.server', 'DEBUG'), set('kafka.server', 'INFO')])]);
+  assert.match(duplicate.responses[0].errorMessage, /appears more than once/u);
+  const missingValue = await incremental([resource(8, '1', [set('kafka.server', null)])]);
+  assert.match(missingValue.responses[0].errorMessage, /requires a value/u);
+  context.isAuthorized = () => false;
+  assert.equal((await incremental([logger])).responses[0].errorCode, 31);
+  assert.equal(context.brokerLoggerManager.isLevelEnabled('kafka.server', 'debug'), false);
+});
+
 test('broker and group configurations replace, validate and persist changes', async (t) => {
   const { logs, alter, incremental, describe } = await fixture(t);
   const initial = await alter([
@@ -132,6 +151,65 @@ test('dynamic config validation reports resource and value errors', async (t) =>
   } finally {logs.alterDynamicConfigs = original;}
 });
 
+test('broker config changes preserve unrelated topic defaults and reject unknown names', async (t) => {
+  const { logs, incremental, alter } = await fixture(t);
+  await logs.createTopicIfAbsent('orders', 1, 100);
+  const retention = resource(4, '', [set('log.retention.ms', '60000')]);
+  assert.equal((await incremental([retention])).responses[0].errorCode, 0);
+  const unrelated = resource(4, '', [set('message.max.bytes', '900000')]);
+  assert.equal((await incremental([unrelated])).responses[0].errorCode, 0);
+  assert.equal(logs.getDynamicConfigs(4, '').get('log.retention.ms'), '60000');
+  assert.equal(logs.getDynamicConfigs(4, '').get('message.max.bytes'), '900000');
+  for (const update of [incremental, alter]) {
+    const config = update === incremental ? set('unknown.config', 'value') : { name: 'unknown.config', value: 'value' };
+    const result = (await update([resource(32, 'workers', [config])])).responses[0];
+    assert.equal(result.errorCode, 40);
+    assert.match(result.errorMessage, /unknown\.config.*not supported/u);
+  }
+  assert.equal(logs.getDynamicConfigs(32, 'workers').size, 0);
+});
+
+test('share reset policies and remote storage settings are validated before changes', async (t) => {
+  const { logs, alter, incremental } = await fixture(t);
+  const group = (value) => resource(32, 'share-workers', [set('share.auto.offset.reset', value)]);
+  for (const value of ['none', 'by_duration:invalid', 'unknown']) {
+    const response = (await incremental([group(value)])).responses[0];
+    assert.equal(response.errorCode, 40);
+    assert.match(response.errorMessage, /earliest, latest, or by_duration/u);
+    assert.equal(logs.getDynamicConfigs(32, 'share-workers').has('share.auto.offset.reset'), false);
+  }
+  for (const value of ['earliest', 'latest', 'by_duration:PT5M']) {
+    assert.equal((await incremental([group(value)])).responses[0].errorCode, 0);
+    assert.equal(logs.getDynamicConfigs(32, 'share-workers').get('share.auto.offset.reset'), value);
+  }
+
+  await logs.createTopicIfAbsent('orders', 1, 100);
+  const remote = resource(2, 'orders', [set('remote.storage.enable', 'true')]);
+  for (const update of [alter, incremental]) {
+    const response = (await update([remote])).responses[0];
+    assert.equal(response.errorCode, 40);
+    assert.match(response.errorMessage, /configured remote log storage provider/u);
+    assert.equal(logs.getTopicConfigs('orders').has('remote.storage.enable'), false);
+  }
+});
+
+test('full group config updates report timeouts and non-error storage failures', async (t) => {
+  const { logs, alter, incremental } = await fixture(t);
+  const group = resource(32, 'workers', [set('streams.assignor.name', 'sticky')]);
+  const original = logs.alterDynamicConfigs;
+  try {
+    logs.alterDynamicConfigs = async () => 'timeout';
+    assert.equal((await alter([group])).responses[0].errorCode, 7);
+    logs.alterDynamicConfigs = async () => {throw 'unavailable';};
+    for (const update of [alter, incremental]) {
+      const response = (await update([group])).responses[0];
+      assert.equal(response.errorCode, 56);
+      assert.match(response.errorMessage, /dynamic configuration update failed/u);
+    }
+  } finally {logs.alterDynamicConfigs = original;}
+  assert.equal(logs.getDynamicConfigs(32, 'workers').size, 0);
+});
+
 test('broker logger levels can be previewed, changed and reset', async (t) => {
   const { context, alter, incremental, describe } = await fixture(t);
   const logger = resource(8, '1', [set('kafka.server', 'DEBUG')]);
@@ -142,6 +220,14 @@ test('broker logger levels can be previewed, changed and reset', async (t) => {
   assert.equal(context.brokerLoggerManager.isLevelEnabled('kafka.server.ReplicaManager', 'debug'), true);
   const result = describe([{ resourceType: 8, resourceName: '1', configurationKeys: ['kafka.server'] }]);
   assert.equal(result.results[0].configs[0].value, 'DEBUG');
+  const descriptions = describe([
+    { resourceType: 8, resourceName: 'bad', configurationKeys: null },
+    { resourceType: 8, resourceName: '2', configurationKeys: null },
+    { resourceType: 8, resourceName: '99999999999999999999', configurationKeys: null },
+    { resourceType: 8, resourceName: '1', configurationKeys: ['missing', 'kafka.server'] },
+  ]).results;
+  assert.deepEqual(descriptions.map(({ errorCode }) => errorCode), [42, 42, 42, 0]);
+  assert.deepEqual(descriptions[3].configs.map(({ name }) => name), ['kafka.server']);
   assert.equal((await incremental([resource(8, '1', [remove('kafka.server')])])).responses[0].errorCode, 0);
   assert.equal(context.brokerLoggerManager.isLevelEnabled('kafka.server', 'debug'), false);
   for (const [entry, code] of [
@@ -151,6 +237,65 @@ test('broker logger levels can be previewed, changed and reset', async (t) => {
   ]) {
     assert.equal((await incremental([entry])).responses[0].errorCode, code);
   }
+});
+
+test('full config replacement reports duplicate, invalid and failed resources independently', async (t) => {
+  const { logs, alter, describe } = await fixture(t);
+  await logs.createTopicIfAbsent('orders', 1, 100);
+  const configs = [{ name: 'retention.ms', value: '60000' }, { name: 'cleanup.policy', value: 'compact' }];
+  assert.equal((await alter([resource(2, 'orders', configs)])).responses[0].errorCode, 0);
+  const preview = await alter([resource(2, 'orders', [{ name: 'retention.ms', value: '120000' }])], true);
+  assert.equal(preview.responses[0].errorCode, 0);
+  assert.equal(logs.getTopicConfigs('orders').get('cleanup.policy'), 'compact');
+  const results = await alter([
+    resource(2, 'orders', [configs[0], configs[0]]),
+    resource(2, 'missing', []), resource(99, 'unsupported', []),
+    resource(4, '1', [{ name: 'compression.gzip.level', value: '5' }]),
+    resource(32, 'duplicate', [{ name: 'streams.assignor.name', value: 'sticky' },
+      { name: 'streams.assignor.name', value: 'custom' }]),
+    resource(32, 'invalid', [{ name: 'streams.num.standby.replicas', value: '3' }]),
+  ]);
+  assert.deepEqual(results.responses.map(({ errorCode }) => errorCode), [42, 3, 42, 40, 42, 40]);
+  assert.equal(describe([{ resourceType: 99, resourceName: 'unsupported', configurationKeys: null }])
+    .results[0].errorCode, 42);
+  const duplicate = await alter([resource(2, 'orders', []), resource(2, 'orders', [])]);
+  assert.deepEqual(duplicate.responses.map(({ errorCode }) => errorCode), [42, 42]);
+  const original = logs.alterTopicConfigs;
+  try {
+    logs.alterTopicConfigs = async () => 'timeout';
+    assert.equal((await alter([resource(2, 'orders', [])])).responses[0].errorCode, 7);
+    logs.alterTopicConfigs = async () => 'missing';
+    assert.equal((await alter([resource(2, 'orders', [])])).responses[0].errorCode, 3);
+    logs.alterTopicConfigs = async () => {throw new Error('storage unavailable');};
+    assert.equal((await alter([resource(2, 'orders', [])])).responses[0].errorCode, 56);
+  } finally {logs.alterTopicConfigs = original;}
+});
+
+test('incremental topic updates report storage races and preserve other resources', async (t) => {
+  const {logs, incremental} = await fixture(t);
+  const invalid = await incremental([
+    resource(99, 'unsupported', []), resource(32, 'duplicate', []), resource(32, 'duplicate', []),
+    resource(32, 'workers', [set('errors.deadletterqueue.topic.name', '__internal')]),
+  ]);
+  assert.deepEqual(invalid.responses.map(({errorCode}) => errorCode), [42, 42, 42, 40]);
+  assert.match(invalid.responses[3].errorMessage, /valid non-internal topic/u);
+  for (const name of ['missing', 'timeout', 'failed', 'healthy']) {
+    await logs.createTopicIfAbsent(name, 1, 100);
+  }
+  const original = logs.alterTopicConfigs;
+  logs.alterTopicConfigs = async function (name, ...args) {
+    if (name === 'missing' || name === 'timeout') {return name;}
+    if (name === 'failed') {throw 'storage unavailable';}
+    return original.call(this, name, ...args);
+  };
+  try {
+    const result = await incremental(['missing', 'timeout', 'failed', 'healthy'].map((name) =>
+      resource(2, name, [set('retention.ms', '60000')])));
+    assert.deepEqual(result.responses.map(({errorCode}) => errorCode), [3, 7, 56, 0]);
+    assert.match(result.responses[2].errorMessage, /topic configuration update failed/u);
+    assert.equal(logs.getTopicConfigs('healthy').get('retention.ms'), '60000');
+    assert.equal(logs.getTopicConfigs('failed').has('retention.ms'), false);
+  } finally {logs.alterTopicConfigs = original;}
 });
 
 test('default broker descriptions preserve static and dynamic configuration sources', async (t) => {

@@ -11,7 +11,7 @@ import {
   encodeSaslHandshakeRequest,
 } from '../dist/protocol/sasl.js';
 
-function scramCredential(user = 'alice', password = 's3cret', name = 'SCRAM-SHA-256') {
+function scramCredential(user = 'user03', password = 's3cret', name = 'SCRAM-SHA-256') {
   const sha256 = name === 'SCRAM-SHA-256';
   const digest = sha256 ? 'sha256' : 'sha512';
   const keyLength = sha256 ? 32 : 64;
@@ -52,7 +52,7 @@ function auth(session, authBytes, manager = logManager(), secret) {
   ));
 }
 
-function begin(session, manager = logManager(), first = 'n,,n=alice,r=clientNonce', secret) {
+function begin(session, manager = logManager(), first = 'n,,n=user03,r=clientNonce', secret) {
   return auth(session, Buffer.from(first, 'utf8'), manager, secret);
 }
 
@@ -112,7 +112,7 @@ test('SASL authenticate validates version, state, and request framing', () => {
   )).errorCode, 34);
   assert.equal(session.failed, true);
 
-  assert.equal(auth(session, Buffer.from('n,,n=alice,r=nonce')).errorCode, 34);
+  assert.equal(auth(session, Buffer.from('n,,n=user03,r=nonce')).errorCode, 34);
   assert.equal(session.failed, true);
 
   const malformed = sessionFor();
@@ -137,7 +137,7 @@ test('SaslAuthenticate reports bounded lifetimes and permits a completed re-auth
       undefined,
       undefined,
       '127.0.0.1',
-      async () => ({ principal: 'User:alice', sessionLifetimeMs: 250 }),
+      async () => ({ principal: 'User:user03', sessionLifetimeMs: 250 }),
       maxReauthenticationMs,
     ));
 
@@ -168,7 +168,7 @@ test('SaslAuthenticate reports bounded lifetimes and permits a completed re-auth
     undefined,
     undefined,
     '127.0.0.1',
-    async () => ({ principal: 'User:alice', sessionLifetimeMs: 250 }),
+    async () => ({ principal: 'User:user03', sessionLifetimeMs: 250 }),
     100,
   ));
   assert.equal(cappedResponse.sessionLifetimeMs, 100n);
@@ -180,13 +180,13 @@ test('PLAIN authenticates through the configured callback and records its princi
   const response = decodeSaslAuthenticateResponseV0(await handleSaslAuthenticate(
     session,
     0,
-    encodeSaslAuthenticateRequestV0(Buffer.from('service\0alice\0s3cret', 'utf8')),
+    encodeSaslAuthenticateRequestV0(Buffer.from('service\0user03\0s3cret', 'utf8')),
     logManager(),
     undefined,
     async (credentials) => {
       seen.push(credentials);
-      return credentials.username === 'alice' && credentials.password === 's3cret'
-        ? 'User:alice'
+      return credentials.username === 'user03' && credentials.password === 's3cret'
+        ? 'User:user03'
         : null;
     },
     '192.0.2.8',
@@ -195,19 +195,19 @@ test('PLAIN authenticates through the configured callback and records its princi
   assert.equal(response.errorCode, 0);
   assert.deepEqual(Buffer.from(response.authBytes), Buffer.alloc(0));
   assert.deepEqual(seen, [{
-    authorizationId: 'service', username: 'alice', password: 's3cret', clientHost: '192.0.2.8',
+    authorizationId: 'service', username: 'user03', password: 's3cret', clientHost: '192.0.2.8',
   }]);
   assert.equal(session.authenticated, true);
-  assert.equal(session.principal, 'User:alice');
+  assert.equal(session.principal, 'User:user03');
   assert.equal(session.tokenAuthenticated, false);
   assert.equal(session.failed, false);
 });
 
 test('PLAIN rejects malformed payloads, rejected credentials, and callback errors', async () => {
   const invalidPayloads = [
-    Buffer.from('alice\0s3cret', 'utf8'),
+    Buffer.from('user03\0s3cret', 'utf8'),
     Buffer.from('\0\0s3cret', 'utf8'),
-    Buffer.from('\0alice\0s3cret\0extra', 'utf8'),
+    Buffer.from('\0user03\0s3cret\0extra', 'utf8'),
     Buffer.from([0, 0xff, 0, 1]),
   ];
   for (const payload of invalidPayloads) {
@@ -224,7 +224,7 @@ test('PLAIN rejects malformed payloads, rejected credentials, and callback error
   for (const authenticator of [() => null, async () => { throw new Error('credential store unavailable'); }]) {
     const session = sessionFor('PLAIN');
     const response = decodeSaslAuthenticateResponseV0(await handleSaslAuthenticate(
-      session, 0, encodeSaslAuthenticateRequestV0(Buffer.from('\0alice\0bad', 'utf8')),
+      session, 0, encodeSaslAuthenticateRequestV0(Buffer.from('\0user03\0bad', 'utf8')),
       logManager(), undefined, authenticator,
     ));
     assert.equal(response.errorCode, 58);
@@ -346,13 +346,13 @@ test('OAUTHBEARER rejects invalid tokens with its challenge and validates framin
 test('SCRAM client-first validation handles encoding, GS2, attributes, usernames, and nonces', () => {
   const cases = [
     [Buffer.from([0xff]), /not valid UTF-8/],
-    [Buffer.from('y,,n=alice,r=clientNonce'), /GS2 header/],
-    [Buffer.from('n,,n=alice,r=clientNonce,bad'), /invalid attributes/],
-    [Buffer.from('n,,n=alice,n=bob,r=clientNonce'), /invalid attributes/],
-    [Buffer.from('n,,m=required,n=alice,r=clientNonce'), /invalid attributes/],
+    [Buffer.from('y,,n=user03,r=clientNonce'), /GS2 header/],
+    [Buffer.from('n,,n=user03,r=clientNonce,bad'), /invalid attributes/],
+    [Buffer.from('n,,n=user03,n=user06,r=clientNonce'), /invalid attributes/],
+    [Buffer.from('n,,m=required,n=user03,r=clientNonce'), /invalid attributes/],
     [Buffer.from('n,,r=clientNonce'), /invalid user or nonce/],
-    [Buffer.from('n,,n=alice,r=bad nonce'), /invalid user or nonce/],
-    [Buffer.from('n,,n=alice=2,r=clientNonce'), /user name is invalid/],
+    [Buffer.from('n,,n=user03,r=bad nonce'), /invalid user or nonce/],
+    [Buffer.from('n,,n=user03=2,r=clientNonce'), /user name is invalid/],
     [Buffer.from('n,,n=,r=clientNonce'), /invalid user or nonce/],
     [Buffer.from('n,,n=bad\0name,r=clientNonce'), /user name is invalid/],
   ];
@@ -367,10 +367,10 @@ test('SCRAM client-first validation handles encoding, GS2, attributes, usernames
 
 test('stored SCRAM credentials complete SHA-256 and SHA-512 proofs', () => {
   for (const mechanism of ['SCRAM-SHA-256', 'SCRAM-SHA-512']) {
-    const credential = scramCredential('alice', 'correct horse', mechanism);
+    const credential = scramCredential('user03', 'correct horse', mechanism);
     const manager = logManager({ credential });
     const session = sessionFor(mechanism);
-    const firstBare = 'n=alice,r=clientNonce';
+    const firstBare = 'n=user03,r=clientNonce';
     const first = begin(session, manager, `n,,${firstBare}`);
     assert.equal(first.errorCode, 0);
     const serverFirst = Buffer.from(first.authBytes).toString('utf8');
@@ -379,7 +379,7 @@ test('stored SCRAM credentials complete SHA-256 and SHA-512 proofs', () => {
     assert.equal(finish.errorCode, 0);
     assert.deepEqual(Buffer.from(finish.authBytes), Buffer.from(`v=${proof.serverSignature.toString('base64')}`));
     assert.equal(session.authenticated, true);
-    assert.equal(session.principal, 'User:alice');
+    assert.equal(session.principal, 'User:user03');
     assert.equal(session.failed, false);
     assert.equal(session.scramExchange, undefined);
   }
@@ -387,10 +387,10 @@ test('stored SCRAM credentials complete SHA-256 and SHA-512 proofs', () => {
 
 test('SCRAM client-first fails closed for unknown credentials and inactive tokens', () => {
   const unknown = sessionFor();
-  const challenge = begin(unknown, logManager(), 'n,,n=alice,r=nonce');
+  const challenge = begin(unknown, logManager(), 'n,,n=user03,r=nonce');
   assert.equal(challenge.errorCode, 0);
   const serverFirst = Buffer.from(challenge.authBytes).toString('utf8');
-  const proof = validProof('n=alice,r=nonce', serverFirst, 'password');
+  const proof = validProof('n=user03,r=nonce', serverFirst, 'password');
   const failed = auth(unknown, Buffer.from(proof.message));
   assert.equal(failed.errorCode, 58);
   assert.match(failed.errorMessage, /authentication failed/);
@@ -400,15 +400,15 @@ test('SCRAM client-first fails closed for unknown credentials and inactive token
     ...logManager(),
     getDelegationToken() {
       tokenLookup += 1;
-      return { owner: 'User:alice', expirationTimestamp: 0n, maxTimestamp: 0n };
+      return { owner: 'User:user03', expirationTimestamp: 0n, maxTimestamp: 0n };
     },
   };
   const expired = sessionFor();
-  const expiredChallenge = begin(expired, expiredManager, 'n,,n=alice,r=nonce,tokenauth=true', 'secret');
+  const expiredChallenge = begin(expired, expiredManager, 'n,,n=user03,r=nonce,tokenauth=true', 'secret');
   assert.equal(expiredChallenge.errorCode, 0);
   assert.equal(tokenLookup, 1);
   const expiredFirst = Buffer.from(expiredChallenge.authBytes).toString('utf8');
-  const expiredProof = validProof('n=alice,r=nonce,tokenauth=true', expiredFirst, 'anything');
+  const expiredProof = validProof('n=user03,r=nonce,tokenauth=true', expiredFirst, 'anything');
   assert.equal(auth(expired, Buffer.from(expiredProof.message)).errorCode, 58);
 });
 
@@ -449,16 +449,16 @@ test('delegation-token SCRAM derives a credential and sets the owner principal',
   const owner = 'User:delegated-owner';
   const tokenSecret = 'test-only-secret';
   const manager = logManager({ token: {
-    user: 'alice', owner,
+    user: 'user03', owner,
     expirationTimestamp: BigInt(Date.now() + 60_000),
     maxTimestamp: BigInt(Date.now() + 60_000),
   } });
   const session = sessionFor();
-  const firstBare = 'n=alice,r=tokenNonce,tokenauth=true';
+  const firstBare = 'n=user03,r=tokenNonce,tokenauth=true';
   const challenge = begin(session, manager, `n,,${firstBare}`, tokenSecret);
   assert.equal(challenge.errorCode, 0);
   const serverFirst = Buffer.from(challenge.authBytes).toString('utf8');
-  const tokenPassword = createHmac('sha512', tokenSecret).update('alice', 'utf8').digest().toString('base64');
+  const tokenPassword = createHmac('sha512', tokenSecret).update('user03', 'utf8').digest().toString('base64');
   const proof = validProof(firstBare, serverFirst, tokenPassword);
   assert.equal(auth(session, Buffer.from(proof.message), manager).errorCode, 0);
   assert.equal(session.principal, owner);
@@ -467,22 +467,22 @@ test('delegation-token SCRAM derives a credential and sets the owner principal',
 
 test('SCRAM falls back to the user principal for tokens without an owner', () => {
   const manager = logManager({ token: {
-    user: 'alice', owner: undefined,
+    user: 'user03', owner: undefined,
     expirationTimestamp: BigInt(Date.now() + 60_000),
     maxTimestamp: BigInt(Date.now() + 60_000),
   } });
   const session = sessionFor();
-  const firstBare = 'n=alice,r=nonce,tokenauth=true';
+  const firstBare = 'n=user03,r=nonce,tokenauth=true';
   const challenge = begin(session, manager, `n,,${firstBare}`, 'secret');
   const serverFirst = Buffer.from(challenge.authBytes).toString('utf8');
-  const tokenPassword = createHmac('sha512', 'secret').update('alice', 'utf8').digest().toString('base64');
+  const tokenPassword = createHmac('sha512', 'secret').update('user03', 'utf8').digest().toString('base64');
   const proof = validProof(firstBare, serverFirst, tokenPassword);
   assert.equal(auth(session, Buffer.from(proof.message), manager).errorCode, 0);
-  assert.equal(session.principal, 'User:alice');
+  assert.equal(session.principal, 'User:user03');
 });
 
 test('SCRAM malformed and failed sessions reject any further authentication', () => {
   const session = sessionFor();
-  begin(session, logManager(), 'n,,n=alice,r=bad nonce');
+  begin(session, logManager(), 'n,,n=user03,r=bad nonce');
   assert.equal(auth(session, Buffer.from('anything')).errorCode, 34);
 });

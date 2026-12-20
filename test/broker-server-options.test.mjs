@@ -62,6 +62,19 @@ test('internal topic options map Kafka properties and parse configured counts', 
 
 test('broker server rejects invalid listener, storage, broker, and feature settings', () => {
   const invalidOptions = [
+    [{ processRoles: [] }, /process roles must contain broker, controller, or both exactly once/u],
+    [{ processRoles: ['broker', 'broker'] }, /process roles must contain broker, controller, or both exactly once/u],
+    [{ processRoles: ['other'] }, /process roles must contain broker, controller, or both exactly once/u],
+    [{ processRoles: ['broker'], controllerQuorumAutoJoinEnabled: true },
+      /controller.quorum.auto.join.enable is only supported/u],
+    [{ tlsClientPrincipalMapper: 1 }, /TLS client principal mapper must be a function/u],
+    [{ controllerTlsClientPrincipalMapper: null }, /controller TLS client principal mapper must be a function/u],
+    [{ authorizer: null }, /authorizer must be an object/u],
+    [{ authorizer: {}, aclAuthorizer: {} }, /Configure either a custom Kafka authorizer/u],
+    [{ authorizer: {} }, /authorizer must provide authorize/u],
+    [{ authorizer: { authorize() {}, authorizeByResourceType() {}, close: 1 } }, /optional close\(\) function/u],
+    [{ offsetsTopicReplicationFactor: 0 }, /offsets topic replication factor must fit/u],
+    [{ offsetsTopicReplicationFactor: 2 }, /offsets topic replication factor must fit/u],
     [{ logDirectories: [base.logDirectory] }, /must not repeat a path/u],
     [{ logDirectories: 'not-a-list' }, /must be a list of non-empty paths/u],
     [{ logDirectories: Array(1000).fill('/tmp/kafka-server-options-extra') }, /must be a list of non-empty paths/u],
@@ -113,21 +126,21 @@ test('broker server rejects invalid listener, storage, broker, and feature setti
     [{ delegationTokenExpiryCheckIntervalMs: 0 }, /delegation token settings contain invalid values/u],
     [{ saslMechanisms: ['PLAIN'] }, /requires a plainSaslAuthenticator/u],
     [{ saslMechanisms: ['SCRAM-SHA-256'] }, /authenticated broker configurations/u],
-    [{ saslMechanisms: ['PLAIN'], plainSaslAuthenticator: () => 'User:alice' }, /requires TLS/u],
+    [{ saslMechanisms: ['PLAIN'], plainSaslAuthenticator: () => 'User:user03' }, /requires TLS/u],
     [{ saslMechanisms: ['OAUTHBEARER'] }, /requires an oauthBearerAuthenticator/u],
-    [{ saslMechanisms: ['OAUTHBEARER'], oauthBearerAuthenticator: () => 'User:alice' }, /requires TLS/u],
-    [{ tlsClientPrincipalMapper: () => 'User:alice' }, /requires broker TLS with verified client certificates/u],
+    [{ saslMechanisms: ['OAUTHBEARER'], oauthBearerAuthenticator: () => 'User:user03' }, /requires TLS/u],
+    [{ tlsClientPrincipalMapper: () => 'User:user03' }, /requires broker TLS with verified client certificates/u],
     [{
       tls: { key: 'test-private-key', cert: 'test-certificate' },
-      tlsClientPrincipalMapper: () => 'User:alice',
+      tlsClientPrincipalMapper: () => 'User:user03',
     }, /requires broker TLS with verified client certificates/u],
     [{
       tls: { key: 'test-private-key', cert: 'test-certificate', requestCert: true, rejectUnauthorized: false },
-      tlsClientPrincipalMapper: () => 'User:alice',
+      tlsClientPrincipalMapper: () => 'User:user03',
     }, /requires broker TLS with verified client certificates/u],
     [{
       tls: { key: 'test-private-key', cert: 'test-certificate', requestCert: true },
-      tlsClientPrincipalMapper: () => 'User:alice',
+      tlsClientPrincipalMapper: () => 'User:user03',
       saslMechanisms: ['SCRAM-SHA-256'],
     }, /requires SASL mechanisms to be disabled/u],
     [{
@@ -183,6 +196,9 @@ test('broker server rejects invalid listener, storage, broker, and feature setti
     [{ logRetentionCheckIntervalMs: 0 }, /log segment, retention, and timestamp settings are invalid/u],
     [{ logAppendSyncIntervalMs: -1 }, /log segment, retention, and timestamp settings are invalid/u],
     [{ logAppendSyncIntervalMs: 1001 }, /log segment, retention, and timestamp settings are invalid/u],
+    [{ logFlushSchedulerIntervalMs: -1n }, /log segment, retention, and timestamp settings are invalid/u],
+    [{ logFlushIntervalMessages: 0n }, /log segment, retention, and timestamp settings are invalid/u],
+    [{ logFlushIntervalMs: -1n }, /log segment, retention, and timestamp settings are invalid/u],
     [{ brokerRack: '' }, /broker rack must be a non-empty string/u],
     [{ replicaSelector: 'invalid' }, /replica selector must be leader or rack-aware/u],
     [{ transactionPartitionVerificationEnabled: 'yes' }, /transaction partition verification setting/u],
@@ -243,7 +259,7 @@ test('broker server defaults to loopback and allows authenticated remote listene
     tls: {
       key: 'test-private-key', cert: 'test-certificate', ca: 'test-ca', requestCert: true,
     },
-    tlsClientPrincipalMapper: () => 'User:alice',
+    tlsClientPrincipalMapper: () => 'User:user03',
     controllerTls: {
       key: 'test-private-key', cert: 'test-certificate', ca: 'test-ca', requestCert: true,
     },
@@ -266,7 +282,7 @@ test('broker server accepts PLAIN with a callback and broker TLS', () => {
       key: 'test-private-key', cert: 'test-certificate', ca: 'test-ca', requestCert: true,
     },
     saslMechanisms: ['PLAIN'],
-    plainSaslAuthenticator: ({ username }) => username === 'alice' ? 'User:alice' : null,
+    plainSaslAuthenticator: ({ username }) => username === 'user03' ? 'User:user03' : null,
     interBrokerSasl: { mechanism: 'plain', username: 'broker', password: 'broker-secret' },
   });
   assert.ok(server);
@@ -314,7 +330,7 @@ test('broker maps an authorized TLS client certificate to its Kafka principal', 
     tls: { key: 'test-private-key', cert: 'test-certificate', ca: 'client-ca', requestCert: true },
     tlsClientPrincipalMapper: async (certificate, clientHost) => {
       mapped = { certificate, clientHost };
-      return 'User:alice';
+      return 'User:user03';
     },
   });
   const socket = Object.create(TLSSocket.prototype);
@@ -322,13 +338,13 @@ test('broker maps an authorized TLS client certificate to its Kafka principal', 
     authorized: { value: true },
     remoteAddress: { value: '192.0.2.10' },
   });
-  socket.getPeerCertificate = () => ({ subject: { CN: 'alice' } });
+  socket.getPeerCertificate = () => ({ subject: { CN: 'user03' } });
   const session = createKafkaSaslSession();
 
   assert.equal(await server.applyTlsClientPrincipal(socket, session), true);
-  assert.equal(session.principal, 'User:alice');
+  assert.equal(session.principal, 'User:user03');
   assert.deepEqual(mapped, {
-    certificate: { subject: { CN: 'alice' } },
+    certificate: { subject: { CN: 'user03' } },
     clientHost: '192.0.2.10',
   });
 
@@ -409,11 +425,11 @@ test('broker server response writes settle across socket lifecycle outcomes', as
 
 test('broker server omits ACL operations and token HMAC when those features are disabled', () => {
   const server = createTestBrokerServer(base);
-  assert.equal(server.clusterAuthorizedOperations('User:alice', '127.0.0.1'), -0x8000_0000);
-  assert.equal(server.groupAuthorizedOperations('User:alice', '127.0.0.1', 'orders'), -0x8000_0000);
-  assert.equal(server.isAuthorizedByResourceType('User:alice', '127.0.0.1', kafkaAclResourceTypes.cluster,
+  assert.equal(server.describeApiHandler.clusterAuthorizedOperations('User:user03', '127.0.0.1'), -0x8000_0000);
+  assert.equal(server.groupAuthorizedOperations('User:user03', '127.0.0.1', 'orders'), -0x8000_0000);
+  assert.equal(server.isAuthorizedByResourceType('User:user03', '127.0.0.1', kafkaAclResourceTypes.cluster,
     kafkaAclOperations.describe), true);
-  assert.equal(server.delegationTokenHmac('token-id'), undefined);
+  assert.equal(server.securityApiHandler.delegationTokenHmac('token-id'), undefined);
 });
 
 test('broker lifecycle endpoint discovery skips missing controller endpoints', () => {
@@ -647,7 +663,7 @@ test('Produce rejects auto-creation when the client can write but cannot create 
 
 test('topic authorized operations reports only granted topic permissions', () => {
   const server = createTestBrokerServer(base);
-  assert.equal(server.topicAuthorizedOperations('User:test', '127.0.0.1', 'orders', []), -0x8000_0000);
+  assert.equal(server.describeApiHandler.topicAuthorizedOperations('User:test', '127.0.0.1', 'orders', []), -0x8000_0000);
   const checked = [];
   Object.defineProperty(server, 'aclAuthorizer', {
     value: {
@@ -657,7 +673,7 @@ test('topic authorized operations reports only granted topic permissions', () =>
       },
     },
   });
-  assert.equal(server.topicAuthorizedOperations('User:test', '127.0.0.1', 'orders', []),
+  assert.equal(server.describeApiHandler.topicAuthorizedOperations('User:test', '127.0.0.1', 'orders', []),
     (1 << kafkaAclOperations.read) | (1 << kafkaAclOperations.describe));
   assert.deepEqual(checked, Array.from({ length: 13 }, (_, index) => [
     kafkaAclResourceTypes.topic,
@@ -775,7 +791,7 @@ test('broker quota and ACL administration forwards requests to the controller en
 
   const quotaRequest = encodeAlterClientQuotasRequest(1, {
     entries: [{
-      entity: [{ entityType: 'user', entityName: 'alice' }],
+      entity: [{ entityType: 'user', entityName: 'user03' }],
       ops: [{ key: 'producer_byte_rate', value: 100, remove: false }],
     }],
     validateOnly: true,
@@ -825,30 +841,30 @@ test('AlterClientQuotas validates DNS entities, duplicate keys, and quota values
   const body = encodeAlterClientQuotasRequest(1, {
     entries: [
       entry(entity('ip', 'does-not-exist.invalid'), [{ key: 'connection_creation_rate', value: 1, remove: false }]),
-      entry(entity('user', 'alice'), [{ key: 'unknown_quota', value: 1, remove: false }]),
+      entry(entity('user', 'user03'), [{ key: 'unknown_quota', value: 1, remove: false }]),
       entry(entity('client-id', 'orders'), [{ key: 'producer_byte_rate', value: 0, remove: false }]),
       entry(entity('ip', '127.0.0.1'), [{ key: 'connection_creation_rate', value: 1.5, remove: false }]),
       entry(entity('ip', '127.0.0.2'), [{ key: 'connection_creation_rate', value: 0x8000_0000, remove: false }]),
-      entry(entity('user', 'dave'), [{ key: 'producer_byte_rate', value: Number.POSITIVE_INFINITY, remove: false }]),
+      entry(entity('user', 'user09'), [{ key: 'producer_byte_rate', value: Number.POSITIVE_INFINITY, remove: false }]),
       entry(entity('user', 'erin'), [{ key: 'producer_byte_rate', value: Number.MAX_VALUE, remove: false }]),
-      entry(entity('user', 'bob'), [
+      entry(entity('user', 'user06'), [
         { key: 'producer_byte_rate', value: 1, remove: false },
         { key: 'producer_byte_rate', value: 2, remove: false },
       ]),
-      entry(entity('user', 'carol'), [{ key: 'producer_byte_rate', value: 1, remove: true }]),
+      entry(entity('user', 'user07'), [{ key: 'producer_byte_rate', value: 1, remove: true }]),
       entry([], [{ key: 'producer_byte_rate', value: 1, remove: false }]),
       entry([
-        { entityType: 'user', entityName: 'alice' },
+        { entityType: 'user', entityName: 'user03' },
         { entityType: 'client-id', entityName: 'orders' },
         { entityType: 'ip', entityName: '127.0.0.1' },
       ], [{ key: 'producer_byte_rate', value: 1, remove: false }]),
       entry([
-        { entityType: 'user', entityName: 'alice' },
-        { entityType: 'user', entityName: 'bob' },
+        { entityType: 'user', entityName: 'user03' },
+        { entityType: 'user', entityName: 'user06' },
       ], [{ key: 'producer_byte_rate', value: 1, remove: false }]),
       entry(entity('user', ''), [{ key: 'producer_byte_rate', value: 1, remove: false }]),
       entry([
-        { entityType: 'user', entityName: 'alice' },
+        { entityType: 'user', entityName: 'user03' },
         { entityType: 'ip', entityName: '127.0.0.1' },
       ], [{ key: 'connection_creation_rate', value: 1, remove: false }]),
     ],
@@ -875,7 +891,7 @@ test('AlterClientQuotas validates DNS entities, duplicate keys, and quota values
 test('AlterClientQuotas reports authorization, controller, timeout, and storage outcomes', async () => {
   const body = encodeAlterClientQuotasRequest(1, {
     entries: [{
-      entity: [{ entityType: 'user', entityName: 'alice' }],
+      entity: [{ entityType: 'user', entityName: 'user03' }],
       ops: [{ key: 'producer_byte_rate', value: 100, remove: false }],
     }],
     validateOnly: false,

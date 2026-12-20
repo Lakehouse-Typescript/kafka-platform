@@ -124,6 +124,18 @@ test('stored batch index replaces ranges in inline and packed storage', () => {
   assert.equal(packed.length, 28);
 });
 
+test('stored batch index inserts a packed range into an empty index', () => {
+  const index = new StoredBatchIndex();
+  const batches = Array.from({length: 24}, (_, offset) => batch(offset));
+  index.replaceRange(0, 0, batches);
+  assert.deepEqual([...index], batches);
+  index.removePrefix(10);
+  assert.deepEqual([...index], batches.slice(10));
+  index.clear();
+  index.replaceRange(0, 0, batches);
+  assert.deepEqual([...index], batches);
+});
+
 test('stored batch index compacts capacity as prefixes and suffixes are removed', () => {
   const packed = new StoredBatchIndex();
   const original = Array.from({ length: 128 }, (_, offset) => batch(400 + offset));
@@ -202,4 +214,39 @@ test('stored batch index rejects lengths outside its supported range', () => {
   const index = new StoredBatchIndex();
   assert.throws(() => index.pushMany({ length: Number.MAX_SAFE_INTEGER + 1 }), /supported range/u);
   assert.throws(() => index.pushMany({ length: 0x8000_0000 }), /supported range/u);
+});
+
+test('stored batch index matches an array across repeated representation changes', () => {
+  const index = new StoredBatchIndex();
+  const expected = Array.from({length: 12}, (_, offset) => batch(offset));
+  index.pushMany(expected);
+  const inserted = Array.from({length: 8}, (_, offset) => batch(20 + offset));
+  index.replaceRange(3, 0, inserted);
+  expected.splice(3, 0, ...inserted);
+  assert.deepEqual([...index], expected);
+
+  let seed = 7341;
+  const next = (limit) => {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    return (seed >>> 8) % limit;
+  };
+  for (let step = 0; step < 300; step += 1) {
+    const start = next(expected.length + 1);
+    const removed = next(expected.length - start + 1);
+    const replacements = Array.from({length: next(12)}, (_, offset) => batch(100 + step * 12 + offset));
+    index.replaceRange(start, removed, replacements);
+    expected.splice(start, removed, ...replacements);
+    if (step % 7 === 0) {
+      const prefix = next(expected.length + 1);
+      index.removePrefix(prefix);
+      expected.splice(0, prefix);
+    }
+    if (step % 11 === 0) {
+      const length = next(expected.length + 1);
+      index.truncate(length);
+      expected.length = length;
+    }
+    assert.equal(index.length, expected.length);
+    assert.deepEqual([...index], expected, `step ${step}`);
+  }
 });

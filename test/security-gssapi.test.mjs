@@ -124,3 +124,115 @@ test('GSSAPI server and security layers report native status and confidentiality
   await provider.close();
 });
 
+
+async function withGssapiPlatform(platform, arch, operation) {
+  const platformDescriptor = Object.getOwnPropertyDescriptor(process, 'platform');
+  const archDescriptor = Object.getOwnPropertyDescriptor(process, 'arch');
+  const configuredLibrary = process.env.KAFKA_GSSAPI_LIBRARY;
+  try {
+    Object.defineProperty(process, 'platform', { ...platformDescriptor, value: platform });
+    Object.defineProperty(process, 'arch', { ...archDescriptor, value: arch });
+    delete process.env.KAFKA_GSSAPI_LIBRARY;
+    await operation();
+  } finally {
+    Object.defineProperty(process, 'platform', platformDescriptor);
+    Object.defineProperty(process, 'arch', archDescriptor);
+    if (configuredLibrary === undefined) { delete process.env.KAFKA_GSSAPI_LIBRARY; }
+    else { process.env.KAFKA_GSSAPI_LIBRARY = configuredLibrary; }
+  }
+}
+
+const loadPlatformVariant = (name) => import(`../dist/security/gssapi.js?platform=${name}`);
+
+test('GSSAPI selects the available system library for each supported platform', async () => {
+  await withGssapiPlatform('darwin', 'arm64', async () => {
+    native.unavailableLibraries.add('/System/Library/Frameworks/GSS.framework/GSS');
+    const { createKafkaGssapiClientContext } = await loadPlatformVariant('darwin');
+    const context = await createKafkaGssapiClientContext(options);
+    await context.close();
+    assert.deepEqual(native.libraries, [
+      '/System/Library/Frameworks/GSS.framework/GSS', '/usr/lib/libgssapi_krb5.dylib',
+    ]);
+  });
+  native.reset();
+  await withGssapiPlatform('linux', 'x64', async () => {
+    native.unavailableLibraries.add('libgssapi_krb5.so.2');
+    native.unavailableLibraries.add('libgssapi_krb5.so');
+    const { createKafkaGssapiClientContext } = await loadPlatformVariant('linux');
+    const context = await createKafkaGssapiClientContext(options);
+    await context.close();
+    assert.deepEqual(native.libraries, ['libgssapi_krb5.so.2', 'libgssapi_krb5.so', 'libgssapi.so.3']);
+  });
+});
+
+test('GSSAPI reports Windows library requirements and honors an explicit library', async () => {
+  await withGssapiPlatform('win32', 'ia32', async () => {
+    const { createKafkaGssapiClientContext } = await loadPlatformVariant('windows-32');
+    await assert.rejects(createKafkaGssapiClientContext(options), /requires a 64-bit GSSAPI library/u);
+    assert.deepEqual(native.libraries, []);
+    process.env.KAFKA_GSSAPI_LIBRARY = ' custom-gssapi.dll ';
+    const context = await createKafkaGssapiClientContext(options);
+    await context.close();
+    assert.deepEqual(native.libraries, ['custom-gssapi.dll']);
+  });
+  native.reset();
+  await withGssapiPlatform('win32', 'x64', async () => {
+    native.failLoads = true;
+    const { createKafkaGssapiClientContext } = await loadPlatformVariant('windows-64');
+    await assert.rejects(createKafkaGssapiClientContext(options), /No Windows GSSAPI library/u);
+    assert.deepEqual(native.libraries, ['gssapi64.dll']);
+  });
+});
+
+test('GSSAPI reports unavailable credential-store support and releases imported names', async () => {
+  native.missing.add('gss_acquire_cred_from');
+  const { createKafkaGssapiClientContext } = await loadPlatformVariant('credential-store');
+  await assert.rejects(createKafkaGssapiClientContext({ ...options, principal: 'user@EXAMPLE.COM',
+    credentialCache: 'cache' }), /does not support per-connection credential stores/u);
+  assert.equal(native.names.size, 0);
+  const context = await createKafkaGssapiClientContext(options);
+  await context.close();
+});
+
+test('GSSAPI validates service hosts and retries after a missing native symbol', async () => {
+  native.missing.add('gss_import_name');
+  const { createKafkaGssapiClientContext: client, createKafkaGssapiServerProvider: server } =
+    await loadPlatformVariant('missing-symbol');
+  await assert.rejects(client(options), /optional koffi dependency and a system GSSAPI library/u);
+  native.missing.clear();
+  await assert.rejects(client({}), /requires the broker hostname/u);
+  await assert.rejects(server({}), /requires saslKerberosServiceHost or advertisedHost/u);
+  const context = await client(options);
+  await context.close();
+});
+
+test('GSSAPI releases names and credentials when native operations fail', async () => {
+  const { createKafkaGssapiClientContext: client, createKafkaGssapiServerProvider: server } =
+    await loadPlatformVariant('native-cleanup');
+  native.handlers.set('gss_acquire_cred', () => 0);
+  await assert.rejects(server(options), /no Kerberos credential handle/u);
+  assert.equal(native.names.size, 0);
+  native.handlers.clear();
+  const context = await client({ ...options, credentialCache: 'cache' });
+  native.handlers.set('gss_release_name', () => { throw new Error('name release failed'); });
+  await assert.rejects(context.close(), /name release failed/u);
+  assert.ok(native.calls.includes('gss_release_cred'));
+  await assert.rejects(context.close(), /name release failed/u);
+});
+
+test('GSSAPI reports invalid native principal data', async () => {
+  const { createKafkaGssapiServerProvider: server } = await loadPlatformVariant('principal-data');
+  const provider = await server(options);
+  const first = provider.createContext();
+  native.handlers.set('gss_display_name', () => 7);
+  await assert.rejects(first.step(Buffer.alloc(0)), /principal display failed/u);
+  const second = provider.createContext();
+  native.handlers.set('gss_display_name', (args) => {
+    args[2].length = 1;
+    args[2].value = Buffer.of(0xff);
+    return 0;
+  });
+  await assert.rejects(second.step(Buffer.alloc(0)), /invalid principal name/u);
+  await provider.close();
+  assert.equal(native.names.size, 0);
+});

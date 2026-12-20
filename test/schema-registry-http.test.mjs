@@ -49,6 +49,23 @@ test('registry HTTP routes register, retrieve, configure and delete schemas', as
   assert.equal((await request('GET', '/unknown')).status, 404);
 });
 
+test('registry HTTP routes list and delete empty contexts', async (t) => {
+  const request = await createRegistry(t);
+  assert.deepEqual(await request('GET', '/'), { status: 200, body: {} });
+  assert.deepEqual(await request('POST', '/', {}), { status: 200, body: {} });
+  const subject = encodeURIComponent(':team:orders');
+  const context = encodeURIComponent(':team:');
+  assert.equal((await request('POST', `/subjects/${subject}/versions`, {
+    schemaType: 'JSON', schema: JSON.stringify({ type: 'object' }),
+  })).status, 200);
+  assert.deepEqual((await request('GET', '/contexts?contextPrefix=te')).body, ['team']);
+  assert.equal((await request('DELETE', `/contexts/${context}`)).body.error_code, 42211);
+  assert.equal((await request('DELETE', `/subjects/${subject}`)).status, 200);
+  assert.equal((await request('DELETE', `/subjects/${subject}?permanent=true`)).status, 200);
+  assert.deepEqual(await request('DELETE', `/contexts/${context}`), { status: 204, body: undefined });
+  assert.deepEqual((await request('GET', '/contexts')).body, ['.']);
+});
+
 test('registry association batches preserve per-entry results and dry runs', async (t) => {
   const request = await createRegistry(t);
   await request('POST', '/subjects/orders-value/versions', {

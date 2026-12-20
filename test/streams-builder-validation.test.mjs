@@ -16,7 +16,7 @@ test('Streams builders reject invalid source selectors and conflicting internal 
     assert.throws(() => builder.globalTable(topic, serdes), KafkaProtocolError);
   }
   assert.throws(() => builder.globalTable('customers', null), /options/u);
-  assert.throws(() => builder.build(), /source-to-sink/u);
+  assert.throws(() => builder.build(), /sink or state store/u);
 
   const source = builder.stream('orders', serdes);
   source.repartition({ name: 'derived' }).to('out');

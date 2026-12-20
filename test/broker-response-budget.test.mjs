@@ -299,3 +299,89 @@ test('response capacity queue waits for every connected requester in FIFO order'
   assert.equal(connectionManager.bufferedResponseBytesValue, 0);
   assert.equal(connectionManager.responseBudgetWaiters.length, 0);
 });
+
+test('incomplete request frames time out and completed frames cancel the deadline', { timeout: 15_000 }, async () => {
+  const incomplete = [];
+  const dispatched = [];
+  let nextIncomplete = deferred();
+  let nextDispatch = deferred();
+  let connectionManager;
+  const server = createServer((socket) => connectionManager.accept(socket, 'broker', 'BROKER'));
+  connectionManager = new KafkaBrokerConnectionManager({
+    maxRequestBytes: 1024, maxUnauthenticatedRequestBytes: 1024,
+    maxBufferedRequestBytes: 4096, maxBufferedRequestBytesPerIp: 4096,
+    maxBufferedResponseBytes: 4096, maxBufferedResponseBytesPerIp: 4096, maxResponseBytes: 4096,
+    responseWriteTimeoutMs: 1000, requestReceiveTimeoutMs: 500,
+    maxConnections: 4, maxConnectionsPerIp: 4, connectionsMaxIdleMs: 0,
+    saslMechanismsForListener: () => [],
+    clientQuotaManager: { recordConnectionCreation: async () => true, recordRequestTime: () => 0 },
+    clientTelemetryManager: { onDisconnect: () => undefined },
+    canAcceptConnection: () => true, isClosing: () => false,
+    applyTlsClientPrincipal: async () => true, getShareFetchManager: () => undefined,
+    dispatch: async (request) => {
+      dispatched.push(request.correlationId);
+      nextDispatch.resolve();
+      return null;
+    },
+    acceptWithQuota: (socket, listener, name) => connectionManager.acceptWithQuota(socket, listener, name),
+  });
+  const processChunk = connectionManager.processInputChunk.bind(connectionManager);
+  connectionManager.processInputChunk = async (state, chunk) => {
+    await processChunk(state, chunk);
+    if (state.decoder.hasIncompleteFrame) {
+      incomplete.push(state.decoder.incompleteFrameBytes);
+      nextIncomplete.resolve();
+    }
+  };
+  await new Promise((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  assert.ok(address && typeof address !== 'string');
+  const sockets = [];
+  const open = async () => {
+    const socket = connect(address.port, '127.0.0.1');
+    sockets.push(socket);
+    socket.on('error', () => {});
+    await once(socket, 'connect');
+    return socket;
+  };
+  const frame = (correlationId) => encodeRequestFrame({
+    apiKey: 18, apiVersion: 0, correlationId, clientId: 'frames',
+  }, new Uint8Array());
+  const waitFor = async (promise) => {
+    let timer;
+    try {
+      await Promise.race([promise, new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error('Request frame did not reach the expected state')), 5_000);
+      })]);
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+  try {
+    const partial = await open();
+    const closed = new Promise((resolve) => partial.once('close', resolve));
+    partial.write(frame(1).subarray(0, 2));
+    await waitFor(nextIncomplete.promise);
+    await waitFor(closed);
+    assert.deepEqual(dispatched, []);
+    assert.equal(incomplete.length, 1);
+
+    nextIncomplete = deferred();
+    const complete = await open();
+    const request = frame(2);
+    complete.write(request.subarray(0, 2));
+    await waitFor(nextIncomplete.promise);
+    complete.write(request.subarray(2));
+    await waitFor(nextDispatch.promise);
+    await new Promise((resolve) => setTimeout(resolve, 650));
+    assert.equal(complete.destroyed, false);
+    nextDispatch = deferred();
+    complete.write(frame(3));
+    await waitFor(nextDispatch.promise);
+    assert.deepEqual(dispatched, [2, 3]);
+  } finally {
+    for (const socket of sockets) {socket.destroy();}
+    connectionManager.closeConnections();
+    await new Promise((resolve) => server.close(resolve));
+  }
+});

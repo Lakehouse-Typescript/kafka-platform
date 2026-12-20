@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, open, readFile, rm, truncate, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -130,6 +130,40 @@ test('metadata snapshots encode an empty metadata record stream', () => {
   const decoded = decodeKafkaMetadataSnapshot(encodeKafkaMetadataSnapshot(options));
   assert.deepEqual(decoded.records, []);
   assert.equal(decoded.featureLevels.get('metadata.version'), 33);
+});
+
+test('static quorum snapshots retain records without a dynamic voter set', () => {
+  const decoded = decodeKafkaMetadataSnapshot(encodeKafkaMetadataSnapshot(snapshotOptions({
+    kraftVersion: 0, controllerVoters: [],
+  })));
+  assert.equal(decoded.kraftVersion, 0);
+  assert.deepEqual(decoded.controllerVoters, []);
+  assert.deepEqual(decoded.records, [topicRecord]);
+  assert.equal(decoded.featureLevels.get('metadata.version'), 33);
+});
+
+test('snapshot file reads handle short reads and report truncation during recovery', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'kafka-snapshot-short-read-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const path = join(root, 'snapshot.checkpoint');
+  await writeFile(path, encodeKafkaMetadataSnapshot(snapshotOptions()));
+  const handle = await open(path, 'r');
+  const prototype = Object.getPrototypeOf(handle);
+  await handle.close();
+  const read = prototype.read;
+  let calls = 0;
+  let truncateDuringRead = false;
+  t.mock.method(prototype, 'read', async function (buffer, offset, length, position) {
+    calls += 1;
+    if (truncateDuringRead && calls === 3) {await truncate(path, 0);}
+    return read.call(this, buffer, offset, Math.min(length, 7), position);
+  });
+  const decoded = await decodeKafkaMetadataSnapshotFile(path);
+  assert.deepEqual(decoded.snapshot.records, [topicRecord]);
+  assert.ok(calls > 3);
+  calls = 0;
+  truncateDuringRead = true;
+  await assert.rejects(decodeKafkaMetadataSnapshotFile(path), /ended before the next batch was complete/u);
 });
 
 test('metadata snapshot decoder rejects missing, malformed, and out-of-order batches', () => {

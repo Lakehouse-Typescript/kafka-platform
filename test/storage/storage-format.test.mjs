@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import test from 'node:test';
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -55,6 +57,43 @@ test('format and load Kafka storage across multiple log directories', async (t) 
   });
   assert.notEqual(remoteLocal.directoryId, directoryId);
   assert.deepEqual((await loadKafkaStorageIdentity(join(root, 'remote-local'))).controllerVoters, remoteVoter);
+});
+
+test('format rolls back snapshots and identities after filesystem failures', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'kafka-storage-rollback-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const originalOpen = fs.promises.open;
+  const originalRename = fs.promises.rename;
+  for (const failurePoint of ['snapshot', 'second-identity', 'identity-sync']) {
+    const logDirectory = join(root, failurePoint, 'metadata');
+    const dataDirectory = join(root, failurePoint, 'data');
+    const options = { logDirectory, logDirectories: [dataDirectory], clusterId, nodeId: 2 };
+    const failure = Object.assign(new Error('disk full'), { code: 'ENOSPC' });
+    fs.promises.open = async (path, ...args) => {
+      if (failurePoint === 'second-identity' && path === join(dataDirectory, 'meta.properties')) {throw failure;}
+      const file = await originalOpen(path, ...args);
+      if (failurePoint === 'identity-sync' && path === join(dataDirectory, 'meta.properties')) {
+        file.sync = async () => {throw failure;};
+      }
+      return file;
+    };
+    fs.promises.rename = async (from, to) => {
+      if (failurePoint === 'snapshot' && String(to).endsWith('.checkpoint')) {throw failure;}
+      return originalRename(from, to);
+    };
+    syncBuiltinESMExports();
+    try {
+      await assert.rejects(formatKafkaStorage(options), (error) => error === failure || error.cause === failure);
+    } finally {
+      fs.promises.open = originalOpen;
+      fs.promises.rename = originalRename;
+      syncBuiltinESMExports();
+    }
+    assert.deepEqual(await readdir(logDirectory), []);
+    assert.deepEqual(await readdir(dataDirectory), []);
+    const identity = await formatKafkaStorage(options);
+    assert.equal((await loadKafkaStorageIdentity(logDirectory)).directoryId, identity.directoryId);
+  }
 });
 
 test('format validates directories, cluster identity, voters, and local endpoints', async (t) => {

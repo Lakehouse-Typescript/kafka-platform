@@ -134,9 +134,9 @@ test('PLAIN sends the expected protocol payload and authenticates successfully',
     },
   });
   await authenticateKafkaConnection(fake.connection, apiVersions, {
-    mechanism: 'plain', username: 'alice', password: 's3cret',
+    mechanism: 'plain', username: 'user03', password: 's3cret',
   });
-  assert.deepEqual(payload, Buffer.from([0, ...Buffer.from('alice'), 0, ...Buffer.from('s3cret')]));
+  assert.deepEqual(payload, Buffer.from([0, ...Buffer.from('user03'), 0, ...Buffer.from('s3cret')]));
   assert.deepEqual(fake.requests.map(({ apiKey, apiVersion, requestHeaderVersion, responseHeaderVersion }) => ({
     apiKey, apiVersion, requestHeaderVersion, responseHeaderVersion,
   })), [
@@ -229,7 +229,7 @@ test('SASL handshake and authentication errors surface broker details', async ()
   const handshakeFailure = makeConnection({ handshakeError: 33 });
   await assert.rejects(
     authenticateKafkaConnection(handshakeFailure.connection, apiVersions, {
-      mechanism: 'plain', username: 'alice', password: 'secret',
+      mechanism: 'plain', username: 'user03', password: 'secret',
     }),
     (error) => error instanceof KafkaBrokerError && error.errorCode === 33,
   );
@@ -237,7 +237,7 @@ test('SASL handshake and authentication errors surface broker details', async ()
   const noMechanism = makeConnection({ mechanisms: ['SCRAM-SHA-256'] });
   await assert.rejects(
     authenticateKafkaConnection(noMechanism.connection, apiVersions, {
-      mechanism: 'plain', username: 'alice', password: 'secret',
+      mechanism: 'plain', username: 'user03', password: 'secret',
     }),
     /does not offer SASL mechanism PLAIN/u,
   );
@@ -245,7 +245,7 @@ test('SASL handshake and authentication errors surface broker details', async ()
   const authFailure = makeConnection({ authenticationError: 58, authenticationMessage: 'bad password' });
   await assert.rejects(
     authenticateKafkaConnection(authFailure.connection, apiVersions, {
-      mechanism: 'plain', username: 'alice', password: 'secret',
+      mechanism: 'plain', username: 'user03', password: 'secret',
     }),
     (error) => error instanceof KafkaBrokerError && /58: bad password/u.test(error.message),
   );
@@ -254,7 +254,7 @@ test('SASL handshake and authentication errors surface broker details', async ()
 test('SCRAM authenticates SHA-256 and SHA-512 exchanges, escaping names and supporting token auth', async () => {
   for (const [mechanism, options] of [
     ['scram-sha-256', { username: 'a,b=c', tokenAuth: true }],
-    ['scram-sha-512', { username: 'alice' }],
+    ['scram-sha-512', { username: 'user03' }],
   ]) {
     const password = 'correct horse battery staple';
     const fake = makeConnection({ authenticate: validScramServer(mechanism, password) });
@@ -290,13 +290,13 @@ test('SCRAM rejects malformed, replayed, unsupported, and unverifiable server ex
         entry.first(nonce, salt, clientNonce)),
     });
     await assert.rejects(authenticateKafkaConnection(fake.connection, apiVersions, {
-      mechanism: 'scram-sha-256', username: 'alice', password: 'password',
+      mechanism: 'scram-sha-256', username: 'user03', password: 'password',
     }), { name: 'KafkaProtocolError' }, entry.label);
   }
 
   const invalidUtf8 = makeConnection({ authenticate: () => Buffer.from([0xff]) });
   await assert.rejects(authenticateKafkaConnection(invalidUtf8.connection, apiVersions, {
-    mechanism: 'scram-sha-256', username: 'alice', password: 'password',
+    mechanism: 'scram-sha-256', username: 'user03', password: 'password',
   }), /invalid UTF-8/u);
 
   const signatureMismatch = makeConnection({
@@ -304,7 +304,7 @@ test('SCRAM rejects malformed, replayed, unsupported, and unverifiable server ex
       Buffer.from(`v=${Buffer.alloc(32, 0x7f).toString('base64')}`)),
   });
   await assert.rejects(authenticateKafkaConnection(signatureMismatch.connection, apiVersions, {
-    mechanism: 'scram-sha-256', username: 'alice', password: 'password',
+    mechanism: 'scram-sha-256', username: 'user03', password: 'password',
   }), /signature did not match/u);
 
   const serverError = makeConnection();
@@ -330,7 +330,7 @@ test('SCRAM rejects malformed, replayed, unsupported, and unverifiable server ex
     }) };
   };
   await assert.rejects(authenticateKafkaConnection(serverError.connection, apiVersions, {
-    mechanism: 'scram-sha-256', username: 'alice', password: 'password',
+    mechanism: 'scram-sha-256', username: 'user03', password: 'password',
   }), /authentication failed: invalid-proof/u);
 });
 

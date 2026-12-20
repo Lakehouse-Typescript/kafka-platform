@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { KafkaProtocolError } from '../dist/errors.js';
 import { kafkaStreamsStringSerde } from '../dist/streams/serde.js';
 import {
   createKafkaStreamsSuppressionProcessor,
@@ -88,6 +89,43 @@ test('suppression state preserves metadata, typed headers, tombstones and signed
   assert.throws(() => serde.serialize({ ...state, headers: [{ key: 'bad', value: 42 }] }), /header value/u);
 });
 
+test('suppression state rejects damaged persisted fields and invalid serializers', () => {
+  const serde = kafkaStreamsSuppressionStateSerde(kafkaStreamsStringSerde);
+  const state = { pending: true, bufferTimeMs: 1n, timestamp: 2n, value: null,
+    headers: [{ key: 'a', value: 'x' }], recordContext: null };
+  const encoded = Buffer.from(serde.serialize(state));
+  const mutate = (change, message) => {
+    const bytes = Buffer.from(encoded);
+    change(bytes);
+    assert.throws(() => serde.deserialize(bytes), message);
+  };
+  mutate((bytes) => bytes.writeInt32BE(-2, 18), /negative field length/u);
+  mutate((bytes) => bytes.writeInt32BE(-1, 23), /invalid header count/u);
+  mutate((bytes) => bytes.writeInt32BE(100, 23), /invalid header count/u);
+  mutate((bytes) => { bytes.writeInt32BE(-1, 27); bytes[31] = 0; }, /invalid header/u);
+  mutate((bytes) => { bytes[32] = 3; }, /invalid header/u);
+  mutate((bytes) => bytes.writeInt32BE(-1, 33), /header value must not be null/u);
+  mutate((bytes) => { bytes[1] |= 4; }, /context flag does not match/u);
+
+  const withContext = Buffer.from(serde.serialize({ ...state, recordContext: metadata }));
+  withContext.writeInt32BE(-1, 23);
+  assert.throws(() => serde.deserialize(withContext), /context topic must not be null/u);
+  const withValue = Buffer.from(serde.serialize({ ...state, value: 'live' }));
+  withValue[1] &= ~2;
+  assert.throws(() => serde.deserialize(withValue), /value flag does not match/u);
+  const nullSerde = kafkaStreamsSuppressionStateSerde({ serialize: () => null, deserialize: () => null });
+  assert.throws(() => nullSerde.serialize({ ...state, value: 'live' }), /encoded a live value as null/u);
+  assert.throws(() => nullSerde.deserialize(serde.serialize({ ...state, value: 'live' })), /decoded a live value as null/u);
+  for (const [patch, message] of [
+    [{ pending: 1 }, /invalid fields/u], [{ timestamp: 1n << 63n }, /signed 64-bit/u],
+    [{ recordContext: { ...metadata, partition: -1 } }, /context has invalid fields/u],
+    [{ headers: [null] }, /headers have invalid fields/u],
+    [{ headers: [{ key: 'a', value: 42 }] }, /header value must be a string, bytes, or null/u],
+  ]) {
+    assert.throws(() => serde.serialize({ ...state, ...patch }), message);
+  }
+});
+
 test('time-limit suppression keeps the first deadline and emits the latest value', () => {
   const { process, output, store } = makeProcessor();
   process('a', 'first', 10n, headers);
@@ -134,5 +172,49 @@ test('window-close suppression restores pending state and drops closed tombstone
   assert.deepEqual(instance.output.map(({ key, value }) => [key.id, value]), [['a', 'restored']]);
   assert.equal(instance.store.get(key('b', 11n)), null);
   assert.throws(() => instance.process({ id: 'bad', window: {} }, 'bad', 17n), /windowed table key/u);
-  assert.throws(() => makeProcessor({ kind: 'window-close' }), /grace period/u);
+  for (const grace of [undefined, -1, 0.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1]) {
+    assert.throws(() => makeProcessor({ kind: 'window-close', grace }),
+      (error) => error instanceof KafkaProtocolError && /grace period/u.test(error.message));
+  }
+});
+
+test('suppression orders equal deadlines and validates processor serdes', () => {
+  const instance = makeProcessor({ durationMs: 100 });
+  for (const key of ['h', 'c', 'g', 'a', 'f', 'b', 'e', 'd']) {
+    instance.process(key, key, 10n);
+  }
+  instance.process('clock', 'tick', 110n);
+  assert.deepEqual(instance.output.map(({ key }) => key), ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h']);
+
+  for (const [keySerde, message] of [
+    [{ serialize: () => null, deserialize: () => 'key' }, /encoded a live key as null/u],
+    [{ serialize: () => Uint8Array.of(1), deserialize: () => null }, /decoded a live key as null/u],
+  ]) {
+    const invalid = createKafkaStreamsSuppressionProcessor({
+      storeName: 'buffer', keySerde, valueSerde: kafkaStreamsStringSerde,
+      bufferConfig: BufferConfig.unbounded(), kind: 'time-limit', durationMs: 10, windowGraceMs: undefined,
+    })();
+    invalid.init({ getStateStore: () => ({ all: () => [], get: () => null }), recordMetadata: () => null });
+    assert.throws(() => invalid.process({ key: 'key', value: 'value', timestamp: 1n, headers: [] }), message);
+  }
+  const processor = createKafkaStreamsSuppressionProcessor({
+    storeName: 'buffer', keySerde: kafkaStreamsStringSerde, valueSerde: kafkaStreamsStringSerde,
+    bufferConfig: BufferConfig.unbounded(), kind: 'time-limit', durationMs: 10, windowGraceMs: undefined,
+  })();
+  processor.process({ key: null, value: 'ignored', timestamp: 1n, headers: [] });
+  assert.throws(() => processor.process({ key: 'key', value: 'value', timestamp: 1n, headers: [] }), /not initialized/u);
+});
+
+test('suppression drops queue entries removed from the state store', () => {
+  const instance = makeProcessor({ durationMs: 10 });
+  instance.process('removed', 'old', 1n);
+  instance.store.delete('removed');
+
+  instance.process('late', 'late value', -100n);
+  assert.deepEqual(instance.output.map(({ key, value }) => [key, value]), [['late', 'late value']]);
+  instance.process('removed', 'new', 2n);
+  instance.process('clock', 'tick', 12n);
+  assert.deepEqual(instance.output.map(({ key, value }) => [key, value]), [
+    ['late', 'late value'], ['removed', 'new'],
+  ]);
 });

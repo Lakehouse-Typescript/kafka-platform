@@ -102,6 +102,23 @@ test('dump log decodes metadata records, control records and snapshots', async (
   assert.match(result.stdout, /Feature levels: .*metadata.version/u);
 });
 
+test('dump log renders binary remote segment metadata as base64', async (t) => {
+  const root = await directory(t);
+  const segment = join(root, 'remote.log');
+  const record = {
+    type: 'remote-log-segment-update', clusterId: voter.directoryId, topicId: topic.topicId,
+    partition: 0, segmentId: voter.directoryId, brokerId: 1, eventTimestampMs: 102n,
+    customMetadata: Uint8Array.of(1, 2, 255), state: 'DELETE_SEGMENT_STARTED',
+  };
+  await writeFile(segment, encodeRecordBatch([{ value: encodeKafkaMetadataRecord(record), timestamp: 1000 }],
+    1_000_000, { baseTimestamp: 1000 }));
+  const result = await run(['--files', segment, '--cluster-metadata-decoder']);
+  assert.equal(result.code, 0, result.stderr);
+  assert.deepEqual(entries(result.stdout, 'MetadataRecord ')[0].record, {
+    ...record, eventTimestampMs: '102', customMetadata: { base64: 'AQL/' },
+  });
+});
+
 test('dump log reports bad inputs and continues with later files', async (t) => {
   const root = await directory(t);
   const empty = join(root, 'empty.log');

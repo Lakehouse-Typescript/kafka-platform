@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
-import { generateKeyPairSync, verify } from 'node:crypto';
+import { createPrivateKey, generateKeyPairSync, verify } from 'node:crypto';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
+import { createServer as createHttpsServer } from 'node:https';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import {
   kafkaCommandConnectionOptions,
   loadKafkaCommandConnectionOptions,
@@ -70,8 +72,8 @@ test('command properties load, override and validate connection settings', async
 
   for (const [mechanism, expected] of [['PLAIN', 'plain'], ['SCRAM-SHA-256', 'scram-sha-256'], ['SCRAM-SHA-512', 'scram-sha-512']]) {
     const sasl = (await options({ 'security.protocol': 'SASL_PLAINTEXT', 'sasl.mechanism': mechanism,
-      'sasl.jaas.config': 'module required username="alice" password="a\\\"b";' })).sasl;
-    assert.deepEqual(sasl, { mechanism: expected, username: 'alice', password: 'a"b' });
+      'sasl.jaas.config': 'module required username="user03" password="a\\\"b";' })).sasl;
+    assert.deepEqual(sasl, { mechanism: expected, username: 'user03', password: 'a"b' });
   }
   const gssapi = await options({ 'security.protocol': 'SASL_SSL', 'sasl.mechanism': 'GSSAPI',
     'sasl.jaas.config': 'module required useTicketCache=true ticketCache="/cache" useKeyTab=true keyTab="/key" principal="user@REALM" serviceName="kafka";',
@@ -157,6 +159,44 @@ test('OAuth client credentials handle responses, retries and request settings', 
   await assert.rejects(oauth({ ...config, 'sasl.login.read.timeout.ms': 'bad' }), /timeout.ms/u);
   await assert.rejects(oauth({ ...config, 'sasl.login.retry.backoff.max.ms': '0' }), /at least/u);
   await assert.rejects(oauth({ 'sasl.oauthbearer.token.endpoint.url': endpoint }), /client credentials/u);
+});
+
+test('OAuth endpoint TLS is independent of the Kafka broker transport', async (t) => {
+  const certPath = new URL('./fixtures/controller-ca.crt', import.meta.url);
+  const keyPath = new URL('./fixtures/controller-client.key', import.meta.url);
+  const [cert, key] = await Promise.all([readFile(certPath), readFile(keyPath)]);
+  const root = await temporaryDirectory(t);
+  const encryptedKeyPath = join(root, 'client-key.pem');
+  const passphrase = 'test-passphrase';
+  const encryptedKey = Buffer.from(createPrivateKey(key).export({
+    type: 'pkcs8', format: 'pem', cipher: 'aes-256-cbc', passphrase,
+  }));
+  await writeFile(encryptedKeyPath, encryptedKey);
+  let authenticated = 0;
+  const server = createHttpsServer({ ca: cert, cert, key, requestCert: true, rejectUnauthorized: true }, (request, response) => {
+    if (request.socket.authorized) {authenticated += 1;}
+    request.resume();
+    request.once('end', () => response.writeHead(200).end(JSON.stringify({ access_token: 'token' })));
+  });
+  await new Promise((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => {server.closeAllConnections(); server.close(resolve);}));
+  const config = {
+    'sasl.mechanism': 'OAUTHBEARER',
+    'sasl.oauthbearer.token.endpoint.url': `https://127.0.0.1:${server.address().port}/token`,
+    'sasl.oauthbearer.client.credentials.client.id': 'client',
+    'sasl.oauthbearer.client.credentials.client.secret': 'example',
+    'ssl.ca.location': fileURLToPath(certPath),
+    'ssl.certificate.location': fileURLToPath(certPath),
+    'ssl.key.location': encryptedKeyPath,
+    'ssl.key.password': passphrase,
+  };
+  for (const protocol of ['SASL_PLAINTEXT', 'SASL_SSL']) {
+    const connection = await options({ ...config, 'security.protocol': protocol });
+    assert.equal((await connection.sasl.tokenProvider()).token, 'token');
+    if (protocol === 'SASL_PLAINTEXT') {assert.equal(connection.tls, undefined);}
+    else {assert.deepEqual(connection.tls, { ca: cert, cert, key: encryptedKey, passphrase, rejectUnauthorized: true });}
+  }
+  assert.equal(authenticated, 2);
 });
 
 test('OAuth assertion requests use configured files and sign local JWTs', async (t) => {

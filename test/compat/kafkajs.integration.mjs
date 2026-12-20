@@ -1,0 +1,65 @@
+import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { createServer } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { CompressionTypes, Kafka, logLevel } from 'kafkajs';
+import { KafkaBrokerServer } from '../../dist/broker/server.js';
+import { formatKafkaStorage, generateKafkaUuid } from '../../dist/storage/storage-format.js';
+
+async function reservePort() {
+  const server = createServer();
+  await new Promise((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  assert.ok(address && typeof address !== 'string');
+  await new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+  return address.port;
+}
+
+test('KafkaJS produces compressed records and consumes them by group', { timeout: 60_000 }, async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'kafka-kafkajs-'));
+  const logDirectory = join(root, 'store');
+  let broker;
+  let admin;
+  let producer;
+  let consumer;
+  t.after(async () => {
+    await Promise.allSettled([consumer?.disconnect(), producer?.disconnect(), admin?.disconnect()]);
+    await broker?.close();
+    await rm(root, { recursive: true, force: true });
+  });
+  await formatKafkaStorage({
+    logDirectory, clusterId: generateKafkaUuid(), nodeId: 1,
+    controllerEndpoint: { name: 'CONTROLLER', host: '127.0.0.1', port: await reservePort() },
+  });
+  broker = new KafkaBrokerServer({ host: '127.0.0.1', port: 0, controllerBindHost: '127.0.0.1',
+    logDirectory, controlledShutdownEnable: false });
+  const address = await broker.start();
+  const kafka = new Kafka({ brokers: [`${address.host}:${address.port}`], logLevel: logLevel.NOTHING });
+  admin = kafka.admin();
+  producer = kafka.producer({ idempotent: true, maxInFlightRequests: 1 });
+  consumer = kafka.consumer({ groupId: 'kafkajs-reader' });
+  await admin.connect();
+  await admin.createTopics({ topics: [{ topic: 'orders', numPartitions: 1, replicationFactor: 1 }] });
+  await producer.connect();
+  await producer.send({ topic: 'orders', compression: CompressionTypes.GZIP,
+    messages: [{ key: '1', value: 'first', headers: { source: 'kafkajs' } }, { key: '2', value: 'second' }] });
+  await consumer.connect();
+  await consumer.subscribe({ topic: 'orders', fromBeginning: true });
+  const values = [];
+  let timeout;
+  const received = new Promise((resolve, reject) => {
+    timeout = setTimeout(() => reject(new Error('Timed out waiting for KafkaJS records')), 30_000);
+    consumer.run({ eachMessage: async ({ message }) => {
+      values.push({ value: message.value.toString(), header: message.headers?.source?.toString() });
+      if (values.length === 2) {resolve();}
+    } }).catch(reject);
+  });
+  try {
+    await received;
+    assert.deepEqual(values, [{ value: 'first', header: 'kafkajs' }, { value: 'second', header: undefined }]);
+  } finally {
+    clearTimeout(timeout);
+  }
+});

@@ -84,3 +84,65 @@ test('the delivery deadline bounds bootstrap DNS resolution', async (t) => {
   await assert.rejects(client.connectInternal(Date.now() + 20),
     (error) => error instanceof KafkaTransportError && /deadline/u.test(error.message));
 });
+
+test('a connection completed at the delivery deadline cannot send a record', async (t) => {
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const client = clientFor(t, { deliveryTimeoutMs: 1000 });
+  const connect = t.mock.method(client, 'connectInternal', async () => {now += 1000;});
+  await assert.rejects(client.send({ topic: 'orders', messages: [{ value: 'order' }] }),
+    (error) => error instanceof KafkaTransportError && /delivery deadline expired/u.test(error.message));
+  assert.equal(connect.mock.callCount(), 1);
+});
+
+test('disabled bootstrap resolution connects directly without looking up addresses', async (t) => {
+  mockLookup(t, async () => {throw new Error('lookup should not run');});
+  const client = clientFor(t, { bootstrapResolveTimeoutMs: 0 });
+  const addresses = [{ host: 'broker.example', port: 9092 }, { host: '::1', port: 9093 }];
+  assert.deepEqual(await client.resolveBootstrapTargets(addresses), addresses.map((bootstrapAddress) => ({
+    bootstrapAddress, connectHost: bootstrapAddress.host,
+  })));
+});
+
+test('a responsive bootstrap address is usable while another lookup is pending', async (t) => {
+  let finishPending;
+  mockLookup(t, (host) => host === 'slow.example'
+    ? new Promise((resolve) => {finishPending = resolve;})
+    : Promise.resolve([{ address: '127.0.0.1', family: 4 }]));
+  const client = clientFor(t);
+  const addresses = [{ host: 'slow.example', port: 9092 }, { host: 'broker.example', port: 9093 }];
+  const targets = await client.resolveBootstrapTargets(addresses);
+  assert.deepEqual(targets, [{ bootstrapAddress: addresses[1], connectHost: '127.0.0.1', tlsServername: 'broker.example' }]);
+  finishPending([{ address: '127.0.0.2', family: 4 }]);
+});
+
+test('bootstrap lookup retries when the clock moves back during a timeout', { timeout: 5000 }, async (t) => {
+  let now = Date.now();
+  let attempts = 0;
+  t.mock.method(Date, 'now', () => now);
+  mockLookup(t, () => {
+    if (attempts++ === 0) {
+      now -= 5;
+      return new Promise(() => {});
+    }
+    return Promise.resolve([{ address: '127.0.0.1', family: 4 }]);
+  });
+  const client = clientFor(t, { bootstrapResolveTimeoutMs: 20 });
+  const address = { host: 'broker.example', port: 9092 };
+  assert.deepEqual(await client.resolveBootstrapTargets([address]), [{
+    bootstrapAddress: address, connectHost: '127.0.0.1', tlsServername: 'broker.example',
+  }]);
+  assert.equal(attempts, 2);
+});
+
+test('bootstrap addresses received at the delivery deadline cannot be used', async (t) => {
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  mockLookup(t, async () => {
+    now += 10;
+    return [{ address: '127.0.0.1', family: 4 }];
+  });
+  const client = clientFor(t);
+  await assert.rejects(client.resolveBootstrapTargets([{ host: 'broker.example', port: 9092 }], now + 10),
+    (error) => error instanceof KafkaTransportError && /delivery deadline expired/u.test(error.message));
+});

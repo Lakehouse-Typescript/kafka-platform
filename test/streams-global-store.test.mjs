@@ -3,6 +3,7 @@ import test from 'node:test';
 import { kafkaStreamsStringSerde as serde } from '../dist/streams/serde.js';
 import { KafkaStreamsGlobalStoreRuntime } from '../dist/streams/streams-global-store-runtime.js';
 import { KafkaStreamsRestoreListenerRuntime } from '../dist/streams/streams-restore-listener-runtime.js';
+import { offsetKey } from '../dist/streams/streams-runtime-utils.js';
 
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 const partition = { topic: 'products', partition: 0 };
@@ -35,6 +36,9 @@ test('global stores restore to a snapshot, apply buffered updates and expose ord
       if (polls++ === 0) {
         offset = 3n;
         return [record(0n, 'a', 'apple'), record(1n, 'b', 'banana'), record(2n, 'a', null)];
+      }
+      if (polls === 2) {
+        return [record(3n, 'b', 'ripe banana')];
       }
       return new Promise((_, reject) => {
         if (signal.aborted) {reject(signal.reason);}
@@ -78,8 +82,8 @@ test('global stores restore to a snapshot, apply buffered updates and expose ord
   runtime.start(controller);
   await tick();
   assert.equal(catalog.get('a'), null);
-  assert.equal(runtime.lookup('search', Buffer.from('b')).value, 'banana');
-  assert.equal(runtime.position('search').getPartitionPositions('products').get(0), 2n);
+  assert.equal(runtime.lookup('search', Buffer.from('b')).value, 'ripe banana');
+  assert.equal(runtime.position('search').getPartitionPositions('products').get(0), 3n);
   controller.abort();
   await runtime.close();
   assert.equal(closed, 1);
@@ -108,4 +112,104 @@ test('global restoration reports missing clients and suspends on cancellation', 
   await assert.rejects(runtime.prepare(controller.signal), (error) => error === failure);
   assert.deepEqual(events, ['start', 'start', 'suspended', 'suspended']);
   await runtime.close();
+});
+
+test('global store updates honor restore bounds and serde nulls', () => {
+  const store = {
+    name: 'catalog', sourceTopic: 'products',
+    keySerde: {
+      deserialize: (bytes) => Buffer.from(bytes).toString() === 'filtered' ? null : Buffer.from(bytes).toString(),
+      serialize: (key) => key === 'invalid' ? null : Buffer.from(key),
+    },
+    valueSerde: {
+      deserialize: (bytes) => Buffer.from(bytes).toString() === 'filtered' ? null : Buffer.from(bytes).toString(),
+      serialize: (value) => Buffer.from(value),
+    },
+  };
+  const runtime = new KafkaStreamsGlobalStoreRuntime(new Map(), [store], {}, 'read_uncommitted', {});
+  const batches = runtime.apply([store], [
+    record(0n, 'a', 'apple'), record(1n, 'b', 'banana'), record(2n, null, 'ignored'),
+    record(3n, 'filtered', 'ignored'), record(4n, 'a', null), record(5n, 'b', 'filtered'),
+    record(6n, 'c', 'cherry'), record(7n, 'later', 'outside snapshot'),
+  ], new Map([[offsetKey('products', 0), 7n]]));
+  assert.deepEqual(batches.get('catalog').get(0), { endOffset: 6n, count: 7n });
+  assert.equal(runtime.position('catalog').getPartitionPositions('products').get(0), 6n);
+  runtime.markReady();
+  const catalog = runtime.store('catalog', () => true);
+  assert.equal(catalog.get('a'), null);
+  assert.equal(catalog.get('b'), null);
+  assert.deepEqual(catalog.get('c'), { value: 'cherry', timestamp: 106n });
+  assert.equal(catalog.get('later'), null);
+  assert.throws(() => runtime.apply([store], [record(8n, 'invalid', 'value')]), /serialized.*to null/u);
+  assert.throws(() => runtime.apply([{ ...store, name: 'missing' }], [record(9n, 'key', 'value')]), /not registered/u);
+});
+
+test('global store restoration closes clients when a source has no partitions', async () => {
+  let closes = 0;
+  const consumer = {
+    async partitionsFor() { return []; },
+    async close() { closes += 1; },
+  };
+  const runtime = new KafkaStreamsGlobalStoreRuntime(
+    new Map([['products', { consumer: () => consumer }]]), stores, {}, 'read_uncommitted', {},
+  );
+  await assert.rejects(runtime.prepare(new AbortController().signal), /source products has no partitions/u);
+  await runtime.close();
+  assert.equal(closes, 1);
+});
+
+test('global store background failures abort processing and survive close failures', async () => {
+  const failure = new Error('poll failed');
+  const closeFailure = new Error('close failed');
+  const controller = new AbortController();
+  let closes = 0;
+  const consumer = {
+    async partitionsFor() { return [{ partitionIndex: 0 }]; },
+    async assign() {},
+    async beginningOffsets() { return [{ ...partition, offset: 0n }]; },
+    async seek() {},
+    async endOffsets() { return [{ ...partition, offset: 0n }]; },
+    async position() { return 0n; },
+    pause() {},
+    resume() {},
+    async poll() { throw failure; },
+    async close() { closes += 1; throw closeFailure; },
+  };
+  const runtime = new KafkaStreamsGlobalStoreRuntime(
+    new Map([['products', { consumer: () => consumer }]]), stores, {}, 'read_uncommitted', new KafkaStreamsRestoreListenerRuntime(),
+  );
+  await runtime.prepare(controller.signal);
+  runtime.markReady();
+  runtime.start(controller);
+  await tick();
+  assert.equal(controller.signal.reason, failure);
+  await assert.rejects(runtime.close(), (cause) => cause === failure);
+  assert.equal(closes, 1);
+
+  const closing = new KafkaStreamsGlobalStoreRuntime(
+    new Map([['products', { consumer: () => consumer }]]), stores, {}, 'read_uncommitted', new KafkaStreamsRestoreListenerRuntime(),
+  );
+  await closing.prepare(new AbortController().signal);
+  await assert.rejects(closing.close(), (cause) => cause === closeFailure);
+  assert.equal(closes, 2);
+});
+
+test('global store lookups reject invalid serialized keys and restored entries', () => {
+  let invalidRestoredKey = false;
+  const store = {
+    name: 'catalog', sourceTopic: 'products',
+    keySerde: {
+      serialize: (key) => key === 'invalid' ? null : serde.serialize(key),
+      deserialize: (bytes) => invalidRestoredKey ? null : serde.deserialize(bytes),
+    },
+    valueSerde: serde,
+  };
+  const runtime = new KafkaStreamsGlobalStoreRuntime(new Map(), [store], {}, 'read_uncommitted', {});
+  runtime.apply([store], [record(0n, 'a', 'apple')]);
+  invalidRestoredKey = true;
+  runtime.markReady();
+  const catalog = runtime.store('catalog', () => true);
+  assert.throws(() => catalog.get('invalid'), /lookup key to null/u);
+  assert.throws(() => catalog.prefixScan('a', { serialize: () => null }), /prefix serde returned null/u);
+  assert.throws(() => catalog.all(), /contains invalid state/u);
 });

@@ -102,3 +102,61 @@ test('provenance IDs are applied to nested structures without changing the input
   assert.equal(result.root.fields[1].schema.element.fields[0].pid, 8);
   assert.equal(original.root.fields[0].pid, undefined);
 });
+
+test('Protobuf union fields follow shared field numbers when the oneof is renamed', () => {
+  const union = (...branches) => type('UNION', { branches });
+  const branch = (name, kind, fieldNumber) => field(name, type(kind), { fieldNumber });
+  const before = struct(field('choice', union(branch('a', 'INT', 1), branch('b', 'VARCHAR', 2))));
+  const renamed = struct(field('renamed', union(branch('b', 'VARCHAR', 2), branch('c', 'INT', 3))));
+  const findings = rules(before, renamed, 'PROTOBUF', ['ICEBERG_V2']);
+  assert.ok(findings.some(({ rule, path }) => rule === 'FIELD_RENAMED' && path === 'renamed'));
+  assert.ok(findings.some(({ rule, path }) => rule === 'FIELD_DELETED' && path === 'renamed.a'));
+  assert.equal(findings.some(({ rule, path }) => rule === 'FIELD_DELETED' && path === 'choice'), false);
+  const unrelated = struct(field('other', union(branch('c', 'INT', 3))));
+  assert.ok(rules(before, unrelated, 'PROTOBUF', ['ICEBERG_V2'])
+    .some(({ rule, path }) => rule === 'FIELD_DELETED' && path === 'choice'));
+});
+
+test('map key comparisons preserve the element type of nested multisets', () => {
+  const mapWithKey = (element) => struct(field('counts', type('MAP', {
+    key: type('MULTISET', { element: type(element) }), value: type('INT'),
+  })));
+  const original = mapWithKey('VARCHAR');
+  assert.deepEqual(rules(original, mapWithKey('VARCHAR'), 'AVRO', ['ICEBERG_V2']), []);
+  const findings = rules(original, mapWithKey('INT'), 'AVRO', ['ICEBERG_V2']);
+  assert.ok(findings.some(({ rule, path }) => rule === 'MAP_KEY_TYPE_MISMATCH' && path === 'counts'));
+});
+
+test('logical comparisons preserve multiset elements and fixed map keys', () => {
+  const before = struct(
+    field('counts', type('MULTISET', { element: type('INT', { nullable: true }) })),
+    field('labels', type('MAP', { key: type('BINARY', { length: 4 }), value: type('INT') })),
+    field('status', type('ENUM', { symbols: ['OPEN'] })),
+  );
+  const after = struct(
+    field('counts', type('MULTISET', { element: type('BOOLEAN', { nullable: false }) })),
+    field('labels', type('MAP', { key: type('BINARY', { length: 8 }), value: type('INT') })),
+    field('status', type('VARCHAR', { length: 12 })),
+  );
+  const findings = rules(before, after, 'AVRO', ['FLINK', 'ICEBERG_V2']);
+  for (const [rule, path] of [
+    ['NULLABLE_TO_NON_NULLABLE', 'counts[]'], ['UNSUPPORTED_TYPE_CHANGE', 'counts[]'],
+    ['MAP_KEY_TYPE_MISMATCH', 'labels'], ['UNSUPPORTED_TYPE_CHANGE', 'status'],
+  ]) {
+    assert.ok(findings.some((finding) => finding.rule === rule && finding.path === path), `${rule} ${path}`);
+  }
+});
+
+test('Iceberg comparisons distinguish binary and timestamp representations', () => {
+  const compare = (before, after) => rules(struct(field('value', before)), struct(field('value', after)),
+    'AVRO', ['ICEBERG_V2']);
+  assert.deepEqual(compare(type('VARBINARY', { length: 8 }), type('VARBINARY', { length: 32 })), []);
+  assert.deepEqual(compare(type('TIMESTAMP_LTZ', { precision: 3 }), type('TIMESTAMP_LTZ', { precision: 6 })), []);
+  for (const [before, after] of [
+    [type('VARBINARY'), type('BINARY', { length: 8 })],
+    [type('TIMESTAMP'), type('TIMESTAMP_LTZ')],
+    [type('TIMESTAMP_LTZ', { precision: 6 }), type('TIMESTAMP_LTZ', { precision: 9 })],
+  ]) {
+    assert.ok(compare(before, after).some(({ rule, path }) => rule === 'UNSUPPORTED_TYPE_CHANGE' && path === 'value'));
+  }
+});

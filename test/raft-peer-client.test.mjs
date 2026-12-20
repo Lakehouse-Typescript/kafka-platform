@@ -7,6 +7,11 @@ import { encodeControllerLifecycleResponse } from '../dist/protocol/controller-l
 import { encodeDescribeQuorumResponse } from '../dist/protocol/describe-quorum.js';
 import { decodeFetchRequest, encodeFetchResponse } from '../dist/protocol/fetch.js';
 import { encodeAllocateProducerIdsResponse } from '../dist/protocol/producer-id.js';
+import {
+  decodeAddRaftVoterRequest, decodeRemoveRaftVoterRequest, decodeUpdateRaftVoterRequest,
+  encodeAddRaftVoterResponse, encodeRemoveRaftVoterResponse, encodeUpdateRaftVoterResponse,
+} from '../dist/protocol/raft-voters.js';
+import { decodeRemoteLogMetadataRequest, encodeRemoteLogMetadataResponse } from '../dist/protocol/remote-log-metadata.js';
 import { encodeAlterPartitionResponseV2 } from '../dist/raft/alter-partition-protocol.js';
 import { encodeBeginQuorumEpochResponse } from '../dist/raft/epoch-protocol.js';
 import { encodeRaftFetchResponseV12, metadataTopicId } from '../dist/raft/fetch-protocol.js';
@@ -28,6 +33,9 @@ test('Raft peer client routes every controller and broker request to its respons
   const heartbeatResponse = {
     throttleTimeMs: 0, errorCode: 0, isCaughtUp: true, isFenced: false, shouldShutDown: false,
   };
+  const voterResponse = { throttleTimeMs: 0, errorCode: 0, errorMessage: null };
+  const updateResponse = { throttleTimeMs: 0, errorCode: 0,
+    currentLeader: { leaderId: 1, leaderEpoch: 2, host: 'localhost', port: 9093 } };
   const responseBodies = new Map([
     [70, encodeControllerLifecycleResponse(lifecycleResponse)],
     [94, encodeControllerLifecycleResponse(lifecycleResponse)],
@@ -56,6 +64,10 @@ test('Raft peer client routes every controller and broker request to its respons
     })],
     [62, encodeBrokerRegistrationResponse(brokerRegistrationResponse)],
     [63, encodeBrokerHeartbeatResponse(heartbeatResponse)],
+    [80, encodeAddRaftVoterResponse(1, voterResponse)],
+    [81, encodeRemoveRaftVoterResponse(voterResponse)],
+    [82, encodeUpdateRaftVoterResponse(0, updateResponse)],
+    [1000, encodeRemoteLogMetadataResponse({ errorCode: 0, committedOffset: 12n })],
   ]);
 
   const originalMethods = {
@@ -140,15 +152,39 @@ test('Raft peer client routes every controller and broker request to its respons
       wantFence: false, wantShutDown: false, offlineLogDirs: [], cordonedLogDirs: null,
     }), heartbeatResponse);
 
+    const listeners = [{ name: 'CONTROLLER', host: 'localhost', port: 9093 }];
+    const voter = { clusterId: 'cluster-a', voterId: 2, voterDirectoryId: directoryId };
+    const add = { ...voter, timeoutMs: 7_000, listeners, ackWhenCommitted: true };
+    const update = { ...voter, currentLeaderEpoch: 2, listeners,
+      minSupportedKRaftVersion: 0, maxSupportedKRaftVersion: 1 };
+    const remote = { brokerEpoch: 3n, leaderEpoch: 2, record: {
+      type: 'remote-log-segment', clusterId: 'AQEBAQEBAQEBAQEBAQEBAQ', topicId: 'AgICAgICAgICAgICAgICAg',
+      segmentId: 'AwMDAwMDAwMDAwMDAwMDAw', partition: 0, startOffset: 0n, endOffset: 9n,
+      maxTimestampMs: 10n, brokerId: 1, eventTimestampMs: 20n, segmentSizeBytes: 100,
+      segmentLeaderEpochs: [{ epoch: 2, startOffset: 0n }], transactionIndexEmpty: true, state: 'COPY_SEGMENT_STARTED',
+    } };
+    assert.deepEqual(await client.addRaftVoter(add), voterResponse);
+    assert.deepEqual(await client.removeRaftVoter(voter), voterResponse);
+    assert.deepEqual(await client.updateRaftVoter(update), updateResponse);
+    assert.deepEqual(await client.commitRemoteLogMetadata(remote), { errorCode: 0, committedOffset: 12n });
+    const call = (key) => calls.find(({ apiKey }) => apiKey === key);
+    assert.deepEqual(decodeAddRaftVoterRequest(1, call(80).body), add);
+    assert.deepEqual(decodeRemoveRaftVoterRequest(call(81).body), voter);
+    assert.deepEqual(decodeUpdateRaftVoterRequest(0, call(82).body), update);
+    assert.deepEqual(decodeRemoteLogMetadataRequest(call(1000).body), remote);
+
     assert.deepEqual(calls.map(({ apiKey, apiVersion }) => [apiKey, apiVersion]), [
       [70, 0], [94, 0], [18, 3], [55, 2], [52, 2], [53, 1], [54, 1],
       [18, 0], [18, 3], [1, 12], [59, 1], [18, 0], [18, 3], [56, 3], [67, 0], [62, 4], [63, 2],
+      [80, 1], [81, 0], [82, 0], [1000, 0],
     ]);
     assert.equal(calls[0].requestHeaderVersion, 2);
     assert.equal(calls[0].responseHeaderVersion, 1);
     assert.equal(calls[2].apiVersion, 3);
     assert.equal(calls[2].responseHeaderVersion, 0);
     assert.equal(requestTimeouts.find(({ apiKey }) => apiKey === 62)?.timeoutMs, 35_000);
+    assert.equal(requestTimeouts.find(({ apiKey }) => apiKey === 80)?.timeoutMs, 8_000);
+    assert.equal(requestTimeouts.find(({ apiKey }) => apiKey === 1000)?.timeoutMs, 35_000);
     assert.equal(closeCount, calls.length - 4);
   } finally {
     KafkaConnection.prototype.connect = originalMethods.connect;

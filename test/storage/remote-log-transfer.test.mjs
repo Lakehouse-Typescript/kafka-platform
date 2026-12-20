@@ -116,3 +116,34 @@ test('remote transfer reports metadata that was not committed', async () => {
   await assert.rejects(cleanup.transfer.copySegment(descriptor, original, {}), (error) =>
     error instanceof AggregateError && /cleanup state was not committed/u.test(error.errors[1].message));
 });
+
+test('a failed copy preserves a segment whose lifecycle changed during transfer', async () => {
+  for (const state of ['COPY_SEGMENT_FINISHED', 'DELETE_SEGMENT_FINISHED', 'DELETE_SEGMENT_STARTED']) {
+    const fixture = createTransfer(false);
+    const started = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    fixture.storage.storeSegment = async () => {
+      started.resolve();
+      await release.promise;
+      throw new Error('storage unavailable');
+    };
+    const copying = fixture.transfer.copySegment(descriptor, original, {});
+    const rejected = assert.rejects(copying, /storage unavailable/u);
+    await started.promise;
+    await fixture.manager.updateRemoteLogSegmentMetadata({ state, brokerId: 2 });
+    release.resolve();
+    await rejected;
+    assert.equal(fixture.deleted, Number(state === 'DELETE_SEGMENT_STARTED'));
+    assert.deepEqual(fixture.updates.map(({ state }) => state), state === 'DELETE_SEGMENT_STARTED'
+      ? [state, 'DELETE_SEGMENT_FINISHED'] : [state]);
+  }
+});
+
+test('a failed retry of a completed copy leaves its committed segment intact', async () => {
+  const fixture = createTransfer(false);
+  await fixture.transfer.copySegment(descriptor, original, {});
+  fixture.storage.storeSegment = async () => {throw new Error('retry unavailable');};
+  await assert.rejects(fixture.transfer.copySegment(descriptor, original, {}), /retry unavailable/u);
+  assert.equal(fixture.deleted, 0);
+  assert.equal((await fixture.manager.getRemoteLogSegmentMetadataById()).state, 'COPY_SEGMENT_FINISHED');
+});

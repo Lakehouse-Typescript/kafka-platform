@@ -153,26 +153,26 @@ test('every group administration codec rejects non-integer and out-of-range vers
 
 test('group administration decoders reject null group arrays', () => {
   const nullClassicArray = () => new KafkaEncoder().writeInt32(-1).toUint8Array();
-  assert.throws(() => decodeDeleteGroupsRequest(0, nullClassicArray()), /collection length/u);
+  assert.throws(() => decodeDeleteGroupsRequest(0, nullClassicArray()), /DeleteGroups request has a null group list/u);
   assert.throws(() => decodeDeleteGroupsResponse(0,
-    new KafkaEncoder().writeInt32(0).writeInt32(-1).toUint8Array()), /collection length/u);
+    new KafkaEncoder().writeInt32(0).writeInt32(-1).toUint8Array()), /DeleteGroups response has a null results list/u);
   assert.throws(() => decodeListGroupsResponse(0,
-    new KafkaEncoder().writeInt16(0).writeInt32(-1).toUint8Array()), /collection length/u);
-  assert.throws(() => decodeDescribeGroupsRequest(0, nullClassicArray()), /collection length/u);
+    new KafkaEncoder().writeInt16(0).writeInt32(-1).toUint8Array()), /ListGroups response has a null group list/u);
+  assert.throws(() => decodeDescribeGroupsRequest(0, nullClassicArray()), /DescribeGroups request has a null group list/u);
   assert.throws(() => decodeDescribeGroupsResponse(0,
-    new KafkaEncoder().writeInt32(-1).toUint8Array()), /collection length/u);
+    new KafkaEncoder().writeInt32(-1).toUint8Array()), /DescribeGroups response has a null group list/u);
 });
 
 test('flexible group administration decoders reject null compact arrays', () => {
   const writeNullCompactArray = (encoder) => encoder.writeCompactNullableArray(null, () => {});
   assert.throws(() => decodeDeleteGroupsRequest(2,
-    writeNullCompactArray(new KafkaEncoder()).writeTaggedFields().toUint8Array()), /cannot be null/u);
+    writeNullCompactArray(new KafkaEncoder()).writeTaggedFields().toUint8Array()), /DeleteGroups request has a null group list/u);
   assert.throws(() => decodeDeleteGroupsResponse(2,
-    writeNullCompactArray(new KafkaEncoder().writeInt32(0)).writeTaggedFields().toUint8Array()), /cannot be null/u);
+    writeNullCompactArray(new KafkaEncoder().writeInt32(0)).writeTaggedFields().toUint8Array()), /DeleteGroups response has a null results list/u);
   assert.throws(() => decodeListGroupsResponse(3,
-    writeNullCompactArray(new KafkaEncoder().writeInt32(0).writeInt16(0)).writeTaggedFields().toUint8Array()), /cannot be null/u);
+    writeNullCompactArray(new KafkaEncoder().writeInt32(0).writeInt16(0)).writeTaggedFields().toUint8Array()), /ListGroups response has a null group list/u);
   assert.throws(() => decodeDescribeGroupsRequest(5,
-    writeNullCompactArray(new KafkaEncoder()).writeBoolean(false).writeTaggedFields().toUint8Array()), /cannot be null/u);
+    writeNullCompactArray(new KafkaEncoder()).writeBoolean(false).writeTaggedFields().toUint8Array()), /DescribeGroups request has a null group list/u);
   assert.throws(() => decodeDescribeGroupsResponse(5,
-    writeNullCompactArray(new KafkaEncoder().writeInt32(0)).writeTaggedFields().toUint8Array()), /cannot be null/u);
+    writeNullCompactArray(new KafkaEncoder().writeInt32(0)).writeTaggedFields().toUint8Array()), /DescribeGroups response has a null group list/u);
 });

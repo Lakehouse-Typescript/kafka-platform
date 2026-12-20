@@ -84,3 +84,27 @@ test('Avro validates and locates wrapped unions and nested schema objects', () =
   const infinite = parse({ type: record('Loop', [{ name: 'next', type: { type: 'Loop' } }]) });
   assert.throws(() => provider.validate(infinite), /no finite value/u);
 });
+
+test('Avro checks required and optional references for finite values', () => {
+  const node = (next) => ({
+    name: 'shop.Node', subject: 'nodes', version: 1, schemaType: 'AVRO', references: [],
+    schema: JSON.stringify({ type: 'record', name: 'Node', namespace: 'shop',
+      fields: [{ name: 'next', type: next }] }),
+  });
+  const parseWith = (schema, references) => provider.parse(JSON.stringify(schema), false, references);
+  const loop = node('Node');
+  for (const schema of ['shop.Node', { type: 'shop.Node' },
+    record('Envelope', [{ name: 'node', type: 'shop.Node' }])]) {
+    assert.throws(() => provider.validate(parseWith(schema, [loop])), /no finite value/u);
+  }
+  assert.doesNotThrow(() => provider.validate(parseWith(['null', 'shop.Node'], [loop])));
+  const finite = node(['null', 'Node']);
+  assert.doesNotThrow(() => provider.validate(parseWith({ type: 'shop.Node' }, [finite])));
+
+  const wrapper = {
+    name: 'shop.Wrapper', subject: 'wrappers', version: 1, schemaType: 'AVRO', references: [loop],
+    schema: JSON.stringify({ type: 'record', name: 'Wrapper', namespace: 'shop',
+      fields: [{ name: 'node', type: 'Node' }] }),
+  };
+  assert.throws(() => provider.validate(parseWith('shop.Wrapper', [wrapper])), /no finite value/u);
+});

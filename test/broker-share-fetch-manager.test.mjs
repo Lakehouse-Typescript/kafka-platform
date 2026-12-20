@@ -443,6 +443,42 @@ test('share fetch archives a skipped prefix without disturbing a later active lo
   ]);
 });
 
+test('share fetch preserves a lock when retention removes only its records', async (t) => {
+  const { topicId, log, manager, stateClient } = await createShareFixture(t, {
+    recordCount: 2,
+    recordLockDurationMs: 60_000,
+  });
+  const signal = new AbortController().signal;
+  const first = await manager.fetch(2, fetchRequest(topicId, {
+    maxRecords: 1,
+    batchSize: 1,
+    shareAcquireMode: 1,
+  }), 'connection', signal);
+  assert.equal(first.responses[0]?.partitions[0]?.acquiredRecords[0]?.firstOffset, 0n);
+
+  await log.advanceLogStartOffset(1n);
+  const next = await manager.fetch(2, fetchRequest(topicId, {
+    shareSessionEpoch: 1,
+    maxRecords: 1,
+    batchSize: 1,
+    shareAcquireMode: 1,
+  }), 'connection', signal);
+  assert.equal(next.responses[0]?.partitions[0]?.acquiredRecords[0]?.firstOffset, 1n);
+  const state = stateClient.readState({ groupId: 'share-orders', topicId, partition: 0 });
+  assert.ok(!state.stateBatches.some(({ firstOffset, lastOffset, deliveryState }) =>
+    firstOffset <= 0n && lastOffset >= 0n && deliveryState === 4));
+
+  const acknowledgement = await manager.acknowledge(2, {
+    groupId: 'share-orders',
+    memberId: 'reader-one',
+    shareSessionEpoch: 2,
+    topics: [{ topicId, partitions: [{ partitionIndex: 0, acknowledgementBatches: [
+      { firstOffset: 0n, lastOffset: 0n, acknowledgeTypes: [1] },
+    ] }] }],
+  });
+  assert.equal(acknowledgement.responses[0]?.partitions[0]?.errorCode, 0);
+});
+
 test('share fetch manager acknowledges typed ranges and recovers state failures', async (t) => {
   const { topicId, manager } = await createShareFixture(t, { recordCount: 3 });
   const signal = () => new AbortController().signal;
@@ -998,6 +1034,38 @@ test('share fetch respects in-flight limits and archives records after the deliv
   ]), [[0n, 0n, 4, 5]]);
 });
 
+test('share fetch retries delivery-limit archival after a state write fails', async (t) => {
+  for (const useDeadLetterQueue of [false, true]) {
+    const writes = [];
+    const entries = [];
+    const stateClient = {
+      readState: (identity) => ({ partition: identity.partition, errorCode: 0, errorMessage: null,
+        stateEpoch: 0, leaderEpoch: 0, startOffset: 0n,
+        stateBatches: [{ firstOffset: 0n, lastOffset: 0n, deliveryState: 0, deliveryCount: 5 }] }),
+      writeState(identity, update) {
+        writes.push(update.stateBatches.map(({ deliveryState }) => deliveryState));
+        return { partition: identity.partition, errorCode: writes.length === 1 ? 56 : 0, errorMessage: null };
+      },
+    };
+    const queue = useDeadLetterQueue ? {
+      isEnabledForGroup: () => true,
+      enqueue: async (entry) => {entries.push(entry);},
+      async close() {},
+    } : undefined;
+    const { topicId, manager } = await createShareFixture(t, { stateClient, deadLetterQueue: queue });
+    const fetch = (connection) => manager.fetch(2, fetchRequest(topicId), connection, new AbortController().signal);
+    const failed = await fetch('first');
+    assert.equal(failed.responses[0].partitions[0].errorCode, 56);
+    assert.equal(entries.length, 0);
+    const retried = await fetch('second');
+    assert.equal(retried.responses[0].partitions[0].errorCode, 0);
+    assert.deepEqual(retried.responses[0].partitions[0].acquiredRecords, []);
+    await Promise.all(manager.deadLetterQueueTasks);
+    assert.deepEqual(writes, useDeadLetterQueue ? [[3], [3], [4]] : [[4], [4]]);
+    assert.equal(entries.length, Number(useDeadLetterQueue));
+  }
+});
+
 test('share fetch returns empty when the partition log has no readable records', async (t) => {
   const { topicId, log, manager } = await createShareFixture(t);
   const originalFetch = log.fetch;
@@ -1235,4 +1303,111 @@ test('share fetch archives compacted offset gaps around an active lock', async (
   } finally {
     log.fetch = originalFetch;
   }
+});
+
+test('final share fetch returns acknowledgements and releases the session', async (t) => {
+  const { topicId, manager } = await createShareFixture(t, { recordCount: 2 });
+  const signal = new AbortController().signal;
+  const acquired = await manager.fetch(2, fetchRequest(topicId), 'connection', signal);
+  assert.deepEqual(acquired.responses[0].partitions[0].acquiredRecords,
+    [{ firstOffset: 0n, lastOffset: 1n, deliveryCount: 1 }]);
+  const final = await manager.fetch(2, fetchRequest(topicId, {
+    shareSessionEpoch: -1,
+    topics: [
+      { topicId, partitions: [
+        { partitionIndex: 0, acknowledgementBatches: [{ firstOffset: 0n, lastOffset: 0n, acknowledgeTypes: [1] }] },
+        { partitionIndex: 1, acknowledgementBatches: [] },
+      ] },
+      { topicId: 'AgICAgICAgICAgICAgICAg', partitions: [
+        { partitionIndex: 0, acknowledgementBatches: [{ firstOffset: 0n, lastOffset: 0n, acknowledgeTypes: [1] }] },
+      ] },
+    ],
+  }), 'connection', signal);
+  assert.equal(final.errorCode, 0);
+  assert.equal(final.responses.length, 2);
+  assert.equal(final.responses[0].partitions.length, 1);
+  assert.equal(final.responses[0].partitions[0].acknowledgeErrorCode, 0);
+  assert.equal(final.responses[1].partitions[0].acknowledgeErrorCode, 100);
+  assert.equal(manager.sessions.size, 0);
+  const next = await manager.fetch(2, fetchRequest(topicId), 'new-connection', signal);
+  assert.equal(next.responses[0].partitions[0].acquiredRecords[0].firstOffset, 1n);
+});
+
+test('a share fetch waiting on records reports an epoch advanced by another request', async (t) => {
+  const { topicId, manager } = await createShareFixture(t, { recordLockDurationMs: 10_000 });
+  const controller = new AbortController();
+  const first = await manager.fetch(2, fetchRequest(topicId), 'first', controller.signal);
+  assert.equal(first.responses[0].partitions[0].acquiredRecords[0].firstOffset, 0n);
+
+  const waiting = manager.fetch(2, fetchRequest(topicId, {
+    memberId: 'reader-two', maxWaitMs: 5_000, minBytes: 1,
+  }), 'second', controller.signal);
+  try {
+    const deadline = Date.now() + 2_000;
+    while (manager.shareStateWaiters.size === 0 && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 1));
+    }
+    assert.equal(manager.shareStateWaiters.size, 1);
+    const advanced = await manager.acknowledge(2, {
+      groupId: 'share-orders', memberId: 'reader-two', shareSessionEpoch: 1,
+      isRenewAck: false, topics: [],
+    });
+    assert.equal(advanced.errorCode, 0);
+    const released = await manager.acknowledge(2, {
+      groupId: 'share-orders', memberId: 'reader-one', shareSessionEpoch: 1,
+      isRenewAck: false, topics: [{ topicId, partitions: [{
+        partitionIndex: 0,
+        acknowledgementBatches: [{ firstOffset: 0n, lastOffset: 0n, acknowledgeTypes: [2] }],
+      }] }],
+    });
+    assert.equal(released.responses[0].partitions[0].errorCode, 0);
+    assert.equal((await waiting).errorCode, 123);
+  } finally {
+    controller.abort();
+    await waiting;
+  }
+});
+
+test('an invalid share fetch update leaves the previous session intact', async (t) => {
+  const { topicId, manager } = await createShareFixture(t, { recordLockDurationMs: 10_000 });
+  const signal = new AbortController().signal;
+  await manager.fetch(2, fetchRequest(topicId), 'connection', signal);
+  const session = [...manager.sessions.values()][0];
+  const runtime = [...manager.partitions.values()][0];
+  const previous = new Map(session.partitions);
+
+  const rejected = await manager.fetch(2, fetchRequest(topicId, {
+    shareSessionEpoch: 1,
+    topics: [{ topicId, partitions: [{ partitionIndex: 1, acknowledgementBatches: [] }] }],
+    forgottenTopicsData: [{ topicId, partitions: [0, -1] }],
+  }), 'connection', signal);
+
+  assert.equal(rejected.errorCode, 42);
+  assert.equal(session.epoch, 1);
+  assert.deepEqual(session.partitions, previous);
+  const final = await manager.fetch(2, fetchRequest(topicId, {
+    shareSessionEpoch: -1, topics: [],
+  }), 'connection', signal);
+  assert.equal(final.errorCode, 0);
+  assert.equal(runtime.locks.length, 0);
+});
+
+test('a failed share session replacement retains the original session and locks', async (t) => {
+  const { topicId, manager, stateClient } = await createShareFixture(t, { recordLockDurationMs: 10_000 });
+  const signal = new AbortController().signal;
+  await manager.fetch(2, fetchRequest(topicId), 'original', signal);
+  const session = [...manager.sessions.values()][0];
+  const runtime = [...manager.partitions.values()][0];
+  const writeState = stateClient.writeState.bind(stateClient);
+  stateClient.writeState = () => ({ errorCode: 15 });
+
+  const failed = await manager.fetch(2, fetchRequest(topicId), 'replacement', signal);
+  assert.equal(failed.errorCode, 15);
+  assert.equal([...manager.sessions.values()][0], session);
+  assert.equal(runtime.locks[0]?.memberId, 'reader-one');
+
+  stateClient.writeState = writeState;
+  const retried = await manager.fetch(2, fetchRequest(topicId), 'replacement', signal);
+  assert.equal(retried.errorCode, 0);
+  assert.equal(retried.responses[0].partitions[0].acquiredRecords[0].deliveryCount, 2);
 });

@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
+import { performance } from 'node:perf_hooks';
 import test from 'node:test';
 import { gunzipSync } from 'node:zlib';
 import { KafkaClient } from '../dist/client/kafka-client.js';
 import { KafkaClientTelemetryReporter } from '../dist/client/kafka-client-telemetry.js';
 import { KafkaProtocolError } from '../dist/errors.js';
-import { invalidRequest, telemetryTooLarge, throttlingQuotaExceeded, unknownSubscriptionId }
+import { invalidRecord, invalidRequest, telemetryTooLarge, throttlingQuotaExceeded, unknownSubscriptionId, unsupportedVersion }
   from '../dist/protocol/error-codes.js';
 
 const instanceId = 'AQEBAQEBAQEBAQEBAQEBAQ';
@@ -270,4 +271,393 @@ test('telemetry limits custom registrations and releases their slots', () => {
   remove();
   unregister.forEach((stop) => stop());
   reporter.stop();
+});
+
+test('fatal subscription responses resolve waiting telemetry IDs', async () => {
+  for (const errorCode of [invalidRequest, invalidRecord, unsupportedVersion]) {
+    const logs = [];
+    const reporter = new KafkaClientTelemetryReporter({
+      getSubscriptions: async () => subscription({ errorCode }),
+      push: async () => {throw new Error('Unexpected push');},
+      onLog: ({ message }) => logs.push(message),
+    });
+    const waiting = reporter.clientInstanceId(5_000);
+    reporter.start();
+    await reporter.inFlight;
+    assert.equal(await waiting, null);
+    assert.equal(reporter.disabled, true);
+    assert.ok(logs.some((message) => message.includes('subscription error')));
+    await reporter.terminate();
+  }
+});
+
+test('termination releases pending telemetry IDs while a subscription is in flight', async () => {
+  const request = Promise.withResolvers();
+  const logs = [];
+  const reporter = new KafkaClientTelemetryReporter({
+    getSubscriptions: () => request.promise,
+    push: async () => {throw new Error('Unexpected push');},
+    onLog: ({ message }) => logs.push(message),
+  });
+  const waiting = reporter.clientInstanceId(5_000);
+  reporter.start();
+  const termination = reporter.terminate();
+  try {
+    assert.equal(reporter.terminate(), termination);
+    const nextTurn = new Promise((resolve) => setImmediate(() => resolve('pending')));
+    assert.equal(await Promise.race([waiting, nextTurn]), null);
+  } finally {
+    request.reject(new Error('subscription unavailable'));
+    await termination;
+    reporter.stop();
+  }
+  assert.ok(logs.includes('Kafka client telemetry subscription refresh failed'));
+});
+
+test('telemetry resets counter deltas when subscription temporality changes', async () => {
+  let delta = true;
+  let count = 5;
+  const samples = [];
+  const reporter = new KafkaClientTelemetryReporter({
+    getSubscriptions: async () => subscription({ deltaTemporality: delta, requestedMetrics: ['app.'] }),
+    push: async (request) => {samples.push(metrics(request)[0]); return { throttleTimeMs: 0, errorCode: 0 };},
+  });
+  reporter.schedule = () => {};
+  reporter.registerMetric({ name: 'app.orders', type: 'counter', value: () => count });
+  reporter.start();
+  try {
+    await reporter.inFlight;
+    await reporter.pushMetrics(false);
+    count = 8;
+    delta = false;
+    await reporter.refreshSubscription();
+    await reporter.pushMetrics(false);
+    count = 10;
+    delta = true;
+    await reporter.refreshSubscription();
+    await reporter.pushMetrics(false);
+    assert.deepEqual(samples.map(({ value, temporality }) => [value, temporality]), [[5, 1], [8, 2], [10, 1]]);
+  } finally {reporter.stop();}
+});
+
+test('telemetry keeps observations made while a push is in flight', async () => {
+  for (const errorCode of [0, throttlingQuotaExceeded]) {
+    let release;
+    const gate = new Promise((resolve) => {release = resolve;});
+    const pushes = [];
+    const reporter = new KafkaClientTelemetryReporter({
+      getSubscriptions: async () => subscription(),
+      push: async (request) => {
+        pushes.push(metrics(request));
+        if (pushes.length === 1) {
+          await gate;
+          return { throttleTimeMs: 0, errorCode };
+        }
+        return { throttleTimeMs: 0, errorCode: 0 };
+      },
+    });
+    reporter.schedule = () => {};
+    const observe = (apiKey, durationMs, succeeded = true) => reporter.observeRequest({
+      apiKey, apiVersion: 1, brokerId: 2, requestBodyBytes: 10, responseBodyBytes: 20, durationMs, succeeded,
+    });
+    reporter.start();
+    try {
+      await reporter.inFlight;
+      observe(0, 7);
+      observe(1, 10);
+      observe(8, 12);
+      const pushing = reporter.pushMetrics(false);
+      assert.equal(pushes.length, 1);
+      observe(0, 2, false);
+      observe(1, 3);
+      observe(8, 4);
+      release();
+      await pushing;
+      await reporter.pushMetrics(false);
+      const values = new Map(pushes[1].map(({ name, value }) => [name, value]));
+      const expected = errorCode === 0
+        ? { count: 3, average: 3, max: 4, producer: 2, consumer: 3.5, fetch: 3, commit: 4 }
+        : { count: 6, average: 38 / 6, max: 12, producer: 4.5, consumer: 7.25, fetch: 6.5, commit: 8 };
+      assert.equal(values.get('kafka_platform.client.request.total'), expected.count);
+      assert.equal(values.get('kafka_platform.client.request.failure.total'), 1);
+      assert.equal(values.get('kafka_platform.client.request.duration.avg'), expected.average);
+      assert.equal(values.get('kafka_platform.client.request.duration.max'), expected.max);
+      assert.equal(values.get('org.apache.kafka.producer.node.request.latency.avg'), expected.producer);
+      assert.equal(values.get('org.apache.kafka.consumer.node.request.latency.avg'), expected.consumer);
+      assert.equal(values.get('org.apache.kafka.consumer.fetch.manager.fetch.latency.avg'), expected.fetch);
+      assert.equal(values.get('org.apache.kafka.consumer.coordinator.commit.latency.avg'), expected.commit);
+    } finally {
+      release();
+      reporter.stop();
+    }
+  }
+});
+
+test('telemetry retries failed pushes without losing counter deltas', async () => {
+  const pushes = [];
+  const logs = [];
+  const reporter = new KafkaClientTelemetryReporter({
+    getSubscriptions: async () => subscription({requestedMetrics: ['app.']}),
+    async push(request) {
+      pushes.push({terminating: request.terminating, samples: metrics(request)});
+      if (pushes.length === 1) {throw new Error('temporarily unavailable');}
+      return {throttleTimeMs: 0, errorCode: 0};
+    },
+    onLog: ({message}) => logs.push(message),
+  });
+  const runScheduled = captureSchedule(reporter);
+  let count = 4;
+  reporter.registerMetric({name: 'app.orders', type: 'counter', value: () => count});
+  reporter.start();
+  try {
+    await reporter.inFlight;
+    await runScheduled();
+    assert.equal(await runScheduled(), 20);
+    count = 7;
+    await reporter.terminate();
+    assert.deepEqual(pushes.map(({terminating, samples}) => [terminating, samples[0].value]),
+      [[false, 4], [false, 4], [true, 3]]);
+    assert.ok(logs.includes('Kafka client telemetry push failed'));
+  } finally {reporter.stop();}
+});
+
+test('telemetry shutdown reports encoding failures and completes', async (t) => {
+  const logs = [];
+  const failure = new Error('encoding unavailable');
+  const reporter = new KafkaClientTelemetryReporter({
+    getSubscriptions: async () => subscription({requestedMetrics: ['app.']}),
+    push: async () => {throw new Error('Unexpected push');},
+    onLog: (entry) => logs.push(entry),
+  });
+  reporter.schedule = () => {};
+  reporter.start();
+  try {
+    await reporter.inFlight;
+    t.mock.method(reporter, 'encodePayload', () => {throw failure;});
+    await reporter.terminate();
+    assert.ok(logs.some(({ message, cause }) => message === 'Kafka final client telemetry push failed' && cause === failure));
+    await reporter.terminate();
+  } finally {reporter.stop();}
+});
+
+test('telemetry logs unexpected background failures', async (t) => {
+  const logs = [];
+  const failure = new Error('background operation failed');
+  const reporter = new KafkaClientTelemetryReporter({
+    getSubscriptions: async () => subscription(), push: async () => ({throttleTimeMs: 0, errorCode: 0}),
+    onLog: (entry) => logs.push(entry),
+  });
+  t.mock.method(reporter, 'refreshSubscription', async () => {throw failure;});
+  reporter.start();
+  try {
+    await reporter.inFlight;
+    assert.ok(logs.some(({ message, cause }) => message === 'Kafka client telemetry operation failed' && cause === failure));
+  } finally {reporter.stop();}
+});
+
+test('telemetry preserves duration samples when only request counts are subscribed', async () => {
+  let requestedMetrics = ['kafka_platform.client.request.total'];
+  const pushes = [];
+  const reporter = new KafkaClientTelemetryReporter({
+    getSubscriptions: async () => subscription({ requestedMetrics }),
+    push: async (request) => {pushes.push(metrics(request)); return { throttleTimeMs: 0, errorCode: 0 };},
+  });
+  reporter.schedule = () => {};
+  reporter.start();
+  try {
+    await reporter.inFlight;
+    const observe = (durationMs) => reporter.observeRequest({
+      apiKey: 0, apiVersion: 1, requestBodyBytes: 0, responseBodyBytes: 0, durationMs, succeeded: true,
+    });
+    observe(2);
+    observe(6);
+    await reporter.pushMetrics(false);
+    requestedMetrics = ['kafka_platform.client.request.duration.'];
+    await reporter.refreshSubscription();
+    observe(4);
+    await reporter.pushMetrics(false);
+    assert.deepEqual(pushes[0].map(({ name, value }) => [name, value]), [['kafka_platform.client.request.total', 2]]);
+    assert.deepEqual(pushes[1].map(({ name, value }) => [name, value]), [
+      ['kafka_platform.client.request.duration.avg', 4], ['kafka_platform.client.request.duration.max', 6],
+    ]);
+    await reporter.pushMetrics(false);
+    assert.deepEqual(pushes[2].map(({ value }) => value), [0, 0]);
+  } finally {reporter.stop();}
+});
+
+test('invalid timing observations do not contaminate telemetry', async () => {
+  const pushes = [];
+  const reporter = new KafkaClientTelemetryReporter({
+    getSubscriptions: async () => subscription({ deltaTemporality: false }),
+    push: async (request) => {pushes.push(metrics(request)); return { throttleTimeMs: 0, errorCode: 0 };},
+  });
+  reporter.schedule = () => {};
+  reporter.start();
+  try {
+    await reporter.inFlight;
+    for (const duration of [-1, Number.NaN, Infinity, -Infinity, 0, 6]) {
+      reporter.observeProducerQueueTime(duration);
+      reporter.observeProducerThrottleTime(duration);
+      reporter.observeConsumerRebalanceLatency(duration);
+    }
+    await reporter.pushMetrics(false);
+    const value = (name) => pushes[0].find((metric) => metric.name === name)?.value;
+    for (const name of ['org.apache.kafka.producer.record.queue.time',
+      'org.apache.kafka.producer.produce.throttle.time',
+      'org.apache.kafka.consumer.coordinator.rebalance.latency']) {
+      assert.equal(value(name + '.avg'), 3);
+      assert.equal(value(name + '.max'), 6);
+    }
+    assert.equal(value('org.apache.kafka.consumer.coordinator.rebalance.latency.total'), 6);
+  } finally {reporter.stop();}
+});
+
+test('telemetry fits encoded metrics within the subscription byte limit', async () => {
+  for (const compression of [[], [1]]) {
+    let sent;
+    const reporter = new KafkaClientTelemetryReporter({
+      getSubscriptions: async () => subscription({ acceptedCompressionTypes: compression, telemetryMaxBytes: 180 }),
+      push: async (request) => {sent = request; return { throttleTimeMs: 0, errorCode: 0 };},
+    });
+    reporter.schedule = () => {};
+    for (let index = 0; index < 20; index++) {
+      reporter.registerMetric({ name: `app.metric${index}`, type: 'gauge', value: () => index });
+    }
+    reporter.start();
+    try {
+      await reporter.inFlight;
+      await reporter.pushMetrics(false);
+      assert.ok(sent.metrics.byteLength <= 180);
+      assert.equal(sent.compressionType, compression.length ? 1 : 0);
+      const count = metrics(sent).length;
+      assert.ok(count > 0 && count < 20);
+    } finally {reporter.stop();}
+  }
+});
+
+test('compressed telemetry handles a limit smaller than an empty payload', async () => {
+  const pushes = [];
+  const logs = [];
+  const reporter = new KafkaClientTelemetryReporter({
+    getSubscriptions: async () => subscription({ acceptedCompressionTypes: [1], telemetryMaxBytes: 0 }),
+    push: async (request) => {
+      pushes.push(request);
+      return { throttleTimeMs: 0, errorCode: telemetryTooLarge };
+    },
+    onLog: ({ message }) => logs.push(message),
+  });
+  reporter.schedule = () => {};
+  reporter.start();
+  try {
+    await reporter.inFlight;
+    await reporter.pushMetrics(false);
+    assert.equal(pushes[0].compressionType, 0);
+    assert.equal(pushes[0].metrics.byteLength, 0);
+    assert.equal(reporter.disabled, true);
+    assert.ok(logs.some((message) => message.includes('empty client telemetry payload')));
+  } finally {reporter.stop();}
+});
+
+test('connection creation rates expire independently of their cumulative totals', async () => {
+  let now = 0;
+  const originalNow = Object.getOwnPropertyDescriptor(performance, 'now');
+  Object.defineProperty(performance, 'now', { configurable: true, value: () => now });
+  const pushes = [];
+  const reporter = new KafkaClientTelemetryReporter({
+    getSubscriptions: async () => subscription({ deltaTemporality: false }),
+    push: async (request) => {pushes.push(metrics(request)); return { throttleTimeMs: 0, errorCode: 0 };},
+  });
+  reporter.schedule = () => {};
+  reporter.start();
+  try {
+    await reporter.inFlight;
+    for (let index = 0; index < 129; index++) {reporter.observeConnectionCreation('producer');}
+    reporter.observeConnectionCreation('consumer');
+    now = 60_000;
+    await reporter.pushMetrics(false);
+    now = 60_500;
+    reporter.observeConnectionCreation('producer');
+    now = 61_500;
+    await reporter.pushMetrics(false);
+    const value = (push, name) => pushes[push].find((metric) => metric.name === name)?.value;
+    const producer = 'org.apache.kafka.producer.connection.creation';
+    const consumer = 'org.apache.kafka.consumer.connection.creation';
+    assert.equal(value(0, producer + '.rate'), 0);
+    assert.equal(value(0, producer + '.total'), 129);
+    assert.equal(value(1, producer + '.rate'), 1);
+    assert.equal(value(1, producer + '.total'), 130);
+    assert.equal(value(1, consumer + '.rate'), 0);
+    assert.equal(value(1, consumer + '.total'), 1);
+  } finally {
+    reporter.stop();
+    if (originalNow) {Object.defineProperty(performance, 'now', originalNow);}
+    else {delete performance.now;}
+  }
+});
+
+test('telemetry replaces and clears scheduled work on shutdown or disable', async (t) => {
+  const clear = t.mock.method(globalThis, 'clearTimeout');
+  for (const finish of ['stop', 'terminate', 'disable']) {
+    let response = subscription({ requestedMetrics: [], pushIntervalMs: 60_000 });
+    const reporter = new KafkaClientTelemetryReporter({
+      getSubscriptions: async () => response,
+      push: async () => {throw new Error('Unexpected push');},
+      onLog: () => {},
+    });
+    reporter.start();
+    try {
+      await reporter.inFlight;
+      const first = reporter.timer;
+      assert.ok(first);
+      assert.equal(first.hasRef(), false);
+      await reporter.refreshSubscription();
+      const second = reporter.timer;
+      assert.notEqual(second, first);
+      assert.ok(clear.mock.calls.some(({ arguments: args }) => args[0] === first));
+      if (finish === 'disable') {
+        response = subscription({ errorCode: invalidRequest });
+        await reporter.refreshSubscription();
+        assert.equal(reporter.disabled, true);
+      } else {
+        await reporter[finish]();
+      }
+      assert.equal(reporter.timer, undefined);
+      assert.ok(clear.mock.calls.some(({ arguments: args }) => args[0] === second));
+    } finally {reporter.stop();}
+  }
+});
+
+test('stopping telemetry while a subscription is in flight does not schedule a push', async () => {
+  let complete;
+  let pushes = 0;
+  const reporter = new KafkaClientTelemetryReporter({
+    getSubscriptions: () => new Promise((resolve) => {complete = resolve;}),
+    push: async () => {pushes += 1; return {throttleTimeMs: 0, errorCode: 0};},
+  });
+  reporter.start();
+  const pending = reporter.inFlight;
+  reporter.stop();
+  complete(subscription());
+  await pending;
+  assert.equal(reporter.timer, undefined);
+  assert.equal(pushes, 0);
+});
+
+test('a telemetry ID wait expires without stopping the reporter', async () => {
+  const reporter = new KafkaClientTelemetryReporter({
+    getSubscriptions: async () => subscription(),
+    push: async () => ({ throttleTimeMs: 0, errorCode: 0 }),
+  });
+  let keepAlive;
+  try {
+    const hold = new Promise((resolve) => {keepAlive = setTimeout(resolve, 100);});
+    assert.equal(await reporter.clientInstanceId(5), null);
+    await hold;
+    reporter.start();
+    await reporter.inFlight;
+    assert.equal(await reporter.clientInstanceId(), instanceId);
+  } finally {
+    clearTimeout(keepAlive);
+    reporter.stop();
+  }
 });

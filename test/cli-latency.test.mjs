@@ -38,6 +38,14 @@ async function workspace(t) {
   return root;
 }
 
+test('latency command requires a complete workload', async () => {
+  for (const args of [['--topic', 'orders'], ['--bootstrap-server', 'localhost:9092', '--topic', 'orders']]) {
+    const result = await run(args);
+    assert.equal(result.code, 1);
+    assert.match(result.stderr, /--bootstrap-server, --topic, --num-records, --producer-acks, and --record-size are required/u);
+  }
+});
+
 test('latency command measures existing, newly created and transactional topics', { timeout: 90_000 }, async (t) => {
   const root = await workspace(t);
   const config = join(root, 'transaction.properties');
@@ -58,6 +66,9 @@ test('latency command measures existing, newly created and transactional topics'
   const legacy = await run(['localhost:9092', 'orders', '1', '1', '4']);
   assert.equal(legacy.code, 0, legacy.stderr);
   assert.match(legacy.stdout, /Positional arguments are accepted[\s\S]*Avg latency:/u);
+  const configuredLegacy = await run(['localhost:9092', 'orders', '1', 'all', '4', config]);
+  assert.equal(configuredLegacy.code, 0, configuredLegacy.stderr);
+  assert.match(configuredLegacy.stdout, /Positional arguments are accepted[\s\S]*Avg latency:/u);
   const optional = await run([...base.slice(0, 10), '--record-key-size', '--num-headers']);
   assert.equal(optional.code, 0, optional.stderr);
 });
@@ -68,9 +79,12 @@ test('latency command reports mismatched records and cleans up after failures', 
   await writeFile(config, 'transactional.id=latency-tx\nenable.idempotence=true\n');
   const cases = [
     ['wrong-value', /value does not match/u],
+    ['wrong-value-length', /value does not match/u],
     ['wrong-key', /key does not match/u],
+    ['wrong-key-bytes', /key does not match/u],
     ['wrong-header-count', /different number of headers/u],
     ['wrong-header', /header 0 does not match/u],
+    ['wrong-header-value', /header 0 does not match/u],
     ['extra-record', /Only one result was expected/u],
     ['poll-timeout', /poll\(\) timed out/u],
     ['create-error', /topic creation failed/u],

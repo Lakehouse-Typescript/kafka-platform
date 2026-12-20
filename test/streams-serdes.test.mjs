@@ -148,3 +148,30 @@ test('Streams sources and global tables pass record headers to deserializers', a
   assert.deepEqual(calls.filter(({ operation }) => operation === 'deserialize')
     .map(({ kind, headers: received }) => [kind, received]), [['key', headers], ['value', headers]]);
 });
+
+test('Streams sinks validate extracted topics and partitioner results', async () => {
+  const records = [{ key: 'k', value: 'v', timestamp: 1n, headers: [] }];
+  const calls = [];
+  const branch = { sinkTopic: 'orders', sinkKeySerde: trackingSerde(calls, 'key'),
+    sinkValueSerde: trackingSerde(calls, 'value') };
+  for (const topic of ['', '  ', null, 42]) {
+    await assert.rejects(serializeKafkaStreamsBranchSink({ ...branch, sinkTopicExtractor: async () => topic },
+      records, null, runtime()), /topic extractor must return a non-empty topic/u);
+  }
+  await assert.rejects(serializeKafkaStreamsBranchSink({ ...branch, sinkTopic: ' ' }, records, null, runtime()),
+    /topic extractor must return a non-empty topic/u);
+  for (const [partitions, message] of [
+    [1, /partitioner must return an array or null/u], [[-1], /invalid partition -1/u],
+    [[3], /invalid partition 3/u], [[0.5], /invalid partition 0.5/u],
+  ]) {
+    await assert.rejects(serializeKafkaStreamsBranchSink({ ...branch, sinkPartitioner: () => partitions },
+      records, null, runtime()), message);
+  }
+  const internal = { ...branch, internalSink: true, sinkTopic: 'repartition' };
+  const batches = await serializeKafkaStreamsBranchSink(internal, records, null, runtime({
+    repartitionTopics: [{ name: 'repartition', partitioner: (_topic, _key, _value, _headers, count) => [count - 1] }],
+    repartitionPartitionCounts: new Map([['repartition', 2]]),
+    partitionCountForTopic: async () => {assert.fail('repartition count is already known');},
+  }));
+  assert.deepEqual(batches.map(({ topic, messages }) => [topic, messages[0].partition]), [['app-repartition', 1]]);
+});

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { KafkaStreamsBuilder, kafkaStreamsLongSerde, kafkaStreamsStringSerde } from '../dist/streams/index.js';
+import { KafkaStreamsBuilder, KafkaStreamsTimeWindows, kafkaStreamsLongSerde, kafkaStreamsStringSerde } from '../dist/streams/index.js';
 import {
   createKafkaStreamsGroupTopologyDescription, createKafkaStreamsSubtopologyMapping,
 } from '../dist/streams/streams-group-runtime.js';
@@ -69,4 +69,24 @@ test('topology descriptions preserve shared branches, table stores, and global s
   assert.deepEqual(global.source.sourceTopics, ['physical-catalog']);
   assert.deepEqual(global.source.successors, [global.processor.name]);
   assert.deepEqual(global.processor.stores, ['catalog-store']);
+});
+
+test('topology descriptions name stream, table, window and global join processors', () => {
+  const builder = new KafkaStreamsBuilder();
+  const stream = builder.stream('orders', strings);
+  stream.map((record) => record).flatMap((record) => [record]).peek(() => {}).foreach(() => {});
+  const branches = stream.split({ prefix: 'route-' }).branch(() => true, { name: 'match' }).defaultBranch({ name: 'other' });
+  for (const [name, branch] of branches) { branch.to(name); }
+  stream.groupByKey().windowedBy(KafkaStreamsTimeWindows.ofSizeWithNoGrace(10))
+    .count({ storeName: 'window-counts' }).toStream().to('counts');
+  builder.table('prices', strings).filter(() => true, { storeName: 'filtered-prices' }).toStream().to('prices-out');
+  const global = builder.globalTable('catalog', { ...strings, storeName: 'catalog-store' });
+  stream.join(global, () => 'key', (_key, _lookup, value) => value).to('joined');
+  const topology = builder.build();
+  const description = createKafkaStreamsGroupTopologyDescription(topology, createKafkaStreamsSubtopologyMapping(topology), (name) => name);
+  const names = description.subtopologies.flatMap(({ nodes }) => nodes.map(({ name }) => name));
+  for (const prefix of ['KSTREAM-MAP', 'KSTREAM-FLATMAP', 'KSTREAM-PEEK', 'KSTREAM-FOREACH', 'KSTREAM-BRANCH',
+    'KSTREAM-WINDOWED-AGGREGATE', 'KTABLE-TRANSFORM', 'KSTREAM-GLOBALTABLE-JOIN']) {
+    assert.ok(names.some((name) => name.startsWith(prefix + '-')), prefix);
+  }
 });

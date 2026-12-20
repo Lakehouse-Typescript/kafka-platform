@@ -6,6 +6,25 @@ import { join } from 'node:path';
 import { encodeRecordBatch } from '../../dist/protocol/produce.js';
 import { KafkaPartitionLog } from '../../dist/storage/partition-log.js';
 
+test('reads interrupted by close release their resources', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'kafka-close-reads-'));
+  const options = { topic: 'orders', partition: 0, maxBatchBytes: 1_000_000, path: join(root, 'orders.log') };
+  const log = await KafkaPartitionLog.open(options);
+  t.after(async () => {await log.close(); await rm(root, { recursive: true, force: true });});
+  await log.append(encodeRecordBatch([{ value: 'first', timestamp: 100 }], options.maxBatchBytes));
+  await log.advanceHighWatermark(1n);
+  const reads = Promise.allSettled([
+    log.fetch(0n, options.maxBatchBytes), log.findOffsetByTimestamp(0n), log.findOffsetByMaxTimestamp(),
+    log.withCompletedRemoteLogSegments(async () => assert.fail('closed log was exported')),
+  ]);
+  const closing = log.close();
+  for (const result of await reads) {
+    assert.equal(result.status, 'rejected');
+    assert.match(result.reason.message, /closed/u);
+  }
+  await closing;
+});
+
 test('reads wait for a closed source log to redirect to its replacement', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'kafka-redirect-reads-'));
   const options = { topic: 'orders', partition: 0, maxBatchBytes: 1_000_000, logSegmentBytes: 100 };
@@ -29,11 +48,18 @@ test('reads wait for a closed source log to redirect to its replacement', async 
     source.findOffsetByMaxTimestamp(target.logEndOffset),
     source.withCompletedRemoteLogSegments(async (segment) => {segments.push(segment.baseOffset);}),
   ]);
+  const checkpoint = source.checkpointHighWatermark();
   let resolved = false;
   void reads.then(() => {resolved = true;});
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(resolved, false);
   source.finishRedirect(target);
+  assert.equal(source.localLogStartOffset, target.localLogStartOffset);
+  assert.equal(source.localLogSizeBytes, target.localLogSizeBytes);
+  const remoteSegments = [{ baseOffset: 0n, endOffset: 1n }];
+  assert.equal(source.localLogSizeBytesNotInRemoteSegments(remoteSegments),
+    target.localLogSizeBytesNotInRemoteSegments(remoteSegments));
+  await checkpoint;
   const [fetched, timestamp, maximum, segmentCount] = await reads;
   assert.deepEqual(fetched, await target.fetch(0n, 1_000_000));
   assert.deepEqual(timestamp, await target.findOffsetByTimestamp(200n));

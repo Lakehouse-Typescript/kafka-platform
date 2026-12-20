@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { KafkaProtocolError } from '../dist/errors.js';
 import { KafkaStreamsBuilder, kafkaStreamsStringSerde } from '../dist/streams/index.js';
+import { KafkaStreamsMetricsRegistry } from '../dist/streams/streams-metrics.js';
 import {
   createKafkaStreamsProcessorBindings, KafkaStreamsProcessorRuntime, resolveKafkaStreamsStateDirectory,
   validateKafkaStreamsApplicationId, validateKafkaStreamsProcessingGuarantee, validateKafkaStreamsReplicationFactor,
@@ -27,10 +28,101 @@ function runtimeFor(directory, factory, stateValues = new Map(), options = {}) {
   }
   const punctuation = [];
   const runtime = new KafkaStreamsProcessorRuntime('app', stateValues, bindings, { 'custom.setting': 'yes' },
-    { 'runtime.setting': true }, directory, {}, options.globalStoreRuntime ?? {}, () => true,
+    { 'runtime.setting': true }, directory, options.metrics ?? {}, options.globalStoreRuntime ?? {}, () => true,
     { recordTaskPunctuation: (...args) => punctuation.push(args) });
   return { runtime, operation: bindings[0].operation, stateValues, punctuation };
 }
+
+test('processor context exposes task identity, clocks, serdes and isolated record metadata', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'kafka-processor-context-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const metrics = new KafkaStreamsMetricsRegistry({});
+  const observed = [];
+  const upstream = { topic: 'upstream', partition: 2, offset: 8n, leaderEpoch: 3 };
+  let context;
+  const { runtime, operation } = runtimeFor(directory, () => ({
+    init(ctx) {
+      context = ctx;
+      assert.equal(ctx.applicationId, 'app');
+      assert.equal(ctx.taskId().toString(), '0_0');
+      assert.equal(ctx.stateDir(), join(directory, 'app', '0_0'));
+      assert.equal(ctx.currentStreamTimeMs(), -1n);
+      assert.equal(ctx.currentSystemTimeMs(), 1000n);
+      assert.equal(ctx.keySerde(), serde);
+      assert.equal(ctx.valueSerde(), serde);
+      assert.equal(ctx.metrics(), metrics);
+      ctx.schedule(1002n, 5n, 'wall_clock_time', () => {
+        assert.equal(ctx.recordMetadata(), null);
+        assert.deepEqual(ctx.headers(), []);
+        assert.equal(ctx.currentStreamTimeMs(), 12n);
+        assert.equal(ctx.currentSystemTimeMs(), 1005n);
+      });
+    },
+    process(record) {
+      observed.push(context.recordMetadata());
+      assert.equal(context.currentStreamTimeMs(), 12n);
+      const headers = context.headers();
+      assert.notEqual(headers, record.headers);
+      assert.notEqual(headers[0].value, record.headers[0].value);
+      headers[0].value[0] = 9;
+      assert.equal(record.headers[0].value[0], 1);
+    },
+  }), new Map(), { metrics });
+  const batches = new Map();
+  runtime.updateSystemTime(1000n);
+  await runtime.syncAssignment(assignment);
+  await runtime.initializeAssigned(assignment, batches);
+  runtime.advanceStreamTime('orders', 0, 12n, batches);
+  runtime.advanceStreamTime('orders', 0, 4n, batches);
+  const record = { key: 'key', value: 'value', timestamp: 4n, headers: [{ key: 'h', value: Uint8Array.of(1) }] };
+  await runtime.process(operation, [{ ...record, recordContext: upstream },
+    { ...record, recordContext: null }, record], source, batches, 0);
+  await runtime.process(operation, [record], source, batches, 0, false);
+  assert.deepEqual(observed, [upstream, null, source, null]);
+  assert.deepEqual(await runtime.punctuateWallClock(1005n, batches, 0, assignment), []);
+  assert.equal(context.recordMetadata(), null);
+  await runtime.close();
+});
+
+test('pending stream punctuation follows the assigned partition and last record source', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'kafka-processor-punctuation-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const ticks = [];
+  const { runtime, operation } = runtimeFor(directory, () => ({
+    init(ctx) {
+      ctx.schedule(10n, 'stream_time', (timestamp) => {
+        assert.equal(ctx.recordMetadata(), null);
+        ticks.push(timestamp);
+        ctx.forward({ key: 'tick', value: String(timestamp), timestamp, headers: [] });
+      });
+    },
+    process() {},
+  }));
+  const batches = new Map();
+  await runtime.syncAssignment(assignment);
+  await runtime.initializeAssigned(assignment, batches);
+  await runtime.punctuatePendingStreamTime(0, source, batches, 0);
+  assert.deepEqual(runtime.drainStreamTimePunctuations(), []);
+
+  runtime.advanceStreamTime('orders', 0, 12n, batches);
+  await runtime.punctuatePendingStreamTime(0, { ...source, topic: 'other' }, batches, 0);
+  await runtime.punctuatePendingStreamTime(1, source, batches, 0);
+  await runtime.punctuatePendingStreamTime(0, source, batches, 0);
+  const first = runtime.drainStreamTimePunctuations(assignment);
+  assert.equal(first.length, 1);
+  assert.equal(first[0].source, source);
+  assert.deepEqual(first[0].records.map(({ value }) => value), ['12']);
+
+  await runtime.process(operation, [{ key: 'a', value: 'v', timestamp: 12n, headers: [] }], source, batches, 0);
+  runtime.advanceStreamTime('orders', 0, 25n, batches);
+  await runtime.punctuatePendingStreamTime(0, { ...source, offset: 5n }, batches, 0);
+  assert.deepEqual(runtime.drainStreamTimePunctuations(1), []);
+  const second = runtime.drainStreamTimePunctuations(0);
+  assert.equal(second[0].source, source);
+  assert.deepEqual(ticks, [12n, 25n]);
+  assert.deepEqual(runtime.drainStreamTimePunctuations(), []);
+  await runtime.close();
+});
 
 test('processor state, metadata and punctuation follow task lifecycle', async (t) => {
   const directory = await mkdtemp(join(tmpdir(), 'kafka-processor-'));
@@ -84,6 +176,7 @@ test('processor state, metadata and punctuation follow task lifecycle', async (t
   const wall = await runtime.punctuateWallClock(1000n, batches, 0, assignment);
   assert.equal(wall[0].records[0].key, 'wall');
   cancelled.cancel();
+  cancelled.cancel();
   assert.equal(runtime.hasDueWallClockPunctuation(2000n), false);
   assert.ok(punctuation.length >= 2);
   assert.ok(batches.size >= 1);
@@ -116,6 +209,73 @@ test('processor initialization failures close the supplier and validate configur
   assert.throws(() => validateKafkaStreamsProcessingGuarantee('other'), KafkaProtocolError);
   assert.throws(() => validateKafkaStreamsReplicationFactor(0, 'store'), KafkaProtocolError);
   validateKafkaStreamsReplicationFactor(-1, 'store');
+});
+
+test('wall clock punctuation follows assigned tasks and closes every processor after a failure', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'kafka-processor-task-close-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const ticks = [];
+  const closed = [];
+  const failure = new Error('first task close failed');
+  const { runtime } = runtimeFor(directory, () => {
+    let task;
+    return {
+      init(ctx) {
+        task = ctx.taskId().toString();
+        ctx.schedule(task === '0_0' ? 1000n : 2000n, 10n, 'wall_clock_time', () => ticks.push(task));
+      },
+      process() {},
+      close() {closed.push(task); throw task === '0_0' ? failure : new Error('second task close failed');},
+    };
+  });
+  const partitions = [0, 1].map((partition) => ({ topic: 'orders', partition }));
+  const batches = new Map();
+  runtime.updateSystemTime(1000n);
+  await runtime.syncAssignment(partitions);
+  await runtime.initializeAssigned(partitions, batches);
+  assert.equal(runtime.hasDueWallClockPunctuation(1000n, [partitions[1]]), false);
+  assert.deepEqual(await runtime.punctuateWallClock(1000n, batches, 0, [partitions[1]]), []);
+  assert.deepEqual(ticks, []);
+  assert.equal(runtime.hasDueWallClockPunctuation(1000n, [partitions[0]]), true);
+  await runtime.punctuateWallClock(1000n, batches, 0, [partitions[0]]);
+  assert.deepEqual(ticks, ['0_0']);
+  await assert.rejects(runtime.close(), (error) => error === failure);
+  assert.deepEqual(closed, ['0_0', '0_1']);
+  await runtime.close();
+});
+
+test('processor store iteration rejects an undecodable restored key', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'kafka-processor-restored-key-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const storeSerde = {
+    serialize: (value) => serde.serialize(value),
+    deserialize: (bytes) => bytes?.[0] === 0xff ? null : serde.deserialize(bytes),
+  };
+  let store;
+  const { runtime, operation, stateValues } = runtimeFor(directory, () => ({
+    init(ctx) {store = ctx.getStateStore('orders-store');},
+    process() {assert.throws(() => store.all(), /has invalid state/u);},
+  }), new Map(), { storeSerde });
+  stateValues.get('orders-store').get(0).set('ff', { value: 'restored', timestamp: 1n });
+  await runtime.syncAssignment(assignment);
+  await runtime.initializeAssigned(assignment, new Map());
+  await runtime.process(operation, [{ key: 'k', value: 'v', timestamp: 2n, headers: [] }], source, new Map(), 0);
+  await runtime.close();
+});
+
+test('processor runtime rejects invalid supplier results and application configuration', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'kafka-processor-supplier-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  for (const processor of [null, {}, { process: 'invalid' }]) {
+    const { runtime } = runtimeFor(directory, () => processor);
+    await runtime.syncAssignment(assignment);
+    await assert.rejects(runtime.initializeAssigned(assignment, new Map()), /supplier must return an object with process/u);
+    await runtime.close();
+  }
+  for (const config of [null, [], 'invalid']) {
+    assert.throws(() => new KafkaStreamsProcessorRuntime('app', new Map(), [], config, {}, directory, {}, {},
+      () => true, { recordTaskPunctuation() {} }), /applicationConfig must be a property record/u);
+  }
 });
 
 test('processor contexts validate punctuation, store access, and serialization', async (t) => {
@@ -176,4 +336,55 @@ test('processor contexts validate punctuation, store access, and serialization',
     await runtime.close();
     assert.throws(() => context.schedule(1n, 'stream_time', () => {}), /after close/u);
   }
+});
+
+test('processor stream time rejects invalid restored state and failed serialization', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'kafka-processor-stream-time-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const timeKey = Buffer.from(serde.serialize('__kafka_platform_stream_time__')).toString('hex');
+
+  function setup(storeOverrides = {}) {
+    const { operation, stateValues } = runtimeFor(directory, () => ({ process() {} }));
+    const originalStore = operation.streamTimeStores[0];
+    const timeStore = { ...originalStore, ...storeOverrides };
+    const modifiedOperation = { ...operation, streamTimeStores: [timeStore] };
+    const runtime = new KafkaStreamsProcessorRuntime('app', stateValues, [{
+      operation: modifiedOperation, subtopologyId: 0, sourceTopics: ['orders'],
+    }], {}, {}, directory, {}, {}, () => true, { recordTaskPunctuation() {} });
+    return { runtime, values: stateValues.get(timeStore.name).get(0), stateValues, timeStore };
+  }
+
+  const invalidKey = setup({ keySerde: { serialize: () => null } });
+  await invalidKey.runtime.syncAssignment(assignment);
+  await assert.rejects(invalidKey.runtime.initializeAssigned(assignment, new Map()), /serialized its key to null/u);
+  await invalidKey.runtime.close();
+
+  const invalidState = setup();
+  invalidState.values.set(timeKey, { value: 'bad', timestamp: 2n });
+  await invalidState.runtime.syncAssignment(assignment);
+  await assert.rejects(invalidState.runtime.initializeAssigned(assignment, new Map()), /has invalid state/u);
+  await invalidState.runtime.close();
+
+  let keyCalls = 0;
+  const invalidWriteKey = setup({ keySerde: {
+    serialize: (key) => ++keyCalls === 1 ? serde.serialize(key) : null,
+  } });
+  await invalidWriteKey.runtime.syncAssignment(assignment);
+  await invalidWriteKey.runtime.initializeAssigned(assignment, new Map());
+  assert.throws(() => invalidWriteKey.runtime.advanceStreamTime('orders', 0, 3n, new Map()), /serialized its key to null/u);
+  await invalidWriteKey.runtime.close();
+
+  const invalidWriteValue = setup({ valueSerde: { serialize: () => null } });
+  await invalidWriteValue.runtime.syncAssignment(assignment);
+  await invalidWriteValue.runtime.initializeAssigned(assignment, new Map());
+  assert.throws(() => invalidWriteValue.runtime.advanceStreamTime('orders', 0, 3n, new Map()), /serialized its time to null/u);
+  await invalidWriteValue.runtime.close();
+
+  const missingStore = setup();
+  missingStore.stateValues.get(missingStore.timeStore.name).delete(0);
+  await missingStore.runtime.syncAssignment(assignment);
+  await missingStore.runtime.initializeAssigned(assignment, new Map());
+  missingStore.runtime.advanceStreamTime('orders', 0, 3n, new Map());
+  assert.equal(missingStore.runtime.getTaskStreamTime('0_0'), 3n);
+  await missingStore.runtime.close();
 });

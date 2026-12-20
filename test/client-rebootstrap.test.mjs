@@ -10,7 +10,7 @@ const oldBroker = { nodeId: 1, host: 'localhost', port: 9092 };
 const newBroker = { ...oldBroker, port: 9093 };
 const versions = [{ apiKey: 18, minVersion: 0, maxVersion: 3 }];
 
-function mockConnections(t) {
+function mockConnections(t, onRequest = () => {}) {
   const opened = [];
   const closed = [];
   t.mock.method(KafkaConnection.prototype, 'connect', async function () {
@@ -22,6 +22,7 @@ function mockConnections(t) {
     closed.push(this);
   });
   t.mock.method(KafkaConnection.prototype, 'request', async function ({ apiVersion }) {
+    onRequest(this);
     const writeVersion = (version, output) => {
       output.writeInt16(version.apiKey).writeInt16(version.minVersion).writeInt16(version.maxVersion);
       if (apiVersion >= 3) {output.writeTaggedFields();}
@@ -71,6 +72,21 @@ test('rebootstrap refreshes the broker route and preserves the requesting consum
   assert.equal(client.scopedNodeConnections.has(otherScope), false);
   client.connection = undefined;
   client.openingNodeConnections.delete(opening);
+});
+
+test('rebootstrap stops before refreshing when the requesting consumer closes', async (t) => {
+  const client = clientFor(t);
+  const scope = {};
+  const { opened, closed } = mockConnections(t, (connection) => {
+    if (connection.options.port === oldBroker.port) {client.scopedNodeConnections.delete(scope);}
+  });
+  let refreshes = 0;
+  client.fetchMetadata = async () => {refreshes += 1; return { brokers: [newBroker], topics: [] };};
+  await assert.rejects(client.connectionForBroker(oldBroker, scope),
+    (error) => error instanceof KafkaTransportError && /consumer closed while rebootstrap/u.test(error.message));
+  assert.equal(refreshes, 0);
+  assert.equal(opened.length, 1);
+  assert.ok(closed.includes(opened[0]));
 });
 
 test('rebootstrap stops when the broker disappears or the consumer closes', async (t) => {

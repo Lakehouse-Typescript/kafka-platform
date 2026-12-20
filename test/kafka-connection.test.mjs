@@ -142,6 +142,29 @@ test('connection request observer reports request sizes, latency, and failures',
   assert.ok(events[1]?.failure instanceof KafkaTransportError);
 });
 
+test('observer failures leave successful requests and the connection intact', async (t) => {
+  const server = createServer((socket) => readRequests(socket, ({ correlationId }) => {
+    socket.write(encodeFrame(new KafkaEncoder().writeInt32(correlationId).writeRawBytes(Uint8Array.of(7)).toUint8Array()));
+  }));
+  const port = await listen(server);
+  let observed = 0;
+  const connection = makeConnection(port, { onRequest: () => {
+    observed += 1;
+    if (observed === 1) {throw new Error('observer unavailable');}
+    return Promise.reject(new Error('observer unavailable'));
+  } });
+  t.after(async () => {connection.close(); await close(server);});
+  await connection.connect();
+  assert.equal(connection.host, '127.0.0.1');
+  const request = { apiKey: 3, apiVersion: 0, body: new Uint8Array(),
+    requestHeaderVersion: 1, responseHeaderVersion: 0 };
+  for (let index = 0; index < 2; index += 1) {
+    assert.deepEqual((await connection.request(request)).body, Uint8Array.of(7));
+  }
+  assert.equal(observed, 2);
+  assert.equal(connection.connected, true);
+});
+
 test('concurrent requests wait for one shared SASL re-authentication', async (t) => {
   const received = [];
   const server = createServer((socket) => readRequests(socket, (request) => {

@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { dispatchClusterManagementApiRequest } from '../../dist/broker/cluster-management-api-handler.js';
 import { createKafkaRemoteLogMetadataForwarder } from '../../dist/broker/remote-log-metadata-client.js';
 import { KafkaBrokerError, KafkaMetadataCommitTimeoutError, KafkaProtocolError } from '../../dist/errors.js';
 import { KafkaRaftControllerBrokerApi } from '../../dist/raft/controller-broker-api.js';
 import { KafkaRaftPeerClient } from '../../dist/raft/peer-client.js';
 import {
   decodeRemoteLogMetadataResponse,
+  remoteLogMetadataApiKey, remoteLogMetadataApiVersion,
   encodeRemoteLogMetadataRequest,
 } from '../../dist/protocol/remote-log-metadata.js';
 import {
@@ -79,4 +81,31 @@ test('controller reports remote metadata commit outcomes', async () => {
     failure = cause;
     assert.deepEqual(await handle(), failed(code));
   }
+});
+
+
+test('remote metadata requests dispatch only on the controller listener', async () => {
+  const body = encodeRemoteLogMetadataRequest(request);
+  const calls = [];
+  const response = Uint8Array.of(7, 8);
+  const controller = {
+    async handleRemoteLogMetadataRequest(payload, authorized) {
+      calls.push([payload, authorized]);
+      return response;
+    },
+  };
+  const context = {
+    requireController: () => controller,
+    clusterResourceName: 'kafka-cluster',
+    isAuthorized: () => true,
+  };
+  const envelope = { apiKey: remoteLogMetadataApiKey, apiVersion: remoteLogMetadataApiVersion, body };
+  const session = { principal: 'broker' };
+  assert.equal(await dispatchClusterManagementApiRequest(context, envelope, 'controller', 'localhost', session), response);
+  assert.deepEqual(calls, [[body, true]]);
+  await assert.rejects(dispatchClusterManagementApiRequest(context, envelope, 'broker', 'localhost', session),
+    /RemoteLogMetadata API version/u);
+  await assert.rejects(dispatchClusterManagementApiRequest(context, { ...envelope, apiVersion: 1 },
+    'controller', 'localhost', session), /RemoteLogMetadata API version/u);
+  assert.equal(calls.length, 1);
 });

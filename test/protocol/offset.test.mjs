@@ -136,6 +136,14 @@ test('Offset codecs reject missing topic identities, unsupported versions, and i
   assert.throws(() => encodeOffsetFetchRequest(1, { topics: [namedTopic] }), /requires a group ID/);
   assert.throws(() => encodeOffsetFetchRequest(1, { groupId: 'group-a', topics: null }), /requires a topic list/);
   assert.throws(() => encodeOffsetFetchRequest(10, { groups: [{ groupId: 'group-a', topics: [namedTopic] }] }), /require a topic ID/);
+  for (const topicId of ['bad', 'AAAAAAAAAAAAAAAAAAAAAA=']) {
+    const topic = { name: 'orders', topicId, partitions: [] };
+    assert.throws(() => encodeOffsetFetchRequest(10, { groups: [{ groupId: 'group-a', topics: [topic] }] }),
+      /16-byte base64url UUID/u);
+    assert.throws(() => encodeOffsetCommitRequest(10, {
+      groupId: 'group-a', generationId: 0, memberId: 'member-a', topics: [topic],
+    }), /16-byte base64url UUID/u);
+  }
   assert.throws(() => encodeOffsetCommitRequest(10, {
     groupId: 'group-a', generationId: 0, memberId: 'member-a', topics: [{ name: 'orders', partitions: [] }],
   }), /require a topic ID/);

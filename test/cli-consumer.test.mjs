@@ -49,6 +49,15 @@ test('console consumer seeks, formats and skips invalid records', {timeout: 180_
   assert.equal(skipped.code, 0, skipped.stderr);
   assert.equal(skipped.stdout, '42\n');
   assert.match(skipped.stderr, /Skipping Kafka record console-binary-0@0/u);
+
+  await client.send({topic: 'console-binary', messages: [
+    {partition: 0, key: integer, value: 'keyed'},
+  ]});
+  const keyed = await consume('--topic', 'console-binary', '--partition', '0', '--offset', '2',
+    '--max-messages', '1', '--key-deserializer', 'IntegerDeserializer',
+    '--formatter-property', 'print.key=true');
+  assert.equal(keyed.code, 0, keyed.stderr);
+  assert.equal(keyed.stdout, '42\tkeyed\n');
 });
 
 test('console consumer validates offsets, group settings and formatter options', {timeout: 180_000}, async () => {
@@ -64,6 +73,10 @@ test('console consumer validates offsets, group settings and formatter options',
     [['--partition', '0', '--offset', 'bad'], /offset must be a non-negative integer/u],
     [['--partition', '0', '--offset', '9223372036854775808'], /offset must not exceed/u],
     [['--max-messages', 'bad'], /max-messages must be a non-negative integer/u],
+    [['--max-messages', '2147483648'], /max-messages must be between 0 and 2147483647/u],
+    [['--timeout-ms', '2147483648'], /timeout-ms must be between 0 and 2147483647/u],
+    [['--partition', '2147483648'], /partition must be between 0 and 2147483647/u],
+    [['--consumer-property', 'max.poll.records=0'], /max.poll.records must be between 1 and 2147483647/u],
     [['--from-beginning', '--consumer-property', 'auto.offset.reset=latest'], /from-beginning conflicts/u],
     [['--isolation-level', 'other'], /isolation-level must/u],
     [['--consumer-property', 'group.protocol=other'], /group.protocol must/u],

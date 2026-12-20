@@ -77,4 +77,28 @@ test('failed remote copies and deletions resume during later maintenance', async
   for (const segment of copied) {
     assert.equal((await manager.getRemoteLogSegmentMetadataById(segment)).state, 'DELETE_SEGMENT_FINISHED');
   }
+
+  await manager.createTopicIfAbsent('expired', 1, 1000, 1, undefined,
+    new Map([['remote.storage.enable', 'true'], ['retention.ms', '-1']]));
+  const expiredLog = manager.getTopic('expired')[0];
+  const expiredScope = { clusterId, topicId: manager.getTopicId('expired'), partition: 0 };
+  for (const value of ['one', 'two', 'three']) {
+    await expiredLog.append(encodeRecordBatch([{ value, timestamp: 1 }], 1_000_000), 1);
+  }
+  await expiredLog.advanceHighWatermark(3n);
+  await manager.offloadRemoteLogSegments('expired', 0, expiredLog);
+  const expired = await manager.listRemoteLogSegments(expiredScope);
+  assert.equal(expired.length, 2);
+  await manager.alterTopicConfigs('expired', new Map([['retention.ms', '0']]));
+  failDelete = true;
+  await manager.cleanupRetentionOnce();
+  assert.equal(expiredLog.logStartOffset, 2n);
+  assert.equal((await manager.getRemoteLogSegmentMetadataById(expired[0])).state, 'DELETE_SEGMENT_STARTED');
+  failDelete = false;
+  await manager.cleanupRetentionOnce();
+  assert.deepEqual(await manager.listRemoteLogSegments(expiredScope), []);
+  assert.deepEqual(await storage.listSegments(expiredScope), []);
+  for (const segment of expired) {
+    assert.equal((await manager.getRemoteLogSegmentMetadataById(segment)).state, 'DELETE_SEGMENT_FINISHED');
+  }
 });

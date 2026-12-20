@@ -11,19 +11,19 @@ import {
   encodeRenewDelegationTokenRequest, encodeRenewDelegationTokenResponse,
 } from '../../dist/protocol/delegation-token.js';
 
-const principal = { principalType: 'User', principalName: 'alice' };
+const principal = { principalType: 'User', principalName: 'user03' };
 const requester = { principalType: 'User', principalName: 'admin' };
 const hmac = Uint8Array.of(1, 2, 3, 4);
 
 test('delegation token create codecs cover versions 1 through 3', () => {
   for (const version of [1, 2, 3]) {
     const request = {
-      ...(version >= 3 ? { ownerPrincipalType: 'User', ownerPrincipalName: 'bob' } : {}),
+      ...(version >= 3 ? { ownerPrincipalType: 'User', ownerPrincipalName: 'user06' } : {}),
       renewers: [principal], maxLifetimeMs: 60_000n,
     };
     assert.deepEqual(decodeCreateDelegationTokenRequest(version, encodeCreateDelegationTokenRequest(version, request)), request);
     const response = {
-      throttleTimeMs: 2, errorCode: 0, principalType: 'User', principalName: 'alice',
+      throttleTimeMs: 2, errorCode: 0, principalType: 'User', principalName: 'user03',
       ...(version >= 3 ? { requesterPrincipalType: 'User', requesterPrincipalName: 'admin' } : {}),
       issueTimestampMs: 10n, expiryTimestampMs: 20n, maxTimestampMs: 30n, tokenId: 'token-a', hmac,
     };

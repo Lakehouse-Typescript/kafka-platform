@@ -28,6 +28,16 @@ test('JSON DDL resolves transitive definitions, titles and escaped pointers', ()
   assert.equal(result.$defs.Order.properties.address.anyOf[0].$ref, '#/$defs/AddressType');
 });
 
+test('JSON DDL imports boolean schemas by reference', () => {
+  for (const schema of ['true', 'false']) {
+    const imported = reference('any.json', 'JSON', schema);
+    const compile = (ddl) => JSON.parse(logicalDdlToNative(ddl, 'JSON', 'orders', [imported]));
+    assert.equal(compile('USING TYPE Any FOR TYPE `any.json`; TYPE Any;').$ref, 'any.json');
+    const order = compile('USING TYPE Any FOR TYPE `any.json`; STRUCT Order (value Any NOT NULL); TYPE Order;');
+    assert.equal(order.$defs.Order.properties.value.$ref, 'any.json');
+  }
+});
+
 test('Protobuf DDL imports nested types and emits nested collection and union messages', () => {
   const common = reference('common.proto', 'PROTOBUF', `syntax = "proto3"; package common;
     message Item { message Detail { string id = 1; } enum State { UNKNOWN = 0; } }`);

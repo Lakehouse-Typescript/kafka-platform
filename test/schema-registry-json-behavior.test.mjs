@@ -95,6 +95,44 @@ test('JSON schema references and allOf merge into logical fields', () => {
   assert.equal(recursive.namedTypes['$root#/$defs/Node'].type, 'STRUCT');
 });
 
+test('JSON tuple compatibility resolves references in each item', () => {
+  const reference = (schema) => ({ name: 'types.json', subject: 'types', version: 1,
+    schemaType: 'JSON', schema: JSON.stringify(schema), references: [] });
+  const tuple = { type: 'array', items: [{ $ref: 'types.json#/$defs/Id' }, { type: 'string' }], additionalItems: false };
+  const writer = parse(tuple, [reference({ $defs: { Id: { type: 'integer' } } })]);
+  const equivalent = parse({ ...tuple, items: [{ type: 'integer' }, { type: 'string' }] });
+  const changed = parse(tuple, [reference({ $defs: { Id: { type: 'boolean' } } })]);
+  assert.equal(provider.checkCompatibility(writer, equivalent).isCompatible, true);
+  assert.equal(provider.checkCompatibility(writer, changed).isCompatible, false);
+});
+
+test('JSON boolean schemas work as roots, properties and intersections', () => {
+  for (const schema of [true, false, { allOf: [true] }, { allOf: [true, false] }]) {
+    const parsed = parse(schema);
+    assert.deepEqual(provider.toLogicalSchema(parsed, 'V2').root, { type: 'VARIANT', nullable: false });
+    assert.equal(provider.locationTree(parsed).kind, 'SCALAR');
+  }
+  const parsed = parse({ type: 'object', properties: { anything: true, nothing: false } });
+  assert.deepEqual(provider.toLogicalSchema(parsed, 'V2').root.fields.map(({ name, schema }) => [name, schema.type]),
+    [['anything', 'VARIANT'], ['nothing', 'VARIANT']]);
+  assert.equal(provider.checkCompatibility(parse(false), parse({ type: 'string' })).isCompatible, true);
+  assert.equal(provider.checkCompatibility(parse({ type: 'string' }), parse(false)).isCompatible, false);
+});
+
+test('JSON logical enums retain distinct symbol names and union fingerprints stop at depth four', () => {
+  const enumeration = provider.toLogicalSchema(parse({ enum: [1, '1', null, 'ready'] })).root;
+  assert.deepEqual(enumeration.symbols, ['1', 'ready']);
+  assert.equal(enumeration.nullable, true);
+
+  const nested = (depth) => depth === 0 ? { type: 'string' } :
+    { type: 'object', properties: { next: nested(depth - 1) } };
+  const tree = provider.locationTree(parse({ oneOf: [nested(5), { type: 'boolean' }] }));
+  const keys = tree.children[0].contentKeys;
+  assert.ok(keys.includes('t:next/next/next/object'));
+  assert.ok(keys.includes('m:next/next/next/next'));
+  assert.equal(keys.some((key) => key.includes('string')), false);
+});
+
 test('JSON schema tags update nested locations and report missing paths', () => {
   const source = JSON.stringify({ type: 'object', properties: {
     id: { type: 'string', 'confluent:tags': ['old'] },

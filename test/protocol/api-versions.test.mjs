@@ -161,7 +161,7 @@ test('ApiVersions validation rejects unsupported versions, bad ranges, duplicate
     ],
   })), /repeats API key/);
   assert.deepEqual(decodeApiVersionsBody(apiVersionsBody(0, { versions: [] })), []);
-  assert.throws(() => decodeApiVersionsResponseBody(3, Uint8Array.of(0, 0, 0)), /COMPACT_ARRAY cannot be null/);
+  assert.throws(() => decodeApiVersionsResponseBody(3, Uint8Array.of(0, 0, 0)), /null API version list/);
   assert.throws(() => decodeApiVersionsResponseBody(3, apiVersionsBody(3, {
     versions: [{ apiKey: 1, minVersion: 0, maxVersion: -1 }],
   })), /invalid API version range/);
@@ -173,7 +173,7 @@ test('ApiVersions validation rejects unsupported versions, bad ranges, duplicate
   })), /invalid supported feature range/);
   assert.throws(() => decodeApiVersionsResponseBody(3, apiVersionsBody(3, {
     supportedFeatures: null,
-  })), /COMPACT_ARRAY cannot be null/);
+  })), /null supported feature list/);
   assert.throws(() => decodeApiVersionsResponseBody(3, apiVersionsBody(3, {
     finalizedFeaturesEpoch: -2n,
   })), /invalid finalized features epoch/);
@@ -185,7 +185,7 @@ test('ApiVersions validation rejects unsupported versions, bad ranges, duplicate
   })), /invalid finalized feature range/);
   assert.throws(() => decodeApiVersionsResponseBody(3, apiVersionsBody(3, {
     finalizedFeatures: null,
-  })), /COMPACT_ARRAY cannot be null/);
+  })), /null finalized feature list/);
   assert.throws(() => decodeApiVersionsResponseBody(3, apiVersionsBody(3, {
     zkMigrationReady: true,
   }).subarray(0, -1)), KafkaProtocolError);

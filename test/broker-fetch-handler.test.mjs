@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { fetchApiResponse } from '../dist/broker/fetch-api-handler.js';
+import { KafkaReplicaProgressTracker } from '../dist/broker/replica-progress-tracker.js';
 import { encodeFetchRequest, decodeFetchResponse } from '../dist/protocol/fetch.js';
 import {
   fencedLeaderEpoch, fetchSessionIdNotFound, kafkaStorageError, leaderNotAvailable, messageTooLarge,
@@ -33,6 +34,7 @@ function fixture() {
     clientQuotaManager: { recordConsumerBytes: (...args) => {calls.push(['quota', ...args]); return 4;} },
     brokerMetadata: () => [{ nodeId: 1, host: 'one', port: 1, rack: 'a' }, { nodeId: 2, host: 'two', port: 2, rack: 'b' }],
     replicaSelector: () => 'rack-aware', hasCurrentMetadataLeader: () => true, isAuthorized: () => true,
+    canServePreferredReadReplica: () => true,
     requireLogManager: () => manager, fetchResponseDataBytesLimit: () => 1000, fetchResponseReservationBytes: () => 1024,
     recordFollowerFetch: async (...args) => {calls.push(['follower', ...args]);},
   };
@@ -44,7 +46,7 @@ function fixture() {
   async function fetch(options = {}, version = 12, signal = new AbortController().signal) {
     const partition = { partitionIndex: 0, currentLeaderEpoch: 3, fetchOffset: 0n, maxBytes: 100, ...options.partition };
     const { partition: _partition, ...overrides } = options;
-    const request = { maxWaitMs: 0, minBytes: 0, maxBytes: 1000, rackId: 'b',
+    const request = { maxWaitMs: 0, minBytes: 0, maxBytes: 1000, rackId: '',
       topics: [{ name: 'orders', topicId, partitions: [partition] }], ...overrides };
     const response = await fetchApiResponse(context, encodeFetchRequest(version, request), signal, version, 'user', 'host', 'client', quota);
     return response === null ? null : decodeFetchResponse(version, response);
@@ -97,9 +99,10 @@ test('fetch validates topic ownership, epochs, authorization and storage state',
 
 test('fetch handles replica reads, rack selection, sessions and long polling', async () => {
   const f = fixture();
-  const response = await f.fetch();
+  const response = await f.fetch({ rackId: 'b' });
   assert.equal(partition(response).preferredReadReplica, 2);
-  assert.deepEqual(partition(response).records, Uint8Array.of(1, 2));
+  assert.equal(partition(response).records?.byteLength ?? 0, 0);
+  assert.equal(f.calls.some(([kind]) => kind === 'fetch'), false);
   assert.equal(f.quota.throttleTimeMs, 4);
   const replica = await f.fetch({ replicaId: 2, replicaEpoch: 9n }, 16);
   assert.equal(partition(replica).errorCode, 0);
@@ -143,14 +146,100 @@ test('fetch respects byte budgets, rack fallback and data arriving during a wait
   assert.deepEqual(response.topics[0].partitions[0].records, Uint8Array.of(1, 2));
   assert.deepEqual(response.topics[0].partitions[1].abortedTransactions, []);
   assert.equal(f.calls.filter(([kind]) => kind === 'fetch').length, 1);
-  assert.equal(partition(await f.fetch({ rackId: 'a' })).preferredReadReplica, 1);
-  assert.equal(partition(await f.fetch({ rackId: 'missing' })).preferredReadReplica, 1);
+  assert.equal(partition(await f.fetch({ rackId: 'a' })).preferredReadReplica, -1);
+  assert.equal(partition(await f.fetch({ rackId: 'missing' })).preferredReadReplica, -1);
   f.context.replicaSelector = () => 'leader';
-  assert.equal(partition(await f.fetch()).preferredReadReplica, 1);
+  assert.equal(partition(await f.fetch({ rackId: 'b' })).preferredReadReplica, -1);
   let ready = false;
   f.log.fetch = async () => batch(ready ? Uint8Array.of(1) : null);
   f.manager.waitForDataAfter = async (generation) => {assert.equal(generation, 7); ready = true;};
   const waited = await f.fetch({ minBytes: 1, maxWaitMs: 1000 });
   assert.deepEqual(partition(waited).records, Uint8Array.of(1));
   assert.ok(f.calls.some(([kind]) => kind === 'release'));
+});
+
+test('fetch serves local records without a preferred replica hint', async () => {
+  const f = fixture();
+  for (const version of [10, 11, 12, 16, 18]) {
+    for (const rackId of ['', 'a', 'missing']) {
+      const local = partition(await f.fetch({ rackId }, version));
+      assert.equal(local.preferredReadReplica, -1);
+      assert.deepEqual(local.records, Uint8Array.of(1, 2));
+    }
+  }
+
+  const replication = partition(await f.fetch({ rackId: 'b', replicaId: 2 }, 16));
+  assert.equal(replication.preferredReadReplica, -1);
+  assert.deepEqual(replication.records, Uint8Array.of(1, 2));
+
+  f.context.nodeId = () => 2;
+  const follower = partition(await f.fetch({ rackId: 'b' }, 16));
+  assert.equal(follower.preferredReadReplica, -1);
+  assert.deepEqual(follower.records, Uint8Array.of(1, 2));
+});
+
+test('fetch returns follower redirects immediately alongside locally served partitions', async () => {
+  const f = fixture();
+  f.manager.getTopic = () => [f.log, f.log];
+  f.manager.getTopicPartitionMetadata = () => [metadata, { ...metadata, isr: [1] }];
+  f.manager.waitForDataAfter = async () => {throw new Error('A redirect must not wait for data');};
+  const response = await f.fetch({ rackId: 'b', minBytes: 100, maxWaitMs: 5000, isolationLevel: 1,
+    topics: [{ name: 'orders', partitions: [
+      { partitionIndex: 0, fetchOffset: 0n, maxBytes: 100 },
+      { partitionIndex: 1, fetchOffset: 0n, maxBytes: 100 },
+    ] }] });
+  const [redirect, local] = response.topics[0].partitions;
+  assert.equal(redirect.preferredReadReplica, 2);
+  assert.equal(redirect.records?.byteLength ?? 0, 0);
+  assert.equal(redirect.abortedTransactions, null);
+  assert.equal(local.preferredReadReplica, -1);
+  assert.deepEqual(local.records, Uint8Array.of(1, 2));
+  assert.equal(f.calls.filter(([kind]) => kind === 'fetch').length, 1);
+});
+
+test('fetch serves locally when no matching follower can serve the offset', async () => {
+  const f = fixture();
+  f.context.canServePreferredReadReplica = (topic, index, replica, offset) => {
+    assert.deepEqual([topic, index, replica, offset], ['orders', 0, 2, 4n]);
+    return false;
+  };
+  const local = partition(await f.fetch({ rackId: 'b', partition: { fetchOffset: 4n } }));
+  assert.equal(local.preferredReadReplica, -1);
+  assert.deepEqual(local.records, Uint8Array.of(1, 2));
+});
+
+test('preferred replicas require a current, active follower covering the requested offset', async (t) => {
+  const registration = { brokerEpoch: 20n, fenced: false, inControlledShutdown: false };
+  const manager = {
+    getTopicId: () => topicId,
+    getBrokerRegistration: () => registration,
+    getTopicConfigValues: () => new Map(),
+    notifyRecordsAppended: () => {},
+  };
+  const tracker = new KafkaReplicaProgressTracker({
+    nodeId: 1, replicaLagTimeMaxMs: 1000, minInSyncReplicas: 1,
+  });
+  t.mock.method(tracker, 'refreshInSyncReplicas', async () => {});
+  const log = { logEndOffset: 10n, highWatermark: 7n };
+  const canServe = (offset, state = metadata) =>
+    tracker.canServePreferredReadReplica('orders', 0, 2, offset, state, manager);
+  assert.equal(canServe(4n), false);
+  await tracker.recordFollowerFetch('orders', 0, 2, 20n, 7n, 3n, metadata, log, manager);
+  assert.equal(canServe(3n), true);
+  assert.equal(canServe(7n), true);
+  assert.equal(canServe(2n), false);
+  assert.equal(canServe(8n), false);
+  assert.equal(canServe(4n, { ...metadata, leaderEpoch: 4 }), false);
+  assert.equal(canServe(4n, { ...metadata, isr: [1] }), false);
+  registration.fenced = true;
+  assert.equal(canServe(4n), false);
+  registration.fenced = false;
+  registration.inControlledShutdown = true;
+  assert.equal(canServe(4n), false);
+  registration.inControlledShutdown = false;
+  registration.brokerEpoch = 21n;
+  assert.equal(canServe(4n), false);
+  registration.brokerEpoch = 20n;
+  tracker.replicaFetchContactTimes.get(tracker.partitionKey('orders', 0, manager)).set(2, Date.now() - 1001);
+  assert.equal(canServe(4n), false);
 });

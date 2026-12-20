@@ -2,8 +2,11 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { KafkaClient } from '../dist/client/kafka-client.js';
 import { KafkaBrokerError } from '../dist/errors.js';
-import { encodeFindCoordinatorResponseV1 } from '../dist/protocol/consumer.js';
 import {
+  decodeFindCoordinatorRequestV1, decodeLeaveGroupRequest, encodeFindCoordinatorResponseV1, encodeLeaveGroupResponse,
+} from '../dist/protocol/consumer.js';
+import {
+  decodeDeleteGroupsRequest,
   encodeDeleteGroupsResponse,
   encodeDescribeGroupsResponse,
   encodeListGroupsResponse,
@@ -16,6 +19,8 @@ import {
 } from '../dist/protocol/share.js';
 import {
   encodeAlterShareGroupOffsetsResponse,
+  decodeDescribeShareGroupOffsetsRequest,
+  encodeDescribeShareGroupOffsetsResponse,
   encodeDeleteShareGroupOffsetsResponse,
 } from '../dist/protocol/share-offsets.js';
 import {
@@ -61,6 +66,55 @@ function connectedClient(responder = () => undefined, versions = apiVersions) {
 function coordinatorResponse(errorCode = 0) {
   return { body: encodeFindCoordinatorResponseV1(errorCode, broker) };
 }
+
+test('client describes share offsets, removes consumer members, and deletes share groups', async (t) => {
+  const versions = [
+    { apiKey: 10, minVersion: 1, maxVersion: 1 }, { apiKey: 13, minVersion: 3, maxVersion: 5 },
+    { apiKey: 42, minVersion: 0, maxVersion: 3 }, { apiKey: 90, minVersion: 0, maxVersion: 1 },
+  ];
+  const { client, requests } = connectedClient((request) => {
+    const { apiKey, apiVersion, body } = request;
+    if (apiKey === 10) {
+      const { key, keyType } = decodeFindCoordinatorRequestV1(body);
+      assert.equal(keyType, 0);
+      return coordinatorResponse(key === 'unavailable' ? 15 : 0);
+    }
+    if (apiKey === 90) {
+      const { groups } = decodeDescribeShareGroupOffsetsRequest(apiVersion, body);
+      return { body: encodeDescribeShareGroupOffsetsResponse(apiVersion, { throttleTimeMs: 2,
+        groups: groups.map(({ groupId }) => ({ groupId, topics: [], errorCode: 0, errorMessage: null })) }) };
+    }
+    if (apiKey === 13) {
+      const { groupId, members } = decodeLeaveGroupRequest(apiVersion, body);
+      assert.equal(groupId, 'consumer');
+      return { body: encodeLeaveGroupResponse(apiVersion, { errorCode: 0, throttleTimeMs: 3,
+        members: members.map(({ memberId, groupInstanceId }) => ({ memberId, groupInstanceId, errorCode: 0 })) }) };
+    }
+    if (apiKey === 42) {
+      const { groupIds } = decodeDeleteGroupsRequest(apiVersion, body);
+      return { body: encodeDeleteGroupsResponse(apiVersion, groupIds.map((groupId) => ({ groupId, errorCode: 0 }))) };
+    }
+    throw new Error(`Unexpected API key ${apiKey}`);
+  }, versions);
+  t.after(() => client.disconnect());
+
+  const described = await client.describeShareGroupOffsets({ groups: [
+    { groupId: 'share', topics: null }, { groupId: 'unavailable', topics: [] },
+  ] });
+  assert.deepEqual(described.groups.map(({ groupId, errorCode }) => [groupId, errorCode]), [['share', 0], ['unavailable', 15]]);
+  const removed = await client.removeMembersFromConsumerGroup({ groupId: 'consumer',
+    members: [{ memberId: 'member', groupInstanceId: 'instance', reason: 'removed' }] });
+  assert.deepEqual(removed.members, [{ memberId: 'member', groupInstanceId: 'instance', errorCode: 0 }]);
+  assert.deepEqual(await client.deleteShareGroups({ groupIds: ['share'] }), [
+    { groupId: 'share', errorCode: 0, errorMessage: null },
+  ]);
+  const count = requests.length;
+  await assert.rejects(client.removeMembersFromConsumerGroup({ groupId: '', members: [] }), /requires a group ID/u);
+  await assert.rejects(client.removeMembersFromConsumerGroup({ groupId: 'consumer', members: [
+    { memberId: 'same' }, { memberId: 'same' },
+  ] }), /duplicate member ID/u);
+  assert.equal(requests.length, count);
+});
 
 test('client routes consumer, share, and streams group heartbeat APIs to their coordinators', async (t) => {
   const { client, requests } = connectedClient((request) => {

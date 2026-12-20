@@ -219,3 +219,47 @@ test('position tracking commits and rolls back independent processing transactio
   tracker.clearQueryablePartitions();
   assert.equal(tracker.queryablePartitions('counts').size, 0);
 });
+
+test('state queries report store failures and retain their positions', () => {
+  const position = Position.emptyPosition().withComponent('input', 0, 7n);
+  const request = StateQueryRequest.inStore('counts').withQuery(KeyQuery.withKey('a')).withPartitions([0]);
+  for (const cause of [new Error('store unavailable'), 'serde unavailable']) {
+    const fail = () => {throw cause;};
+    const options = {
+      isReady: true, stateStores: [{ name: 'counts', keySerde: { serialize: fail }, valueSerde: kafkaStreamsStringSerde }],
+      queryableStateStoreNames: new Set(['counts']), stateStorePartitionCounts: new Map([['counts', 1]]),
+      windowedStateStoreTypes: new Map(), globalStoreNames: [], getGlobalStore: () => ({ get: fail }),
+      getGlobalStorePosition: () => position, queryablePartitionsForStore: () => new Map([[0, 'active']]),
+      defaultIsolationLevel: 'READ_UNCOMMITTED', committedStateValues: new Map(), stateValues: new Map(),
+      committedStateStorePositions: new Map(), stateStorePositions: new Map([['counts', new Map([[0, position]])]]),
+    };
+    const local = executeKafkaStreamsStateQuery(request, options).getPartitionResults().get(0);
+    const global = executeKafkaStreamsStateQuery(request, { ...options, globalStoreNames: ['counts'] }).getGlobalResult();
+    for (const result of [local, global]) {
+      assert.equal(result.getFailureReason(), 'STORE_EXCEPTION');
+      assert.equal(result.getFailureMessage(), cause instanceof Error ? cause.message : cause);
+      assert.equal(result.getPosition().getPartitionPositions('input').get(0), 7n);
+    }
+  }
+});
+
+test('position tracking rolls back newly assigned partitions without retaining them', async () => {
+  const tracker = new KafkaStreamsStateStorePositionTracker();
+  const operation = { kind: 'aggregate', stateStore: { name: 'counts' } };
+  const source = { topic: 'input', partition: 2, offset: 9n };
+  tracker.commit();
+  tracker.rollback();
+  tracker.advance(operation, source);
+  assert.equal(tracker.stateStorePositions.size, 0);
+  tracker.initializeStore('counts', [], [], new Map(), false);
+  tracker.advance(operation, { ...source, offset: -1n });
+  assert.equal(tracker.stateStorePositions.get('counts').has(2), false);
+  await tracker.runInTransaction(async () => {
+    tracker.advance(operation, source);
+    tracker.advance(operation, { ...source, offset: 10n });
+    assert.equal(tracker.stateStorePositions.get('counts').get(2).getPartitionPositions('input').get(2), 10n);
+  });
+  assert.equal(tracker.stateStorePositions.get('counts').has(2), false);
+  assert.equal(tracker.committedStateStorePositions.get('counts').has(2), false);
+  assert.throws(() => executeKafkaStreamsStateQuery(null, {}), /requires a state query request/u);
+});

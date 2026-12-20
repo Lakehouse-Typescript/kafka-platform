@@ -6,6 +6,7 @@ import * as protocol from 'kafka-platform/protocol';
 import * as storage from 'kafka-platform/storage';
 
 const clientDeclarations = await readFile(new URL('../dist/client/kafka-client.d.ts', import.meta.url), 'utf8');
+const adminDeclarations = await readFile(new URL('../dist/client/kafka-client-admin-types.d.ts', import.meta.url), 'utf8');
 
 test('package entry points separate application APIs from advanced APIs', () => {
   assert.equal(typeof api.KafkaClient, 'function');
@@ -22,10 +23,11 @@ test('package entry points separate application APIs from advanced APIs', () => 
   assert.equal(typeof client.admin.groups.describeGroups, 'function');
   assert.equal(typeof client.admin.security.createAcls, 'function');
   assert.equal(typeof client.admin.configs.incrementalAlterConfigs, 'function');
-  assert.match(clientDeclarations, /readonly admin: Readonly</u);
-  assert.match(clientDeclarations, /createTopics: \(options: KafkaCreateTopicsOptions\)/u);
-  assert.match(clientDeclarations, /describeGroups: \(options: KafkaDescribeGroupsOptions\)/u);
+  assert.match(clientDeclarations, /readonly admin: KafkaAdminClient/u);
+  assert.match(adminDeclarations, /readonly topics: KafkaAdminTopics/u);
+  assert.match(adminDeclarations, /createTopics: \(options: KafkaCreateTopicsOptions\)/u);
+  assert.match(adminDeclarations, /describeGroups: \(options: KafkaDescribeGroupsOptions\)/u);
   assert.doesNotMatch(clientDeclarations, /^\s+(?:async )?(?:createTopics|describeGroups)\(/mu);
-  assert.doesNotMatch(clientDeclarations,
+  assert.doesNotMatch(clientDeclarations + adminDeclarations,
     /\b(?:KafkaBrokerRequestOptions|requestBootstrapBroker|requestBroker|requestBrokerWithVersion|releaseConsumerConnections)\b/u);
 });

@@ -74,3 +74,9 @@ test('console formatter validates properties and formatter names', () => {
   assert.equal(formatterKind('NoOpMessageFormatter'), 'noop');
   assert.throws(() => formatterKind('custom'), /Custom Java/u);
 });
+
+test('console formatter preserves unknown and incomplete separator escapes', () => {
+  assert.equal(format(record, {
+    'print.key': 'true', 'key.separator': '\\q', 'line.separator': '\\u12',
+  }), 'key\\qvalue\\u12');
+});

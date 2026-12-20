@@ -460,18 +460,18 @@ test('Streams foreign-key joins materialize and restore their output for downstr
     const first = await start('first');
     reader = client.consumer({ groupId: 'foreign-join-reader', autoOffsetReset: 'earliest', isolationLevel: 'read_committed', fetchMaxWaitMs: 100 });
     await reader.subscribe(['joined', 'out']);
-    await client.send({ topic: 'customers', messages: [{ key: 'c1', value: 'Alice' }] });
+    await client.send({ topic: 'customers', messages: [{ key: 'c1', value: 'User03' }] });
     await client.send({ topic: 'orders', messages: [{ key: 'o1', value: JSON.stringify({ customer: 'c1', amount: 42 }) }] });
-    await receive(first, 'joined', 'o1', '42:Alice');
+    await receive(first, 'joined', 'o1', '42:User03');
     await client.send({ topic: 'events', messages: [{ key: 'o1', value: 'first' }] });
-    await receive(first, 'out', 'o1', 'first:42:Alice');
+    await receive(first, 'out', 'o1', 'first:42:User03');
     assert.equal(await first.streams.close({ timeoutMs: 20_000, groupMembershipOperation: 'LEAVE_GROUP' }), true);
     await first.run;
     const restored = await start('restored');
-    await client.send({ topic: 'customers', messages: [{ key: 'c1', value: 'Bob' }] });
-    await receive(restored, 'joined', 'o1', '42:Bob');
+    await client.send({ topic: 'customers', messages: [{ key: 'c1', value: 'User06' }] });
+    await receive(restored, 'joined', 'o1', '42:User06');
     await client.send({ topic: 'events', messages: [{ key: 'o1', value: 'second' }] });
-    await receive(restored, 'out', 'o1', 'second:42:Bob');
+    await receive(restored, 'out', 'o1', 'second:42:User06');
     const index = topology.repartitionTopics.find(({ sourceTopics }) => sourceTopics.includes('orders'));
     assert.ok(index);
     const foreignPartition = (key) => positiveMurmur2(Buffer.concat([Buffer.from([1]), Buffer.from(key)])) % 3;
@@ -481,9 +481,9 @@ test('Streams foreign-key joins materialize and restore their output for downstr
     const worker = restored.streams.consumers[0];
     worker.pause(paused);
     try {
-      await client.send({ topic: 'customers', messages: [{ key: nextCustomer, value: 'Carol' }] });
+      await client.send({ topic: 'customers', messages: [{ key: nextCustomer, value: 'User07' }] });
       await client.send({ topic: 'orders', messages: [{ key: 'o1', value: JSON.stringify({ customer: nextCustomer, amount: 43 }) }] });
-      await receive(restored, 'joined', 'o1', '43:Carol');
+      await receive(restored, 'joined', 'o1', '43:User07');
     } finally {
       worker.resume(paused);
     }
@@ -491,10 +491,10 @@ test('Streams foreign-key joins materialize and restore their output for downstr
       positiveMurmur2(Buffer.from(key)) % 2 === positiveMurmur2(Buffer.from('o1')) % 2);
     assert.ok(marker);
     await client.send({ topic: 'orders', messages: [{ key: marker, value: JSON.stringify({ customer: 'c1', amount: 9 }) }] });
-    await receive(restored, 'joined', marker, '9:Bob');
-    assert.equal(restored.streams.store('order-customers').get('o1')?.value, '43:Carol');
+    await receive(restored, 'joined', marker, '9:User06');
+    assert.equal(restored.streams.store('order-customers').get('o1')?.value, '43:User07');
     await client.send({ topic: 'events', messages: [{ key: 'o1', value: 'third' }] });
-    await receive(restored, 'out', 'o1', 'third:43:Carol');
+    await receive(restored, 'out', 'o1', 'third:43:User07');
     await client.send({ topic: 'customers', messages: [{ key: nextCustomer, value: 'Dana' }] });
     await receive(restored, 'joined', 'o1', '43:Dana');
     await client.send({ topic: 'orders', messages: [{ key: 'o1', value: null }] });

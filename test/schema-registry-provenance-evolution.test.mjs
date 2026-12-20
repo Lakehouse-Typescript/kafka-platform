@@ -66,6 +66,11 @@ test('JSON provenance follows named, promoted, titled and positional union branc
     branch('connect_union_field_0', ['t:integer']), branch('connect_union_field_1', ['t:number']),
   ], [branch('connect_union_field_2', ['t:number'])]);
   assert.equal(second.fields[0].pid, first.fields[1].pid);
+
+  const [nullableBefore, nullableAfter] = report('JSON',
+    [branch('connect_union_field_0', ['t:integer', 't:null', 't:boolean'])],
+    [branch('connect_union_field_1', ['t:number', 't:null', 't:boolean'])]);
+  assert.equal(nullableAfter.fields[0].pid, nullableBefore.fields[0].pid);
 });
 
 test('Avro provenance follows named types and promotions and rejects ambiguous continuations', () => {
@@ -132,4 +137,21 @@ test('provenance limits nested schema depth', () => {
   for (let index = 0; index < 102; index += 1) {nested = { name: 'nested', kind: 'STRUCT', children: [nested] };}
   assert.throws(() => computeSchemaProvenance('orders', [version(1, 'JSON', root([nested]))],
     { includeInterior: true, fromVersion: 1, toVersion: 1 }), (error) => error.errorCode === 42218);
+});
+
+test('provenance enforces location limits for versions and reports', () => {
+  const children = Array.from({ length: 100001 }, (_, index) => ({ name: `field${index}`, kind: 'SCALAR' }));
+  const options = { includeInterior: false, fromVersion: 1, toVersion: 6 };
+  const checkLimit = (history, message) => assert.throws(() => computeSchemaProvenance('orders', history, options),
+    (error) => error.errorCode === 42218 && error.message.includes(message));
+
+  checkLimit([version(1, 'JSON', root(children))], 'Version 1 has more than 100000');
+  const withReference = [...children.slice(0, 99999), {
+    name: 'reference', kind: 'STRUCT', typeUse: { name: 'Customer' }, children: [],
+  }];
+  checkLimit([version(1, 'AVRO', root(withReference))], 'Version 1 has more than 100000');
+  const fullVersion = root(children.slice(0, 100000));
+  const history = Array.from({ length: 5 }, (_, index) => version(index + 1, index % 2 ? 'AVRO' : 'JSON', fullVersion));
+  history.push(version(6, 'AVRO', root(children.slice(0, 1))));
+  checkLimit(history, 'Provenance report has more than 500000');
 });

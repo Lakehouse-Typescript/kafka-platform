@@ -1,11 +1,86 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { parseProto } from 'buffers-protocol/compiler';
 import { SchemaRegistryError } from '../dist/schema-registry/domain/errors.js';
 import { ProtobufSchemaProvider, upgradeLegacyProtobufSchema } from '../dist/schema-registry/schema/protobuf.js';
 
 const provider = new ProtobufSchemaProvider();
 const proto = (body, syntax = 'proto3') => `syntax = "${syntax}"; ${body}`;
 const entity = (entityPath, entityType = 'sr_field') => ({ entityPath, entityType });
+
+test('Protobuf tags add their import to files without a syntax declaration', () => {
+  const source = 'package shop; message Order { optional string id = 1; }';
+  const tagged = provider.updateSchemaTags(source, [{ schemaEntity: entity('shop.Order.id'), tags: ['key'] }], []);
+  assert.match(tagged, /^import "confluent\/meta\.proto";/u);
+  const parsed = provider.parse(tagged);
+  assert.deepEqual(parsed.schemaTags.find(({ schemaEntity }) => schemaEntity.entityPath === 'shop.Order.id')?.tags, ['key']);
+  assert.equal((provider.updateSchemaTags(tagged, [{ schemaEntity: entity('shop.Order.id'), tags: ['key'] }], [])
+    .match(/import "confluent\/meta\.proto"/gu) ?? []).length, 1);
+});
+
+test('Protobuf logical fields retain native and Connect defaults', () => {
+  const parsed = provider.parse(proto(`
+    import "confluent/meta.proto";
+    message Event {
+      optional float ratio = 1 [default = 1.5];
+      optional bool active = 2 [default = true];
+      optional Status status = 3 [default = OPEN];
+      optional int32 count = 4 [(confluent.field_meta) = { params: { key: "connect.default" value: "42" } }];
+      optional string label = 5 [(confluent.field_meta) = { params: { key: "connect.default" value: "plain text" } }];
+      enum Status { UNKNOWN = 0; OPEN = 1; }
+    }`, 'proto2'));
+  const fields = provider.toLogicalSchema(parsed).root.fields;
+  assert.deepEqual(fields.map(({ schema, hasDefault, defaultValue }) => [schema.type, hasDefault, defaultValue]), [
+    ['FLOAT', true, 1.5], ['BOOLEAN', true, true], ['NAMED_TYPE_REF', true, { identifier: 'OPEN' }],
+    ['INT', true, 42], ['VARCHAR', true, 'plain text'],
+  ]);
+  assert.deepEqual(fields[3].params, { 'connect.default': '42' });
+});
+
+test('Protobuf normalization orders declarations and can remove extension options', () => {
+  const source = `syntax = "proto2"; package shop;
+    import "google/protobuf/descriptor.proto";
+    message Order {
+      reserved 300 to max, 8, 20 to 23;
+      optional string later = 5 [(shop.label) = "order", deprecated = true];
+      optional int32 first = 1;
+      extensions 100 to 199;
+      enum State { option allow_alias = true; OPEN = 2; UNKNOWN = 0; OTHER = 2; reserved 7; }
+    }
+    extend Order { optional string external = 102; optional int32 earlier = 101; }
+    extend google.protobuf.FieldOptions { optional string label = 50001; }`;
+  const parsed = provider.parse(source, true);
+  assert.match(parsed.canonical, /reserved 8, 20 to 23, 300 to 536870911/u);
+  assert.match(parsed.canonical, /first = 1;\s+optional string later = 5/u);
+  assert.match(parsed.canonical, /extend \.shop\.Order \{\s+optional int32 earlier = 101;/u);
+  assert.equal(provider.parse(parsed.canonical, true).canonical, parsed.canonical);
+  const stripped = provider.formatSchema(parsed, 'ignore_extensions');
+  assert.match(stripped, /deprecated = true/u);
+  assert.doesNotMatch(stripped, /shop\.label|extensions 100|extend \.shop\.Order/u);
+  assert.equal(provider.toLogicalSchema(provider.parse(stripped)).root.fields[0].name, 'later');
+});
+
+test('Protobuf preserves nested extension declarations when normalizing', () => {
+  const provider = new ProtobufSchemaProvider();
+  const parsed = provider.parse(`syntax = "proto2"; package shop;
+    message Container {
+      message Inner { extensions 200 to 299; }
+      extend Inner { optional string label = 201; }
+      optional Inner inner = 1;
+    }`, true);
+  assert.match(parsed.canonical, /extend \.shop\.Container\.Inner \{\s+optional string label = 201;/u);
+  assert.equal(provider.parse(parsed.canonical, true).canonical, parsed.canonical);
+  const stripped = provider.formatSchema(parsed, 'ignore_extensions');
+  assert.doesNotMatch(stripped, /extend |extensions /u);
+  assert.doesNotThrow(() => provider.parse(stripped));
+});
+
+test('Protobuf tag updates report invalid source when edits are requested', () => {
+  const addition = { schemaEntity: entity('Order.id'), tags: ['private'] };
+  assert.equal(provider.updateSchemaTags('message {', [], []), 'message {');
+  assert.throws(() => provider.updateSchemaTags('message {', [addition], []),
+    /Invalid Protocol Buffers schema/u);
+});
 
 test('well-known Protobuf types map to logical scalars and nested declarations', () => {
   const parsed = provider.parse(proto(`
@@ -153,4 +228,62 @@ test('Protobuf resolves transitive imports once and reports conflicting referenc
     /Invalid Protocol Buffers reference 'common.proto'/u);
   assert.throws(() => provider.parse(source, false, [reference('schema.proto', proto('message Other {}'))]),
     /reference conflicts with 'schema.proto'/u);
+});
+
+test('Protobuf field metadata preserves Connect and Flink logical types', () => {
+  const parsed = provider.parse(proto(`
+    import "confluent/meta.proto";
+    message Order {
+      int32 tiny = 1 [(confluent.field_meta) = { params: { key: "connect.type" value: "int8" } }];
+      int32 small = 2 [(confluent.field_meta) = { params: { key: "connect.type" value: "int16" } }];
+      string fixed = 3 [(confluent.field_meta) = { params: { key: "flink.minLength" value: "4" }
+        params: { key: "flink.maxLength" value: "4" } }];
+      bytes raw = 4 [(confluent.field_meta) = { params: { key: "flink.minLength" value: "8" }
+        params: { key: "flink.maxLength" value: "8" } }];
+      string varying = 5 [(confluent.field_meta) = { params: { key: "flink.maxLength" value: "20" } }];
+      bytes varying_raw = 6 [(confluent.field_meta) = { params: { key: "flink.maxLength" value: "30" } }];
+    }`));
+  const fields = provider.toLogicalSchema(parsed).root.fields;
+  assert.deepEqual(fields.map(({ schema }) => [schema.type, schema.length]), [
+    ['TINYINT', undefined], ['SMALLINT', undefined], ['CHAR', 4], ['BINARY', 8], ['VARCHAR', 20], ['VARBINARY', 30],
+  ]);
+});
+
+test('Protobuf compatibility reports renumbered fields and reused reserved names', () => {
+  const writer = provider.parse(proto('message Order { string id = 1; reserved 7; reserved "retired"; }'));
+  const reader = provider.parse(proto('message Order { string id = 2; string reused = 7; string retired = 8; }'));
+  const result = provider.checkCompatibility(writer, reader);
+  assert.equal(result.isCompatible, false);
+  assert.ok(result.messages.some((message) => message.includes("field 'id' changes its field number")));
+  assert.equal(result.messages.filter((message) => message.includes('reserved')).length, 2);
+});
+
+test('Protobuf upgrades stored syntax trees and preserves their schema', () => {
+  for (const source of [
+    'syntax = "proto2"; package orders; message Order { optional string id = 1; }',
+    'syntax = "proto3"; package orders; message Order { string id = 1; }',
+    'edition = "2023"; package orders; message Order { string id = 1; }',
+  ]) {
+    const stored = JSON.stringify(parseProto(source, 'schema.proto'));
+    const upgraded = upgradeLegacyProtobufSchema(stored);
+    assert.equal(typeof upgraded, 'string');
+    assert.deepEqual(provider.toLogicalSchema(provider.parse(upgraded)), provider.toLogicalSchema(provider.parse(source)));
+  }
+  for (const stored of ['null', '[]', '{"sourceName":"schema.proto","syntax":"other"}']) {
+    assert.equal(upgradeLegacyProtobufSchema(stored), undefined);
+  }
+});
+
+test('Protobuf tag imports follow existing imports and preserve recursive locations', () => {
+  const source = `syntax = "proto3";\nimport "google/protobuf/timestamp.proto";\n` +
+    'message Order { string id = 1; }';
+  const tag = { schemaEntity: entity('Order.id'), tags: ['private'] };
+  const tagged = provider.updateSchemaTags(source, [tag], []);
+  assert.match(tagged, /timestamp\.proto";\nimport "confluent\/meta\.proto";/u);
+  assert.equal((provider.updateSchemaTags(tagged, [tag], []).match(/import "confluent\/meta\.proto"/gu) ?? []).length, 1);
+  const recursive = provider.parse(proto('message Node { Node child = 1; }'));
+  assert.throws(() => provider.locationTree(recursive), /Recursive schema/u);
+  const multiple = provider.parse(proto('message First { string id = 1; } message Second { int32 id = 1; }'));
+  assert.deepEqual(provider.locationTree(multiple).children.map(({ name, role }) => [name, role]),
+    [['First', 'NAMED_TYPE'], ['Second', 'NAMED_TYPE']]);
 });

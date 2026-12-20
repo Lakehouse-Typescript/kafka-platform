@@ -145,6 +145,35 @@ test('stream workers replace failed and migrated tasks and restore assignments',
   }
 });
 
+test('stopping during thread replacement leaves the replacement idle', {timeout: 10_000}, async () => {
+  for (const failure of [new Error('worker failed'), new KafkaStreamsTaskMigrationError(new Error('epoch changed'))]) {
+    const consumer = controlledConsumer();
+    const replacement = controlledConsumer();
+    const entered = deferred();
+    const release = deferred();
+    const {runtime, events} = fixture(consumer, {
+      handleThreadException: () => 'REPLACE_THREAD',
+      replaceThread: async () => {entered.resolve(); return release.promise;},
+    });
+    const controller = new AbortController();
+    const running = runtime.run(controller);
+    try {
+      (await consumer.nextPoll()).reject(failure);
+      await entered.promise;
+      const startsBeforeShutdown = events.filter(([event, , state]) => event === 'state' && state === 'STARTING').length;
+      controller.abort();
+      release.resolve(replacement);
+      await running;
+      assert.equal(runtime.liveWorkerCount, 0);
+      assert.equal(events.filter(([event, , state]) => event === 'state' && state === 'STARTING').length, startsBeforeShutdown);
+    } finally {
+      controller.abort();
+      release.resolve(replacement);
+      await running;
+    }
+  }
+});
+
 test('stream workers propagate fatal failures and wait during application shutdown', {timeout: 10_000}, async () => {
   const consumer = controlledConsumer();
   const {runtime} = fixture(consumer);
@@ -171,6 +200,19 @@ test('stream workers propagate fatal failures and wait during application shutdo
   const shutdownError = new KafkaStreamsApplicationShutdownError();
   (await application.nextPoll()).reject(shutdownError);
   assert.equal(await applicationResult, shutdownError);
+});
+
+test('a client shutdown decision propagates the original worker failure', {timeout: 10_000}, async () => {
+  const consumer = controlledConsumer();
+  const failure = new Error('processing failed');
+  const {runtime, events} = fixture(consumer);
+  const controller = new AbortController();
+  const result = runtime.run(controller).then(() => undefined, (error) => error);
+  (await consumer.nextPoll()).reject(failure);
+  assert.equal(await result, failure);
+  assert.equal(controller.signal.aborted, true);
+  assert.equal(runtime.liveWorkerCount, 0);
+  assert.ok(events.some(([event]) => event === 'failure'));
 });
 
 test('stream workers retry stale epochs, initialize, pause and punctuate', {timeout: 10_000}, async () => {
@@ -240,6 +282,139 @@ test('stream assignment restoration stops cleanly when shutdown interrupts it', 
     await running;
     assert.equal(events.some(([event]) => event === 'ready'), false);
     await runtime.refreshAssignments();
+  } finally {
+    controller.abort();
+    release.resolve();
+    await running;
+  }
+});
+
+test('concurrent assignment refreshes wait for restoration and stop on shutdown', {timeout: 10_000}, async () => {
+  for (const shutdown of [false, true]) {
+    const consumer = controlledConsumer();
+    const {runtime, options} = fixture(consumer);
+    const controller = new AbortController();
+    const running = runtime.run(controller);
+    const entered = deferred();
+    const release = deferred();
+    let restores = 0;
+    try {
+      await consumer.nextPoll();
+      options.assignedStateRuntime.restore = async () => {
+        restores += 1;
+        if (restores === 1) {entered.resolve(); await release.promise;}
+      };
+      const first = runtime.refreshAssignments();
+      await entered.promise;
+      const second = runtime.refreshAssignments();
+      if (shutdown) {controller.abort();}
+      release.resolve();
+      await Promise.all([first, second]);
+      assert.equal(restores, shutdown ? 1 : 2);
+    } finally {
+      controller.abort();
+      release.resolve();
+      await running;
+    }
+  }
+});
+
+test('worker batches wait for assignment restoration and skip work after cancellation', {timeout: 10_000}, async () => {
+  for (const cancel of [false, true]) {
+    const consumer = controlledConsumer();
+    const {runtime, options} = fixture(consumer);
+    const controller = new AbortController();
+    const running = runtime.run(controller);
+    const restoring = deferred();
+    const release = deferred();
+    let batches = 0;
+    try {
+      await consumer.nextPoll();
+      options.assignedStateRuntime.restore = async () => {restoring.resolve(); await release.promise;};
+      const refresh = runtime.refreshAssignments();
+      await restoring.promise;
+      const batch = runtime.runWorkerBatch(async () => {
+        assert.equal(runtime.currentWorkerThreadIndex, 0);
+        batches += 1;
+      }, controller.signal, 0);
+      assert.equal(batches, 0);
+      if (cancel) {controller.abort();}
+      release.resolve();
+      await Promise.all([refresh, batch]);
+      assert.equal(batches, cancel ? 0 : 1);
+    } finally {
+      controller.abort();
+      release.resolve();
+      await running;
+    }
+  }
+});
+
+test('a replacement arriving after shutdown does not restart the worker', {timeout: 10_000}, async () => {
+  const consumer = controlledConsumer();
+  const replacement = controlledConsumer();
+  const replacing = deferred();
+  const release = deferred();
+  const {runtime, events} = fixture(consumer, {
+    handleThreadException: () => 'REPLACE_THREAD',
+    replaceThread: async () => {replacing.resolve(); return release.promise;},
+  });
+  const controller = new AbortController();
+  const running = runtime.run(controller);
+  try {
+    (await consumer.nextPoll()).reject(new Error('worker failed'));
+    await replacing.promise;
+    controller.abort();
+    release.resolve(replacement);
+    await running;
+    assert.equal(runtime.liveWorkerCount, 0);
+    assert.equal(events.some(([event]) => event === 'discard'), false);
+  } finally {
+    controller.abort();
+    release.resolve(replacement);
+    await running;
+  }
+});
+
+test('shutdown during assignment synchronization skips the polled records', {timeout: 10_000}, async () => {
+  const consumer = controlledConsumer();
+  const {runtime, options, events} = fixture(consumer);
+  const restoring = deferred();
+  const release = deferred();
+  options.assignedStateRuntime.restore = async () => {restoring.resolve(); await release.promise;};
+  const controller = new AbortController();
+  const running = runtime.run(controller);
+  try {
+    (await consumer.nextPoll()).resolve([{topic: 'orders', partition: 0, offset: 0n}]);
+    await restoring.promise;
+    controller.abort();
+    release.resolve();
+    await running;
+    assert.equal(events.some(([event]) => event === 'batch'), false);
+    assert.equal(events.some(([event]) => event === 'ready'), false);
+  } finally {
+    controller.abort();
+    release.resolve();
+    await running;
+  }
+});
+
+test('shutdown while a batch is active cancels the waiting assignment refresh', {timeout: 10_000}, async () => {
+  const consumer = controlledConsumer();
+  const {runtime, events} = fixture(consumer);
+  const entered = deferred();
+  const release = deferred();
+  const controller = new AbortController();
+  const running = runtime.run(controller);
+  try {
+    await consumer.nextPoll();
+    const batch = runtime.runWorkerBatch(async () => {entered.resolve(); await release.promise;}, controller.signal, 0);
+    await entered.promise;
+    const refresh = runtime.refreshAssignments();
+    controller.abort();
+    release.resolve();
+    await Promise.all([batch, refresh, running]);
+    assert.equal(events.some(([event]) => event === 'restore'), false);
   } finally {
     controller.abort();
     release.resolve();

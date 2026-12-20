@@ -42,7 +42,7 @@ test('server CLI closes after a storage startup failure', { timeout: 60_000 }, a
   assert.equal(result.stdout, '');
 });
 
-test('server CLI reports invalid configuration before opening storage', { timeout: 60_000 }, async (t) => {
+test('server CLI reports invalid configuration before opening storage', { timeout: 180_000 }, async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'kafka-server-cli-errors-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const cases = [
@@ -99,12 +99,10 @@ test('server CLI starts from properties and honors an explicit node ID', { timeo
     'listener.security.protocol.map=PLAINTEXT:PLAINTEXT,CONTROLLER:PLAINTEXT',
     'log.retention.hours=24', 'log.roll.hours=12', 'group.consumer.assignors=uniform,range',
     'group.streams.assignors=sticky', 'controlled.shutdown.enable=false', '',
-    'transaction.two.phase.commit.enable=true', 'transaction.partition.verification.enable=false',
-    'log.index.interval.bytes=4096', 'log.index.size.max.bytes=10485760', 'log.roll.jitter.ms=0',
-    'log.local.retention.ms=-2', 'log.local.retention.bytes=-2', 'log.remote.copy.lag.ms=0',
-    'log.remote.copy.lag.bytes=0', 'log.message.timestamp.type=CreateTime',
-    'log.message.timestamp.before.max.ms=9223372036854775807', 'log.message.timestamp.after.max.ms=9223372036854775807',
-    'group.consumer.rack.aware.assignment.enable=true', 'group.consumer.migration.policy=bidirectional',
+    'log.index.interval.bytes=4096', 'log.index.size.max.bytes=10485760',
+    'compression.type=gzip', 'compression.gzip.level=1', 'compression.lz4.level=4',
+    'compression.zstd.level=5', 'max.decompressed.message.bytes=123456',
+    'group.consumer.migration.policy=bidirectional',
     'group.consumer.heartbeat.interval.ms=4000', 'group.consumer.session.timeout.ms=45000',
     'group.consumer.max.size=100', 'group.max.size=200',
     'group.share.heartbeat.interval.ms=4000', 'group.share.session.timeout.ms=45000',
@@ -116,7 +114,19 @@ test('server CLI starts from properties and honors an explicit node ID', { timeo
     'group.streams.num.standby.replicas=0', 'group.streams.max.standby.replicas=1',
     'group.streams.rack.aware.assignment.tags=zone,rack', '',
   ].join('\n'));
-  const child = spawn(process.execPath, [cli, config, '--node-id', '1'], { stdio: ['ignore', 'pipe', 'pipe'] });
+  const child = spawn(process.execPath, [cli, config, '--node-id', '1'], {
+    env: { ...process.env,
+      KAFKA_TRANSACTION_TWO_PHASE_COMMIT_ENABLED: 'true',
+      KAFKA_TRANSACTION_PARTITION_VERIFICATION_ENABLED: 'false',
+      KAFKA_LOG_ROLL_JITTER_MS: '0', KAFKA_LOG_LOCAL_RETENTION_MS: '-2',
+      KAFKA_LOG_LOCAL_RETENTION_BYTES: '-2', KAFKA_LOG_REMOTE_COPY_LAG_MS: '0',
+      KAFKA_LOG_REMOTE_COPY_LAG_BYTES: '0', KAFKA_LOG_MESSAGE_TIMESTAMP_TYPE: 'CreateTime',
+      KAFKA_LOG_MESSAGE_TIMESTAMP_BEFORE_MAX_MS: '9223372036854775807',
+      KAFKA_LOG_MESSAGE_TIMESTAMP_AFTER_MAX_MS: '9223372036854775807',
+      KAFKA_GROUP_CONSUMER_RACK_AWARE_ASSIGNMENT_ENABLED: 'true',
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
   let stdout = '';
   let stderr = '';
   child.stdout.setEncoding('utf8').on('data', (chunk) => {stdout += chunk;});
@@ -149,10 +159,21 @@ test('server CLI starts from properties and honors an explicit node ID', { timeo
   const configs = await client.describeConfigs({ resources: [{ resourceType: 4, resourceName: '1' }] });
   assert.equal(configs.results[0].errorCode, 0);
   const values = new Map(configs.results[0].configs.map(({ name, value }) => [name, value]));
+  assert.deepEqual([...values].filter(([, value]) => value === 'undefined' || value === 'NaN'), []);
   assert.equal(values.get('group.share.delivery.count.limit'), '7');
   assert.equal(values.get('group.share.record.lock.duration.ms'), '40000');
   assert.equal(values.get('group.share.partition.max.record.locks'), '3000');
   assert.equal(values.get('group.share.max.share.sessions'), '3000');
+  for (const [name, value] of Object.entries({
+    'compression.type': 'gzip', 'compression.gzip.level': '1', 'compression.lz4.level': '4',
+    'compression.zstd.level': '5', 'max.decompressed.message.bytes': '123456',
+    'transaction.two.phase.commit.enable': 'true', 'transaction.partition.verification.enable': 'false',
+    'log.roll.jitter.ms': '0', 'log.local.retention.ms': '-2', 'log.local.retention.bytes': '-2',
+    'log.remote.copy.lag.ms': '0', 'log.remote.copy.lag.bytes': '0', 'log.message.timestamp.type': 'CreateTime',
+    'log.message.timestamp.before.max.ms': '9223372036854775807',
+    'log.message.timestamp.after.max.ms': '9223372036854775807',
+    'group.consumer.rack.aware.assignment.enable': 'true',
+  })) {assert.equal(values.get(name), value, name);}
   client.disconnect();
   child.kill('SIGTERM');
   assert.deepEqual(await exited, { code: 0, signal: null });

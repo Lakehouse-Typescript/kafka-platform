@@ -32,6 +32,20 @@ test('frame decoder retains a partial body after reading a complete header', () 
   assert.deepEqual(decoder.push(frame.subarray(5)), [Uint8Array.of(1, 2, 3)]);
 });
 
+test('frame decoder compacts retained bytes across coalesced and fragmented reads', () => {
+  const bodies = [16, 40, 8].map((length, index) => Uint8Array.from({ length }, (_, byte) => byte + index));
+  const stream = Buffer.concat(bodies.map((body) => encodeFrame(body)));
+  const decoder = new KafkaFrameDecoder(64);
+
+  assert.deepEqual(decoder.push(stream.subarray(0, 50)), [bodies[0]]);
+  assert.equal(decoder.incompleteFrameBytes, 30);
+  assert.equal(decoder.hasIncompleteFrame, true);
+  assert.deepEqual(decoder.push(stream.subarray(50, 70)), [bodies[1]]);
+  assert.equal(decoder.incompleteFrameBytes, 6);
+  assert.deepEqual(decoder.push(stream.subarray(70)), [bodies[2]]);
+  assert.equal(decoder.hasIncompleteFrame, false);
+});
+
 test('frame decoder assembles large bodies across incremental reads', () => {
   const body = Uint8Array.from({ length: 1024 * 1024 }, (_, index) => index & 0xff);
   const frame = encodeFrame(body, body.byteLength);

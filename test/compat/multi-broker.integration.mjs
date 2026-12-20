@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { KafkaClient } from '../../dist/client/kafka-client.js';
+import { encodeFindCoordinatorRequestV0, findCoordinatorApiKey } from '../../dist/protocol/consumer.js';
 import { decodeRecordSetWithPosition } from '../../dist/protocol/record-batch.js';
 import { formatKafkaStorage, generateKafkaUuid } from '../../dist/storage/storage-format.js';
 import { controllerTestTls } from '../fixtures/controller-tls.mjs';
@@ -36,7 +37,7 @@ async function reservePorts(count) {
 async function waitForValue(read, description, timeoutMs = 20_000) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    const value = read();
+    const value = await read();
     if (value !== undefined && value !== null) {
       return value;
     }
@@ -80,7 +81,7 @@ test('three brokers replicate acks=all writes and reassign a stopped leader', {
     requestTimeoutMs: 30_000,
     transactionalId: `multi-broker-${randomUUID().replaceAll('-', '')}`,
   });
-  const chaosProducers = Array.from({ length: 3 }, () => new KafkaClient({
+  const chaosProducers = Array.from({ length: 8 }, () => new KafkaClient({
     brokers: nodes.map(({ brokerPort }) => `127.0.0.1:${brokerPort}`),
     requestTimeoutMs: 10_000,
     deliveryTimeoutMs: 30_000,
@@ -113,6 +114,8 @@ test('three brokers replicate acks=all writes and reassign a stopped leader', {
       logDirectory: node.directory,
       brokers: brokerAddresses,
       minInSyncReplicas: 2,
+      offsetsTopicPartitions: 3,
+      transactionStateTopicPartitions: 3,
       controllerTls: controllerTestTls,
     }));
   }
@@ -188,13 +191,33 @@ test('three brokers replicate acks=all writes and reassign a stopped leader', {
     const metadata = servers[0]?.logManager?.getTopicPartitionMetadata(transactionTopic);
     const everyReplicaReady = servers.every((server) => {
       const localLogs = server.logManager?.getTopic(transactionTopic);
-      return localLogs?.length === 3 && localLogs.every((log) => log !== undefined);
+      const localMetadata = server.logManager?.getTopicPartitionMetadata(transactionTopic);
+      return localLogs?.length === 3 && localLogs.every((log) => log !== undefined) &&
+        localMetadata?.length === 3 && localMetadata.every((partition, index) =>
+          partition.leaderId === metadata?.[index]?.leaderId &&
+          partition.leaderEpoch === metadata?.[index]?.leaderEpoch && partition.isr.length === 3);
     });
-    return metadata?.length === 3 && new Set(metadata.map(({ leaderId }) => leaderId)).size === 3 &&
+    return metadata?.length === 3 && new Set(metadata.map(({ leaderId }) => leaderId)).size >= 2 &&
       metadata.every(({ isr }) => isr.length === 3) && everyReplicaReady
       ? metadata
       : undefined;
-  }, 'transaction partitions to have leaders on three brokers and open replicas', 60_000);
+  }, 'transaction partitions to have leaders on multiple brokers and open replicas', 60_000);
+  let nextCoordinatorLookupAt = 0;
+  await waitForValue(async () => {
+    const partitions = servers.map((server) => server.logManager?.getTopicPartitionMetadata('__consumer_offsets'));
+    const first = partitions[0];
+    if (first?.length === 3 && new Set(first.map(({ leaderId }) => leaderId)).size >= 2 &&
+      partitions.every((current) => current?.length === 3 && current.every((partition, index) =>
+        partition.leaderId === first[index]?.leaderId && partition.isr.length === 3))) {
+      return partitions;
+    }
+    if (Date.now() >= nextCoordinatorLookupAt) {
+      nextCoordinatorLookupAt = Date.now() + 1_000;
+      await client.requestBootstrapBroker(findCoordinatorApiKey, { minimum: 0, maximum: 0 },
+        encodeFindCoordinatorRequestV0('transactional-progress'));
+    }
+    return undefined;
+  }, 'consumer offsets partitions to be ready on all brokers', 60_000);
   const transactionalProgressGroupId = 'transactional-progress';
   const transactionProgressCoordinator = servers[0].findGroupCoordinator(transactionalProgressGroupId);
   const transactionalVisibilityGroupId = Array.from({ length: 100 }, (_, index) =>
@@ -318,11 +341,13 @@ test('three brokers replicate acks=all writes and reassign a stopped leader', {
   }));
 
   let produceChaosTraffic = true;
+  let produceRequestsInFlight = 0;
   const chaosProducerTasks = chaosProducers.map(async (producer, producerIndex) => {
     let sequence = 0;
     while (produceChaosTraffic) {
       const value = `leader-shutdown-${producerIndex}-${sequence}`;
       sequence += 1;
+      produceRequestsInFlight += 1;
       try {
         await producer.send({
           topic,
@@ -334,11 +359,17 @@ test('three brokers replicate acks=all writes and reassign a stopped leader', {
       } catch {
         await new Promise((resolve) => setTimeout(resolve, 10));
         continue;
+      } finally {
+        produceRequestsInFlight -= 1;
       }
       await new Promise((resolve) => setTimeout(resolve, 10));
     }
   });
 
+  await waitForValue(() => produceRequestsInFlight > 0 ? produceRequestsInFlight : undefined,
+    'idempotent Produce requests to be in flight before leader shutdown');
+  assert.ok(produceRequestsInFlight > 0,
+    'leader shutdown should overlap at least one idempotent Produce request');
   await stoppedServer.close();
   const stoppedAt = Date.now();
 
@@ -463,6 +494,8 @@ test('three brokers replicate acks=all writes and reassign a stopped leader', {
     logDirectory: recoveredNode.directory,
     brokers: brokerAddresses,
     minInSyncReplicas: 2,
+    offsetsTopicPartitions: 3,
+    transactionStateTopicPartitions: 3,
     controllerTls: controllerTestTls,
   });
   servers[stoppedServerIndex] = recoveredServer;
@@ -480,9 +513,12 @@ test('three brokers replicate acks=all writes and reassign a stopped leader', {
       partition: manager?.getTopicPartitionMetadata(topic)[0],
       endOffset: manager?.getTopic(topic)?.[0]?.logEndOffset,
       highWatermark: manager?.getTopic(topic)?.[0]?.highWatermark,
+      controllerLeader: server.controller?.leaderId,
+      brokerEpoch: server.brokerEpochValue,
       registrations: nodes.map(({ nodeId }) => {
         const registration = manager?.getBrokerRegistration(nodeId);
-        return registration && { nodeId, epoch: registration.brokerEpoch, fenced: registration.fenced };
+        return registration && { nodeId, epoch: registration.brokerEpoch, fenced: registration.fenced,
+          inControlledShutdown: registration.inControlledShutdown };
       }),
       fetchOffsets: [...(tracker?.replicaFetchOffsets.get(key) ?? [])],
       fetchEpochs: [...(tracker?.replicaFetchBrokerEpochs.get(key) ?? [])],

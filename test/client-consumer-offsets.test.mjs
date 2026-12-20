@@ -10,7 +10,7 @@ const broker = { nodeId: 1, host: 'broker', port: 9092 };
 
 function fixture(options = {}) {
   const requests = [];
-  const state = { error: 0, omit: false };
+  const state = { error: 0, omit: false, omitPartition: false };
   const client = {
     registerBuiltinTelemetryMetric: () => () => {},
     getMetadataRefreshIntervalMs: () => 0,
@@ -23,7 +23,7 @@ function fixture(options = {}) {
       const request = decodeListOffsetsRequest(apiVersion, encode(apiVersion));
       requests.push(request);
       const topics = state.omit ? [] : request.topics.map(({ name, partitions }) => ({
-        name, partitions: partitions.map(({ partitionIndex, timestamp }) => ({
+        name, partitions: state.omitPartition ? [] : partitions.map(({ partitionIndex, timestamp }) => ({
           partitionIndex, errorCode: state.error, leaderEpoch: 4,
           timestamp: timestamp < 0n ? -1n : timestamp + 1n,
           offset: resolveOffset(timestamp),
@@ -64,6 +64,20 @@ test('manual assignments track positions, lag and offset boundaries', async (t) 
   await assert.rejects(consumer.seekToEnd([partition(2)]), KafkaProtocolError);
 });
 
+test('standalone position loading ignores reset results after reassignment', async (t) => {
+  const { consumer } = fixture();
+  t.after(() => consumer.close());
+  consumer.currentAssignment = [partition(0)];
+  consumer.assignmentRevision = 1;
+  consumer.fetchResetPositions = async () => {
+    consumer.assignmentRevision += 1;
+    return new Map([['orders\u00000', 3n]]);
+  };
+  await consumer.loadPositions();
+  assert.equal(consumer.positions.size, 0);
+  assert.equal(consumer.positionLeaderEpochs.size, 0);
+});
+
 test('timestamp queries preserve missing offsets and validate responses', async (t) => {
   const { consumer, state } = fixture();
   t.after(() => consumer.close());
@@ -78,12 +92,35 @@ test('timestamp queries preserve missing offsets and validate responses', async 
   state.omit = true;
   await assert.rejects(consumer.offsetsForTimes(queries), /omitted topic/u);
   state.omit = false;
+  state.omitPartition = true;
+  await assert.rejects(consumer.offsetsForTimes(queries), /omitted orders partition 0/u);
+  state.omitPartition = false;
   state.error = 29;
   await assert.rejects(consumer.offsetsForTimes(queries), (error) => error instanceof KafkaBrokerError && error.errorCode === 29);
   const controller = new AbortController();
   controller.abort(new Error('cancel query'));
   await assert.rejects(consumer.offsetsForTimes(queries, { signal: controller.signal }), /cancel query/u);
   await assert.rejects(consumer.committed([partition(0)]), KafkaTransportError);
+});
+
+test('list-offset requests validate their shared query boundary', async (t) => {
+  const { consumer, requests } = fixture();
+  t.after(() => consumer.close());
+  const query = { ...partition(0), timestamp: 0n };
+  for (const [queries, message] of [
+    [null, /queries must be an array/u],
+    [[query, query], /duplicate partition orders-0/u],
+    [[{ ...query, timestamp: -3n }], /valid INT64/u],
+    [[{ ...query, timestamp: 1n << 63n }], /valid INT64/u],
+    [[{ ...query, timestamp: 0 }], /valid INT64/u],
+  ]) {
+    await assert.rejects(consumer.fetchOffsetsForQueries(queries), message);
+  }
+  assert.deepEqual(requests, []);
+  const offsets = await consumer.fetchOffsetsForQueries([
+    { ...partition(0), timestamp: -2n }, { ...partition(1), timestamp: -1n },
+  ]);
+  assert.deepEqual([...offsets.values()].map(({ offset }) => offset), [3n, 12n]);
 });
 
 test('lag queries are shared while an end offset is being resolved', async (t) => {
@@ -134,6 +171,73 @@ test('offset queries reject duplicate partitions and aborted operations', async 
   controller.abort(new Error('stop offset query'));
   await assert.rejects(consumer.beginningOffsets([partition(0)], { signal: controller.signal }), /stop offset query/u);
   await assert.rejects(consumer.committed([], { signal: controller.signal }), /stop offset query/u);
+});
+
+test('empty offset queries return without contacting a broker', async (t) => {
+  const { consumer, requests } = fixture();
+  t.after(() => consumer.close());
+  assert.deepEqual(await consumer.beginningOffsets([]), []);
+  assert.deepEqual(await consumer.endOffsets([]), []);
+  assert.deepEqual(await consumer.offsetsForTimes([]), []);
+  assert.deepEqual(requests, []);
+});
+
+test('timestamp queries enforce non-negative INT64 bounds before contacting a broker', async (t) => {
+  const { consumer, requests } = fixture();
+  t.after(() => consumer.close());
+  for (const timestamp of [undefined, null, 10, '10', -2n, -1n, 1n << 63n]) {
+    await assert.rejects(consumer.offsetsForTimes([{ ...partition(0), timestamp }]), /non-negative INT64/u);
+  }
+  assert.equal(requests.length, 0);
+  await consumer.offsetsForTimes([{ ...partition(0), timestamp: 0n }, { ...partition(1), timestamp: 10n }]);
+  assert.deepEqual(requests[0].topics[0].partitions.map(({ timestamp }) => timestamp), [0n, 10n]);
+  await consumer.beginningOffsets([partition(0)]);
+  await consumer.endOffsets([partition(0)]);
+  assert.deepEqual(requests.slice(1).map(({ topics }) => topics[0].partitions[0].timestamp), [-2n, -1n]);
+});
+
+test('subscriptions and paused partitions enforce consumer membership', async () => {
+  const standalone = fixture().consumer;
+  const grouped = fixture({ groupId: 'orders-group', enableAutoCommit: false }).consumer;
+  try {
+    assert.throws(() => standalone.groupMetadata(), /requires groupId/u);
+    assert.throws(() => standalone.subscribe(['orders']), /group ID is required/u);
+    assert.throws(() => standalone.subscribePattern('orders.*'), /group ID is required/u);
+    assert.throws(() => grouped.subscribe(null), /topics must be an array/u);
+    assert.throws(() => grouped.pause(null), /partitions must be an array/u);
+    assert.throws(() => grouped.resume(null), /partitions must be an array/u);
+    await grouped.assign([partition(0)]);
+    assert.throws(() => grouped.subscribe(['orders']), /Unsubscribe before switching/u);
+    assert.throws(() => grouped.subscribePattern('orders.*'), /Unsubscribe before switching/u);
+    assert.throws(() => grouped.pause([partition(1)]), /unassigned partition/u);
+    grouped.rebalanceCallbackDepth = 1;
+    await grouped.seek(partition(0), 5n, 4);
+    grouped.rebalanceCallbackDepth = 0;
+    assert.equal(await grouped.position(partition(0)), 5n);
+    grouped.lostCallbackDepth = 1;
+    await assert.rejects(grouped.seek(partition(0), 0n), /partitions that have been lost/u);
+    await assert.rejects(grouped.commit(), /partitions that have been lost/u);
+    grouped.lostCallbackDepth = 0;
+    grouped.client.telemetry = { async clientInstanceId(timeout) {return `instance-${timeout}`;} };
+    assert.equal(await grouped.clientInstanceId(123), 'instance-123');
+  } finally {
+    grouped.rebalanceCallbackDepth = 0;
+    grouped.lostCallbackDepth = 0;
+    await Promise.all([standalone.close(), grouped.close()]);
+  }
+});
+
+test('subscribed consumers must unsubscribe before switching to manual assignment', async () => {
+  const { consumer } = fixture({ groupId: 'orders-group', enableAutoCommit: false });
+  try {
+    await consumer.subscribe(['orders']);
+    await assert.rejects(consumer.assign([partition(0)]), /Unsubscribe before switching to manual/u);
+    await consumer.unsubscribe();
+    await consumer.assign([partition(0)]);
+    assert.deepEqual(consumer.assignment, [partition(0)]);
+  } finally {
+    await consumer.close();
+  }
 });
 
 test('offset queries report missing and unavailable metadata before contacting brokers', async () => {

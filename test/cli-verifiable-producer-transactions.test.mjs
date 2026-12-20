@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -78,4 +78,34 @@ test('verifiable producer validates transaction and acknowledgement settings', a
     assert.equal(result.code, 1);
     assert.match(result.stderr, message);
   }
+});
+
+test('verifiable producer validates acknowledgements from the command config', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'verifiable-acks-config-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const config = join(root, 'producer.properties');
+  await writeFile(config, 'acks=invalid\n');
+  const result = await run(['--command-config', config], '', '');
+  assert.equal(result.code, 1);
+  assert.match(result.stderr, /acks must be 0, 1, or all/u);
+  for (const [properties, message] of [
+    ['transactional.id=\n', /transactional.id must not be empty/u],
+    ['enable.idempotence=true\nacks=1\n', /requires enable.idempotence=false/u],
+  ]) {
+    await writeFile(config, properties);
+    const invalid = await run(['--command-config', config], '', '');
+    assert.equal(invalid.code, 1, invalid.stderr);
+    assert.match(invalid.stderr, message);
+  }
+});
+
+test('verifiable producer reports the legacy configuration alias', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'verifiable-legacy-config-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const config = join(root, 'producer.properties');
+  await writeFile(config, 'acks=all\n');
+  const result = await run(['--producer.config', config], '', '');
+  assert.equal(result.code, 0, result.stderr);
+  assert.match(result.stderr, /--producer.config is deprecated/u);
+  assert.equal(result.stdout.trim().split('\n').map(JSON.parse).at(-1).acked, 2);
 });

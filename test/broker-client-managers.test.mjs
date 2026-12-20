@@ -64,20 +64,20 @@ async function withClock(start, callback) {
 
 test('client quota manager applies principal, client, byte, and processing-time quotas', () => {
   const records = [
-    quota('producer_byte_rate', 10, userClient('alice', 'producer')),
-    quota('consumer_byte_rate', 5, [{ entityType: 'user', entityName: 'alice' }]),
+    quota('producer_byte_rate', 10, userClient('user03', 'producer')),
+    quota('consumer_byte_rate', 5, [{ entityType: 'user', entityName: 'user03' }]),
     quota('request_percentage', 10, [{ entityType: 'user', entityName: null }]),
   ];
   const manager = new KafkaClientQuotaManager(() => records);
-  assert.equal(manager.recordProducerBytes('User:alice', 'producer', 100), 0);
-  assert.equal(manager.recordProducerBytes('User:alice', 'producer', 20), 2000);
-  assert.equal(manager.recordConsumerBytes('alice', 'consumer', 100), 10000);
-  assert.equal(manager.recordConsumerBytes('User:alice', null, -1), 0);
-  assert.equal(manager.recordConsumerBytes('User:alice', null, Number.NaN), 0);
-  assert.equal(manager.recordRequestTime('User:bob', 'client', 1000), 0);
-  assert.equal(manager.recordRequestTime('User:alice', null, 1200), 12000);
-  assert.equal(manager.recordRequestTime('User:alice', null, Number.POSITIVE_INFINITY), 0);
-  assert.equal(manager.recordRequestTime('User:alice', null, -1), 0);
+  assert.equal(manager.recordProducerBytes('User:user03', 'producer', 100), 0);
+  assert.equal(manager.recordProducerBytes('User:user03', 'producer', 20), 2000);
+  assert.equal(manager.recordConsumerBytes('user03', 'consumer', 100), 10000);
+  assert.equal(manager.recordConsumerBytes('User:user03', null, -1), 0);
+  assert.equal(manager.recordConsumerBytes('User:user03', null, Number.NaN), 0);
+  assert.equal(manager.recordRequestTime('User:user06', 'client', 1000), 0);
+  assert.equal(manager.recordRequestTime('User:user03', null, 1200), 12000);
+  assert.equal(manager.recordRequestTime('User:user03', null, Number.POSITIVE_INFINITY), 0);
+  assert.equal(manager.recordRequestTime('User:user03', null, -1), 0);
   const zeroByteQuota = new KafkaClientQuotaManager(() => [
     quota('producer_byte_rate', 0, [{ entityType: 'user', entityName: 'blocked' }]),
   ]);
@@ -86,9 +86,9 @@ test('client quota manager applies principal, client, byte, and processing-time 
 
 test('client quota manager resolves entity precedence and sliding windows', async () => {
   const candidates = [
-    userClient('alice', 'client'),
-    userClient('alice', null),
-    [{ entityType: 'user', entityName: 'alice' }],
+    userClient('user03', 'client'),
+    userClient('user03', null),
+    [{ entityType: 'user', entityName: 'user03' }],
     [{ entityType: 'user', entityName: null }, { entityType: 'client-id', entityName: 'client' }],
     [{ entityType: 'user', entityName: null }, { entityType: 'client-id', entityName: null }],
     [{ entityType: 'user', entityName: null }],
@@ -97,21 +97,21 @@ test('client quota manager resolves entity precedence and sliding windows', asyn
   ];
   for (const entity of candidates) {
     const manager = new KafkaClientQuotaManager(() => [quota('producer_byte_rate', 0.1, entity)]);
-    assert.equal(manager.recordProducerBytes('User:alice', 'client', 10), 90000);
+    assert.equal(manager.recordProducerBytes('User:user03', 'client', 10), 90000);
   }
   const noQuota = new KafkaClientQuotaManager(() => []);
-  assert.equal(noQuota.recordProducerBytes('alice', null, 10), 0);
-  assert.equal(noQuota.recordProducerBytes('alice', null, -1), 0);
+  assert.equal(noQuota.recordProducerBytes('user03', null, 10), 0);
+  assert.equal(noQuota.recordProducerBytes('user03', null, -1), 0);
 
   await withClock(1000, async (setNow) => {
     const manager = new KafkaClientQuotaManager(() => [
-      quota('producer_byte_rate', 1, [{ entityType: 'user', entityName: 'alice' }]),
+      quota('producer_byte_rate', 1, [{ entityType: 'user', entityName: 'user03' }]),
       quota('connection_creation_rate', 1, [{ entityType: 'ip', entityName: '192.0.2.10' }]),
       quota('connection_creation_rate', 1, [{ entityType: 'ip', entityName: null }]),
     ]);
-    assert.equal(manager.recordProducerBytes('alice', null, 30), 20000);
+    assert.equal(manager.recordProducerBytes('user03', null, 30), 20000);
     setNow(12_001);
-    assert.equal(manager.recordProducerBytes('alice', null, 0), 0);
+    assert.equal(manager.recordProducerBytes('user03', null, 0), 0);
     assert.equal(await manager.recordConnectionCreation('::ffff:192.0.2.10'), true);
     assert.equal(await manager.recordConnectionCreation('192.0.2.10'), false);
     assert.equal(await manager.recordConnectionCreation('invalid-address'), true);
@@ -125,17 +125,17 @@ test('client quota manager resolves entity precedence and sliding windows', asyn
 test('controller mutation quotas enforce burst, strict throttling, and refill', async () => {
   await withClock(1000, (setNow) => {
     const manager = new KafkaClientQuotaManager(() => [
-      quota('controller_mutation_rate', 1, [{ entityType: 'user', entityName: 'alice' }]),
+      quota('controller_mutation_rate', 1, [{ entityType: 'user', entityName: 'user03' }]),
       quota('controller_mutation_rate', 0, [{ entityType: 'user', entityName: 'blocked' }]),
     ]);
-    assert.deepEqual(manager.recordControllerMutation('alice', null, 0, true), { exceeded: false, throttleTimeMs: 0 });
-    assert.deepEqual(manager.recordControllerMutation('alice', null, 1, true), { exceeded: false, throttleTimeMs: 0 });
-    assert.deepEqual(manager.recordControllerMutation('alice', null, 9, true), { exceeded: false, throttleTimeMs: 0 });
-    assert.deepEqual(manager.recordControllerMutation('alice', null, 1, true), { exceeded: false, throttleTimeMs: 1000 });
-    assert.deepEqual(manager.recordControllerMutation('alice', null, 1, true), { exceeded: true, throttleTimeMs: 1000 });
-    assert.deepEqual(manager.recordControllerMutation('alice', null, 1, false), { exceeded: false, throttleTimeMs: 2000 });
+    assert.deepEqual(manager.recordControllerMutation('user03', null, 0, true), { exceeded: false, throttleTimeMs: 0 });
+    assert.deepEqual(manager.recordControllerMutation('user03', null, 1, true), { exceeded: false, throttleTimeMs: 0 });
+    assert.deepEqual(manager.recordControllerMutation('user03', null, 9, true), { exceeded: false, throttleTimeMs: 0 });
+    assert.deepEqual(manager.recordControllerMutation('user03', null, 1, true), { exceeded: false, throttleTimeMs: 1000 });
+    assert.deepEqual(manager.recordControllerMutation('user03', null, 1, true), { exceeded: true, throttleTimeMs: 1000 });
+    assert.deepEqual(manager.recordControllerMutation('user03', null, 1, false), { exceeded: false, throttleTimeMs: 2000 });
     setNow(5000);
-    assert.deepEqual(manager.recordControllerMutation('alice', null, 1, true), { exceeded: false, throttleTimeMs: 0 });
+    assert.deepEqual(manager.recordControllerMutation('user03', null, 1, true), { exceeded: false, throttleTimeMs: 0 });
     assert.deepEqual(manager.recordControllerMutation('blocked', null, 1, false), {
       exceeded: false, throttleTimeMs: 0x7fff_ffff,
     });
@@ -143,7 +143,7 @@ test('controller mutation quotas enforce burst, strict throttling, and refill', 
       exceeded: true, throttleTimeMs: 0x7fff_ffff,
     });
     assert.deepEqual(manager.recordControllerMutation('nobody', null, 1, true), { exceeded: false, throttleTimeMs: 0 });
-    assert.deepEqual(manager.recordControllerMutation('alice', null, Number.MAX_SAFE_INTEGER, true), {
+    assert.deepEqual(manager.recordControllerMutation('user03', null, Number.MAX_SAFE_INTEGER, true), {
       exceeded: false, throttleTimeMs: 0x7fff_ffff,
     });
   });
@@ -154,17 +154,17 @@ test('client quota manager resolves and expires DNS quotas and cleans stale rate
   assert.ok(localAddress);
   await withClock(5_000_000, async (setNow) => {
     const manager = new KafkaClientQuotaManager(() => [
-      quota('producer_byte_rate', 1, [{ entityType: 'user', entityName: 'alice' }]),
-      quota('controller_mutation_rate', 1, [{ entityType: 'user', entityName: 'alice' }]),
+      quota('producer_byte_rate', 1, [{ entityType: 'user', entityName: 'user03' }]),
+      quota('controller_mutation_rate', 1, [{ entityType: 'user', entityName: 'user03' }]),
       quota('connection_creation_rate', 1, [{ entityType: 'ip', entityName: 'localhost' }]),
     ]);
-    assert.equal(manager.recordProducerBytes('alice', null, 10), 0);
-    manager.recordControllerMutation('alice', null, 1, true);
+    assert.equal(manager.recordProducerBytes('user03', null, 10), 0);
+    manager.recordControllerMutation('user03', null, 1, true);
     assert.equal(await manager.recordConnectionCreation(localAddress), true);
     assert.equal(await manager.recordConnectionCreation(localAddress), false);
 
     setNow(5_060_001);
-    assert.equal(manager.recordProducerBytes('alice', null, 0), 0);
+    assert.equal(manager.recordProducerBytes('user03', null, 0), 0);
     assert.equal(await manager.recordConnectionCreation(localAddress), true);
   });
 

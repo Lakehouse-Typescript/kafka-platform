@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { performance } from 'node:perf_hooks';
 import test from 'node:test';
 import { KafkaConsumer } from '../dist/client/kafka-consumer.js';
+import { encodeStickyAssignorUserData } from '../dist/client/kafka-consumer-shared.js';
 import { KafkaProtocolError, KafkaTransportError } from '../dist/errors.js';
 import {
   decodeConsumerAssignment, encodeConsumerAssignment, encodeConsumerSubscriptionV1, encodeConsumerSubscriptionV3,
@@ -72,6 +73,32 @@ test('cooperative sticky assignment waits for the old owner to revoke partitions
   await member.close();
 });
 
+test('cooperative sticky assignment resolves overlapping claims using legacy and current generations', async () => {
+  const member = consumer({partitionAssignmentStrategy: 'cooperative-sticky'});
+  const generation = (value) => {const bytes = Buffer.alloc(4); bytes.writeInt32BE(value); return bytes;};
+  const owned = (partitions) => [{topic: 'orders', partitions}];
+  try {
+    for (const [version, first, second, expected] of [
+      [1, 2, 9, [[1, 3], [0, 2]]],
+      [1, 9, 2, [[0, 1], [2, 3]]],
+      [1, -4, 2, [[1, 3], [0, 2]]],
+      [3, 2, 9, [[1, 3], [0, 2]]],
+    ]) {
+      const subscription = (partitions, id) => version === 1
+        ? encodeConsumerSubscriptionV1(['orders'], generation(id), owned(partitions))
+        : encodeConsumerSubscriptionV3(['orders'], generation(100 - id), owned(partitions), id, null);
+      const members = [{memberId: 'a', metadata: subscription([0, 1], first)},
+        {memberId: 'b', metadata: subscription([0, 2], second)}];
+      const assignments = await member.assignClassicGroupPartitions({leader: 'a', memberId: 'a',
+        protocolName: 'cooperative-sticky', members});
+      assert.deepEqual(assignments.map(({assignment}) => decodeConsumerAssignment(assignment)
+        .flatMap(({partitions}) => partitions)), expected);
+    }
+  } finally {
+    await member.close();
+  }
+});
+
 test('cooperative rebalance reports only changes and preserves callback errors', async () => {
   const events = [];
   const failure = new Error('revocation failed');
@@ -94,6 +121,69 @@ test('cooperative rebalance reports only changes and preserves callback errors',
   await member.drainPendingRebalanceCallbacks();
   assert.deepEqual(events.at(-1), ['lost', [partition(1), partition(2)]]);
   await member.close();
+});
+
+test('polling from a rebalance callback fails without interrupting the assignment', async () => {
+  let assignments = 0;
+  const member = consumer({ rebalanceListener: {
+    onPartitionsAssigned(parts) {
+      assignments += 1;
+      assert.deepEqual(parts, []);
+      assert.throws(() => member.poll(), (error) =>
+        error instanceof KafkaTransportError && /rebalance callback/u.test(error.message));
+    },
+  } });
+  try {
+    await member.setConsumerGroupAssignment([]);
+    assert.equal(assignments, 1);
+    assert.deepEqual(member.assignment, []);
+  } finally {
+    await member.close();
+  }
+});
+
+test('an empty assignment propagates the assignment callback failure after revocation', async () => {
+  for (const previouslyAssigned of [[], [partition(0)]]) {
+    const failure = new Error('assignment failed');
+    const events = [];
+    const member = consumer({ rebalanceListener: {
+      onPartitionsRevoked(parts) {events.push(['revoked', parts]);},
+      onPartitionsAssigned(parts) {events.push(['assigned', parts]); throw failure;},
+    } });
+    member.currentAssignment = previouslyAssigned;
+    try {
+      await assert.rejects(member.setConsumerGroupAssignment([]), (error) => error === failure);
+      assert.deepEqual(member.assignment, []);
+      assert.deepEqual(events, [
+        ...(previouslyAssigned.length ? [['revoked', previouslyAssigned]] : []),
+        ['assigned', []],
+      ]);
+    } finally {
+      await member.close();
+    }
+  }
+});
+
+test('the records iterator finishes when closing interrupts a pending connection', async () => {
+  let connectionStarted;
+  let rejectConnection;
+  const started = new Promise((resolve) => {connectionStarted = resolve;});
+  const client = {
+    registerBuiltinTelemetryMetric: () => () => {},
+    connectWithRole: () => new Promise((_resolve, reject) => {
+      rejectConnection = reject;
+      connectionStarted();
+    }),
+  };
+  const member = new KafkaConsumer(client, { groupId: 'orders-group', enableAutoCommit: false });
+  member.subscribe(['orders']);
+  const iterator = member.records();
+  const next = iterator.next();
+  await started;
+  const closing = member.close();
+  rejectConnection(new KafkaTransportError('connection closed'));
+  assert.deepEqual(await next, { value: undefined, done: true });
+  await closing;
 });
 
 test('poll expiry leaves dynamic groups and retains static membership', async () => {
@@ -120,4 +210,44 @@ test('poll expiry leaves dynamic groups and retains static membership', async ()
       await member.close();
     }
   }
+});
+
+test('classic strategies assign every partition and retain sticky ownership', async () => {
+  for (const strategy of ['roundrobin', 'sticky']) {
+    const member = consumer({ partitionAssignmentStrategy: strategy });
+    const previous = [[partition(0), partition(2)], [partition(1), partition(3)]];
+    for (const hasHistory of [false, true]) {
+      const members = ['a', 'b'].map((memberId, index) => ({
+        memberId,
+        metadata: encodeConsumerSubscriptionV1(['orders'], hasHistory ? encodeStickyAssignorUserData(previous[index], 4) : null, []),
+      }));
+      const assignments = await member.assignClassicGroupPartitions({
+        leader: 'a', memberId: 'a', protocolName: strategy, members,
+      });
+      const ownership = assignments.map(({ assignment }) => decodeConsumerAssignment(assignment)
+        .flatMap(({ partitions }) => partitions).sort((left, right) => left - right));
+      assert.deepEqual(ownership.flat().sort((left, right) => left - right), [0, 1, 2, 3]);
+      assert.deepEqual(ownership.map((partitions) => partitions.length), [2, 2]);
+      if (strategy === 'sticky' && hasHistory) {
+        assert.deepEqual(ownership, [[0, 2], [1, 3]]);
+      }
+    }
+    await member.close();
+  }
+});
+
+test('close validates options and releases a consumer when its deadline expires', async () => {
+  const logs = [];
+  const member = consumer({}, (entry) => logs.push(entry));
+  for (const options of [null, [], 'invalid', { groupMembershipOperation: 'invalid' },
+    { timeoutMs: -1 }, { timeoutMs: 0x8000_0000 }, { timeoutMs: 0.5 }]) {
+    await assert.rejects(member.close(options), KafkaProtocolError);
+  }
+  const pending = Promise.withResolvers();
+  member.pollQueue = pending.promise;
+  await member.close({ timeoutMs: 0 });
+  assert.ok(logs.some(({ message }) => message.includes('forcing close')));
+  assert.throws(() => member.enforceRebalance(), KafkaTransportError);
+  pending.resolve();
+  await member.close();
 });

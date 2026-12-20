@@ -11,7 +11,7 @@ test('client quota codecs round trip v0 and flexible v1 forms', () => {
   for (const version of [0, 1]) {
     const describeRequest = {
       components: [
-        { entityType: 'user', matchType: 0, match: 'alice' },
+        { entityType: 'user', matchType: 0, match: 'user03' },
         { entityType: 'client-id', matchType: 1, match: null },
       ],
       strict: true,
@@ -20,7 +20,7 @@ test('client quota codecs round trip v0 and flexible v1 forms', () => {
     const describeResponse = {
       throttleTimeMs: 2, errorCode: 0, errorMessage: null,
       entries: [{
-        entity: [{ entityType: 'user', entityName: 'alice' }, { entityType: 'client-id', entityName: null }],
+        entity: [{ entityType: 'user', entityName: 'user03' }, { entityType: 'client-id', entityName: null }],
         values: [{ key: 'producer_byte_rate', value: 1000.5 }],
       }],
     };
@@ -30,7 +30,7 @@ test('client quota codecs round trip v0 and flexible v1 forms', () => {
 
     const alterRequest = {
       entries: [{
-        entity: [{ entityType: 'user', entityName: 'alice' }],
+        entity: [{ entityType: 'user', entityName: 'user03' }],
         ops: [{ key: 'producer_byte_rate', value: 1000.5, remove: false }, { key: 'request_percentage', value: 0, remove: true }],
       }],
       validateOnly: true,
@@ -38,7 +38,7 @@ test('client quota codecs round trip v0 and flexible v1 forms', () => {
     assert.deepEqual(decodeAlterClientQuotasRequest(version, encodeAlterClientQuotasRequest(version, alterRequest)), alterRequest);
     const alterResponse = {
       throttleTimeMs: 3,
-      entries: [{ errorCode: 0, errorMessage: null, entity: [{ entityType: 'user', entityName: 'alice' }] }],
+      entries: [{ errorCode: 0, errorMessage: null, entity: [{ entityType: 'user', entityName: 'user03' }] }],
     };
     assert.deepEqual(decodeAlterClientQuotasResponse(version, encodeAlterClientQuotasResponse(version, alterResponse)), alterResponse);
   }

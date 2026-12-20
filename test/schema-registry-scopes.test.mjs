@@ -64,6 +64,24 @@ test('schema tags propagate across versions, can be removed, and can be filtered
   assert.equal((await service.getVersion('orders', 'latest')).schemaTags, undefined);
 });
 
+test('tag propagation reads tags from older stored schemas without cached tags', async (t) => {
+  const store = new InMemoryRegistryStore();
+  const service = createService(t, { store });
+  const first = await service.register('orders', {
+    ...schema(), schemaTagsToAdd: [fieldTag('Order.id', 'private')],
+  });
+  await store.transact((state) => {
+    for (const stored of Object.values(state.schemas)) {delete stored.schemaTags;}
+  });
+  assert.equal((await service.lookup('orders', { ...schema(), propagateSchemaTags: true })).id, first.id);
+  const next = schema([{ name: 'id', type: 'string' }, { name: 'count', type: 'int', default: 0 }]);
+  await service.register('orders', { ...next, propagateSchemaTags: true });
+  const latest = await service.getVersion('orders', 'latest');
+  assert.deepEqual(latest.schemaTags.map(({ schemaEntity, tags }) => [schemaEntity.entityPath, tags]), [
+    ['Order.id', ['private']],
+  ]);
+});
+
 test('recursive mode deletion respects context boundaries and import clears deleted history', async (t) => {
   const service = createService(t);
   await service.register('orders', schema());
@@ -81,4 +99,33 @@ test('recursive mode deletion respects context boundaries and import clears dele
   const imported = await service.register('orders', { ...schema(), id: 40, version: 5 });
   assert.deepEqual([imported.id, imported.version], [40, 5]);
   assert.deepEqual(await service.listVersions('orders', { includeDeleted: true }), [5]);
+});
+
+test('context import checks live subjects and clears only its deleted history', async (t) => {
+  const service = createService(t);
+  await service.register('orders', schema());
+  await service.register(':team:orders', schema());
+  await service.register(':other:orders', schema());
+  await assert.rejects(service.putMode('IMPORT', ':team:'), (error) =>
+    error instanceof SchemaRegistryError && error.errorCode === 42205);
+  await service.deleteSubject(':team:orders');
+  assert.equal(await service.putMode('IMPORT', ':team:'), 'IMPORT');
+  assert.deepEqual(await service.listSubjects(true, ':team:'), []);
+  assert.deepEqual(await service.listSubjects(), [':other:orders', 'orders']);
+  assert.equal(await service.getMode(':team:orders', true), 'IMPORT');
+  assert.equal(await service.getMode('orders', true), 'READWRITE');
+});
+
+test('global import clears deleted histories across contexts after checking live subjects', async (t) => {
+  const service = createService(t);
+  await service.register('orders', schema());
+  await service.register(':team:orders', schema());
+  await assert.rejects(service.putMode('IMPORT'), (error) =>
+    error instanceof SchemaRegistryError && error.errorCode === 42205);
+  await service.deleteSubject('orders');
+  await service.deleteSubject(':team:orders');
+  assert.equal(await service.putMode('IMPORT'), 'IMPORT');
+  assert.deepEqual(await service.listSubjects(true), []);
+  const imported = await service.register(':team:orders', { ...schema(), id: 50, version: 3 });
+  assert.deepEqual([imported.id, imported.version], [50, 3]);
 });

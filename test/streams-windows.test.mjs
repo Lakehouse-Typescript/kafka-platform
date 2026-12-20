@@ -66,3 +66,32 @@ test('window join state preserves binary and string headers through serializatio
   }
   assert.throws(() => serde.deserialize(Uint8Array.of(255)), KafkaProtocolError);
 });
+
+test('window serde rejects invalid keys, bounds and persisted join headers', () => {
+  const keySerde = kafkaStreamsWindowedKeySerde(kafkaStreamsStringSerde);
+  const window = { type: 'time', start: 0n, end: 10n };
+  for (const invalid of [null, {}, { ...window, type: 'unknown' }, { ...window, start: 0 },
+    { ...window, start: -(1n << 63n) - 1n }, { ...window, end: 1n << 63n }]) {
+    assert.throws(() => keySerde.serialize({ key: 'key', window: invalid }), KafkaProtocolError);
+  }
+  assert.throws(() => keySerde.serialize({ key: null, window }), /cannot encode a null key/u);
+  const nullKeySerde = kafkaStreamsWindowedKeySerde({ serialize: () => Uint8Array.of(), deserialize: () => null });
+  assert.throws(() => nullKeySerde.deserialize(keySerde.serialize({ key: 'key', window })), /invalid key/u);
+
+  const serde = kafkaStreamsWindowJoinEntriesSerde(kafkaStreamsStringSerde);
+  const entry = { id: 'id', timestamp: 1n, value: 'value', matched: false, outerEmitted: false };
+  assert.throws(() => serde.serialize([{ ...entry, value: null }]), /cannot encode a null input/u);
+  assert.throws(() => serde.serialize([{ ...entry, headers: {} }]), /headers must be an array/u);
+  assert.throws(() => serde.serialize([{ ...entry, headers: [{ key: 1, value: null }] }]), /invalid header key/u);
+  const encoded = JSON.parse(new TextDecoder().decode(serde.serialize([entry])))[0];
+  const decode = (candidate) => serde.deserialize(new TextEncoder().encode(JSON.stringify([candidate])));
+  for (const headers of [null, {}, [null], [{ key: 1, valueEncoding: 'null', value: null }],
+    [{ key: 'a', valueEncoding: 'null', value: 'x' }], [{ key: 'a', valueEncoding: 'string', value: null }],
+    [{ key: 'a', valueEncoding: 'hex', value: 1 }], [{ key: 'a', valueEncoding: 'hex', value: 'z1' }]]) {
+    assert.throws(() => decode({ ...encoded, headers }), KafkaProtocolError);
+  }
+  const nullValueSerde = kafkaStreamsWindowJoinEntriesSerde({ serialize: () => null, deserialize: () => null });
+  assert.throws(() => nullValueSerde.deserialize(serde.serialize([entry])), /decoded a null input/u);
+  assert.throws(() => KafkaStreamsJoinWindows.ofTimeDifferenceAndGrace(1, -1), KafkaProtocolError);
+  assert.throws(() => KafkaStreamsJoinWindows.ofTimeDifferenceWithNoGrace(Number.MAX_SAFE_INTEGER), KafkaProtocolError);
+});
