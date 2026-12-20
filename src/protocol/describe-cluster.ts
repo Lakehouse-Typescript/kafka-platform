@@ -138,7 +138,7 @@ export function decodeDescribeClusterResponse(
       rack,
       ...(isFenced === undefined ? {} : { isFenced }),
     };
-  });
+  }, true);
   const clusterAuthorizedOperations = decoder.readInt32();
   decoder.readTaggedFields();
   decoder.expectEnd(`DescribeCluster v${apiVersion} response`);

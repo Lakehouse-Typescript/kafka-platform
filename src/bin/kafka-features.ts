@@ -198,9 +198,6 @@ function parseFeatureUpdates(command: 'upgrade' | 'downgrade' | 'disable'): Feat
   if (releaseVersion !== undefined && (metadata !== undefined || featureValues.length > 0)) {
     throw new KafkaProtocolError('--release-version cannot be combined with --metadata or --feature');
   }
-  if (metadata !== undefined && command === 'disable') {
-    throw new KafkaProtocolError('--metadata is supported by upgrade and downgrade');
-  }
   if (metadata !== undefined) {
     process.stdout.write('Option --metadata is deprecated. Use --feature metadata.version=<level> instead.\n');
   }
@@ -211,10 +208,7 @@ function parseFeatureUpdates(command: 'upgrade' | 'downgrade' | 'disable'): Feat
     upgradeType = 3;
   }
   const updates = new Map<string, FeatureUpdate>();
-  if (releaseVersion !== undefined) {
-    if (command === 'disable') {
-      throw new KafkaProtocolError('disable accepts --feature values without --release-version');
-    }
+  if (releaseVersion !== undefined && command !== 'disable') {
     addReleaseVersionUpdates(updates, releaseVersion, command, upgradeType, unsafe);
   } else {
     if (metadata !== undefined) {

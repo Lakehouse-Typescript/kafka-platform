@@ -266,6 +266,11 @@ async function finishGssapiExchange(
   authenticator: KafkaGssapiAuthenticator | undefined,
   clientHost: string,
 ): Promise<Uint8Array> {
+  const respond = (authBytes: Uint8Array): Uint8Array => encodeSaslAuthenticateResponseV0({
+    errorCode: 0,
+    errorMessage: null,
+    authBytes,
+  });
   const fail = async (): Promise<Uint8Array> => {
     const activeContext = session.gssapiContext;
     session.gssapiContext = undefined;
@@ -288,14 +293,14 @@ async function finishGssapiExchange(
           return fail();
         }
         session.gssapiPhase = 'layer';
-        return context.wrap(Uint8Array.of(0x01, 0x01, 0x00, 0x00));
+        return respond(await context.wrap(Uint8Array.of(0x01, 0x01, 0x00, 0x00)));
       }
       const token = await context.step(authBytes);
       if (!context.complete || token.byteLength > 0) {
-        return token;
+        return respond(token);
       }
       session.gssapiPhase = 'layer';
-      return context.wrap(Uint8Array.of(0x01, 0x01, 0x00, 0x00));
+      return respond(await context.wrap(Uint8Array.of(0x01, 0x01, 0x00, 0x00)));
     }
 
     const selection = await context.unwrap(authBytes);
@@ -328,11 +333,7 @@ async function finishGssapiExchange(
     session.authenticated = true;
     session.principal = authorizedPrincipal;
     session.tokenAuthenticated = false;
-    return encodeSaslAuthenticateResponseV0({
-      errorCode: 0,
-      errorMessage: null,
-      authBytes: new Uint8Array(0),
-    });
+    return respond(new Uint8Array(0));
   } catch {
     return fail();
   } finally {

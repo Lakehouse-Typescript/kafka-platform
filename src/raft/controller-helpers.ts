@@ -115,7 +115,7 @@ export interface PersistedQuorumState {
   readonly data_version: 1;
 }
 
-export class RetryableMetadataSnapshotFetchError extends Error {}
+export { RetryableMetadataSnapshotFetchError } from '../error-definitions.js';
 
 export function encodeTopLevelVoteError(apiVersion: number, errorCode: number): Uint8Array {
   return encodeVoteResponse({ apiVersion, errorCode, topics: [] });

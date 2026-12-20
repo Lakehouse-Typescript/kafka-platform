@@ -3,6 +3,7 @@ import { createInterface } from 'node:readline';
 import { parseArgs } from 'node:util';
 import type { KafkaBrokerRegistrationRecord, KafkaMetadataRecord, KafkaPartitionRecord, KafkaTopicRecord } from '../protocol/metadata-record.js';
 import { KafkaProtocolError } from '../errors.js';
+import { createUpdatedPartitionRecord } from '../storage/log-manager-application-utils.js';
 import { decodeKafkaMetadataSnapshotFile, type KafkaMetadataSnapshot } from '../storage/metadata-snapshot.js';
 
 const parsed = parseArgs({
@@ -38,22 +39,6 @@ class SnapshotFileTree {
     const separator = normalized.lastIndexOf('/');
     this.addDirectory(separator === 0 ? '/' : normalized.slice(0, separator));
     this.files.set(normalized, contents);
-  }
-
-  remove(path: string): void {
-    const normalized = normalizePath('/', path);
-    this.files.delete(normalized);
-    const prefix = normalized === '/' ? '/' : normalized + '/';
-    for (const file of this.files.keys()) {
-      if (file.startsWith(prefix)) {
-        this.files.delete(file);
-      }
-    }
-    for (const directory of this.directories) {
-      if (directory.startsWith(prefix)) {
-        this.directories.delete(directory);
-      }
-    }
   }
 
   isDirectory(path: string): boolean {
@@ -192,8 +177,6 @@ interface TopicSnapshotState {
 interface SnapshotProjection {
   readonly topics: Map<string, TopicSnapshotState>;
   readonly topicsById: Map<string, string>;
-  readonly partitions: KafkaPartitionRecord[];
-  readonly configs: Extract<KafkaMetadataRecord, { type: 'topic-config' }> [];
   readonly brokers: Map<number, KafkaBrokerRegistrationRecord>;
   readonly controllers: Map<number, Extract<KafkaMetadataRecord, { type: 'controller-registration' }>>;
 }
@@ -202,8 +185,6 @@ function projectSnapshotRecords(records: readonly KafkaMetadataRecord[]): Snapsh
   const projection: SnapshotProjection = {
     topics: new Map(),
     topicsById: new Map(),
-    partitions: [],
-    configs: [],
     brokers: new Map(),
     controllers: new Map(),
   };
@@ -211,10 +192,30 @@ function projectSnapshotRecords(records: readonly KafkaMetadataRecord[]): Snapsh
     if (record.type === 'topic') {
       projection.topics.set(record.name, { record, partitions: new Map(), configs: new Map() });
       projection.topicsById.set(record.topicId, record.name);
-    } else if (record.type === 'partition') {
-      projection.partitions.push(record);
+    } else if (record.type === 'remove-topic') {
+      const name = projection.topicsById.get(record.topicId);
+      if (name !== undefined) {
+        projection.topics.delete(name);
+        projection.topicsById.delete(record.topicId);
+      }
+    } else if (record.type === 'partition' || record.type === 'partition-change') {
+      const name = projection.topicsById.get(record.topicId);
+      const topic = name === undefined ? undefined : projection.topics.get(name);
+      if (topic && name !== undefined) {
+        const current = topic.partitions.get(record.partitionId);
+        if (record.type === 'partition') {
+          topic.partitions.set(record.partitionId, record);
+        } else if (current) {
+          topic.partitions.set(record.partitionId, createUpdatedPartitionRecord(record, current, name));
+        }
+      }
     } else if (record.type === 'topic-config') {
-      projection.configs.push(record);
+      const topic = projection.topics.get(record.topicName);
+      if (record.value === null) {
+        topic?.configs.delete(record.name);
+      } else {
+        topic?.configs.set(record.name, record.value);
+      }
     } else if (record.type === 'broker-registration') {
       projection.brokers.set(record.brokerId, record);
     } else if (record.type === 'broker-registration-change') {
@@ -225,22 +226,6 @@ function projectSnapshotRecords(records: readonly KafkaMetadataRecord[]): Snapsh
       projection.controllers.set(record.controllerId, record);
     } else if (record.type === 'unregister-controller') {
       projection.controllers.delete(record.controllerId);
-    }
-  }
-  for (const partition of projection.partitions) {
-    const name = projection.topicsById.get(partition.topicId);
-    const topic = name === undefined ? undefined : projection.topics.get(name);
-    topic?.partitions.set(partition.partitionId, partition);
-  }
-  for (const config of projection.configs) {
-    const topic = projection.topics.get(config.topicName);
-    if (!topic) {
-      continue;
-    }
-    if (config.value === null) {
-      topic.configs.delete(config.name);
-    } else {
-      topic.configs.set(config.name, config.value);
     }
   }
   return projection;
@@ -268,9 +253,7 @@ function applyBrokerChange(
 }
 
 function projectAuxiliaryRecord(tree: SnapshotFileTree, record: KafkaMetadataRecord): void {
-  if (record.type === 'feature-level') {
-    tree.addFile(`/metadataQuorum/featureLevels/${pathSegment(record.name)}/data`, json(record));
-  } else if (record.type === 'dynamic-config') {
+  if (record.type === 'dynamic-config') {
     tree.addFile(`/records/dynamic-config/${record.resourceType}/${pathSegment(record.resourceName)}/${pathSegment(record.name)}/data`, json(record));
   } else if (record.type === 'client-metrics-config') {
     tree.addFile(`/records/client-metrics-config/${pathSegment(record.resourceName)}/${pathSegment(record.name)}/data`, json(record));

@@ -100,6 +100,7 @@ import { offsetDeleteApiKey } from '../protocol/offset-admin.js';
 import { beginQuorumEpochApiKey, endQuorumEpochApiKey } from '../raft/epoch-protocol.js';
 import { voteApiKey } from '../raft/protocol.js';
 import { fetchApiKey } from '../protocol/fetch.js';
+import { isKafkaTopicName } from '../utils/topic-name.js';
 
 export const defaultPort = 9092;
 
@@ -416,7 +417,7 @@ export function isValidTopicName(name: string): boolean {
 }
 
 export function isValidKafkaTopicName(name: string): boolean {
-  return isValidTopicName(name) && /^[a-zA-Z0-9._-]+$/u.test(name);
+  return isKafkaTopicName(name);
 }
 
 export function saslMechanismName(mechanism: KafkaSASLOptions['mechanism']): KafkaSaslMechanismName | undefined {

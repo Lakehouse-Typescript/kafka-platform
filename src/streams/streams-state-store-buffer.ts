@@ -48,7 +48,6 @@ function unwrapProxy<T extends object>(value: T, proxies: WeakMap<object, object
   return (proxies.get(value) as T | undefined) ?? value;
 }
 
-/** @internal */
 export class KafkaStreamsStateStoreBuffer {
   private readonly stateStoresByName: ReadonlyMap<string, KafkaStreamsStateStore>;
   private readonly hasUnloggedStores: boolean;

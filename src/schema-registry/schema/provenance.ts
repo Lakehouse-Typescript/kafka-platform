@@ -60,12 +60,6 @@ function assertUniquePeers(peers: readonly SchemaLocation[], version: number): v
   }
 }
 
-function overlap(left: readonly number[] | undefined, right: readonly number[] | undefined): number {
-  if (!left || !right) {return 0;}
-  const values = new Set(left);
-  return right.reduce((count, value) => count + (values.has(value) ? 1 : 0), 0);
-}
-
 function sameStrings(left: readonly string[] | undefined, right: readonly string[] | undefined): boolean {
   if (!left || !right || left.length !== right.length) {return false;}
   return left.every((value, index) => value === right[index]);
@@ -108,8 +102,8 @@ function candidateFor(
     return jsonBranchCandidate(peer, peers, available, version);
   }
 
-  if (schemaType === 'PROTOBUF' && (peer.memberNumbers?.length || peer.number !== undefined)) {
-    return protobufCandidate(peer, available, version);
+  if (schemaType === 'PROTOBUF' && peer.number !== undefined) {
+    return protobufFieldCandidate(peer.number, available, version);
   }
 
   if (schemaType === 'AVRO') {
@@ -128,12 +122,9 @@ function candidateFor(
     if (match) {return match;}
   }
 
-  if (schemaType !== 'PROTOBUF' || peer.number === undefined) {
-    const matches = available.filter((candidate) => candidate.shape.name === peer.name);
-    if (matches.length > 1) {throw ambiguity(version, `name '${peer.name ?? ''}' is repeated`);}
-    return matches[0];
-  }
-  return undefined;
+  const matches = available.filter((candidate) => candidate.shape.name === peer.name);
+  if (matches.length > 1) {throw ambiguity(version, `name '${peer.name ?? ''}' is repeated`);}
+  return matches[0];
 }
 
 function avroAliasCandidate(
@@ -210,26 +201,12 @@ function jsonBranchCandidate(
   return undefined;
 }
 
-function protobufCandidate(
-  peer: SchemaLocation, available: readonly AnnotatedLocation[], version: number,
+function protobufFieldCandidate(
+  number: number, available: readonly AnnotatedLocation[], version: number,
 ): AnnotatedLocation | undefined {
-  if (peer.memberNumbers?.length) {
-    const ranked = available
-      .map((candidate) => ({ candidate, shared: overlap(peer.memberNumbers, candidate.shape.memberNumbers) }))
-      .filter((entry) => entry.shared > 0)
-      .sort((a, b) => b.shared - a.shared);
-    if (ranked.length === 0) {return undefined;}
-    if (ranked.length > 1 && ranked[0]!.shared === ranked[1]!.shared) {
-      throw ambiguity(version, `oneof '${peer.name ?? ''}' overlaps multiple previous oneofs equally`);
-    }
-    return ranked[0]!.candidate;
-  }
-  if (peer.number !== undefined) {
-    const matches = available.filter((candidate) => candidate.shape.number === peer.number);
-    if (matches.length > 1) {throw ambiguity(version, `field number ${peer.number} is repeated`);}
-    return matches[0];
-  }
-  return undefined;
+  const matches = available.filter((candidate) => candidate.shape.number === number);
+  if (matches.length > 1) {throw ambiguity(version, `field number ${number} is repeated`);}
+  return matches[0];
 }
 
 function matchPeers(

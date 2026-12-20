@@ -4,7 +4,7 @@ import { kafkaErrorNames as brokerErrorNames } from '../protocol/error-codes.js'
 import { requestHeaderVersionForApi as requestHeaderVersion, responseHeaderVersionForApi as responseHeaderVersion } from '../protocol/frame.js';
 import { negotiateApiVersion, type KafkaApiVersion, type KafkaApiVersionsResponse } from '../protocol/api-versions.js';
 import { decodeDescribeClusterResponse, describeClusterApiKey, describeClusterBrokerEndpoint, describeClusterControllerEndpoint, describeClusterMaxVersion, describeClusterMinVersion, encodeDescribeClusterRequest, type KafkaDescribeClusterRequest, type KafkaDescribeClusterResponse } from '../protocol/describe-cluster.js';
-import { decodeDescribeProducersResponse, describeProducersApiKey, encodeDescribeProducersRequest, type KafkaDescribeProducersRequest, type KafkaDescribeProducersResponse } from '../protocol/describe-producers.js';
+import { decodeDescribeProducersResponse, describeProducersApiKey, encodeDescribeProducersRequest, type KafkaDescribeProducersResponse } from '../protocol/describe-producers.js';
 import { decodeDescribeTopicPartitionsResponse, describeTopicPartitionsApiKey, encodeDescribeTopicPartitionsRequest, type KafkaDescribeTopicPartitionsRequest, type KafkaDescribeTopicPartitionsResponse } from '../protocol/topic-partitions.js';
 import { decodeDescribeLogDirsResponse, describeLogDirsApiKey, describeLogDirsMaxVersion, describeLogDirsMinVersion, encodeDescribeLogDirsRequest } from '../protocol/log-dirs.js';
 import { alterReplicaLogDirsApiKey, alterReplicaLogDirsMaxVersion, alterReplicaLogDirsMinVersion, decodeAlterReplicaLogDirsResponse, encodeAlterReplicaLogDirsRequest } from '../protocol/alter-replica-log-dirs.js';
@@ -36,6 +36,7 @@ import { type KafkaOffsetDeleteResponse } from '../protocol/offset-admin.js';
 import type { KafkaAlterConfigsOptions, KafkaAlterGroupOffsetsOptions, KafkaAlterReplicaLogDirsBrokerResponse, KafkaAlterReplicaLogDirsOptions, KafkaAlterPartitionReassignmentsOptions, KafkaAlterUserScramCredentialsOptions, KafkaCreateAclsOptions, KafkaCreatePartitionsOptions, KafkaCreateTopicsOptions, KafkaDeleteAclsOptions, KafkaDeleteGroupsOptions, KafkaDeleteOffsetsOptions, KafkaDeleteRecordsOptions, KafkaDeleteRecordsResult, KafkaDeleteTopicsOptions, KafkaDescribeConfigsOptions, KafkaDescribeConsumerGroupsOptions, KafkaDescribeFeaturesOptions, KafkaDescribeGroupsOptions, KafkaDescribeLogDirsBrokerResponse, KafkaDescribeLogDirsOptions, KafkaDescribeStreamsGroupsOptions, KafkaElectLeadersOptions, KafkaFetchGroupOffsetsOptions, KafkaIncrementalAlterConfigsOptions, KafkaListGroupsOptions, KafkaListOffsetsOptions, KafkaListOffsetsResult, KafkaListPartitionReassignmentsOptions, KafkaListTransactionsOptions, KafkaOffsetAtTimestamp, KafkaOffsetBounds, KafkaRemoveGroupMembersOptions } from './kafka-client-shared.js';
 import { describeKafkaFeatures } from './kafka-controller-admin-api.js';
 import { KafkaClientProducer } from './kafka-client-producer.js';
+import type { KafkaDescribeProducersOptions } from './kafka-client-public-types.js';
 
 export abstract class KafkaClientAdmin extends KafkaClientProducer {
   /** @internal */
@@ -336,7 +337,7 @@ export abstract class KafkaClientAdmin extends KafkaClientProducer {
 
   /** @internal */
   async describeProducers(
-    request: KafkaDescribeProducersRequest & { readonly brokerId?: number },
+    request: KafkaDescribeProducersOptions,
   ): Promise<KafkaDescribeProducersResponse> {
     if (request.topics.length === 0) {
       return { throttleTimeMs: 0, topics: [] };

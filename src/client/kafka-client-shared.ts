@@ -102,15 +102,6 @@ export const producerLingerTextEncoder = new TextEncoder();
 
 export const kafkaClientDebug = debuglog('kafka:client');
 
-export class KafkaBrokerConnectionError extends KafkaTransportError {
-  constructor(readonly brokerId: number, cause: unknown) {
-    super(`Kafka broker ${brokerId} is unavailable`, {
-      cause: cause instanceof Error ? cause : new Error(String(cause)),
-    });
-    this.name = 'KafkaBrokerConnectionError';
-  }
-}
-
 export function waitForAbort<T>(operation: Promise<T>, signal?: AbortSignal): Promise<T> {
   if (!signal) {
     return operation;
@@ -150,9 +141,7 @@ export interface KafkaBrokerAddress {
   readonly port: number;
 }
 
-export interface KafkaClientOptions {
-  readonly brokers?: readonly string[];
-  readonly controllers?: readonly string[];
+interface KafkaClientCommonOptions {
   readonly clientId?: string;
   readonly bootstrapResolveTimeoutMs?: number;
   readonly connectionTimeoutMs?: number;
@@ -177,7 +166,11 @@ export interface KafkaClientOptions {
   readonly onRequest?: KafkaClientRequestObserver;
 }
 
-/** @internal */
+export type KafkaClientOptions = KafkaClientCommonOptions & (
+  | { readonly brokers: readonly string[]; readonly controllers?: readonly string[] }
+  | { readonly brokers?: readonly string[]; readonly controllers: readonly string[] }
+);
+
 export interface KafkaBrokerRequestOptions {
   readonly connectionRole?: KafkaClientConnectionRole;
   readonly connectionScope?: object;
@@ -442,6 +435,12 @@ export interface PendingBufferedProduceBatch {
 export function snapshotProduceMessage(message: KafkaProduceMessage): KafkaProduceMessage {
   const copyBytes = (value: string | Uint8Array | null) =>
     value instanceof Uint8Array ? new Uint8Array(value) : value;
+  if (message.headers !== undefined && (!Array.isArray(message.headers) ||
+    message.headers.some((header) => header === null || typeof header !== 'object' ||
+      typeof header.key !== 'string' ||
+      header.value !== null && typeof header.value !== 'string' && !(header.value instanceof Uint8Array)))) {
+    throw new KafkaProtocolError('Kafka record headers must be an array of { key: string, value: string | Uint8Array | null }');
+  }
   return {
     ...message,
     ...(message.key === undefined ? {} : { key: copyBytes(message.key) }),
@@ -764,3 +763,5 @@ export function isRetriableIdempotentError(error: Error): boolean {
     (error instanceof KafkaBrokerError &&
       retryableIdempotentProduceErrors.has(error.errorCode));
 }
+
+export { KafkaBrokerConnectionError } from '../error-definitions.js';

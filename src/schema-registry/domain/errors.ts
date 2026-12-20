@@ -1,14 +1,5 @@
-export class SchemaRegistryError extends Error {
-  override readonly name = 'SchemaRegistryError';
-
-  constructor(
-    readonly status: number,
-    readonly errorCode: number,
-    message: string,
-  ) {
-    super(message);
-  }
-}
+import { SchemaRegistryError } from '../../error-definitions.js';
+export { SchemaRegistryError } from '../../error-definitions.js';
 
 export function invalidSchema(message: string): SchemaRegistryError {
   return new SchemaRegistryError(422, 42201, message);

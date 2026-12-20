@@ -47,6 +47,18 @@ const brokerConfigNamesByTopicConfig = new Map(
   [...brokerTopicConfigNames].map(([brokerName, topicName]) => [topicName, brokerName]),
 );
 
+function topicPartitionMetadata(partition: KafkaPartitionRecord): KafkaTopicPartitionMetadata {
+  return {
+    partition: partition.partitionId,
+    leaderId: partition.leader,
+    leaderEpoch: partition.leaderEpoch,
+    replicas: partition.replicas,
+    isr: partition.isr,
+    addingReplicas: partition.addingReplicas,
+    removingReplicas: partition.removingReplicas,
+  };
+}
+
 function logFlushTopicDefaults(options: KafkaLogManagerOptions): readonly [string, string][] {
   return [
     ['flush.messages', String(options.logFlushIntervalMessages ?? defaultLogFlushIntervalMessages)],
@@ -682,16 +694,15 @@ export abstract class KafkaLogManagerApi extends KafkaLogManagerState {
     if (!topicMetadata) {
       return [];
     }
-    return this.committedPartitionRecordsForTopic(name, topicMetadata.topicId)
-      .map((partition) => ({
-        partition: partition.partitionId,
-        leaderId: partition.leader,
-        leaderEpoch: partition.leaderEpoch,
-        replicas: partition.replicas,
-        isr: partition.isr,
-        addingReplicas: partition.addingReplicas,
-        removingReplicas: partition.removingReplicas,
-      }));
+    return this.committedPartitionRecordsForTopic(name, topicMetadata.topicId).map(topicPartitionMetadata);
+  }
+
+  override getTopicPartitionMetadataForPartition(name: string, partition: number): KafkaTopicPartitionMetadata | undefined {
+    const topicMetadata = this.committedTopicMetadata(name);
+    const record = topicMetadata === undefined
+      ? undefined
+      : this.committedPartitionRecord(name, partition, topicMetadata.topicId);
+    return record === undefined ? undefined : topicPartitionMetadata(record);
   }
 
   override getConfiguredBrokerIds(): readonly number[] {

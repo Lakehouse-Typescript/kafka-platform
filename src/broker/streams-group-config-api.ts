@@ -40,6 +40,10 @@ export function describeGroupConfigResource(
       'Group configuration requires a non-empty group ID.');
   }
   const defaults = new Map<string, { readonly value: string; readonly configType: number; readonly documentation: string }>([
+    ['share.auto.offset.reset', {
+      value: 'latest', configType: 2,
+      documentation: 'The strategy used to initialize a share group partition offset.',
+    }],
     ['errors.deadletterqueue.topic.name', {
       value: '', configType: 7, documentation: 'The topic used for undeliverable records from this share group.',
     }],

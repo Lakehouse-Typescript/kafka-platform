@@ -2,7 +2,18 @@ import { KafkaProtocolError } from '../errors.js';
 import { defaultKafkaGzipCompressionLevel, defaultKafkaLz4CompressionLevel, defaultKafkaZstdCompressionLevel, isKafkaGzipCompressionLevel, isKafkaLz4CompressionLevel, isKafkaZstdCompressionLevel } from '../protocol/compression.js';
 import { type KafkaDescribeTopicPartitionsRequest } from '../protocol/topic-partitions.js';
 import { type KafkaDescribeClusterRequest } from '../protocol/describe-cluster.js';
-import { type KafkaDescribeProducersRequest } from '../protocol/describe-producers.js';
+import type { KafkaAbortAdminTransactionOptions, KafkaDescribeProducersOptions } from './kafka-client-public-types.js';
+import type {
+  KafkaAdminClient,
+  KafkaAdminCluster,
+  KafkaAdminConfigs,
+  KafkaAdminGroups,
+  KafkaAdminQuotas,
+  KafkaAdminSecurity,
+  KafkaAdminTelemetry,
+  KafkaAdminTopics,
+  KafkaAdminTransactions,
+} from './kafka-client-admin-types.js';
 import { type KafkaUpdateFeaturesOptions } from '../protocol/update-features.js';
 import { type KafkaControllerRegistrationRequest } from '../protocol/controller-lifecycle.js';
 import { type KafkaCreateDelegationTokenRequest, type KafkaDescribeDelegationTokenRequest, type KafkaExpireDelegationTokenRequest, type KafkaRenewDelegationTokenRequest } from '../protocol/delegation-token.js';
@@ -25,6 +36,7 @@ import { KafkaClientTransactions } from './kafka-client-transactions.js';
 import { KafkaClientTelemetryReporter, type KafkaClientTelemetryMetric } from './kafka-client-telemetry.js';
 import { getTelemetrySubscriptionsApiKey, pushTelemetryApiKey } from '../protocol/telemetry.js';
 export { parseBrokerAddress } from './kafka-client-shared.js';
+export type { KafkaAdminClient } from './kafka-client-admin-types.js';
 export type { KafkaBrokerAddress, KafkaClientOptions, KafkaSendOptions, KafkaDeleteRecordsOptions, KafkaDescribeFeaturesOptions, KafkaDescribeLogDirsOptions, KafkaDescribeLogDirsBrokerResponse, KafkaAlterReplicaLogDirsOptions, KafkaAlterReplicaLogDirsBrokerResponse, KafkaElectLeadersOptions, KafkaAlterPartitionReassignmentsOptions, KafkaListPartitionReassignmentsOptions, KafkaDescribeTransactionsOptions, KafkaListTransactionsOptions, KafkaCreateTopicsOptions, KafkaCreatePartitionsOptions, KafkaDeleteTopicsOptions, KafkaCreateAclsOptions, KafkaDeleteAclsOptions, KafkaListGroupsOptions, KafkaDescribeGroupsOptions, KafkaDescribeConsumerGroupsOptions, KafkaDescribeStreamsGroupsOptions, KafkaDeleteGroupsOptions, KafkaRemoveGroupMembersOptions, KafkaDeleteOffsetsOptions, KafkaFetchGroupOffsetsOptions, KafkaFetchGroupOffsetsResponse, KafkaAlterGroupOffsetsOptions, KafkaAlterGroupOffsetsResponse, KafkaDescribeConfigsOptions, KafkaIncrementalAlterConfigsOptions, KafkaAlterConfigsOptions, KafkaAlterUserScramCredentialsOptions, KafkaTransactionalOffset, KafkaTransactionalGroupMetadata, KafkaRecordMetadata, KafkaDeleteRecordsResult, KafkaOffsetAtTimestamp, KafkaOffsetBounds, KafkaListOffsetsOptions, KafkaListOffsetsResult } from './kafka-client-shared.js';
 export type { KafkaApiVersionsResponse } from '../protocol/api-versions.js';
 export type { KafkaDescribeShareGroupOffsetsRequest, KafkaDescribeShareGroupOffsetsResponse } from '../protocol/share-offsets.js';
@@ -184,7 +196,7 @@ export class KafkaClient extends KafkaClientTransactions {
     registerMetric: (metric: KafkaClientTelemetryMetric) => this.telemetryReporter.registerMetric(metric),
   });
 
-  readonly admin = Object.freeze({
+  readonly admin: KafkaAdminClient = Object.freeze({
     topics: Object.freeze({
       fetchOffsetBounds: (topic: string) => this.fetchOffsetBounds(topic),
       fetchOffsetsAtTimestamp: (topic: string, timestamp: bigint) =>
@@ -192,7 +204,7 @@ export class KafkaClient extends KafkaClientTransactions {
       listOffsets: (options: KafkaListOffsetsOptions) => this.listOffsets(options),
       describeTopicPartitions: (request?: KafkaDescribeTopicPartitionsRequest) =>
         this.describeTopicPartitions(request),
-      describeProducers: (request: KafkaDescribeProducersRequest) => this.describeProducers(request),
+      describeProducers: (request: KafkaDescribeProducersOptions) => this.describeProducers(request),
       describeLogDirs: (request?: KafkaDescribeLogDirsOptions) => this.describeLogDirs(request),
       alterReplicaLogDirs: (request: KafkaAlterReplicaLogDirsOptions) => this.alterReplicaLogDirs(request),
       electLeaders: (request?: KafkaElectLeadersOptions) => this.electLeaders(request),
@@ -204,19 +216,13 @@ export class KafkaClient extends KafkaClientTransactions {
       createTopics: (options: KafkaCreateTopicsOptions) => this.createTopics(options),
       createPartitions: (options: KafkaCreatePartitionsOptions) => this.createPartitions(options),
       deleteTopics: (options: KafkaDeleteTopicsOptions) => this.deleteTopics(options),
-    }),
+    } satisfies KafkaAdminTopics),
     transactions: Object.freeze({
       describeTransactions: (request: KafkaDescribeTransactionsOptions) => this.describeTransactions(request),
       listTransactions: (request?: KafkaListTransactionsOptions) => this.listTransactions(request),
-      abortTransaction: (options: {
-        readonly topic: string;
-        readonly partition: number;
-        readonly producerId: bigint;
-        readonly producerEpoch: number;
-        readonly coordinatorEpoch: number;
-      }) => this.abortAdminTransaction(options),
+      abortTransaction: (options: KafkaAbortAdminTransactionOptions) => this.abortAdminTransaction(options),
       forceTerminateTransaction: (transactionalId: string) => this.forceTerminateTransaction(transactionalId),
-    }),
+    } satisfies KafkaAdminTransactions),
     cluster: Object.freeze({
       describeMetadataQuorum: () => this.describeMetadataQuorum(),
       describeFeatures: (options?: KafkaDescribeFeaturesOptions) => this.describeFeatures(options),
@@ -228,7 +234,7 @@ export class KafkaClient extends KafkaClientTransactions {
       describeCluster: (request?: KafkaDescribeClusterRequest) => this.describeCluster(request),
       updateFeatures: (options: KafkaUpdateFeaturesOptions) => this.updateFeatures(options),
       updateFeaturesWithResults: (options: KafkaUpdateFeaturesOptions) => this.updateFeaturesWithResults(options),
-    }),
+    } satisfies KafkaAdminCluster),
     security: Object.freeze({
       describeAcls: (filter: KafkaAclFilter) => this.describeAcls(filter),
       createAcls: (options: KafkaCreateAclsOptions) => this.createAcls(options),
@@ -241,11 +247,11 @@ export class KafkaClient extends KafkaClientTransactions {
       expireDelegationToken: (request: KafkaExpireDelegationTokenRequest) => this.expireDelegationToken(request),
       describeDelegationTokens: (request?: KafkaDescribeDelegationTokenRequest) =>
         this.describeDelegationTokens(request),
-    }),
+    } satisfies KafkaAdminSecurity),
     quotas: Object.freeze({
       describeClientQuotas: (request: KafkaDescribeClientQuotasRequest) => this.describeClientQuotas(request),
       alterClientQuotas: (request: KafkaAlterClientQuotasRequest) => this.alterClientQuotas(request),
-    }),
+    } satisfies KafkaAdminQuotas),
     groups: Object.freeze({
       listGroups: (options: KafkaListGroupsOptions = {}) => this.listGroups(options),
       consumerGroupHeartbeat: (request: KafkaConsumerGroupHeartbeatRequest) =>
@@ -270,19 +276,19 @@ export class KafkaClient extends KafkaClientTransactions {
       deleteOffsets: (options: KafkaDeleteOffsetsOptions) => this.deleteOffsets(options),
       fetchOffsets: (options: KafkaFetchGroupOffsetsOptions) => this.fetchGroupOffsets(options),
       alterOffsets: (options: KafkaAlterGroupOffsetsOptions) => this.alterGroupOffsets(options),
-    }),
+    } satisfies KafkaAdminGroups),
     configs: Object.freeze({
       listConfigResources: (request?: KafkaListConfigResourcesRequest) => this.listConfigResources(request),
       describeConfigs: (options: KafkaDescribeConfigsOptions) => this.describeConfigs(options),
       incrementalAlterConfigs: (options: KafkaIncrementalAlterConfigsOptions) =>
         this.incrementalAlterConfigs(options),
       alterConfigs: (options: KafkaAlterConfigsOptions) => this.alterConfigs(options),
-    }),
+    } satisfies KafkaAdminConfigs),
     telemetry: Object.freeze({
       getSubscriptions: (request: KafkaGetTelemetrySubscriptionsRequest) => this.getTelemetrySubscriptions(request),
       push: (request: KafkaPushTelemetryRequest) => this.pushTelemetry(request),
-    }),
-  });
+    } satisfies KafkaAdminTelemetry),
+  } satisfies KafkaAdminClient);
 
   constructor(options: KafkaClientOptions) {
     super();
@@ -394,5 +400,3 @@ export class KafkaClient extends KafkaClientTransactions {
     return new KafkaShareConsumer(this, options);
   }
 }
-
-export type KafkaAdminClient = KafkaClient['admin'];

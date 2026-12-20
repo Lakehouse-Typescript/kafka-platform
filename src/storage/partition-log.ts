@@ -237,10 +237,14 @@ export class KafkaPartitionLog extends PartitionLogCompaction {
       maxDecompressedMessageBytes: config.maxDecompressedMessageBytes ?? this.runtimeConfig.maxDecompressedMessageBytes,
       logIndexIntervalBytes: config.logIndexIntervalBytes ?? this.runtimeConfig.logIndexIntervalBytes,
       logIndexSizeMaxBytes: config.logIndexSizeMaxBytes ?? this.runtimeConfig.logIndexSizeMaxBytes,
-      localRetentionMs: config.localRetentionMs ?? config.retentionMs,
-      localRetentionBytes: config.localRetentionBytes ?? config.retentionBytes,
-      remoteCopyLagMs: config.remoteCopyLagMs ?? this.runtimeConfig.remoteCopyLagMs,
-      remoteCopyLagBytes: config.remoteCopyLagBytes ?? this.runtimeConfig.remoteCopyLagBytes,
+      logSegmentJitterMs: config.logSegmentJitterMs === undefined ? this.runtimeConfig.logSegmentJitterMs : config.logSegmentJitterMs,
+      fileDeleteDelayMs: config.fileDeleteDelayMs === undefined ? this.runtimeConfig.fileDeleteDelayMs : config.fileDeleteDelayMs,
+      localRetentionMs: config.localRetentionMs === undefined ? config.retentionMs : config.localRetentionMs,
+      localRetentionBytes: config.localRetentionBytes === undefined ? config.retentionBytes : config.localRetentionBytes,
+      remoteCopyLagMs: config.remoteCopyLagMs === undefined ? this.runtimeConfig.remoteCopyLagMs : config.remoteCopyLagMs,
+      remoteCopyLagBytes: config.remoteCopyLagBytes === undefined ? this.runtimeConfig.remoteCopyLagBytes : config.remoteCopyLagBytes,
+      flushMessages: config.flushMessages === undefined ? this.runtimeConfig.flushMessages : config.flushMessages,
+      flushMs: config.flushMs === undefined ? this.runtimeConfig.flushMs : config.flushMs,
       remoteStorageEnabled: config.remoteStorageEnabled ?? this.runtimeConfig.remoteStorageEnabled,
     };
     if (hasInvalidRuntimeConfig(nextConfig)) {

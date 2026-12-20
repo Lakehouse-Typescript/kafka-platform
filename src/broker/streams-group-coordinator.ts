@@ -393,7 +393,10 @@ function assertStreamsGroupRecordType<K extends KafkaStreamsGroupRecordKey['type
   }
 }
 
-function deleteStreamsGroupRecordValue(key: KafkaStreamsGroupRecordKey, group: StreamsGroupState): void {
+function deleteStreamsGroupRecordValue(
+  key: Exclude<KafkaStreamsGroupRecordKey, { readonly type: 'streams-group-metadata' }>,
+  group: StreamsGroupState,
+): void {
   switch (key.type) {
     case 'streams-group-member-metadata': {
       const member = group.members.get(key.memberId);
@@ -419,14 +422,6 @@ function deleteStreamsGroupRecordValue(key: KafkaStreamsGroupRecordKey, group: S
       return;
     case 'streams-group-topology':
       group.topology = null;
-      return;
-    case 'streams-group-metadata':
-      group.groupEpoch = 0;
-      group.metadataHash = 0n;
-      group.validatedTopologyEpoch = -1;
-      group.lastAssignmentConfigs = null;
-      group.storedDescriptionTopologyEpoch = -1;
-      group.failedDescriptionTopologyEpoch = -1;
       return;
   }
 }
@@ -1531,24 +1526,29 @@ export class KafkaStreamsGroupCoordinator {
   }
 
   applyStreamsGroupRecord(key: KafkaStreamsGroupRecordKey, bytes: Uint8Array | null): void {
-    if (key.type === 'streams-group-metadata' && bytes === null) {
-      const removed = this.streamsGroups.get(key.groupId);
-      for (const member of removed?.members.values() ?? []) {
-        if (member.heartbeatTimer) {
-          clearTimeout(member.heartbeatTimer);
+    if (bytes === null) {
+      if (key.type === 'streams-group-metadata') {
+        const removed = this.streamsGroups.get(key.groupId);
+        for (const member of removed?.members.values() ?? []) {
+          if (member.heartbeatTimer) {
+            clearTimeout(member.heartbeatTimer);
+          }
         }
+        this.streamsGroups.delete(key.groupId);
+        return;
       }
-      this.streamsGroups.delete(key.groupId);
+      let group = this.streamsGroups.get(key.groupId);
+      if (!group) {
+        group = newStreamsGroupState(key.groupId);
+        this.streamsGroups.set(key.groupId, group);
+      }
+      deleteStreamsGroupRecordValue(key, group);
       return;
     }
     let group = this.streamsGroups.get(key.groupId);
     if (!group) {
       group = newStreamsGroupState(key.groupId);
       this.streamsGroups.set(key.groupId, group);
-    }
-    if (bytes === null) {
-      deleteStreamsGroupRecordValue(key, group);
-      return;
     }
     applyStreamsGroupRecordValue(key, decodeStreamsGroupRecordValue(key, bytes), group);
   }

@@ -122,11 +122,11 @@ export function decodeGetTelemetrySubscriptionsResponse(
   const errorCode = input.readInt16();
   const clientInstanceId = decodeKafkaUuid(input.readRawBytesView(16), 'Client telemetry instance ID');
   const subscriptionId = input.readInt32();
-  const acceptedCompressionTypes = input.readCompactArray((entry) => entry.readInt8());
+  const acceptedCompressionTypes = input.readCompactArray((entry) => entry.readInt8(), true);
   const pushIntervalMs = input.readInt32();
   const telemetryMaxBytes = input.readInt32();
   const deltaTemporality = input.readBoolean();
-  const requestedMetrics = input.readCompactArray((entry) => entry.readCompactString());
+  const requestedMetrics = input.readCompactArray((entry) => entry.readCompactString(), true);
   input.readTaggedFields();
   input.expectEnd('GetTelemetrySubscriptions response');
   if (throttleTimeMs < 0 || acceptedCompressionTypes === null || pushIntervalMs < 0 ||

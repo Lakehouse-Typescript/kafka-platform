@@ -1102,7 +1102,7 @@ export class KafkaTransactionManager {
   private async refreshAllCoordinatorPartitions(): Promise<Set<number>> {
     const localCoordinatorPartitions = new Set<number>();
     if (this.brokerId === undefined) {
-      return localCoordinatorPartitions;
+      return new Set(this.transactionStatePartitionById.values());
     }
     const metadata = this.logManager.getTopicPartitionMetadata(transactionStateTopic);
     for (const partition of metadata) {
@@ -1294,7 +1294,7 @@ async function loadTransactionCoordinatorState(
     stateTopicHasRecords: false,
   };
   for (const [partitionIndex, partitionLog] of statePartitions.entries()) {
-    await loadTransactionStatePartition(logManager, partitionLog, partitionIndex, loadedState);
+    await loadTransactionStatePartition(logManager, partitionLog, partitionIndex, statePartitions.length, loadedState);
   }
   return loadedState;
 }
@@ -1303,6 +1303,7 @@ async function loadTransactionStatePartition(
   logManager: KafkaLogManager,
   partitionLog: KafkaPartitionLog | undefined,
   partitionIndex: number,
+  partitionCount: number,
   loadedState: LoadedTransactionCoordinatorState,
 ): Promise<void> {
   if (!partitionLog) {
@@ -1323,7 +1324,7 @@ async function loadTransactionStatePartition(
       throw new KafkaProtocolError('Kafka transaction state log has an invalid offset sequence');
     }
     for (const record of decoded.records) {
-      applyLoadedTransactionRecord(record.key, record.value, partitionIndex, loadedState);
+      applyLoadedTransactionRecord(record.key, record.value, partitionIndex, partitionCount, loadedState);
     }
     offset = decoded.nextOffset;
   }
@@ -1338,6 +1339,7 @@ function applyLoadedTransactionRecord(
   key: Uint8Array | null,
   value: Uint8Array | null,
   partitionIndex: number,
+  partitionCount: number,
   loadedState: LoadedTransactionCoordinatorState,
 ): void {
   if (key === null) {
@@ -1345,6 +1347,9 @@ function applyLoadedTransactionRecord(
   }
   loadedState.stateTopicHasRecords = true;
   const decodedRecord = decodeTransactionLogRecord(key, value);
+  if (transactionStatePartition(decodedRecord.transactionalId, partitionCount) !== partitionIndex) {
+    throw new KafkaProtocolError('Kafka transaction state record is stored in the wrong partition');
+  }
   if (decodedRecord.state === null) {
     loadedState.transactions.delete(decodedRecord.transactionalId);
     loadedState.transactionStatePartitionById.delete(decodedRecord.transactionalId);

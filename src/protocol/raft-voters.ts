@@ -89,7 +89,7 @@ function readRequiredCompactArray<Value>(
   label: string,
   readValue: (input: KafkaDecoder) => Value,
 ): Value[] {
-  const values = decoder.readCompactArray(readValue);
+  const values = decoder.readCompactArray(readValue, true);
   if (values === null) {
     throw new KafkaProtocolError(`${label} must not be null`);
   }

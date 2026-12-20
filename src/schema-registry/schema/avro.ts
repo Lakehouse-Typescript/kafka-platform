@@ -456,8 +456,8 @@ function validAvroPrimitiveDefault(type: string, value: unknown, integerLiteral:
   }
 }
 
-function validateFiniteAvroValue(schema: AvroSchema): void {
-  const names = collectNames(schema);
+function validateFiniteAvroValue(schema: AvroSchema, references: readonly ResolvedSchemaReference[]): void {
+  const names = collectNames(schema, '', collectReferencedNames(references));
   const records = new Map([...names].filter(([, node]) => node.type === 'record' || node.type === 'error'));
   const buildable = new Set<string>();
   const requiredRecords = (value: AvroSchema, namespace: string): string[] | undefined => {
@@ -1055,7 +1055,7 @@ export class AvroSchemaProvider implements SchemaProvider {
   }
 
   validate(schema: ParsedSchema): void {
-    validateFiniteAvroValue(schema.value as AvroSchema);
+    validateFiniteAvroValue(schema.value as AvroSchema, schema.resolvedReferences ?? []);
   }
 
   updateSchemaTags(source: string, additions: readonly SchemaTags[], removals: readonly SchemaTags[],

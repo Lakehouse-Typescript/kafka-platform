@@ -1,3 +1,5 @@
+import { KafkaConnectRestError } from '../error-definitions.js';
+export { KafkaConnectRestError } from '../error-definitions.js';
 export type KafkaConnectConnectorConfig = Readonly<Record<string, string>>;
 
 export type KafkaConnectConnectorState =
@@ -185,45 +187,6 @@ export interface KafkaConnectConfigPatch {
 export interface KafkaConnectRestartOptions extends KafkaConnectRequestOptions {
   readonly includeTasks?: boolean;
   readonly onlyFailed?: boolean;
-}
-
-export class KafkaConnectRestError extends Error {
-  readonly status: number;
-  readonly statusText: string;
-  readonly method: string;
-  readonly url: string;
-  readonly responseBody: unknown;
-  readonly errorCode?: number;
-
-  constructor(options: {
-    readonly status: number;
-    readonly statusText: string;
-    readonly method: string;
-    readonly url: string;
-    readonly responseBody: unknown;
-  }) {
-    const body = asRecord(options.responseBody);
-    const bodyMessage = body?.['message'];
-    let message: string;
-    if (typeof bodyMessage === 'string') {
-      message = bodyMessage;
-    } else if (typeof options.responseBody === 'string' && options.responseBody.length > 0) {
-      message = options.responseBody;
-    } else {
-      const statusText = options.statusText.length === 0 ? '' : ` ${options.statusText}`;
-      message = `${options.method} ${options.url} returned HTTP ${options.status}${statusText}`;
-    }
-    super(message);
-    this.name = 'KafkaConnectRestError';
-    this.status = options.status;
-    this.statusText = options.statusText;
-    this.method = options.method;
-    this.url = options.url;
-    this.responseBody = options.responseBody;
-    if (typeof body?.['error_code'] === 'number') {
-      this.errorCode = body['error_code'];
-    }
-  }
 }
 
 /** HTTP client for managing connectors on a Kafka Connect REST worker. */

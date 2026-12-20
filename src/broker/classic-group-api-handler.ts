@@ -35,6 +35,7 @@ import {
 } from '../protocol/offset-admin.js';
 import { kafkaAclOperations, kafkaAclResourceTypes } from './acl-authorizer.js';
 import type { KafkaGroupCoordinator } from './group-coordinator.js';
+import type { KafkaCoordinatorTopicKind } from './coordinator-topic-initializer.js';
 import type { decodeBrokerRequest } from './protocol.js';
 import type { KafkaSaslSession } from './scram-authenticator.js';
 import type { KafkaShareCoordinatorAddress, KafkaSharePartitionIdentity, KafkaShareStateManager } from './share-state-manager.js';
@@ -59,6 +60,7 @@ export interface KafkaClassicGroupApiContext {
     operation: number,
   ) => boolean;
   readonly requireGroupCoordinator: () => KafkaGroupCoordinator;
+  readonly requestCoordinatorTopic: (kind: KafkaCoordinatorTopicKind) => void;
   readonly isTopicPartitionKnown: (topicName: string, partitionIndex: number) => boolean;
   readonly findGroupCoordinator: (groupId: string) => {
     readonly errorCode: number;
@@ -158,6 +160,15 @@ const dispatchClassicGroupApiRequestHandlers: ReadonlyMap<number, dispatchClassi
             } else {
               errorCode = context.errors.invalidRequest;
               broker = groupCoordinator.findCoordinator('').broker;
+            }
+            if (errorCode === context.errors.coordinatorNotAvailable && key.length > 0) {
+              if (coordinatorRequest.keyType === 0) {
+                context.requestCoordinatorTopic('group');
+              } else if (coordinatorRequest.keyType === 1) {
+                context.requestCoordinatorTopic('transaction');
+              } else if (coordinatorRequest.keyType === 2 && request.apiVersion >= 6) {
+                context.requestCoordinatorTopic('share');
+              }
             }
             return {
               key,

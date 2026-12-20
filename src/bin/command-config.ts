@@ -74,10 +74,10 @@ export async function kafkaCommandConnectionOptions(
   const oauthEndpoint = properties.get('sasl.oauthbearer.token.endpoint.url');
   const usesOAuthEndpointTls = usesSasl && (properties.get('sasl.mechanism') ?? '').toUpperCase() === 'OAUTHBEARER' &&
     oauthEndpoint?.toLowerCase().startsWith('https://') === true;
-  const tls = usesTls || usesOAuthEndpointTls ? await loadTlsOptions(properties) : undefined;
-  const sasl = usesSasl ? loadSaslOptions(properties, tls) : undefined;
+  const tlsOptions = usesTls || usesOAuthEndpointTls ? await loadTlsOptions(properties) : undefined;
+  const sasl = usesSasl ? loadSaslOptions(properties, tlsOptions) : undefined;
   return {
-    ...(tls === undefined ? {} : { tls }),
+    ...(usesTls && tlsOptions !== undefined ? { tls: tlsOptions } : {}),
     ...(sasl === undefined ? {} : { sasl }),
   };
 }

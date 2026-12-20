@@ -582,14 +582,14 @@ export function createKafkaStreamsSuppressionProcessor<Key, Value>(options: {
   readonly windowGraceMs: number | undefined;
 }): () => KafkaStreamsFixedKeyProcessor<Key, Value, Value> {
   const bufferSerde = kafkaStreamsSuppressionStateSerde(options.valueSerde);
-  const durationMs = BigInt(options.kind === 'window-close'
-    ? options.windowGraceMs ?? -1
-    : options.durationMs);
   if (options.kind === 'window-close' &&
     (options.windowGraceMs === undefined || !Number.isSafeInteger(options.windowGraceMs) ||
       options.windowGraceMs < 0)) {
     throw new KafkaProtocolError('Kafka Streams window-close suppression requires a window grace period');
   }
+  const durationMs = BigInt(options.kind === 'window-close'
+    ? options.windowGraceMs!
+    : options.durationMs);
   return () => {
     let processorContext: KafkaStreamsProcessorContext<Key, Value> | undefined;
     let store: KafkaStreamsProcessorStateStore<Key, KafkaStreamsSuppressionState<Value>> | undefined;

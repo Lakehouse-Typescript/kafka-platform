@@ -71,7 +71,7 @@ export function decodeApiVersionsBody(body: Uint8Array): readonly KafkaApiVersio
     apiKey: input.readInt16(),
     minVersion: input.readInt16(),
     maxVersion: input.readInt16(),
-  }));
+  }), true);
   decoder.expectEnd('ApiVersions response');
   if (errorCode !== 0) {
     throw new KafkaProtocolError(`Kafka ApiVersions request failed with error code ${errorCode}`);
@@ -135,7 +135,7 @@ function readSupportedFeatures(bytes: Uint8Array): KafkaSupportedFeature[] {
     };
     input.readTaggedFields();
     return feature;
-  });
+  }, true);
   decoder.expectEnd('ApiVersions supported features');
   if (features === null) {
     throw new KafkaProtocolError('ApiVersions response has a null supported feature list');
@@ -153,7 +153,7 @@ function readFinalizedFeatures(bytes: Uint8Array): KafkaFinalizedFeature[] {
     };
     input.readTaggedFields();
     return feature;
-  });
+  }, true);
   decoder.expectEnd('ApiVersions finalized features');
   if (features === null) {
     throw new KafkaProtocolError('ApiVersions response has a null finalized feature list');
@@ -210,8 +210,8 @@ export function decodeApiVersionsResponseBody(
   const errorCode = decoder.readInt16();
   const flexible = apiVersion >= 3;
   const versions = apiVersion >= 3
-    ? decoder.readCompactArray((input) => readApiVersion(input, flexible))
-    : decoder.readArray((input) => readApiVersion(input, flexible));
+    ? decoder.readCompactArray((input) => readApiVersion(input, flexible), true)
+    : decoder.readArray((input) => readApiVersion(input, flexible), true);
   if (versions === null) {
     throw new KafkaProtocolError('ApiVersions response has a null API version list');
   }

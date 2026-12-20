@@ -262,7 +262,7 @@ class CheckExpressionResolver {
         right.valueKind !== 'null' && left.valueKind !== right.valueKind) {
         throw invalidSchema(`Cannot compare ${left.valueKind} and ${right.valueKind} values in CHECK expression`);
       }
-      if (['<', '<=', '>', '>='].includes(operator) && left.valueKind === 'boolean') {
+      if (['<', '<=', '>', '>='].includes(operator) && (left.valueKind === 'boolean' || right.valueKind === 'boolean')) {
         throw invalidSchema(`Operator '${operator}' cannot compare boolean values`);
       }
       return { ...expression, left, right, valueKind: 'boolean' };

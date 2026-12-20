@@ -33,6 +33,7 @@ import {
 } from './protocol.js';
 import { kafkaAclOperations, kafkaAclResourceTypes } from './acl-authorizer.js';
 import { validateRemoteStorageTopicConfig, validateTopicConfigs } from './config-api-handler.js';
+import { isKafkaTopicName } from '../utils/topic-name.js';
 import { maxPartitionsPerRequest } from './resource-limits.js';
 import type { KafkaPartitionLog } from '../storage/partition-log.js';
 import type {
@@ -241,7 +242,7 @@ export class KafkaTopicAdminResponseHandler {
         topic,
         seenNames,
         canCreateTopic,
-        this.isValidTopicName(topic.name),
+        isKafkaTopicName(topic.name),
         logManager.getTopic(topic.name) !== undefined,
         this.defaultPartitions,
         this.defaultReplicationFactor,

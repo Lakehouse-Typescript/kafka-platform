@@ -690,6 +690,13 @@ export abstract class KafkaClientConnection extends KafkaClientBase {
     return ordered;
   }
 
+  protected partitionMetadata(
+    partitions: readonly KafkaPartitionMetadata[],
+    partitionIndex: number,
+  ): KafkaPartitionMetadata | undefined {
+    return this.partitionRouting(partitions).byIndex.get(partitionIndex);
+  }
+
   private partitionRouting(partitions: readonly KafkaPartitionMetadata[]): KafkaPartitionRouting {
     let routing = this.partitionRoutingCache.get(partitions);
     if (routing === undefined) {

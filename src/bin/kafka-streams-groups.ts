@@ -47,7 +47,7 @@ const parsed = parseArgs({
     version: { type: 'boolean', default: false },
     help: { type: 'boolean', short: 'h', default: false },
   },
-  allowPositionals: false,
+  allowPositionals: true,
 });
 
 type StreamsCommand = 'list' | 'describe' | 'delete' | 'delete-offsets' | 'reset-offsets';
@@ -600,6 +600,15 @@ async function deleteStreamsGroups(client: KafkaClient, requestedGroups: readonl
     return;
   }
   const descriptions = await describeForMutation(client, groupIds);
+  const deleteInternal = parsed.values['delete-all-internal-topics'] ||
+    (parsed.values['delete-internal-topic']?.length ?? 0) > 0;
+  const requestedInternalTopics = deleteInternal
+    ? resolveRequestedInternalTopics(
+      descriptions.flatMap((group) => [...selectedInternalTopics(group)]),
+      parsed.values['delete-internal-topic'] ?? [],
+      parsed.values['delete-all-internal-topics'] ?? false,
+    )
+    : [];
   const deletedGroups: KafkaStreamsGroupDescribedGroup[] = [];
   const internalTopics = new Set<string>();
   for (const group of descriptions) {
@@ -619,11 +628,8 @@ async function deleteStreamsGroups(client: KafkaClient, requestedGroups: readonl
       internalTopics.add(name);
     }
   }
-  if (deletedGroups.length > 0 && (parsed.values['delete-all-internal-topics'] ||
-    (parsed.values['delete-internal-topic']?.length ?? 0) > 0)) {
-    const toDelete = resolveRequestedInternalTopics([...internalTopics], parsed.values['delete-internal-topic'] ?? [],
-      parsed.values['delete-all-internal-topics'] ?? false);
-    await deleteInternalTopics(client, toDelete);
+  if (deletedGroups.length > 0 && deleteInternal) {
+    await deleteInternalTopics(client, requestedInternalTopics.filter((name) => internalTopics.has(name)));
   }
 }
 
@@ -659,6 +665,15 @@ async function resetStreamsGroupOffsets(
   target: ResetTarget,
 ): Promise<void> {
   const group = await describeForMutation(client, [groupId]).then((groups) => groups[0]!);
+  const deleteInternal = parsed.values['delete-all-internal-topics'] ||
+    (parsed.values['delete-internal-topic']?.length ?? 0) > 0;
+  const internalTopics = deleteInternal
+    ? resolveRequestedInternalTopics(
+      selectedInternalTopics(group),
+      parsed.values['delete-internal-topic'] ?? [],
+      parsed.values['delete-all-internal-topics'] ?? false,
+    )
+    : [];
   const fileOffsets = target.kind === 'file' ? await readOffsetFile(target.path) : undefined;
   const topicNames = fileOffsets === undefined ? await resolveInputTopicNames(group, requestedTopics) :
     await resolveFileTopicNames(group, fileOffsets);
@@ -672,11 +687,8 @@ async function resetStreamsGroupOffsets(
   printOffsetPlan(groupId, plan, parsed.values.export ?? false);
   if (parsed.values.execute) {
     const applied = await applyOffsetPlan(client, groupId, plan);
-    if (applied && ((parsed.values['delete-internal-topic']?.length ?? 0) > 0 || parsed.values['delete-all-internal-topics'])) {
-      await deleteInternalTopics(client, resolveRequestedInternalTopics(
-        selectedInternalTopics(group), parsed.values['delete-internal-topic'] ?? [],
-        parsed.values['delete-all-internal-topics'] ?? false,
-      ));
+    if (applied && deleteInternal) {
+      await deleteInternalTopics(client, internalTopics);
     }
   }
 }

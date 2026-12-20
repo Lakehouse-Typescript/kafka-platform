@@ -88,9 +88,6 @@ export function decodeConsumerGroupClassicMemberMetadata(bytes: Uint8Array): Kaf
   });
   decoder.readTaggedFields();
   decoder.expectEnd('Kafka consumer group classic member metadata');
-  if (!supportedProtocols) {
-    throw new KafkaProtocolError('Kafka consumer group classic member metadata has a null protocol list');
-  }
   return { sessionTimeoutMs, supportedProtocols };
 }
 

@@ -716,8 +716,8 @@ function decodeKafkaStreamsClassicSubscription(bytes: Uint8Array | null): KafkaS
   const previousStandbyTasks = new Set<string>();
   const taskOffsetSums = new Map<string, bigint>();
   if (version <= 6) {
-    readClassicTaskIds(input, version, previousActiveTasks);
-    readClassicTaskIds(input, version, previousStandbyTasks);
+    readClassicTaskIds(input, previousActiveTasks);
+    readClassicTaskIds(input, previousStandbyTasks);
     for (const taskId of previousActiveTasks) {
       taskOffsetSums.set(taskId, latestOffset);
     }
@@ -784,14 +784,10 @@ function decodeKafkaStreamsClassicSubscription(bytes: Uint8Array | null): KafkaS
   };
 }
 
-function readClassicTaskIds(input: KafkaDecoder, version: number, into: Set<string>): void {
+function readClassicTaskIds(input: KafkaDecoder, into: Set<string>): void {
   const tasks = input.readArray((task) => {
     const subtopologyId = task.readInt32();
     const partition = task.readInt32();
-    if (version >= 10) {
-      const count = task.readInt32();
-      task.readRawBytes(count * 2);
-    }
     return classicTaskKey(String(subtopologyId), partition);
   });
   for (const taskId of tasks ?? []) {

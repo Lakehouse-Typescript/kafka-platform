@@ -4,6 +4,7 @@ import {
   brokerNotAvailable,
   duplicateBrokerRegistration,
   notController,
+  requestTimedOut,
   staleBrokerEpoch,
 } from '../protocol/error-codes.js';
 import { kafka44FeatureCapabilities } from '../protocol/features.js';
@@ -28,6 +29,11 @@ const brokerHeartbeatIntervalMs = 2_000;
 const brokerLifecycleTimeoutMs = 30_000;
 const brokerSessionTimeoutMs = 9_000;
 const brokerStartupDebug = debuglog('kafka:broker-startup');
+
+function isRetriableBrokerRegistrationError(errorCode: number): boolean {
+  return errorCode === notController || errorCode === brokerNotAvailable ||
+    errorCode === duplicateBrokerRegistration || errorCode === requestTimedOut;
+}
 
 export interface KafkaBrokerLifecycleAddress {
   readonly host: string;
@@ -186,8 +192,7 @@ export class KafkaBrokerLifecycleManager {
             endpoint.port,
             response.errorCode,
           );
-          if (response.errorCode === notController || response.errorCode === brokerNotAvailable ||
-            response.errorCode === duplicateBrokerRegistration) {
+          if (isRetriableBrokerRegistrationError(response.errorCode)) {
             lastError = new KafkaBrokerError(response.errorCode,
               `Controller ${endpoint.host}:${endpoint.port} could not register broker ${nodeId}`);
             continue;
@@ -195,8 +200,7 @@ export class KafkaBrokerLifecycleManager {
           throw new KafkaBrokerError(response.errorCode,
             `Kafka controller rejected broker registration for broker ${nodeId}`);
         } catch (cause) {
-          if (cause instanceof KafkaBrokerError && cause.errorCode !== notController &&
-            cause.errorCode !== brokerNotAvailable && cause.errorCode !== duplicateBrokerRegistration) {
+          if (cause instanceof KafkaBrokerError && !isRetriableBrokerRegistrationError(cause.errorCode)) {
             throw cause;
           }
           lastError = cause;

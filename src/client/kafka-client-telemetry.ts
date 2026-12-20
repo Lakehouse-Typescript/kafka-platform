@@ -68,6 +68,7 @@ interface LatencyWindow {
   count: number;
   totalMs: number;
   maxMs: number;
+  afterSnapshotMaxMs?: number;
 }
 
 interface ConnectionCreationWindow {
@@ -121,6 +122,8 @@ export class KafkaClientTelemetryReporter {
   private readonly processStartTimeNs = unixTimeNs();
   private total = emptyRequestTotals();
   private interval = emptyRequestTotals();
+  private intervalDurationCount = 0;
+  private durationAfterSnapshotMaxMs = 0;
   private readonly producerNodeLatency = new Map<number, LatencyWindow>();
   private readonly consumerNodeLatency = new Map<number, LatencyWindow>();
   private fetchLatency = emptyLatencyWindow();
@@ -151,6 +154,8 @@ export class KafkaClientTelemetryReporter {
     this.interval.responseBytes += event.responseBodyBytes;
     this.total.durationMs += event.durationMs;
     this.interval.durationMs += event.durationMs;
+    this.intervalDurationCount += 1;
+    this.durationAfterSnapshotMaxMs = Math.max(this.durationAfterSnapshotMaxMs, event.durationMs);
     this.total.maxDurationMs = Math.max(this.total.maxDurationMs, event.durationMs);
     this.interval.maxDurationMs = Math.max(this.interval.maxDurationMs, event.durationMs);
     if (event.apiKey === 1) {
@@ -284,6 +289,7 @@ export class KafkaClientTelemetryReporter {
       return Promise.resolve();
     }
     this.stopped = true;
+    this.resolveWaiters(null);
     if (this.timer !== undefined) {
       clearTimeout(this.timer);
       this.timer = undefined;
@@ -455,10 +461,12 @@ export class KafkaClientTelemetryReporter {
     readonly commit: (samples: readonly EncodedMetricSample[]) => void;
   } {
     const samples: MetricSample[] = [];
+    this.durationAfterSnapshotMaxMs = 0;
     const requestCounter = (name: string, description: string, unit: string,
       totalKey: keyof RequestTotals, intervalKey: keyof RequestTotals) => {
+      const intervalValue = this.interval[intervalKey];
       const value = subscription.deltaTemporality
-        ? this.interval[intervalKey]
+        ? intervalValue
         : this.total[totalKey];
       samples.push({
         name,
@@ -469,7 +477,7 @@ export class KafkaClientTelemetryReporter {
         unit,
         attributes: {},
         commit: () => {
-          this.interval[intervalKey] = 0;
+          this.interval[intervalKey] = Math.max(0, this.interval[intervalKey] - intervalValue);
         },
       });
     };
@@ -501,32 +509,7 @@ export class KafkaClientTelemetryReporter {
       'responseBytes',
       'responseBytes',
     );
-    const durationCount = subscription.deltaTemporality ? this.interval.count : this.total.count;
-    const durationTotal = subscription.deltaTemporality ? this.interval.durationMs : this.total.durationMs;
-    const durationMax = subscription.deltaTemporality ? this.interval.maxDurationMs : this.total.maxDurationMs;
-    const resetDurationWindow = () => {
-      this.interval.durationMs = 0;
-      this.interval.maxDurationMs = 0;
-      this.interval.count = 0;
-    };
-    samples.push({
-      name: 'kafka_platform.client.request.duration.avg',
-      type: 'gauge',
-      value: durationCount === 0 ? 0 : durationTotal / durationCount,
-      description: 'Average Kafka protocol request duration.',
-      unit: 'ms',
-      attributes: {},
-      commit: resetDurationWindow,
-    });
-    samples.push({
-      name: 'kafka_platform.client.request.duration.max',
-      type: 'gauge',
-      value: durationMax,
-      description: 'Maximum Kafka protocol request duration.',
-      unit: 'ms',
-      attributes: {},
-      commit: resetDurationWindow,
-    });
+    this.addRequestDurationSamples(samples, subscription.deltaTemporality);
     this.addNodeLatencySamples(samples, 'org.apache.kafka.producer.node.request.latency', this.producerNodeLatency);
     this.addNodeLatencySamples(samples, 'org.apache.kafka.consumer.node.request.latency', this.consumerNodeLatency);
     this.addConnectionCreationMetrics(samples, subscription.deltaTemporality);
@@ -645,6 +628,41 @@ export class KafkaClientTelemetryReporter {
     };
   }
 
+  private addRequestDurationSamples(samples: MetricSample[], deltaTemporality: boolean): void {
+    const intervalDurationCount = this.intervalDurationCount;
+    const intervalDurationMs = this.interval.durationMs;
+    const durationCount = deltaTemporality ? intervalDurationCount : this.total.count;
+    const durationTotal = deltaTemporality ? intervalDurationMs : this.total.durationMs;
+    const durationMax = deltaTemporality ? this.interval.maxDurationMs : this.total.maxDurationMs;
+    let committed = false;
+    const commit = () => {
+      if (committed) {
+        return;
+      }
+      committed = true;
+      this.intervalDurationCount -= intervalDurationCount;
+      this.interval.durationMs = Math.max(0, this.interval.durationMs - intervalDurationMs);
+      this.interval.maxDurationMs = this.durationAfterSnapshotMaxMs;
+    };
+    samples.push({
+      name: 'kafka_platform.client.request.duration.avg',
+      type: 'gauge',
+      value: durationCount === 0 ? 0 : durationTotal / durationCount,
+      description: 'Average Kafka protocol request duration.',
+      unit: 'ms',
+      attributes: {},
+      commit,
+    }, {
+      name: 'kafka_platform.client.request.duration.max',
+      type: 'gauge',
+      value: durationMax,
+      description: 'Maximum Kafka protocol request duration.',
+      unit: 'ms',
+      attributes: {},
+      commit,
+    });
+  }
+
   private addNodeLatencySamples(
     samples: MetricSample[],
     namePrefix: string,
@@ -652,6 +670,13 @@ export class KafkaClientTelemetryReporter {
   ): void {
     for (const [brokerId, window] of windows) {
       const attributes = { node_id: String(brokerId) };
+      const commitWindow = snapshotLatencyWindow(window);
+      const commit = () => {
+        commitWindow();
+        if (window.count === 0) {
+          windows.delete(brokerId);
+        }
+      };
       samples.push({
         name: namePrefix + '.avg',
         type: 'gauge',
@@ -659,7 +684,7 @@ export class KafkaClientTelemetryReporter {
         description: 'Average Kafka request latency for a broker node.',
         unit: 'ms',
         attributes,
-        commit: () => windows.delete(brokerId),
+        commit,
       });
       samples.push({
         name: namePrefix + '.max',
@@ -668,7 +693,7 @@ export class KafkaClientTelemetryReporter {
         description: 'Maximum Kafka request latency for a broker node.',
         unit: 'ms',
         attributes,
-        commit: () => windows.delete(brokerId),
+        commit,
       });
     }
   }
@@ -725,6 +750,7 @@ export class KafkaClientTelemetryReporter {
     window: LatencyWindow,
     description: string,
   ): void {
+    const commit = snapshotLatencyWindow(window);
     samples.push({
       name: namePrefix + '.avg',
       type: 'gauge',
@@ -732,7 +758,7 @@ export class KafkaClientTelemetryReporter {
       description,
       unit: 'ms',
       attributes: {},
-      commit: () => resetLatencyWindow(window),
+      commit,
     });
     samples.push({
       name: namePrefix + '.max',
@@ -741,7 +767,7 @@ export class KafkaClientTelemetryReporter {
       description: description.replace('Average', 'Maximum'),
       unit: 'ms',
       attributes: {},
-      commit: () => resetLatencyWindow(window),
+      commit,
     });
   }
 
@@ -888,6 +914,9 @@ function addLatency(window: LatencyWindow, durationMs: number): void {
   window.count += 1;
   window.totalMs += durationMs;
   window.maxMs = Math.max(window.maxMs, durationMs);
+  if (window.afterSnapshotMaxMs !== undefined) {
+    window.afterSnapshotMaxMs = Math.max(window.afterSnapshotMaxMs, durationMs);
+  }
 }
 
 function addNodeLatency(
@@ -900,10 +929,21 @@ function addNodeLatency(
   windows.set(brokerId, window);
 }
 
-function resetLatencyWindow(window: LatencyWindow): void {
-  window.count = 0;
-  window.totalMs = 0;
-  window.maxMs = 0;
+function snapshotLatencyWindow(window: LatencyWindow): () => void {
+  const count = window.count;
+  const totalMs = window.totalMs;
+  window.afterSnapshotMaxMs = 0;
+  let committed = false;
+  return () => {
+    if (committed) {
+      return;
+    }
+    committed = true;
+    window.count -= count;
+    window.totalMs = Math.max(0, window.totalMs - totalMs);
+    window.maxMs = window.afterSnapshotMaxMs ?? 0;
+    delete window.afterSnapshotMaxMs;
+  };
 }
 
 function pruneConnectionCreationEvents(window: ConnectionCreationWindow, nowMs: number): void {

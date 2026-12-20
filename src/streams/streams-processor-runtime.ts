@@ -43,7 +43,6 @@ type ProcessorOperation = Extract<KafkaStreamsOperation, { readonly kind: 'proce
 type ProcessorState = Map<string, Map<number, Map<string, KafkaStreamsWindowJoinStoredValue>>>;
 type OutputBatches = Map<string, KafkaStreamsWindowJoinBatch>;
 
-/** @internal */
 export interface KafkaStreamsProcessorBinding {
   readonly operation: ProcessorOperation;
   readonly subtopologyId: number;

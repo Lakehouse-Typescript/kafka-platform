@@ -1,0 +1,20 @@
+export {
+  KafkaBootstrapResolutionError,
+  KafkaBrokerConnectionError,
+  KafkaBrokerError,
+  KafkaConnectRestError,
+  KafkaCorruptMessageError,
+  KafkaInvalidRecordError,
+  KafkaMetadataCommitTimeoutError,
+  KafkaProduceError,
+  KafkaProtocolError,
+  KafkaStreamsApplicationShutdownError,
+  KafkaStreamsTaskMigrationError,
+  KafkaStreamsTopologyDescriptionPermanentFailure,
+  KafkaStreamsTopologyDescriptionTransientFailure,
+  KafkaTransportError,
+  LogicalSchemaTooDeepError,
+  RetryableMetadataSnapshotFetchError,
+  SchemaRegistryError,
+} from './error-definitions.js';
+export type { KafkaBrokerErrorOptions } from './error-definitions.js';

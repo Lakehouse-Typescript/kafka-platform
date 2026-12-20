@@ -22,6 +22,7 @@ export {
   type KafkaDeleteRecordsOptions,
   type KafkaDescribeFeaturesOptions,
   type KafkaDeleteRecordsResult,
+  type KafkaOffsetBounds,
   type KafkaOffsetAtTimestamp,
   type KafkaListOffsetsOptions,
   type KafkaListOffsetsResult,
@@ -46,6 +47,8 @@ export {
   type KafkaTransactionalOffset,
   type KafkaTransactionalGroupMetadata,
 } from './kafka-client.js';
+export type * from './kafka-client-public-types.js';
+export type * from './kafka-client-admin-types.js';
 export type { KafkaClientTelemetryMetric } from './kafka-client-telemetry.js';
 export { KafkaPreparedTxnState } from './prepared-txn-state.js';
 export {

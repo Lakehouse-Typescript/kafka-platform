@@ -479,6 +479,10 @@ export abstract class KafkaLogManagerMetadata extends KafkaLogManagerDirectory {
     }
     const preparation = this.topicCreationTail.then(async () => {
       this.assertOpen();
+      if (record.type === 'broker-registration-change' &&
+        this.getAppliedBrokerRegistration(record.brokerId)?.brokerEpoch !== record.brokerEpoch) {
+        throw new KafkaProtocolError('Kafka metadata log cannot change a missing or stale broker registration');
+      }
       const appendedRecord: KafkaBrokerRegistrationRecord | KafkaBrokerRegistrationChangeRecord =
         record.type === 'broker-registration' && assignBrokerEpoch
           ? { ...record, brokerEpoch: this.metadataLogEndOffset }

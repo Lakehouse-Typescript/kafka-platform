@@ -4,6 +4,14 @@ import type { KafkaControllerEndpoint } from '../storage/bootstrap-snapshot.js';
 import { authenticateKafkaConnection, type KafkaSASLOptions } from '../client/sasl.js';
 import { requestApiVersions } from '../client/kafka-client-shared.js';
 import {
+  createTopicsApiKey,
+  createTopicsApiVersion,
+  decodeCreateTopicsResponseV2,
+  encodeCreateTopicsRequestV2,
+  type KafkaCreateTopicsRequestTopic,
+  type KafkaCreateTopicsResponse,
+} from '../protocol/admin.js';
+import {
   controllerRegistrationApiKey,
   decodeControllerLifecycleResponse,
   encodeControllerRegistrationRequest,
@@ -118,6 +126,21 @@ export interface KafkaRaftPeerClientOptions {
 
 export class KafkaRaftPeerClient {
   constructor(private readonly options: KafkaRaftPeerClientOptions) {}
+
+  async createTopics(
+    topics: readonly KafkaCreateTopicsRequestTopic[],
+    timeoutMs: number,
+  ): Promise<KafkaCreateTopicsResponse> {
+    const body = await this.request(
+      createTopicsApiKey,
+      createTopicsApiVersion,
+      encodeCreateTopicsRequestV2(topics, { timeoutMs }),
+      0,
+      timeoutMs + 1_000,
+      1,
+    );
+    return decodeCreateTopicsResponseV2(body);
+  }
 
   async commitRemoteLogMetadata(request: KafkaRemoteLogMetadataRequest): Promise<KafkaRemoteLogMetadataResponse> {
     const body = await this.request(
@@ -350,6 +373,7 @@ export class KafkaRaftPeerClient {
     body: Uint8Array | ((apiVersion: number) => Uint8Array),
     responseHeaderVersion: 0 | 1,
     requestTimeoutMs = this.options.requestTimeoutMs ?? 5_000,
+    requestHeaderVersion: 1 | 2 = 2,
   ): Promise<Uint8Array> {
     const endpoint = this.options.endpoint;
     const connection = new KafkaConnection({
@@ -376,7 +400,7 @@ export class KafkaRaftPeerClient {
         apiKey,
         apiVersion: selectedApiVersion,
         body: typeof body === 'function' ? body(selectedApiVersion) : body,
-        requestHeaderVersion: 2,
+        requestHeaderVersion,
         responseHeaderVersion,
       });
       return response.body;

@@ -711,7 +711,7 @@ export function randomSegmentRollJitter(maximumJitterMs: bigint): bigint {
 const maximumKafkaInt64 = 0x7fff_ffff_ffff_ffffn;
 
 function isOutsideKafkaInt64(value: bigint, minimum: bigint): boolean {
-  return value < minimum || value > maximumKafkaInt64;
+  return typeof value !== 'bigint' || value < minimum || value > maximumKafkaInt64;
 }
 
 function isInvalidOptionalKafkaInt64(value: bigint | undefined, minimum: bigint): boolean {
@@ -759,15 +759,12 @@ export function hasInvalidCompactionOptions(options: KafkaPartitionLogOptions): 
   return (options.minCleanableDirtyRatio !== undefined &&
     (!Number.isFinite(options.minCleanableDirtyRatio) || options.minCleanableDirtyRatio < 0 ||
       options.minCleanableDirtyRatio > 1)) ||
-    (options.minCompactionLagMs !== undefined &&
-      (options.minCompactionLagMs < 0n || options.minCompactionLagMs > 0x7fff_ffff_ffff_ffffn)) ||
-    (options.maxCompactionLagMs !== undefined &&
-      (options.maxCompactionLagMs < 1n || options.maxCompactionLagMs > 0x7fff_ffff_ffff_ffffn));
+    isInvalidOptionalKafkaInt64(options.minCompactionLagMs, 0n) ||
+    isInvalidOptionalKafkaInt64(options.maxCompactionLagMs, 1n);
 }
 
 export function hasInvalidInitialLogStartOffset(options: KafkaPartitionLogOptions): boolean {
-  return options.initialLogStartOffset !== undefined &&
-    (options.initialLogStartOffset < 0n || options.initialLogStartOffset > 0x7fff_ffff_ffff_ffffn);
+  return isInvalidOptionalKafkaInt64(options.initialLogStartOffset, 0n);
 }
 
 export function hasInvalidAppendBatchWindow(options: KafkaPartitionLogOptions): boolean {

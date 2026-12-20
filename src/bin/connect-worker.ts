@@ -23,20 +23,13 @@ export function runKafkaConnectWorkerCommand(mode: KafkaConnectWorkerMode, args:
     return;
   }
 
-  let child;
-  try {
-    child = launchKafkaConnectWorker({ mode, config, args: workerArgs });
-  } catch (cause) {
-    process.stderr.write(`${cause instanceof Error ? cause.message : String(cause)}\n`);
-    process.exitCode = 1;
-    return;
-  }
-
+  let child: ReturnType<typeof launchKafkaConnectWorker> | undefined;
+  let launchFailed = false;
   const forwardInterrupt = (): void => {
-    child.kill('SIGINT');
+    child?.kill('SIGINT');
   };
   const forwardTermination = (): void => {
-    child.kill('SIGTERM');
+    child?.kill('SIGTERM');
   };
   const cleanup = (): void => {
     process.off('SIGINT', forwardInterrupt);
@@ -44,13 +37,25 @@ export function runKafkaConnectWorkerCommand(mode: KafkaConnectWorkerMode, args:
   };
   process.once('SIGINT', forwardInterrupt);
   process.once('SIGTERM', forwardTermination);
+  try {
+    child = launchKafkaConnectWorker({ mode, config, args: workerArgs });
+  } catch (cause) {
+    cleanup();
+    process.stderr.write(`${cause instanceof Error ? cause.message : String(cause)}\n`);
+    process.exitCode = 1;
+    return;
+  }
   child.once('error', (cause) => {
+    launchFailed = true;
     cleanup();
     process.stderr.write(`${cause.message}\n`);
     process.exitCode = 1;
   });
   child.once('close', (code, signal) => {
     cleanup();
+    if (launchFailed) {
+      return;
+    }
     if (code !== null) {
       process.exitCode = code;
     } else if (signal === 'SIGINT') {

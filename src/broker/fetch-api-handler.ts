@@ -40,6 +40,14 @@ export interface KafkaFetchApiHandlerContext {
     readonly rack?: string | null;
   }[];
   readonly replicaSelector: () => 'leader' | 'rack-aware';
+  readonly canServePreferredReadReplica: (
+    topic: string,
+    partition: number,
+    replicaId: number,
+    fetchOffset: bigint,
+    metadata: KafkaTopicPartitionMetadata,
+    logManager: KafkaLogManager,
+  ) => boolean;
   readonly hasCurrentMetadataLeader: () => boolean;
   readonly isAuthorized: (
     principal: string,
@@ -88,7 +96,7 @@ interface KafkaFetchPartitionProcessing {
 interface KafkaFetchPartitionOutcome {
   readonly response: KafkaFetchResponsePartition;
   readonly bytes: number;
-  readonly hasError: boolean;
+  readonly shouldRespondImmediately: boolean;
   readonly hasLeaderEndpoint: boolean;
 }
 
@@ -158,7 +166,7 @@ function failedFetchPartition(
         : {}),
     },
     bytes: 0,
-    hasError: true,
+    shouldRespondImmediately: true,
     hasLeaderEndpoint: includeCurrentLeader && metadata !== undefined && metadata.leaderId >= 0,
   };
 }
@@ -187,7 +195,7 @@ async function fetchPartitionOutcome(
         records: null,
       },
       bytes: 0,
-      hasError: true,
+      shouldRespondImmediately: true,
       hasLeaderEndpoint: false,
     };
   }
@@ -204,7 +212,7 @@ async function fetchPartitionOutcome(
         records: null,
       },
       bytes: 0,
-      hasError: true,
+      shouldRespondImmediately: true,
       hasLeaderEndpoint: false,
     };
   }
@@ -225,7 +233,7 @@ async function fetchPartitionOutcome(
         divergingEpoch,
       },
       bytes: 0,
-      hasError: true,
+      shouldRespondImmediately: true,
       hasLeaderEndpoint: false,
     };
   }
@@ -241,6 +249,26 @@ async function fetchPartitionOutcome(
       partitionLog,
       logManager,
     );
+  }
+  const preferredReplica = !replicaFetch && apiVersion >= 11
+    ? preferredReadReplica(processing, topicName, metadata)
+    : -1;
+  if (preferredReplica >= 0) {
+    return {
+      response: {
+        partitionIndex: requested.partitionIndex,
+        errorCode: 0,
+        highWatermark: partitionLog.highWatermark,
+        lastStableOffset: partitionLog.lastStableOffset,
+        logStartOffset: partitionLog.logStartOffset,
+        abortedTransactions: null,
+        preferredReadReplica: preferredReplica,
+        records: new Uint8Array(0),
+      },
+      bytes: 0,
+      shouldRespondImmediately: true,
+      hasLeaderEndpoint: false,
+    };
   }
   let result;
   try {
@@ -258,7 +286,7 @@ async function fetchPartitionOutcome(
         records: null,
       },
       bytes: 0,
-      hasError: true,
+      shouldRespondImmediately: true,
       hasLeaderEndpoint: false,
     };
   }
@@ -278,7 +306,7 @@ async function fetchPartitionOutcome(
         records: null,
       },
       bytes: 0,
-      hasError: true,
+      shouldRespondImmediately: true,
       hasLeaderEndpoint: false,
     };
   }
@@ -290,29 +318,33 @@ async function fetchPartitionOutcome(
       lastStableOffset: result.lastStableOffset,
       logStartOffset: result.logStartOffset,
       abortedTransactions: result.abortedTransactions,
-      preferredReadReplica: preferredReadReplica(context, request.rackId, metadata, processing.brokerRacks),
+      preferredReadReplica: -1,
       records: result.records ?? new Uint8Array(0),
     },
     bytes: result.records?.byteLength ?? 0,
-    hasError: false,
+    shouldRespondImmediately: false,
     hasLeaderEndpoint: false,
   };
 }
 
 function preferredReadReplica(
-  context: KafkaFetchApiHandlerContext,
-  clientRack: string,
+  processing: KafkaFetchPartitionProcessing,
+  topicName: string,
   metadata: KafkaTopicPartitionMetadata,
-  brokerRacks: ReadonlyMap<number, string | null | undefined>,
 ): number {
-  if (context.replicaSelector() !== 'rack-aware' || clientRack.length === 0) {
-    return metadata.leaderId;
+  const { context, request, brokerRacks, requested, logManager } = processing;
+  const clientRack = request.rackId;
+  if (context.nodeId() !== metadata.leaderId || context.replicaSelector() !== 'rack-aware' ||
+    clientRack.length === 0) {
+    return -1;
   }
   if (brokerRacks.get(metadata.leaderId) === clientRack) {
-    return metadata.leaderId;
+    return -1;
   }
   return metadata.isr.find((replicaId) => replicaId !== metadata.leaderId &&
-    brokerRacks.get(replicaId) === clientRack) ?? metadata.leaderId;
+    brokerRacks.get(replicaId) === clientRack && context.canServePreferredReadReplica(
+      topicName, requested.partitionIndex, replicaId, requested.fetchOffset, metadata, logManager,
+    )) ?? -1;
 }
 
 async function fetchPartitionRecords(
@@ -362,7 +394,7 @@ async function fetchPartitionRecords(
             records: null,
           },
           bytes: 0,
-          hasError: true,
+          shouldRespondImmediately: true,
           hasLeaderEndpoint: false,
         };
       }
@@ -451,10 +483,10 @@ export async function fetchApiResponse(
     const generation = logManager.dataGeneration;
     const topics: KafkaFetchResponseTopic[] = [];
     let totalBytes = 0;
-    let hasError = false;
+    let shouldRespondImmediately = false;
     let hasLeaderEndpoint = false;
     const controllerAvailable = context.hasCurrentMetadataLeader();
-        for (const topic of request.topics) {
+    for (const topic of request.topics) {
       const topicName = topic.topicId === undefined ? topic.name : logManager.getTopicName(topic.topicId) ?? null;
       const topicLogs = topicName === null ? undefined : logManager.getTopic(topicName);
       const topicMetadata = topicName === null ? [] : logManager.getTopicPartitionMetadata(topicName);
@@ -480,7 +512,7 @@ export async function fetchApiResponse(
         });
         partitions.push(outcome.response);
         totalBytes += outcome.bytes;
-        hasError ||= outcome.hasError;
+        shouldRespondImmediately ||= outcome.shouldRespondImmediately;
         hasLeaderEndpoint ||= outcome.hasLeaderEndpoint;
       }
       topics.push({
@@ -490,7 +522,7 @@ export async function fetchApiResponse(
       });
     }
     const remainingWaitMs = request.maxWaitMs - (Date.now() - startedAt);
-    if (totalBytes >= request.minBytes || remainingWaitMs <= 0 || hasError) {
+    if (totalBytes >= request.minBytes || remainingWaitMs <= 0 || shouldRespondImmediately) {
       if (!replicaFetch) {
         quotaContext.throttleTimeMs = Math.max(
           quotaContext.throttleTimeMs,

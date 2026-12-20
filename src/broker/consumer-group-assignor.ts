@@ -78,6 +78,10 @@ export function computeConsumerGroupTargetAssignments(
   restoreConsumerGroupTargetAssignments(
     group, members, topics, topicIndex.memberTopicIds, assignments, partitionOwners,
   );
+  const previousQuality = rackAwareAssignmentEnabled && group.targetAssignments.size > 0
+    ? uniformAssignmentQuality(members, topics, partitionOwners)
+    : undefined;
+  const previousAssignments = previousQuality ? formatConsumerGroupAssignments(assignments) : undefined;
   if (hasHomogeneousConsumerGroupSubscriptions(members, topicIndex.memberTopicIds)) {
     assignHomogeneousConsumerGroupTargets(members, topics, assignments, partitionOwners);
   } else {
@@ -86,7 +90,43 @@ export function computeConsumerGroupTargetAssignments(
   if (rackAwareAssignmentEnabled) {
     improveUniformConsumerGroupRackAssignments(members, topics, assignments, partitionOwners);
   }
+  // Prefer balance, then rack locality, and retain existing ownership on ties.
+  if (previousQuality && previousAssignments) {
+    const quality = uniformAssignmentQuality(members, topics, partitionOwners);
+    if (quality && (previousQuality.balance < quality.balance ||
+      (previousQuality.balance === quality.balance && previousQuality.localPartitions >= quality.localPartitions))) {
+      return previousAssignments;
+    }
+  }
   return formatConsumerGroupAssignments(assignments);
+}
+
+function uniformAssignmentQuality(
+  members: readonly ConsumerGroupAssignorMember[],
+  topics: readonly ConsumerGroupAssignorTopic[],
+  partitionOwners: ReadonlyMap<string, Int32Array>,
+): { readonly balance: number; readonly localPartitions: number } | undefined {
+  const sizes = members.map(() => 0);
+  let localPartitions = 0;
+  for (const topic of topics) {
+    const owners = partitionOwners.get(topic.topicId);
+    if (!owners) {
+      return undefined;
+    }
+    for (let partition = 0; partition < topic.partitionCount; partition += 1) {
+      const owner = owners[partition];
+      if (owner === undefined || owner < 0) {
+        return undefined;
+      }
+      sizes[owner] = (sizes[owner] ?? 0) + 1;
+      const rack = members[owner]?.metadata.rackId;
+      const racks = topic.partitionRacks.get(partition);
+      if (racks && rackSetContains(racks, rack)) {
+        localPartitions += 1;
+      }
+    }
+  }
+  return { balance: sizes.reduce((sum, size) => sum + size * size, 0), localPartitions };
 }
 
 interface ConsumerGroupTopicIndex {
@@ -814,6 +854,7 @@ function improveUniformConsumerGroupRackAssignments(
     }
   }
   let changed = true;
+  let hasRackBenefit = false;
   while (changed) {
     changed = false;
     for (const topic of topics) {
@@ -822,6 +863,7 @@ function improveUniformConsumerGroupRackAssignments(
         !hasRackAssignmentBenefit(members, topic.subscribers, [topic])) {
         continue;
       }
+      hasRackBenefit = true;
       for (let partition = 0; partition < topic.partitionCount; partition += 1) {
         if (improveUniformConsumerGroupPartitionRackLocality(
           topic,
@@ -838,6 +880,70 @@ function improveUniformConsumerGroupRackAssignments(
       }
     }
   }
+  if (hasRackBenefit) {
+    balanceUniformConsumerGroupRackAssignments(members, topics, assignments, partitionOwners, memberAssignmentSizes);
+  }
+}
+
+function balanceUniformConsumerGroupRackAssignments(
+  members: readonly ConsumerGroupAssignorMember[],
+  topics: readonly ConsumerGroupAssignorTopic[],
+  assignments: ConsumerGroupMutableAssignment,
+  partitionOwners: ReadonlyMap<string, Int32Array>,
+  memberAssignmentSizes: number[],
+): void {
+  let changed = true;
+  while (changed && loadImbalance(memberAssignmentSizes) > 1) {
+    changed = false;
+    for (const topic of topics) {
+      const owners = partitionOwners.get(topic.topicId);
+      if (!owners) {
+        continue;
+      }
+      for (let partition = 0; partition < topic.partitionCount; partition += 1) {
+        const owner = owners[partition];
+        if (owner === undefined || owner < 0) {
+          continue;
+        }
+        const racks = topic.partitionRacks.get(partition);
+        const candidate = uniformBalanceCandidate(members, topic.subscribers, racks, owner, memberAssignmentSizes);
+        if (candidate !== undefined) {
+          // Each transfer reduces the sum of squared loads and preserves rack locality.
+          assignUniformConsumerGroupPartition(
+            members, assignments, partitionOwners, memberAssignmentSizes, topic.topicId, partition, candidate,
+          );
+          changed = true;
+        }
+      }
+    }
+  }
+}
+
+function uniformBalanceCandidate(
+  members: readonly ConsumerGroupAssignorMember[],
+  subscribers: readonly number[],
+  racks: ReadonlySet<string> | undefined,
+  owner: number,
+  sizes: readonly number[],
+): number | undefined {
+  const ownerIsLocal = racks !== undefined && rackSetContains(racks, members[owner]?.metadata.rackId);
+  const ownerSize = sizes[owner] ?? 0;
+  let candidate: number | undefined;
+  let candidateSize = ownerSize - 1;
+  let candidateIsLocal = false;
+  for (const subscriber of subscribers) {
+    const size = sizes[subscriber] ?? 0;
+    const local = racks !== undefined && rackSetContains(racks, members[subscriber]?.metadata.rackId);
+    if (size >= ownerSize - 1 || (ownerIsLocal && !local)) {
+      continue;
+    }
+    if (candidate === undefined || size < candidateSize || (size === candidateSize && local && !candidateIsLocal)) {
+      candidate = subscriber;
+      candidateSize = size;
+      candidateIsLocal = local;
+    }
+  }
+  return candidate;
 }
 
 function improveUniformConsumerGroupPartitionRackLocality(

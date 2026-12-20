@@ -541,14 +541,8 @@ export function decodeConsumerSubscriptionDetails(bytes: Uint8Array): KafkaConsu
     const decodedOwnedPartitions = decoder.readArray((input) => {
       const topic = input.readString();
       const partitions = input.readArray((partition) => partition.readInt32());
-      if (!partitions) {
-        throw new KafkaProtocolError('Consumer subscription has a null owned partition list');
-      }
       return { topic, partitions };
     });
-    if (!decodedOwnedPartitions) {
-      throw new KafkaProtocolError('Consumer subscription has a null owned partition collection');
-    }
     ownedPartitions = decodedOwnedPartitions;
   }
   let generationId: number | null = null;
@@ -560,9 +554,6 @@ export function decodeConsumerSubscriptionDetails(bytes: Uint8Array): KafkaConsu
     rackId = decoder.readNullableString();
   }
   decoder.expectEnd('consumer subscription');
-  if (!topics) {
-    throw new KafkaProtocolError('Consumer subscription has a null topic list');
-  }
   return { version, topics, userData, ownedPartitions, generationId, rackId };
 }
 
@@ -609,9 +600,6 @@ export function decodeConsumerAssignmentDetails(bytes: Uint8Array): KafkaConsume
   }));
   const userData = decoder.readNullableBytes();
   decoder.expectEnd('consumer assignment');
-  if (!topics) {
-    throw new KafkaProtocolError('Consumer assignment has a null topic list');
-  }
   for (const topic of topics) {
     if (topic.partitions.some((partition) => partition < 0)) {
       throw new KafkaProtocolError('Consumer assignment contains a negative partition');
@@ -1111,9 +1099,6 @@ export function encodeLeaveGroupRequest(apiVersion: number, options: {
       output.writeTaggedFields();
     } else {
       output.writeString(member.memberId).writeNullableString(member.groupInstanceId ?? null);
-      if (apiVersion >= 5) {
-        output.writeNullableString(member.reason ?? null);
-      }
     }
   };
   if (apiVersion < 3) {

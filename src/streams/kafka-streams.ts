@@ -372,7 +372,7 @@ export class KafkaStreams {
     delete safeClientOptions.transactionalId;
     delete safeClientOptions.enable2Pc;
     this.clientOptions = {
-      ...(safeClientOptions as KafkaClientOptions),
+      ...(safeClientOptions as Partial<KafkaClientOptions>),
       brokers,
       clientId: (safeClientOptions.clientId as string | undefined) ?? this.applicationId + '-streams',
     };

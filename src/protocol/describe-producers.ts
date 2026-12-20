@@ -70,13 +70,13 @@ export function decodeDescribeProducersRequest(
   const decoder = new KafkaDecoder(body);
   const topics = decoder.readCompactArray((input) => {
     const name = input.readCompactString();
-    const partitionIndexes = input.readCompactArray((nested) => nested.readInt32());
+    const partitionIndexes = input.readCompactArray((nested) => nested.readInt32(), true);
     input.readTaggedFields();
     if (partitionIndexes === null) {
       throw new KafkaProtocolError('DescribeProducers request has a null partition list');
     }
     return { name, partitionIndexes };
-  });
+  }, true);
   decoder.readTaggedFields();
   decoder.expectEnd('DescribeProducers request');
   if (topics === null) {
@@ -137,19 +137,19 @@ export function decodeDescribeProducersResponse(
         };
         producerInput.readTaggedFields();
         return producer;
-      });
+      }, true);
       nested.readTaggedFields();
       if (activeProducers === null) {
         throw new KafkaProtocolError('DescribeProducers response has a null producer list');
       }
       return { partitionIndex, errorCode, errorMessage, activeProducers };
-    });
+    }, true);
     input.readTaggedFields();
     if (partitions === null) {
       throw new KafkaProtocolError('DescribeProducers response has a null partition list');
     }
     return { name, partitions };
-  });
+  }, true);
   decoder.readTaggedFields();
   decoder.expectEnd('DescribeProducers response');
   if (throttleTimeMs < 0 || topics === null) {

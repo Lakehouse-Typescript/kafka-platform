@@ -132,7 +132,7 @@ function readArray<Value>(
   apiVersion: number,
   readValue: (input: KafkaDecoder) => Value,
 ): Value[] | null {
-  return flexible(apiVersion) ? decoder.readCompactArray(readValue) : decoder.readArray(readValue);
+  return flexible(apiVersion) ? decoder.readCompactArray(readValue, true) : decoder.readArray(readValue, true);
 }
 
 function writeTaggedFields(encoder: KafkaEncoder, apiVersion: number): void {

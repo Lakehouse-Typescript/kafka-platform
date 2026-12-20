@@ -351,6 +351,10 @@ const schemaValueKeywords = new Set([
   'propertyNames', 'not', 'if', 'then', 'else', 'contains', 'contentSchema',
 ]);
 const schemaArrayKeywords = new Set(['allOf', 'anyOf', 'oneOf', 'prefixItems']);
+const referenceAnnotations = new Set([
+  '$comment', 'title', 'description', 'default', 'examples', 'deprecated', 'readOnly', 'writeOnly',
+  'confluent:tags', 'confluent:params', 'confluent:rules',
+]);
 
 function resolveExternalReferences(schema: JsonSchema, references: readonly ResolvedSchemaReference[]): JsonSchema {
   const resources = referenceSchemaMap(references);
@@ -370,10 +374,12 @@ function resolveExternalReferences(schema: JsonSchema, references: readonly Reso
         const resolvedTarget = expand(target, targetRoot!, nextSeen);
         const siblings = expandKeywords(current, root, seen, true);
         if (Object.keys(siblings).length === 0) {return resolvedTarget;}
-        if (resolvedTarget !== null && typeof resolvedTarget === 'object' && !Array.isArray(resolvedTarget)) {
+        if (resolvedTarget !== null && typeof resolvedTarget === 'object' && !Array.isArray(resolvedTarget) &&
+          Object.keys(siblings).every((key) => referenceAnnotations.has(key) || !Object.hasOwn(resolvedTarget, key))) {
           return { ...(resolvedTarget as Record<string, unknown>), ...siblings };
         }
-        return { allOf: [resolvedTarget, siblings] };
+        const annotations = Object.fromEntries(Object.entries(siblings).filter(([key]) => referenceAnnotations.has(key)));
+        return { ...annotations, allOf: [resolvedTarget, siblings] };
       }
     }
     return expandKeywords(current, root, seen);
@@ -417,6 +423,32 @@ function jsonLogicalMetadata(node: Record<string, unknown>): Pick<LogicalType, '
       ...(params ? { params: Object.fromEntries(Object.entries(params).map(([key, value]) => [key, String(value)])) } : {}),
       ...(rules.length ? { rules } : {}),
     };
+}
+
+function mergeSimpleJsonSchemas(node: Record<string, unknown>, parts: readonly JsonSchema[]): Record<string, unknown> | undefined {
+  if (parts.length === 0 || parts.some((part) => typeof part !== 'object' ||
+    ['$ref', 'allOf', 'anyOf', 'oneOf'].some((key) => Object.hasOwn(part, key)))) {
+    return undefined;
+  }
+  const combined: Record<string, unknown> = { ...node };
+  delete combined.allOf;
+  const lowerBounds = new Set(['minimum', 'exclusiveMinimum', 'minLength', 'minItems', 'minProperties', 'flink.minLength']);
+  const upperBounds = new Set(['maximum', 'exclusiveMaximum', 'maxLength', 'maxItems', 'maxProperties', 'flink.maxLength']);
+  for (const part of parts) {
+    for (const [key, value] of Object.entries(part)) {
+      const previous = combined[key];
+      if (!Object.hasOwn(combined, key) || sameValue(previous, value) || referenceAnnotations.has(key)) {
+        combined[key] = value;
+      } else if (typeof previous === 'number' && typeof value === 'number' && lowerBounds.has(key)) {
+        combined[key] = Math.max(previous, value);
+      } else if (typeof previous === 'number' && typeof value === 'number' && upperBounds.has(key)) {
+        combined[key] = Math.min(previous, value);
+      } else {
+        return undefined;
+      }
+    }
+  }
+  return combined;
 }
 
 function jsonUnionTag(branch: JsonSchema): { key: string; value: string } | undefined {
@@ -532,31 +564,43 @@ function jsonLogicalSchema(schema: ParsedSchema, edition: 'V1' | 'V2'): LogicalS
     const target = targetRoot === undefined ? undefined : pointerValue(targetRoot, fragment);
     const key = (resourceName || '$root') + '#' + fragment;
     if (target !== undefined && isSchema(target)) {
-      if (activeRefs.has(key)) {return { type: 'NAMED_TYPE_REF', nullable: optional, ref: key };}
-      activeRefs.add(key);
-      namedTypes[key] = { type: 'STRUCT', nullable: false, fields: [] };
-      namedTypes[key] = convert(target, false, targetRoot!, activeNodes);
-      activeRefs.delete(key);
-      const siblings = { ...node };
-      delete siblings.$ref;
-      if (Object.keys(siblings).length > 0) {
-        return convert({ allOf: [namedTypes[key], siblings] }, optional, targetRoot!, activeNodes);
+      if (activeRefs.has(key)) {
+        return { type: 'NAMED_TYPE_REF', nullable: optional, ref: key, ...jsonLogicalMetadata(node) };
       }
-      return { type: 'NAMED_TYPE_REF', nullable: optional, ref: key };
+      activeRefs.add(key);
+      try {
+        namedTypes[key] = { type: 'STRUCT', nullable: false, fields: [] };
+        namedTypes[key] = convert(target, false, targetRoot!, activeNodes);
+        const siblings = { ...node };
+        delete siblings.$ref;
+        if (Object.keys(siblings).some((name) => !referenceAnnotations.has(name))) {
+          return { ...convert({ allOf: [target, siblings] }, optional, targetRoot!, activeNodes),
+            ...jsonLogicalMetadata(siblings) };
+        }
+        return { type: 'NAMED_TYPE_REF', nullable: optional, ref: key, ...jsonLogicalMetadata(siblings) };
+      } finally {
+        activeRefs.delete(key);
+      }
     }
-    return { type: 'NAMED_TYPE_REF', nullable: optional, ref: key };
+    return { type: 'NAMED_TYPE_REF', nullable: optional, ref: key, ...jsonLogicalMetadata(node) };
   }
   function convertAllOf(node: Record<string, unknown>, optional: boolean, scope: JsonSchema,
     nextActive: Set<object>): LogicalType | undefined {
-    const parts = (node.allOf as unknown[]).filter(isSchema);
-    if (parts.length === 1) {return convert(parts[0]!, optional, scope, nextActive);}
+    const parts = (node.allOf as unknown[]).filter(isSchema).filter((part) => part !== true);
+    if (parts.includes(false)) {return { type: 'VARIANT', nullable: optional, ...jsonLogicalMetadata(node) };}
     const merged: Record<string, unknown> = { ...node };
-    const properties: Record<string, unknown> = {};
+    delete merged.allOf;
+    if (parts.length === 0) {return convert(merged, optional, scope, nextActive);}
+    const properties: Record<string, unknown> = typeof node.properties === 'object' && node.properties !== null &&
+      !Array.isArray(node.properties) ? { ...node.properties as Record<string, unknown> } : {};
     const required = new Set<string>(Array.isArray(node.required) ? node.required.filter((value): value is string => typeof value === 'string') : []);
     for (const part of parts) {
       if (typeof part !== 'object' || part === null) {continue;}
       if (typeof part.properties === 'object' && part.properties !== null && !Array.isArray(part.properties)) {
-        Object.assign(properties, part.properties);
+        for (const [name, property] of Object.entries(part.properties)) {
+          const previous = properties[name];
+          properties[name] = isSchema(previous) && isSchema(property) ? { allOf: [previous, property] } : property;
+        }
       }
       if (Array.isArray(part.required)) {
         for (const name of part.required) {
@@ -570,9 +614,10 @@ function jsonLogicalSchema(schema: ParsedSchema, edition: 'V1' | 'V2'): LogicalS
       merged.type = 'object';
       merged.properties = properties;
       merged.required = [...required];
-      delete merged.allOf;
       return convert(merged, optional, scope, nextActive);
     }
+    const combined = mergeSimpleJsonSchemas(node, parts);
+    if (combined) {return convert(combined, optional, scope, nextActive);}
     if (parts[0]) {return convert(parts[0], optional, scope, nextActive);}
     return undefined;
   }

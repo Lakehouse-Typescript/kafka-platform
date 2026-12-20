@@ -723,18 +723,10 @@ export class KafkaRaftControllerRequestApi extends KafkaRaftControllerPartitionA
           topics: [],
         });
       }
-      if (request.maxBytes < 0 || request.topics.length !== 1 ||
-        request.topics[0]?.partitions.length !== 1) {
-        return encodeFetchSnapshotResponse(apiVersion, {
-          throttleTimeMs: 0,
-          errorCode: invalidRequest,
-          topics: [],
-        });
-      }
-
       const topic = request.topics[0];
       const partition = topic?.partitions[0];
-      if (!topic || !partition) {
+      if (request.maxBytes < 0 || request.topics.length !== 1 ||
+        topic?.partitions.length !== 1 || !partition) {
         return encodeFetchSnapshotResponse(apiVersion, {
           throttleTimeMs: 0,
           errorCode: invalidRequest,

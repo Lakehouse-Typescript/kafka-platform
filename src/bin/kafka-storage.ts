@@ -18,8 +18,10 @@ import {
 } from '../storage/storage-tool.js';
 import { parseKafkaStaticControllerVoters } from '../storage/static-controller-voters.js';
 import { parseKafkaControllerBootstrapServers } from '../storage/controller-bootstrap-servers.js';
+import { normalizeKafkaUuidOptionArguments } from './uuid-option-arguments.js';
 
 const parsed = parseArgs({
+  args: normalizeKafkaUuidOptionArguments(process.argv.slice(2), 'cluster-id', 't'),
   options: {
     'cluster-id': { type: 'string', short: 't' },
     config: { type: 'string', short: 'c' },

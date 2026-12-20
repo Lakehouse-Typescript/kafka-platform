@@ -1,4 +1,5 @@
 import { kafkaAclOperations, kafkaAclResourceTypes } from './acl-authorizer.js';
+import { validateKafkaAutoOffsetReset } from '../client/kafka-consumer-shared.js';
 import {
   decodeAlterConfigsRequest,
   decodeDescribeConfigsRequest,
@@ -565,6 +566,7 @@ function dynamicConfigNames(resourceType: 4 | 32): ReadonlySet<string> {
     : new Set([
       'errors.deadletterqueue.topic.name',
       'errors.deadletterqueue.copy.record.enable',
+      'share.auto.offset.reset',
       'streams.assignor.name',
       'streams.num.standby.replicas',
       'streams.rack.aware.assignment.tags',
@@ -674,6 +676,15 @@ function validateDynamicConfigValue(
   if (!dynamicConfigNames(resourceType).has(name)) {
     return `Config '${name}' is not supported for this resource.`;
   }
+  if (name === 'share.auto.offset.reset') {
+    try {
+      if (validateKafkaAutoOffsetReset(value) === 'none') {
+        return "Config 'share.auto.offset.reset' must be earliest, latest, or by_duration:<duration>.";
+      }
+    } catch {
+      return "Config 'share.auto.offset.reset' must be earliest, latest, or by_duration:<duration>.";
+    }
+  }
   if (name === 'streams.assignor.name') {
     if (!context.streamsGroupAssignorNames.includes(value)) {
       return `Config 'streams.assignor.name' must name a registered Streams task assignor.`;
@@ -704,17 +715,19 @@ function validateDynamicConfigValue(
     }
   }
   if (name === 'errors.deadletterqueue.topic.name' && value.length > 0) {
-    if (value.startsWith('__') || !context.isValidTopicName(value)) {
-      return "Config 'errors.deadletterqueue.topic.name' must name a valid non-internal topic.";
-    }
-    const prefix = context.requireLogManager()
-      .getDynamicConfigs(kafkaConfigResourceTypes.broker, '')
-      .get('errors.deadletterqueue.topic.name.prefix') ?? 'dlq.';
-    if (!value.startsWith(prefix)) {
-      return `Config 'errors.deadletterqueue.topic.name' must start with '${prefix}'.`;
-    }
+    return validateDeadLetterQueueTopicName(context, value);
   }
   return null;
+}
+
+function validateDeadLetterQueueTopicName(context: KafkaAlterConfigsApiContext, value: string): string | null {
+  if (value.startsWith('__') || !context.isValidTopicName(value)) {
+    return "Config 'errors.deadletterqueue.topic.name' must name a valid non-internal topic.";
+  }
+  const prefix = context.requireLogManager()
+    .getDynamicConfigs(kafkaConfigResourceTypes.broker, '')
+    .get('errors.deadletterqueue.topic.name.prefix') ?? 'dlq.';
+  return value.startsWith(prefix) ? null : `Config 'errors.deadletterqueue.topic.name' must start with '${prefix}'.`;
 }
 
 function validateDynamicConfigValues(

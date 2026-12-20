@@ -89,20 +89,18 @@ export function isValidKafkaRemoteLogSegmentStateTransition(
   current: KafkaRemoteLogSegmentState,
   next: KafkaRemoteLogSegmentState,
 ): boolean {
-  if (current === next) {
-    return true;
-  }
   switch (current) {
     case 'COPY_SEGMENT_STARTED':
-      return next === 'COPY_SEGMENT_FINISHED' || next === 'DELETE_SEGMENT_STARTED';
+      return next === current || next === 'COPY_SEGMENT_FINISHED' || next === 'DELETE_SEGMENT_STARTED';
     case 'COPY_SEGMENT_FINISHED':
-      return next === 'DELETE_SEGMENT_STARTED';
+      return next === current || next === 'DELETE_SEGMENT_STARTED';
     case 'DELETE_SEGMENT_STARTED':
-      return next === 'DELETE_SEGMENT_FINISHED';
+      return next === current || next === 'DELETE_SEGMENT_FINISHED';
     case 'DELETE_SEGMENT_FINISHED':
+      return next === current;
+    default:
       return false;
   }
-  return false;
 }
 
 function hasInvalidRemoteLogSegmentIdentity(metadata: KafkaRemoteLogSegmentMetadata): boolean {

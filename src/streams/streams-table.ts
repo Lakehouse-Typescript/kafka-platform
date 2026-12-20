@@ -56,7 +56,9 @@ export class KafkaKTable<Key, Value> {
   constructor(
     private readonly stream: KafkaKStream<Key, Value>,
     private readonly stateStore?: KafkaStreamsStateStore,
-  ) {}
+  ) {
+    this.stream.registerStateBranches();
+  }
 
   toStream(): KafkaKStream<Key, Value>;
   toStream<NextKey>(

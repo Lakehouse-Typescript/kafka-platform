@@ -195,6 +195,15 @@ function decodeRawSnappyBlock(
 }
 
 export function decodeKafkaSnappy(bytes: Uint8Array, maximumOutputBytes: number): Uint8Array {
+  const isXerial = xerialHeader.every((value, index) => bytes[index] === value);
+  if (!isXerial) {
+    const outputLength = decodeRawSnappyBlock(bytes, null, 0, maximumOutputBytes);
+    const output = new Uint8Array(outputLength);
+    if (decodeRawSnappyBlock(bytes, output, 0, outputLength) !== outputLength) {
+      throw new KafkaProtocolError('Kafka Snappy block changed while decoding');
+    }
+    return output;
+  }
   if (bytes.length < 16) {
     throw new KafkaProtocolError('Kafka Snappy record batch has an incomplete Xerial header');
   }

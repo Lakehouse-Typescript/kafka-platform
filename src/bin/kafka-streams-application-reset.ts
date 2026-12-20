@@ -30,7 +30,7 @@ const parsed = parseArgs({
     version: { type: 'boolean', default: false },
     help: { type: 'boolean', short: 'h', default: false },
   },
-  allowPositionals: false,
+  allowPositionals: true,
 });
 
 type ResetTarget =

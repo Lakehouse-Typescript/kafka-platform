@@ -589,6 +589,9 @@ export class KafkaShareFetchManager {
         seen.add(key);
       }
     }
+    if (forgottenTopics.some(({ partitions }) => partitions.some((index) => !Number.isSafeInteger(index) || index < 0))) {
+      return false;
+    }
     for (const topic of topics) {
       for (const partition of topic.partitions) {
         const key = sharePartitionKey(topic.topicId, partition.partitionIndex);
@@ -601,9 +604,6 @@ export class KafkaShareFetchManager {
     }
     for (const topic of forgottenTopics) {
       for (const partitionIndex of topic.partitions) {
-        if (!Number.isSafeInteger(partitionIndex) || partitionIndex < 0) {
-          return false;
-        }
         session.partitions.delete(sharePartitionKey(topic.topicId, partitionIndex));
       }
     }

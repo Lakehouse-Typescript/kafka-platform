@@ -80,7 +80,6 @@ import type { KafkaGroupCoordinator } from './group-coordinator.js';
 
 import type { KafkaSaslSession } from './scram-authenticator.js';
 import { authenticateKafkaConnection } from '../client/sasl.js';
-import type { KafkaAccessControlEntryRecord, KafkaDelegationTokenRecord } from '../protocol/metadata-record.js';
 import { saslAuthenticateApiKey, saslHandshakeApiKey } from '../protocol/sasl.js';
 
 
@@ -674,87 +673,6 @@ describeProducersResponse(
     return this.host.describeApiHandler.describeProducersResponse(apiVersion, body, principal, clientHost);
   }
 
-clusterAuthorizedOperations(principal: string, clientHost: string): number {
-    return this.host.describeApiHandler.clusterAuthorizedOperations(principal, clientHost);
-  }
-
-topicAuthorizedOperations(
-    principal: string,
-    clientHost: string,
-    topicName: string,
-    acls: readonly KafkaAccessControlEntryRecord[],
-  ): number {
-    return this.host.describeApiHandler.topicAuthorizedOperations(principal, clientHost, topicName, acls);
-  }
-
-describeAclsResponse(apiVersion: number, body: Uint8Array, authorized: boolean): Uint8Array {
-    return this.host.securityApiHandler.describeAclsResponse(apiVersion, body, authorized);
-  }
-
-describeClientQuotasResponse(apiVersion: number, body: Uint8Array, authorized: boolean): Uint8Array {
-    return this.host.securityApiHandler.describeClientQuotasResponse(apiVersion, body, authorized);
-  }
-
-alterClientQuotasResponse(
-    apiVersion: number,
-    body: Uint8Array,
-    listener: 'broker' | 'controller',
-    authorized: boolean,
-    forwardContext: KafkaControllerForwardContext,
-  ): Promise<Uint8Array> {
-    return this.host.securityApiHandler.alterClientQuotasResponse(apiVersion, body, listener, authorized, forwardContext);
-  }
-
-async performAlterClientQuotasResponse(
-    apiVersion: number,
-    body: Uint8Array,
-    listener: 'broker' | 'controller',
-    authorized: boolean,
-    forwardContext: KafkaControllerForwardContext,
-  ): Promise<Uint8Array> {
-    return this.host.securityApiHandler.performAlterClientQuotasResponse(apiVersion, body, listener, authorized, forwardContext);
-  }
-
-async createAclsResponse(
-    apiVersion: number,
-    body: Uint8Array,
-    listener: 'broker' | 'controller',
-    authorized: boolean,
-    forwardContext: KafkaControllerForwardContext,
-  ): Promise<Uint8Array> {
-    return this.host.securityApiHandler.createAclsResponse(apiVersion, body, listener, authorized, forwardContext);
-  }
-
-async performCreateAclsResponse(
-    apiVersion: number,
-    body: Uint8Array,
-    listener: 'broker' | 'controller',
-    authorized: boolean,
-    forwardContext: KafkaControllerForwardContext,
-  ): Promise<Uint8Array> {
-    return this.host.securityApiHandler.performCreateAclsResponse(apiVersion, body, listener, authorized, forwardContext);
-  }
-
-async deleteAclsResponse(
-    apiVersion: number,
-    body: Uint8Array,
-    listener: 'broker' | 'controller',
-    authorized: boolean,
-    forwardContext: KafkaControllerForwardContext,
-  ): Promise<Uint8Array> {
-    return this.host.securityApiHandler.deleteAclsResponse(apiVersion, body, listener, authorized, forwardContext);
-  }
-
-async performDeleteAclsResponse(
-    apiVersion: number,
-    body: Uint8Array,
-    listener: 'broker' | 'controller',
-    authorized: boolean,
-    forwardContext: KafkaControllerForwardContext,
-  ): Promise<Uint8Array> {
-    return this.host.securityApiHandler.performDeleteAclsResponse(apiVersion, body, listener, authorized, forwardContext);
-  }
-
 async forwardControllerRequest(
     apiKey: number,
     apiVersion: number,
@@ -980,68 +898,6 @@ async forwardUnregisterBrokerRequest(
     } finally {
       connection.close();
     }
-  }
-
-serializeDelegationTokenMutation<Response>(operation: () => Promise<Response>): Promise<Response> {
-    return this.host.securityApiHandler.serializeDelegationTokenMutation(operation);
-  }
-
-delegationTokenChannelAllowed(session: KafkaSaslSession): boolean {
-    return this.host.securityApiHandler.delegationTokenChannelAllowed(session);
-  }
-
-delegationTokenHmac(tokenId: string): Buffer | undefined {
-    return this.host.securityApiHandler.delegationTokenHmac(tokenId);
-  }
-
-delegationTokenForHmac(hmac: Uint8Array): KafkaDelegationTokenRecord | undefined {
-    return this.host.securityApiHandler.delegationTokenForHmac(hmac);
-  }
-
-async createDelegationTokenResponse(
-    apiVersion: number,
-    body: Uint8Array,
-    session: KafkaSaslSession,
-    clientHost: string,
-  ): Promise<Uint8Array> {
-    return this.host.securityApiHandler.createDelegationTokenResponse(apiVersion, body, session, clientHost);
-  }
-
-async renewDelegationTokenResponse(
-    apiVersion: number,
-    body: Uint8Array,
-    session: KafkaSaslSession,
-  ): Promise<Uint8Array> {
-    return this.host.securityApiHandler.renewDelegationTokenResponse(apiVersion, body, session);
-  }
-
-async expireDelegationTokenResponse(
-    apiVersion: number,
-    body: Uint8Array,
-    session: KafkaSaslSession,
-  ): Promise<Uint8Array> {
-    return this.host.securityApiHandler.expireDelegationTokenResponse(apiVersion, body, session);
-  }
-
-describeDelegationTokenResponse(
-    apiVersion: number,
-    body: Uint8Array,
-    session: KafkaSaslSession,
-    clientHost: string,
-  ): Uint8Array {
-    return this.host.securityApiHandler.describeDelegationTokenResponse(apiVersion, body, session, clientHost);
-  }
-
-describeUserScramCredentialsResponse(body: Uint8Array, authorized: boolean): Uint8Array {
-    return this.host.securityApiHandler.describeUserScramCredentialsResponse(body, authorized);
-  }
-
-async alterUserScramCredentialsResponse(body: Uint8Array, authorized: boolean): Promise<Uint8Array> {
-    return this.host.securityApiHandler.alterUserScramCredentialsResponse(body, authorized);
-  }
-
-async performAlterUserScramCredentialsResponse(body: Uint8Array, authorized: boolean): Promise<Uint8Array> {
-    return this.host.securityApiHandler.performAlterUserScramCredentialsResponse(body, authorized);
   }
 
 async forwardScramAlterRequest(

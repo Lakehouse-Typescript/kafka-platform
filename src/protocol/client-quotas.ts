@@ -132,8 +132,8 @@ function readArray<Value>(
   readValue: (input: KafkaDecoder) => Value,
 ): Value[] {
   const values = isFlexible(apiVersion)
-    ? input.readCompactArray(readValue)
-    : input.readArray(readValue);
+    ? input.readCompactArray(readValue, true)
+    : input.readArray(readValue, true);
   if (values === null) {
     throw new KafkaProtocolError('Client quota protocol array must not be null');
   }

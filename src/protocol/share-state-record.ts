@@ -179,7 +179,7 @@ function readStateBatches(decoder: KafkaDecoder): KafkaShareStateBatch[] {
       throw new KafkaProtocolError('Kafka share state batch contains invalid offsets or delivery state');
     }
     return batch as KafkaShareStateBatch;
-  });
+  }, true);
   if (batches === null) {
     throw new KafkaProtocolError('Kafka share state batches are null');
   }

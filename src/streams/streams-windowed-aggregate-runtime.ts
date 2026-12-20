@@ -142,6 +142,10 @@ export class KafkaStreamsWindowedAggregateProcessor {
     const outputs: KafkaStreamsRecord<unknown, unknown>[] = [];
 
     for (const message of messages) {
+      if (message.key === null) {
+        continue;
+      }
+      const windows = message.value === null ? [] : operation.windows.windowsFor(message.timestamp);
       if (message.timestamp > streamTime) {
         streamTime = message.timestamp;
         this.writeStreamTime(
@@ -176,13 +180,12 @@ export class KafkaStreamsWindowedAggregateProcessor {
           outputBatches,
         );
       }
-      if (message.key === null || message.value === null) {
+      if (message.value === null) {
         continue;
       }
       const closeTime = streamTime - BigInt(operation.windows.graceMs);
-      const windows = operation.windows.windowsFor(message.timestamp);
       for (const window of windows) {
-        if (window.end < closeTime) {
+        if (window.end <= closeTime) {
           continue;
         }
         const key: KafkaStreamsWindowedKey<unknown> = Object.freeze({
@@ -261,6 +264,10 @@ export class KafkaStreamsWindowedAggregateProcessor {
       if (message.timestamp < 0n) {
         throw new KafkaProtocolError('Kafka Streams sliding window timestamps must be non-negative');
       }
+      const latestWindowEnd = message.timestamp + difference;
+      if (latestWindowEnd > (1n << 63n) - 1n) {
+        throw new KafkaProtocolError('Kafka Streams sliding window boundary must fit a signed 64-bit timestamp');
+      }
       if (message.timestamp > streamTime) {
         streamTime = message.timestamp;
         this.writeStreamTime(
@@ -283,24 +290,8 @@ export class KafkaStreamsWindowedAggregateProcessor {
           outputBatches,
           'sliding',
         );
-      } else if (streamTime === -(1n << 63n)) {
-        streamTime = message.timestamp;
-        this.writeStreamTime(
-          operation.streamTimeStore,
-          streamTimeValues,
-          streamTimeKeyId,
-          streamTimeKey,
-          streamTime,
-          source.partition,
-          streamTimeChangelogTopic,
-          outputBatches,
-        );
       }
       const closeTime = streamTime - BigInt(operation.windows.graceMs);
-      const latestWindowEnd = message.timestamp + difference;
-      if (latestWindowEnd > (1n << 63n) - 1n) {
-        throw new KafkaProtocolError('Kafka Streams sliding window boundary must fit a signed 64-bit timestamp');
-      }
       if (latestWindowEnd < closeTime) {
         continue;
       }
@@ -1094,7 +1085,8 @@ export class KafkaStreamsWindowedAggregateProcessor {
         windowedKey.window.type !== windowType || typeof windowedKey.window.end !== 'bigint') {
         throw new KafkaProtocolError(`Kafka Streams window store ${stateStore.name} contains invalid state`);
       }
-      if (windowedKey.window.end + grace < streamTime) {
+      const closeTime = windowedKey.window.end + grace;
+      if (windowType === 'time' ? closeTime <= streamTime : closeTime < streamTime) {
         values.delete(keyId);
         this.appendChangelog(changelogTopic, keyBytes, null, stored.timestamp, partition, outputBatches);
       }

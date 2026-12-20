@@ -90,7 +90,7 @@ function writeInt32Array(output: KafkaEncoder, values: readonly number[], label:
 }
 
 function readInt32Array(input: KafkaDecoder, label: string): readonly number[] {
-  const values = input.readCompactArray((nested) => nested.readInt32());
+  const values = input.readCompactArray((nested) => nested.readInt32(), true);
   if (values === null) {
     throw new KafkaProtocolError(`${label} must not be null`);
   }
@@ -143,7 +143,7 @@ export function decodeAlterPartitionReassignmentsRequest(
       const replicas = partitionInput.readCompactArray((replicaInput) => replicaInput.readInt32(), true);
       partitionInput.readTaggedFields();
       return { partitionIndex, replicas };
-    });
+    }, true);
     topicInput.readTaggedFields();
     if (partitions === null) {
       throw new KafkaProtocolError('AlterPartitionReassignments topic has a null partition list');
@@ -200,7 +200,7 @@ export function decodeAlterPartitionReassignmentsResponse(
       };
       partitionInput.readTaggedFields();
       return partition;
-    });
+    }, true);
     topicInput.readTaggedFields();
     if (partitions === null) {
       throw new KafkaProtocolError('AlterPartitionReassignments response has a null partition list');
@@ -287,7 +287,7 @@ export function decodeListPartitionReassignmentsResponse(
       const removingReplicas = readInt32Array(partitionInput, 'ListPartitionReassignments removing replicas');
       partitionInput.readTaggedFields();
       return { partitionIndex, replicas, addingReplicas, removingReplicas };
-    });
+    }, true);
     topicInput.readTaggedFields();
     if (partitions === null) {
       throw new KafkaProtocolError('ListPartitionReassignments response has a null partition list');

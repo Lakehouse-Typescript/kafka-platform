@@ -9,8 +9,10 @@ import type { KafkaDescribeQuorumPartition, KafkaDescribeQuorumReplicaState, Kaf
 import { loadKafkaCommandConnectionOptions } from './command-config.js';
 import { loadKafkaStorageDirectoryIdentity } from '../storage/storage-format.js';
 import { loadKafkaPropertiesFile } from '../storage/storage-tool.js';
+import { normalizeKafkaUuidOptionArguments } from './uuid-option-arguments.js';
 
 const parsed = parseArgs({
+  args: normalizeKafkaUuidOptionArguments(process.argv.slice(2), 'controller-directory-id', 'd'),
   options: {
     'bootstrap-server': { type: 'string', multiple: true },
     'bootstrap-controller': { type: 'string', multiple: true },

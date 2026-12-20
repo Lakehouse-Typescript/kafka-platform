@@ -651,7 +651,7 @@ export class KafkaShareStateManager {
     let snapshotsSucceeded = true;
     let pruningSucceeded = true;
     const partitions = this.logManager.getTopicPartitionMetadata(shareGroupStateTopic);
-    for (let statePartition = 0; statePartition < this.statePartitions.length; statePartition += 1) {
+    for (let statePartition = 0; statePartition < partitions.length; statePartition += 1) {
       if (partitions[statePartition]?.leaderId !== this.nodeId) {
         continue;
       }
@@ -835,27 +835,17 @@ function cloneSnapshot(value: KafkaShareSnapshotValue): KafkaShareSnapshotValue 
 }
 
 function mergeUpdate(
-  current: KafkaShareSnapshotValue | undefined,
+  current: KafkaShareSnapshotValue,
   update: KafkaShareUpdateValue,
 ): KafkaShareSnapshotValue {
-  const base: KafkaShareSnapshotValue = current ?? {
-    snapshotEpoch: update.snapshotEpoch,
-    stateEpoch: 0,
-    leaderEpoch: update.leaderEpoch,
-    startOffset: update.startOffset,
-    deliveryCompleteCount: update.deliveryCompleteCount,
-    createTimestamp: 0n,
-    writeTimestamp: 0n,
-    stateBatches: [],
-  };
-  const startOffset = update.startOffset === -1n ? base.startOffset : update.startOffset;
-  const leaderEpoch = update.leaderEpoch === -1 ? base.leaderEpoch : update.leaderEpoch;
+  const startOffset = update.startOffset === -1n ? current.startOffset : update.startOffset;
+  const leaderEpoch = update.leaderEpoch === -1 ? current.leaderEpoch : update.leaderEpoch;
   return {
-    ...base,
+    ...current,
     leaderEpoch,
     startOffset,
     deliveryCompleteCount: update.deliveryCompleteCount,
-    stateBatches: mergeStateBatches(base.stateBatches, update.stateBatches, startOffset),
+    stateBatches: mergeStateBatches(current.stateBatches, update.stateBatches, startOffset),
   };
 }
 

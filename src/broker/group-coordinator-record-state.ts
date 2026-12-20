@@ -25,18 +25,19 @@ export function applyConsumerGroupRecord(
   key: KafkaConsumerGroupRecordKey,
   bytes: Uint8Array | null,
 ): void {
-  if (key.type === 'group-metadata' && bytes === null) {
-    deleteConsumerGroup(groups, key.groupId);
+  if (bytes === null) {
+    if (key.type === 'group-metadata') {
+      deleteConsumerGroup(groups, key.groupId);
+      return;
+    }
+    const group = groups.get(key.groupId) ?? newConsumerGroupState(key.groupId);
+    groups.set(key.groupId, group);
+    applyConsumerGroupTombstone(group, key);
     return;
   }
 
   const group = groups.get(key.groupId) ?? newConsumerGroupState(key.groupId);
   groups.set(key.groupId, group);
-  if (bytes === null) {
-    applyConsumerGroupTombstone(groups, group, key);
-    return;
-  }
-
   const value = decodeConsumerGroupRecordValue(key, bytes);
   switch (key.type) {
     case 'group-metadata':
@@ -83,9 +84,8 @@ function deleteConsumerGroup(groups: Map<string, ConsumerGroupState>, groupId: s
 }
 
 function applyConsumerGroupTombstone(
-  groups: Map<string, ConsumerGroupState>,
   group: ConsumerGroupState,
-  key: KafkaConsumerGroupRecordKey,
+  key: Exclude<KafkaConsumerGroupRecordKey, { readonly type: 'group-metadata' }>,
 ): void {
   switch (key.type) {
     case 'member-metadata': {
@@ -110,9 +110,6 @@ function applyConsumerGroupTombstone(
       group.assignmentEpoch = 0;
       group.assignmentTimestamp = 0n;
       break;
-    case 'group-metadata':
-      deleteConsumerGroup(groups, key.groupId);
-      break;
   }
 }
 
@@ -130,16 +127,18 @@ export function applyShareGroupRecord(
   key: KafkaShareGroupRecordKey,
   bytes: Uint8Array | null,
 ): void {
-  if (key.type === 'share-group-metadata' && bytes === null) {
-    deleteShareGroup(groups, key.groupId);
+  if (bytes === null) {
+    if (key.type === 'share-group-metadata') {
+      deleteShareGroup(groups, key.groupId);
+      return;
+    }
+    const group = groups.get(key.groupId) ?? newShareGroupState(key.groupId);
+    groups.set(key.groupId, group);
+    applyShareGroupTombstone(group, key);
     return;
   }
   const group = groups.get(key.groupId) ?? newShareGroupState(key.groupId);
   groups.set(key.groupId, group);
-  if (bytes === null) {
-    applyShareGroupTombstone(group, key);
-    return;
-  }
   const value = decodeShareGroupRecordValue(key, bytes);
   applyShareGroupValue(group, key, value);
 }
@@ -156,7 +155,10 @@ function deleteShareGroup(groups: Map<string, ShareGroupState>, groupId: string)
   groups.delete(groupId);
 }
 
-function applyShareGroupTombstone(group: ShareGroupState, key: KafkaShareGroupRecordKey): void {
+function applyShareGroupTombstone(
+  group: ShareGroupState,
+  key: Exclude<KafkaShareGroupRecordKey, { readonly type: 'share-group-metadata' }>,
+): void {
   switch (key.type) {
     case 'share-group-member-metadata': {
       const member = group.members.get(key.memberId);
@@ -178,10 +180,6 @@ function applyShareGroupTombstone(group: ShareGroupState, key: KafkaShareGroupRe
     }
     case 'share-group-target-assignment':
       group.targetAssignments.delete(key.memberId);
-      break;
-    case 'share-group-metadata':
-      group.groupEpoch = 0;
-      group.metadataHash = 0n;
       break;
     case 'share-group-target-assignment-metadata':
       group.assignmentEpoch = 0;

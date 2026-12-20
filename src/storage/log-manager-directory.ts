@@ -1,5 +1,6 @@
-import { type KafkaDirectoryMoveWorker, KafkaPartitionLog, type KafkaPartitionRecord, type KafkaPendingDirectoryMove, KafkaProtocolError, type KafkaStorageDirectoryIdentity, defaultReplicaHighWatermarkCheckpointIntervalMs, delay, directoryMoveCheckIntervalMs, directoryMoveStateFilename, dirname, emitKafkaLog, hasLogFiles, invalidRequest, isAbsolute, join, kafkaStorageError, loadKafkaDirectoryState, logDirectoryPathSuffix, maxConcurrentPartitionLogRecoveries, mkdir, open, partitionDirectoryStateKey, realpath, removeLogFiles, replicaNotAvailable, saveKafkaDirectoryState, syncDirectory, unknownTopicOrPartition, validateTopicName } from './log-manager-internal.js';
+import { type KafkaDirectoryMoveWorker, KafkaPartitionLog, type KafkaPartitionRecord, type KafkaPendingDirectoryMove, KafkaProtocolError, type KafkaStorageDirectoryIdentity, defaultReplicaHighWatermarkCheckpointIntervalMs, delay, directoryMoveCheckIntervalMs, directoryMoveStateFilename, dirname, emitKafkaLog, hasLogFiles, invalidRequest, isAbsolute, join, kafkaStorageError, loadKafkaDirectoryState, logDirectoryPathSuffix, maxConcurrentPartitionLogRecoveries, open, partitionDirectoryStateKey, realpath, removeLogFiles, replicaNotAvailable, saveKafkaDirectoryState, syncDirectory, unknownTopicOrPartition, validateTopicName } from './log-manager-internal.js';
 import { KafkaLogManagerApi } from './log-manager-api.js';
+import { ensureTopicDirectoryId, inspectTopicDirectory } from './topic-directory-id.js';
 
 interface ReplicaDirectoryTarget {
   readonly topic: string;
@@ -156,6 +157,7 @@ export abstract class KafkaLogManagerDirectory extends KafkaLogManagerApi {
     };
     const futurePath = this.partitionPath(target.topic, target.partition, target.destination.directoryId, move.pathSuffix);
     try {
+      await ensureTopicDirectoryId(dirname(futurePath), target.record.topicId);
       await removeLogFiles(futurePath);
     } catch {
       return kafkaStorageError;
@@ -213,12 +215,7 @@ export abstract class KafkaLogManagerDirectory extends KafkaLogManagerApi {
       if (topicId !== move.topicId || !sourceLog) {
         this.pendingDirectoryMoves.delete(key);
         this.localDirectoryAssignments.delete(key);
-        await removeLogFiles(this.partitionPath(
-          move.topic,
-          move.partition,
-          move.destinationDirectoryId,
-          move.pathSuffix,
-        )).catch(() => undefined);
+        await this.removeOwnedMoveFiles(move).catch(() => undefined);
         changed = true;
         continue;
       }
@@ -228,6 +225,16 @@ export abstract class KafkaLogManagerDirectory extends KafkaLogManagerApi {
     }
     if (changed) {
       await this.persistDirectoryState();
+    }
+  }
+
+  private async removeOwnedMoveFiles(move: KafkaPendingDirectoryMove): Promise<void> {
+    const path = this.partitionPath(move.topic, move.partition, move.destinationDirectoryId, move.pathSuffix);
+    const owner = await inspectTopicDirectory(dirname(path));
+    const currentTopicId = this.topicIds.get(move.topic);
+    if (owner.topicId === move.topicId ||
+      (owner.topicId === undefined && (currentTopicId === undefined || currentTopicId === move.topicId))) {
+      await removeLogFiles(path);
     }
   }
 
@@ -242,7 +249,7 @@ export abstract class KafkaLogManagerDirectory extends KafkaLogManagerApi {
       move.destinationDirectoryId,
       move.pathSuffix,
     );
-    await mkdir(dirname(destinationPath), { recursive: true });
+    await ensureTopicDirectoryId(dirname(destinationPath), move.topicId);
     if (!await hasLogFiles(destinationPath) && source.localLogStartOffset > 0n) {
       const firstSegmentPath = `${destinationPath}.segment.${source.localLogStartOffset.toString().padStart(20, '0')}`;
       const firstSegment = await open(firstSegmentPath, 'wx');
@@ -495,8 +502,7 @@ export abstract class KafkaLogManagerDirectory extends KafkaLogManagerApi {
     this.futureLogs.delete(key);
     this.pendingDirectoryMoves.delete(key);
     await this.persistDirectoryState();
-    const futurePath = this.partitionPath(move.topic, move.partition, move.destinationDirectoryId, move.pathSuffix);
-    await removeLogFiles(futurePath);
+    await this.removeOwnedMoveFiles(move);
     this.notifyRecordsAppended();
   }
 
@@ -565,6 +571,7 @@ export abstract class KafkaLogManagerDirectory extends KafkaLogManagerApi {
         (_, index) => current[index],
       );
       const runtimeConfig = this.topicLogRuntimeConfig(name, topicMetadata.configs);
+      const topicDirectories = new Map<string, Promise<void>>();
       const opened: KafkaPartitionLog[] = [];
       const noLongerLocal: KafkaPartitionLog[] = [];
       const reconcilePartition = async (partition: number): Promise<void> => {
@@ -604,6 +611,13 @@ export abstract class KafkaLogManagerDirectory extends KafkaLogManagerApi {
         }
         let log: KafkaPartitionLog;
         try {
+          const directory = dirname(path);
+          let ready = topicDirectories.get(directory);
+          if (!ready) {
+            ready = ensureTopicDirectoryId(directory, topicId);
+            topicDirectories.set(directory, ready);
+          }
+          await ready;
           log = await KafkaPartitionLog.open({
             path,
             topic: name,

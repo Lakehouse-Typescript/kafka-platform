@@ -9,6 +9,7 @@ import { createServer as createTlsServer, TLSSocket, type PeerCertificate, type 
 
 import { KafkaProtocolError } from '../errors.js';
 import { closeListeningServer, listen } from './server-listeners.js';
+import { closeResourcesInOrder, waitForAllClosures } from './server-resources.js';
 import { createKafkaRemoteLogMetadataForwarder } from './remote-log-metadata-client.js';
 import {
   createKafkaGssapiServerProvider,
@@ -60,6 +61,7 @@ import { KafkaTransactionManager } from '../storage/transaction-manager.js';
 
 import { KafkaShareStateManager } from './share-state-manager.js';
 import { KafkaShareFetchManager } from './share-fetch-manager.js';
+import { initializeShareGroupWithOffsetReset } from './share-group-offset-reset.js';
 import { KafkaShareDeadLetterQueue } from './share-dead-letter-queue.js';
 import { KafkaLinuxIoMetricsReporter } from './linux-io-metrics.js';
 import { KafkaBrokerLoggerManager } from './runtime-logger-manager.js';
@@ -447,6 +449,10 @@ export class KafkaBrokerServer {
     clientQuotaManager: this.clientQuotaManager,
     brokerMetadata: () => this.runtime.brokerMetadata(),
     replicaSelector: () => this.settings.replicaSelector,
+    canServePreferredReadReplica: (topic, partition, replicaId, fetchOffset, metadata, logManager) =>
+      this.replicaProgressTracker.canServePreferredReadReplica(
+        topic, partition, replicaId, fetchOffset, metadata, logManager,
+      ),
     hasCurrentMetadataLeader: () => this.runtime.requireController().hasCurrentMetadataLeader,
     isAuthorized: (principal, clientHost, resourceType, resourceName, operation) =>
       this.runtime.isAuthorized(principal, clientHost, resourceType, resourceName, operation),
@@ -500,6 +506,7 @@ export class KafkaBrokerServer {
     isAuthorized: (principal, clientHost, resourceType, resourceName, operation) =>
       this.runtime.isAuthorized(principal, clientHost, resourceType, resourceName, operation),
     requireGroupCoordinator: () => this.runtime.requireGroupCoordinator(),
+    requestCoordinatorTopic: (kind) => this.runtime.requestCoordinatorTopic(kind),
     isTopicPartitionKnown: (topicName, partitionIndex) =>
       this.runtime.requireLogManager().getTopicPartitionMetadata(topicName)
         .some(({ partition }) => partition === partitionIndex),
@@ -583,6 +590,7 @@ export class KafkaBrokerServer {
   private get maxBufferedResponseBytesPerIp(): number { return this.settings.maxBufferedResponseBytesPerIp; }
   private get maxResponseBytes(): number { return this.settings.maxResponseBytes; }
   private get maxBatchBytes(): number { return this.settings.maxBatchBytes; }
+  private get maxDecompressedMessageBytes(): number { return this.settings.maxDecompressedMessageBytes; }
   private get messageMaxBytes(): number { return this.settings.messageMaxBytes; }
   private get maxConnections(): number { return this.settings.maxConnections; }
   private get maxConnectionsPerIp(): number { return this.settings.maxConnectionsPerIp; }
@@ -1477,8 +1485,12 @@ export class KafkaBrokerServer {
       ...(this.options.streamsGroupTopologyDescriptionPlugin === undefined ? {} : {
         streamsGroupTopologyDescriptionPlugin: this.options.streamsGroupTopologyDescriptionPlugin,
       }),
-      initializeShareGroupState: (groupId, partitions) =>
-        this.runtime.createShareStateClient().initializeStates(groupId, partitions),
+      initializeShareGroupState: (groupId, partitions) => initializeShareGroupWithOffsetReset({
+        strategy: logManager.getDynamicConfigs(32, groupId).get('share.auto.offset.reset') ?? 'latest',
+        topicName: (topicId) => logManager.getTopicName(topicId),
+        offsetsAt: (requests, timestamp) => this.runtime.latestShareGroupPartitionOffsets(requests, undefined, timestamp),
+        initialize: (id, pending) => this.runtime.createShareStateClient().initializeStates(id, pending),
+      }, groupId, partitions),
       alterShareGroupOffsetsState: (groupId, partitions) =>
         this.runtime.createShareStateClient().alterStates(groupId, partitions),
       deleteShareGroupOffsetsState: (groupId, partitions) =>
@@ -1544,36 +1556,50 @@ export class KafkaBrokerServer {
     if (startTask) {
       await startTask;
     }
-    this.linuxIoMetricsReporter?.stop();
-    this.linuxIoMetricsReporter = undefined;
-    try {
-      await this.runtime.stopBrokerLifecycle(this.settings.controlledShutdownEnable, () => this.replicaManager?.beginControlledShutdown());
-    } finally {
-      this.drainingController = false;
-    }
-    await this.runtime.stopReplicaIsrRefresh();
-    await this.runtime.stopDelegationTokenExpirySweep();
-    const server = this.server;
-    const brokerListenerServers = [...this.brokerServers.values()];
-    const controllerListenerServers = [...this.controllerServers.values()];
-    const replicaManager = this.replicaManager;
-    this.replicaManager = undefined;
-    await replicaManager?.close();
-    this.server = undefined;
-    this.brokerServers.clear();
-    this.controllerServers.clear();
-    this.controllerListenerSettings = [];
-    this.connectionManager.closeConnections();
-    try {
-      await Promise.all([
-        ...brokerListenerServers.map((listenerServer) => closeListeningServer(listenerServer)),
-        ...(!brokerListenerServers.includes(server as Server) ? [closeListeningServer(server)] : []),
-        ...controllerListenerServers.map((listenerServer) => closeListeningServer(listenerServer)),
-      ]);
-    } finally {
-      try {
-        await Promise.all(this.requestTasks);
-      } finally {
+    await closeResourcesInOrder([
+      () => {
+        try {
+          this.linuxIoMetricsReporter?.stop();
+        } finally {
+          this.linuxIoMetricsReporter = undefined;
+        }
+      },
+      async () => {
+        try {
+          await this.runtime.stopBrokerLifecycle(this.settings.controlledShutdownEnable, () => this.replicaManager?.beginControlledShutdown());
+        } catch (cause) {
+          await this.runtime.stopBrokerHeartbeats().catch(() => undefined);
+          throw cause;
+        } finally {
+          this.drainingController = false;
+        }
+      },
+      () => this.runtime.stopReplicaIsrRefresh(),
+      () => this.runtime.stopDelegationTokenExpirySweep(),
+      async () => {
+        const server = this.server;
+        const brokerListenerServers = [...this.brokerServers.values()];
+        const controllerListenerServers = [...this.controllerServers.values()];
+        const replicaManager = this.replicaManager;
+        this.replicaManager = undefined;
+        await closeResourcesInOrder([
+          () => replicaManager?.close(),
+          () => {
+            this.server = undefined;
+            this.brokerServers.clear();
+            this.controllerServers.clear();
+            this.controllerListenerSettings = [];
+            this.connectionManager.closeConnections();
+          },
+          () => waitForAllClosures([
+            ...brokerListenerServers.map((listenerServer) => closeListeningServer(listenerServer)),
+            ...(!brokerListenerServers.includes(server as Server) ? [closeListeningServer(server)] : []),
+            ...controllerListenerServers.map((listenerServer) => closeListeningServer(listenerServer)),
+          ]),
+          () => waitForAllClosures(this.requestTasks),
+        ]);
+      },
+      async () => {
         const logManager = this.logManager;
         const producerIdManager = this.producerIdManager;
         const transactionManager = this.transactionManager;
@@ -1606,8 +1632,8 @@ export class KafkaBrokerServer {
             this.closeTask = undefined;
           },
         ]);
-      }
-    }
+      },
+    ]);
   }
 
   private accept(socket: Socket, listener: 'broker' | 'controller', listenerName: string): void {
@@ -1936,22 +1962,4 @@ function resolveKafkaBrokerAuthorizer(
     );
   }
   return authorizer;
-}
-
-async function closeResourcesInOrder(
-  closeActions: readonly (() => void | Promise<void>)[],
-): Promise<void> {
-  let failed = false;
-  let lastFailure: unknown;
-  for (const close of closeActions) {
-    try {
-      await close();
-    } catch (cause) {
-      failed = true;
-      lastFailure = cause;
-    }
-  }
-  if (failed) {
-    throw lastFailure;
-  }
 }

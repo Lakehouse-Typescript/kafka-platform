@@ -145,13 +145,13 @@ export function decodeDescribeUserScramCredentialsResponse(
         throw new KafkaProtocolError('DescribeUserScramCredentials response contains an invalid mechanism');
       }
       return { mechanism: mechanism as KafkaScramMechanism, iterations };
-    });
+    }, true);
     input.readTaggedFields();
     if (credentialInfos === null) {
       throw new KafkaProtocolError('DescribeUserScramCredentials response has a null credential list');
     }
     return { user, errorCode: resultErrorCode, errorMessage: resultErrorMessage, credentialInfos };
-  });
+  }, true);
   decoder.readTaggedFields();
   decoder.expectEnd('DescribeUserScramCredentials v0 response');
   if (throttleTimeMs < 0 || results === null) {
@@ -170,7 +170,7 @@ export function decodeAlterUserScramCredentialsRequest(
     const deletion = { name: input.readCompactString(), mechanism: input.readInt8() };
     input.readTaggedFields();
     return deletion;
-  });
+  }, true);
   const upsertions = decoder.readCompactArray((input) => {
     const upsertion = {
       name: input.readCompactString(),
@@ -181,7 +181,7 @@ export function decodeAlterUserScramCredentialsRequest(
     };
     input.readTaggedFields();
     return upsertion;
-  });
+  }, true);
   decoder.readTaggedFields();
   decoder.expectEnd('AlterUserScramCredentials v0 request');
   if (deletions === null || upsertions === null) {
@@ -245,7 +245,7 @@ export function decodeAlterUserScramCredentialsResponse(
     };
     input.readTaggedFields();
     return result;
-  });
+  }, true);
   decoder.readTaggedFields();
   decoder.expectEnd('AlterUserScramCredentials v0 response');
   if (throttleTimeMs < 0 || results === null) {

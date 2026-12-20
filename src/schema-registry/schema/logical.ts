@@ -1,3 +1,5 @@
+import { LogicalSchemaTooDeepError, maxLogicalTypeDepth } from '../../error-definitions.js';
+export { LogicalSchemaTooDeepError, maxLogicalTypeDepth } from '../../error-definitions.js';
 import type { ProvenanceField, SchemaType } from '../domain/types.js';
 import { stringifySchemaJson } from './schema-json.js';
 
@@ -98,14 +100,7 @@ export interface LogicalSchema {
   namespace?: string;
 }
 
-export const maxLogicalTypeDepth = 100;
 
-export class LogicalSchemaTooDeepError extends Error {
-  constructor() {
-    super(`Schema nests types more than ${maxLogicalTypeDepth} deep with its named types inlined`);
-    this.name = 'LogicalSchemaTooDeepError';
-  }
-}
 
 export function assertLogicalSchemaDepth(schema: LogicalSchema): void {
   const namedTypes = schema.namedTypes ?? {};

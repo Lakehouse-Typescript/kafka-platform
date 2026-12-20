@@ -33,6 +33,7 @@ import { fetchApiResponse, type KafkaFetchApiHandlerContext } from './fetch-api-
 import { listOffsetsApiResponse } from './list-offsets-api-handler.js';
 
 import { alterShareGroupOffsetsApiResponse, deleteShareGroupOffsetsApiResponse, describeShareGroupOffsetsApiResponse, latestShareGroupPartitionOffsets as getLatestShareGroupPartitionOffsets, type KafkaShareGroupPartitionOffsetRequest } from './share-group-offsets-api-handler.js';
+import { listOffsetsLatestTimestamp } from '../protocol/list-offsets.js';
 
 
 
@@ -83,6 +84,7 @@ import type { KafkaGroupCoordinator } from './group-coordinator.js';
 
 import type { KafkaReplicaProgressTracker } from './replica-progress-tracker.js';
 import { getBrokerLifecycleEndpoints, type KafkaBrokerLifecycleManager } from './broker-lifecycle-manager.js';
+import { KafkaCoordinatorTopicInitializer, type KafkaCoordinatorTopicKind } from './coordinator-topic-initializer.js';
 
 
 
@@ -111,6 +113,7 @@ import type {
 import { brokerRequestDebug, defaultEncodedResponseBytes, fetchResponseHeadroomBytes, ZERO_TOPIC_ID } from './server-api-constants.js';
 
 export interface KafkaBrokerServerRuntime {
+  requestCoordinatorTopic(kind: KafkaCoordinatorTopicKind): void;
   waitForHighWatermark(logManager: KafkaLogManager, partitionLog: KafkaPartitionLog, offset: bigint, timeoutMs: number, signal: AbortSignal): Promise<boolean>;
   logStartOffsetLowWatermark(topic: string, partition: number, metadata: KafkaTopicPartitionMetadata, partitionLog: KafkaPartitionLog, logManager: KafkaLogManager): bigint;
   replicaPartitionKey(topic: string, partition: number, logManager: KafkaLogManager): string;
@@ -141,7 +144,7 @@ export interface KafkaBrokerServerRuntime {
   alterShareGroupOffsetsResponse(apiVersion: number, body: Uint8Array, principal: string, clientHost: string, listenerName?: string): Promise<Uint8Array>;
   deleteShareGroupOffsetsResponse(apiVersion: number, body: Uint8Array, principal: string, clientHost: string, listenerName?: string): Promise<Uint8Array>;
   describeShareGroupOffsetsResponse(apiVersion: number, groups: readonly KafkaDescribeShareGroupOffsetsRequestGroup[], principal: string, clientHost: string, listenerName?: string): Promise<Uint8Array>;
-  latestShareGroupPartitionOffsets(requests: readonly KafkaShareGroupPartitionOffsetRequest[], listenerName?: string): Promise<Map<string, { readonly errorCode: number; readonly offset: bigint }>>;
+  latestShareGroupPartitionOffsets(requests: readonly KafkaShareGroupPartitionOffsetRequest[], listenerName?: string, timestamp?: bigint): Promise<Map<string, { readonly errorCode: number; readonly offset: bigint }>>;
   listOffsetsResponse(apiVersion: number, body: Uint8Array, principal: string, clientHost: string): Promise<Uint8Array>;
   brokerAddresses(listenerName?: string): readonly (KafkaBrokerServerAddress & { readonly nodeId: number })[];
   findGroupCoordinator(groupId: string, listenerName?: string): { readonly errorCode: number; readonly broker: KafkaBrokerServerAddress & { readonly nodeId: number } };
@@ -175,6 +178,10 @@ export interface BrokerServerRuntimeHost {
   controller: KafkaRaftController | undefined;
   readonly controllerTls: KafkaTLSOptions | undefined;
   readonly controllerSasl: KafkaSASLOptions | undefined;
+  readonly defaultReplicationFactor: number;
+  readonly offsetsTopicPartitions: number;
+  readonly offsetsTopicReplicationFactor: number;
+  readonly transactionStateTopicPartitions: number;
   readonly delegationTokenExpiryCheckIntervalMs: number;
   delegationTokenExpiryTask: Promise<void> | undefined;
   delegationTokenExpiryTimer: ReturnType<typeof setInterval> | undefined;
@@ -201,9 +208,24 @@ export interface BrokerServerRuntimeHost {
 
 class BrokerServerRuntime implements KafkaBrokerServerRuntime {
   private readonly host: BrokerServerRuntimeHost;
+  private readonly coordinatorTopics = new KafkaCoordinatorTopicInitializer(() => ({
+    logManager: this.host.logManager,
+    controller: this.host.controller,
+    tls: this.host.controllerTls,
+    sasl: this.host.controllerSasl,
+    closing: this.host.closing,
+    offsetsPartitions: this.host.offsetsTopicPartitions,
+    offsetsReplicationFactor: this.host.offsetsTopicReplicationFactor,
+    transactionPartitions: this.host.transactionStateTopicPartitions,
+    defaultReplicationFactor: this.host.defaultReplicationFactor,
+  }));
 
   constructor(host: BrokerServerRuntimeHost) {
     this.host = host;
+  }
+
+  requestCoordinatorTopic(kind: KafkaCoordinatorTopicKind): void {
+    void this.coordinatorTopics.request(kind);
   }
 
 async waitForHighWatermark(
@@ -488,7 +510,7 @@ async submitInSyncReplicaChange(
     }
     const deadline = Date.now() + 5_000;
     while (Date.now() < deadline) {
-      const current = logManager.getTopicPartitionMetadata(topic)[partition];
+      const current = logManager.getTopicPartitionMetadataForPartition(topic, partition);
       if (current && current.isr.length === result.isr.length &&
         current.isr.every((replicaId, index) => replicaId === result.isr[index]) &&
         current.leaderEpoch === result.leaderEpoch) {
@@ -605,6 +627,7 @@ describeShareGroupOffsetsResponse(
 async latestShareGroupPartitionOffsets(
     requests: readonly KafkaShareGroupPartitionOffsetRequest[],
     listenerName = this.host.interBrokerListenerName,
+    timestamp = listOffsetsLatestTimestamp,
   ): Promise<Map<string, { readonly errorCode: number; readonly offset: bigint }>> {
     return getLatestShareGroupPartitionOffsets({
       zeroTopicId: ZERO_TOPIC_ID,
@@ -613,7 +636,7 @@ async latestShareGroupPartitionOffsets(
       brokerAddresses: () => this.brokerAddresses(listenerName),
       forwardBrokerRequest: (apiKey, apiVersion, body, broker) =>
         this.host.forwardBrokerRequest(apiKey, apiVersion, body, broker),
-    }, requests);
+    }, requests, timestamp);
   }
 
 listOffsetsResponse(

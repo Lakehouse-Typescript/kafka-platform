@@ -1,5 +1,6 @@
 import { KafkaMetadataCommitTimeoutError, KafkaProtocolError } from '../errors.js';
 import {
+  invalidTopic,
   leaderNotAvailable,
   topicAuthorizationFailed,
   unknownTopicId,
@@ -16,6 +17,7 @@ import {
 import type { KafkaMetadataTopicQuery } from '../protocol/metadata.js';
 import type { KafkaRaftController } from '../raft/controller.js';
 import type { KafkaLogManager } from '../storage/log-manager.js';
+import { isKafkaTopicName } from '../utils/topic-name.js';
 
 interface KafkaMetadataApiHandlerContext {
   readonly autoCreateTopics: boolean;
@@ -147,6 +149,14 @@ async function buildMetadataTopic(
     };
   }
   let topicExists = logManager.getTopicId(name) !== undefined;
+  if (!topicExists && !isKafkaTopicName(name)) {
+    return {
+      name,
+      ...(apiVersion >= 10 ? { topicId: context.zeroTopicId } : {}),
+      errorCode: invalidTopic,
+      partitions: [],
+    };
+  }
   const shouldAutoCreate = shouldAutoCreateMetadataTopic(context, request, query);
   const canCreateTopic = isMetadataTopicCreateAuthorized(context, principal, clientHost, name);
   if (shouldAutoCreate && !topicExists && !canCreateTopic) {
@@ -157,7 +167,7 @@ async function buildMetadataTopic(
       partitions: [],
     };
   }
-  if (shouldAutoCreate) {
+  if (shouldAutoCreate && !topicExists) {
     topicExists = await autoCreateMetadataTopic(
       context, logManager, principal, clientId, quotaContext, name, topicExists,
     );

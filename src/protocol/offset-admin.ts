@@ -45,12 +45,12 @@ export function decodeOffsetDeleteRequestV0(body: Uint8Array): KafkaOffsetDelete
   const groupId = decoder.readString();
   const topics = decoder.readArray((input) => {
     const name = input.readString();
-    const partitions = input.readArray((partition) => partition.readInt32());
+    const partitions = input.readArray((partition) => partition.readInt32(), true);
     if (!partitions) {
       throw new KafkaProtocolError('OffsetDelete request has a null partition list');
     }
     return { name, partitions };
-  });
+  }, true);
   decoder.expectEnd('OffsetDelete v0 request');
   if (!topics) {
     throw new KafkaProtocolError('OffsetDelete request has a null topic list');
@@ -77,12 +77,12 @@ export function decodeOffsetDeleteResponseV0(body: Uint8Array): KafkaOffsetDelet
     const partitions = input.readArray((partition) => ({
       partitionIndex: partition.readInt32(),
       errorCode: partition.readInt16(),
-    }));
+    }), true);
     if (!partitions) {
       throw new KafkaProtocolError('OffsetDelete response has a null partition list');
     }
     return { name, partitions };
-  });
+  }, true);
   decoder.expectEnd('OffsetDelete v0 response');
   if (!topics || throttleTimeMs < 0) {
     throw new KafkaProtocolError('OffsetDelete response contains invalid top-level fields');

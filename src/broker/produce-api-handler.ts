@@ -38,6 +38,7 @@ import type { KafkaPartitionLog } from '../storage/partition-log.js';
 import type { KafkaTransactionManager } from '../storage/transaction-manager.js';
 import { decodeRecordSetWithPosition, rewriteRecordSetCompression, rewriteRecordSetToLogAppendTime } from '../protocol/record-batch.js';
 import { defaultKafkaMaxDecompressedMessageBytes, maxKafkaDecompressedMessageBytes } from '../protocol/record-limits.js';
+import { isKafkaTopicName } from '../utils/topic-name.js';
 
 const producerIdDebug = debuglog('kafka:producer-id');
 const maxConcurrentProducePartitions = 16;
@@ -423,7 +424,7 @@ async function producePartitionResponse(
       partitionLog,
       logManager,
     );
-    partitionMetadata = logManager.getTopicPartitionMetadata(topicName)[requested.partitionIndex] ?? partitionMetadata;
+    partitionMetadata = logManager.getTopicPartitionMetadataForPartition(topicName, requested.partitionIndex) ?? partitionMetadata;
     if (!isCurrentProduceLeader(context, partitionMetadata)) {
       return producePartitionFailure(
         apiVersion,
@@ -501,7 +502,7 @@ async function producePartitionResponse(
         quotaContext,
       );
     }
-    const afterAppendMetadata = logManager.getTopicPartitionMetadata(topicName)[requested.partitionIndex] ??
+    const afterAppendMetadata = logManager.getTopicPartitionMetadataForPartition(topicName, requested.partitionIndex) ??
       partitionMetadata;
     const afterAppendMinimumIsr = Math.min(configuredMinimumIsr, afterAppendMetadata.replicas.length);
     let errorCode = 0;
@@ -752,6 +753,12 @@ async function prepareProduceTopic(
     };
   }
   let topicLogs = logManager.getTopic(topicName);
+  if (!topicLogs && !isKafkaTopicName(topicName)) {
+    return {
+      kind: 'rejected',
+      response: produceTopicFailureResponse(apiVersion, leaderIds, topicName, topicId, topic.partitions, invalidTopic),
+    };
+  }
   if (!topicLogs && context.autoCreateTopics() && context.hasCurrentMetadataLeader() &&
     !isProduceTopicCreationAuthorized(context, principal, clientHost, topicName)) {
     return {

@@ -17,9 +17,12 @@ import { createKafkaKGroupedTable, type KafkaKGroupedTable } from './streams-gro
 import { KafkaKGroupedStream } from './streams-grouped-stream.js';
 import {
   appendOperationToPaths,
+  isStateBranchCovered,
   requiresWindowJoinRepartition,
   sourceTopicPatternsForPaths,
   sourceTopicsForPaths,
+  stateBranchForPath,
+  stateStoreForPaths,
 } from './streams-topology-utils.js';
 import { kafkaStreamsPatternFromRegExp } from './streams-pattern.js';
 import {
@@ -135,7 +138,6 @@ export type { KafkaStreamsPrintOptions } from './streams-print-runtime.js';
 type UntypedRecord = KafkaStreamsRecord<unknown, unknown>;
 type MaybePromise<Value> = Value | Promise<Value>;
 
-/** @internal */
 export interface KafkaStreamsPath {
   readonly sourceTopics: readonly string[];
   readonly sourceTopicPatterns?: readonly string[];
@@ -148,6 +150,7 @@ export interface KafkaStreamsPath {
 
 export class KafkaStreamsBuilder {
   private readonly branches: KafkaStreamsTopologyBranch[] = [];
+  private readonly stateBranches: KafkaStreamsTopologyBranch[] = [];
   private readonly repartitionTopics: KafkaStreamsRepartitionTopic[] = [];
   private readonly globalStores: KafkaStreamsGlobalStateStore[] = [];
   private readonly coPartitionGroups: string[][] = [];
@@ -254,8 +257,13 @@ export class KafkaStreamsBuilder {
 
   build(): KafkaStreamsTopology {
     this.assertMutable();
+    for (const branch of [...this.stateBranches].reverse()) {
+      if (!isStateBranchCovered(branch, this.branches)) {
+        this.branches.push(branch);
+      }
+    }
     if (this.branches.length === 0) {
-      throw new KafkaProtocolError('Kafka Streams topology requires at least one source-to-sink path');
+      throw new KafkaProtocolError('Kafka Streams topology requires at least one sink or state store');
     }
     const sourceTopics = [...new Set(this.branches.flatMap(({ sourceTopics: topics }) => topics))];
     const sourceTopicPatterns = [...new Set(this.branches.flatMap(({ sourceTopicPatterns: patterns = [] }) => patterns))];
@@ -294,6 +302,12 @@ export class KafkaStreamsBuilder {
   addBranch(branch: KafkaStreamsTopologyBranch): void {
     this.assertMutable();
     this.branches.push(branch);
+  }
+
+  /** @internal */
+  registerStateBranch(branch: KafkaStreamsTopologyBranch): void {
+    this.assertMutable();
+    this.stateBranches.push(branch);
   }
 
   /** @internal */
@@ -1527,37 +1541,23 @@ export class KafkaKStream<Key, Value> {
 
   /** @internal */
   addStateBranch(): void {
+    this.visitStateBranches((branch) => this.builder.addBranch(branch));
+  }
+
+  /** @internal */
+  registerStateBranches(): void {
+    this.visitStateBranches((branch) => this.builder.registerStateBranch(branch));
+  }
+
+  private visitStateBranches(add: (branch: KafkaStreamsTopologyBranch) => void): void {
     for (const path of this.paths) {
-      this.builder.addBranch({
-        sourceTopics: path.sourceTopics,
-        sourceTopicPatterns: path.sourceTopicPatterns ?? [],
-        ...(path.sourceGroupId === undefined ? {} : { sourceGroupId: path.sourceGroupId }),
-        sourceKeySerde: path.sourceKeySerde,
-        sourceValueSerde: path.sourceValueSerde,
-        operations: path.operations,
-        sinkTopic: null,
-        sinkKeySerde: this.keySerde as KafkaStreamsSerde<unknown>,
-        sinkValueSerde: this.valueSerde as KafkaStreamsSerde<unknown>,
-      });
+      add(stateBranchForPath(path, this.keySerde as KafkaStreamsSerde<unknown>, this.valueSerde as KafkaStreamsSerde<unknown>));
     }
   }
 
   /** @internal */
   stateStoreForTable(): KafkaStreamsStateStore | undefined {
-    for (const path of this.paths) {
-      for (let index = path.operations.length - 1; index >= 0; index -= 1) {
-        const operation = path.operations[index]!;
-        if (operation.kind === 'aggregate' || operation.kind === 'windowed-aggregate' ||
-          operation.kind === 'table-update' ||
-          operation.kind === 'table-transform') {
-          return operation.stateStore;
-        }
-        if (operation.kind === 'table-table-join') {
-          return operation.resultStateStore;
-        }
-      }
-    }
-    return undefined;
+    return stateStoreForPaths(this.paths);
   }
 
   /** @internal */

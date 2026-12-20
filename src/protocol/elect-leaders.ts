@@ -118,8 +118,8 @@ export function decodeElectLeadersRequest(
   const readTopic = (input: KafkaDecoder): KafkaElectLeadersTopicPartitions => {
     const topic = flexible ? input.readCompactString() : input.readString();
     const partitions = flexible
-      ? input.readCompactArray((nested) => nested.readInt32())
-      : input.readArray((nested) => nested.readInt32());
+      ? input.readCompactArray((nested) => nested.readInt32(), true)
+      : input.readArray((nested) => nested.readInt32(), true);
     if (flexible) {
       input.readTaggedFields();
     }
@@ -192,12 +192,12 @@ export function decodeElectLeadersResponse(
         const errorMessage = nested.readCompactNullableString();
         nested.readTaggedFields();
         return { partitionIndex, errorCode: partitionErrorCode, errorMessage };
-      })
+      }, true)
       : input.readArray((nested) => ({
         partitionIndex: nested.readInt32(),
         errorCode: nested.readInt16(),
         errorMessage: nested.readNullableString(),
-      }));
+      }), true);
     if (partitions === null) {
       throw new KafkaProtocolError('ElectLeaders response has a null partition result list');
     }
@@ -206,7 +206,7 @@ export function decodeElectLeadersResponse(
     }
     return { name, partitions };
   };
-  const results = flexible ? decoder.readCompactArray(readTopic) : decoder.readArray(readTopic);
+  const results = flexible ? decoder.readCompactArray(readTopic, true) : decoder.readArray(readTopic, true);
   if (results === null) {
     throw new KafkaProtocolError('ElectLeaders response has a null result list');
   }

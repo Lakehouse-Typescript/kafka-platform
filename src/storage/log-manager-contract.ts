@@ -86,6 +86,8 @@ export abstract class KafkaLogManagerContract {
   /** @internal */
   public abstract getTopicPartitionMetadata(name: string): readonly KafkaTopicPartitionMetadata[];
   /** @internal */
+  public abstract getTopicPartitionMetadataForPartition(name: string, partition: number): KafkaTopicPartitionMetadata | undefined;
+  /** @internal */
   public abstract getConfiguredBrokerIds(): readonly number[];
   /** @internal */
   public abstract getBrokerRegistration(brokerId: number): KafkaBrokerRegistrationRecord | undefined;

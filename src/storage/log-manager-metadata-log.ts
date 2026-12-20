@@ -1,6 +1,7 @@
-import { type KafkaBootstrapVoter, type KafkaFetchedBatches, KafkaMetadataCommitTimeoutError, type KafkaPartitionChangeRecord, type KafkaPartitionChangeRequest, type KafkaPartitionChangeResult, type KafkaPartitionLog, type KafkaPartitionRecord, KafkaProtocolError, type KafkaTopicCreationResult, type KafkaTopicPartitionExpansionResult, encodeKafkaControlRecordKey, encodeKafkaLeaderChangeControlRecord, encodeKafkaVotersRecord, encodeRecordBatch, join, kafkaVotersControlRecordType, syncDirectory, validateKafkaBootstrapVoters, validateTopicName } from './log-manager-internal.js';
+import { type KafkaBootstrapVoter, type KafkaFetchedBatches, KafkaMetadataCommitTimeoutError, type KafkaPartitionChangeRecord, type KafkaPartitionChangeRequest, type KafkaPartitionChangeResult, type KafkaPartitionLog, type KafkaPartitionRecord, KafkaProtocolError, type KafkaTopicCreationResult, type KafkaTopicPartitionExpansionResult, encodeKafkaControlRecordKey, encodeKafkaLeaderChangeControlRecord, encodeKafkaVotersRecord, encodeRecordBatch, dirname, join, kafkaVotersControlRecordType, syncDirectory, validateKafkaBootstrapVoters, validateTopicName } from './log-manager-internal.js';
 import { KafkaLogManagerMetadata } from './log-manager-metadata.js';
 import { moveToDelayedDeletion, scheduleDelayedDeletion } from './delayed-file-deletion.js';
+import { inspectTopicDirectory } from './topic-directory-id.js';
 
 interface PreparedPartitionChange {
   readonly resultIndex: number;
@@ -131,7 +132,7 @@ export abstract class KafkaLogManagerMetadataLog extends KafkaLogManagerMetadata
         partitionLeaderEpoch: this.leaderEpochValue,
         isControlBatch: true,
       });
-      await metadataLog.append(batch);
+      await metadataLog.appendInternalControlBatch(batch, this.leaderEpochValue);
       this.applyControllerVoterSet(nextVoters, recordOffset);
       if (this.isLocalSingleVoter(nextVoters)) {
         this.setMetadataLogHighWatermark(metadataLog.logEndOffset);
@@ -454,8 +455,25 @@ export abstract class KafkaLogManagerMetadataLog extends KafkaLogManagerMetadata
         continue;
       }
       const openedTopicId = this.topicLogIds.get(deletion.name);
-      if (openedTopicId !== undefined && openedTopicId !== topicId) {
-        throw new KafkaProtocolError(`Kafka topic ${deletion.name} was recreated before its local files were removed`);
+      const currentTopicId = this.topicIds.get(deletion.name);
+      const directoriesToRemove: string[] = [];
+      for (const directory of this.storageDirectories) {
+        const path = join(directory.path, 'topics', Buffer.from(deletion.name, 'utf8').toString('hex'));
+        const owner = await inspectTopicDirectory(path);
+        if (!owner.exists) {
+          continue;
+        }
+        if (owner.topicId === topicId || (owner.topicId === undefined && currentTopicId === undefined)) {
+          directoriesToRemove.push(path);
+        } else if (owner.topicId !== undefined && (owner.topicId === currentTopicId ||
+          this.pendingTopicDeletes.get(owner.topicId)?.name === deletion.name)) {
+          continue;
+        } else {
+          throw new KafkaProtocolError(`Kafka topic directory ${path} has an ambiguous topic ID; files were preserved`);
+        }
+      }
+      if (openedTopicId !== undefined && openedTopicId !== topicId && openedTopicId !== currentTopicId) {
+        throw new KafkaProtocolError(`Kafka topic ${deletion.name} has an unexpected open topic ID`);
       }
       let directoryStateChanged = false;
       const pendingMovesSnapshot = Array.from(this.pendingDirectoryMoves);
@@ -471,15 +489,16 @@ export abstract class KafkaLogManagerMetadataLog extends KafkaLogManagerMetadata
           directoryStateChanged = true;
         }
       }
-      const partitions = this.topics.get(deletion.name) ?? [];
-      await Promise.all(partitions.map((partition) => partition?.close()));
-      this.topics.delete(deletion.name);
-      this.topicLogIds.delete(deletion.name);
-      await Promise.all(this.storageDirectories.map(async (directory) => {
-        const topicPath = join(directory.path, 'topics', Buffer.from(deletion.name, 'utf8').toString('hex'));
+      if (openedTopicId === topicId) {
+        const partitions = this.topics.get(deletion.name) ?? [];
+        await Promise.all(partitions.map((partition) => partition?.close()));
+        this.topics.delete(deletion.name);
+        this.topicLogIds.delete(deletion.name);
+      }
+      await Promise.all(directoriesToRemove.map(async (topicPath) => {
         const pendingDeletion = await moveToDelayedDeletion(topicPath, deletion.fileDeleteDelayMs);
         if (pendingDeletion) {
-          await syncDirectory(join(directory.path, 'topics'));
+          await syncDirectory(dirname(topicPath));
           scheduleDelayedDeletion(pendingDeletion.path, pendingDeletion.deleteAfterMs);
         }
       }));

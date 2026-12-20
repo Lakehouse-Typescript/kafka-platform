@@ -1,4 +1,4 @@
-import { brokerNotAvailable, concurrentTransactions, kafkaErrorNames as brokerErrorNames, requestTimedOut, unknownTopicId } from '../protocol/error-codes.js';
+import { brokerNotAvailable, concurrentTransactions, kafkaErrorNames as brokerErrorNames, leaderNotAvailable, requestTimedOut, unknownTopicId } from '../protocol/error-codes.js';
 import { KafkaBrokerError, KafkaProtocolError, KafkaTransportError } from '../errors.js';
 import { decodeDescribeTransactionsResponse, describeTransactionsApiKey, describeTransactionsMaxVersion, describeTransactionsMinVersion, encodeDescribeTransactionsRequest, type KafkaDescribeTransactionsResponse } from '../protocol/transaction-admin.js';
 import { decodeAddOffsetsToTxnResponse, decodeAddPartitionsToTxnResponse, decodeEndTxnResponse, decodeTxnOffsetCommitResponse, decodeWriteTxnMarkersResponse, encodeAddOffsetsToTxnRequest, encodeAddPartitionsToTxnRequest, encodeEndTxnRequest, encodeTxnOffsetCommitRequest, encodeWriteTxnMarkersRequest, addOffsetsToTxnApiKey, addOffsetsToTxnApiMaxVersion, addPartitionsToTxnApiKey, addPartitionsToTxnClientApiMaxVersion, endTxnApiKey, endTxnApiMaxVersion, endTxnApiMaxVersionBeforeTransactionV2, txnOffsetCommitApiKey, txnOffsetCommitApiMaxVersion, txnOffsetCommitApiMaxVersionBeforeTransactionV2, writeTxnMarkersApiKey, writeTxnMarkersApiMaxVersion, writeTxnMarkersApiMinVersion, type KafkaTxnOffsetCommitTopic, type KafkaTxnOffsetCommitTopicV0 } from '../protocol/transaction.js';
@@ -7,6 +7,7 @@ import { decodeFindCoordinatorResponseV1, encodeFindCoordinatorRequestV1, findCo
 import { type KafkaResponse } from '../network/kafka-connection.js';
 import { emptyTransactionDescription, groupTransactionalOffsetTopics, isKafkaCoordinatorError, minimumTxnOffsetCommitVersion, throwOnTransactionalOffsetError, validateTransactionalGroupMetadata, waitForKafkaCoordinatorRetry } from './kafka-client-shared.js';
 import type { KafkaDescribeTransactionsOptions, KafkaTransactionalGroupMetadata, KafkaTransactionalOffset } from './kafka-client-shared.js';
+import type { KafkaAbortAdminTransactionOptions } from './kafka-client-public-types.js';
 import { KafkaClientAdmin } from './kafka-client-admin.js';
 import { KafkaPreparedTxnState } from './prepared-txn-state.js';
 import { validateOffsetCommitResponse } from './offset-commit-response.js';
@@ -215,13 +216,7 @@ export abstract class KafkaClientTransactions extends KafkaClientAdmin {
   }
 
   /** @internal */
-  async abortAdminTransaction(options: {
-    readonly topic: string;
-    readonly partition: number;
-    readonly producerId: bigint;
-    readonly producerEpoch: number;
-    readonly coordinatorEpoch: number;
-  }): Promise<void> {
+  async abortAdminTransaction(options: KafkaAbortAdminTransactionOptions): Promise<void> {
     validateAbortAdminTransactionOptions(options);
     const broker = await this.abortTransactionPartitionLeader(options.topic, options.partition);
     const { response, apiVersion } = await this.requestToBrokerWithVersion(
@@ -252,8 +247,11 @@ export abstract class KafkaClientTransactions extends KafkaClientAdmin {
     }
     const partitionMetadata = topicMetadata.partitions.find((partition) =>
       partition.partitionIndex === partitionIndex);
-    if (!partitionMetadata || partitionMetadata.errorCode !== 0 || partitionMetadata.leaderId < 0) {
+    if (!partitionMetadata || partitionMetadata.errorCode !== 0) {
       throw this.produceError(partitionMetadata?.errorCode ?? 3, topicName, partitionIndex);
+    }
+    if (partitionMetadata.leaderId < 0) {
+      throw this.produceError(leaderNotAvailable, topicName, partitionIndex);
     }
     const broker = metadata.brokers.find(({ nodeId }) => nodeId === partitionMetadata.leaderId);
     if (!broker) {
@@ -940,13 +938,7 @@ export abstract class KafkaClientTransactions extends KafkaClientAdmin {
   }
 }
 
-function validateAbortAdminTransactionOptions(options: {
-  readonly topic: string;
-  readonly partition: number;
-  readonly producerId: bigint;
-  readonly producerEpoch: number;
-  readonly coordinatorEpoch: number;
-}): void {
+function validateAbortAdminTransactionOptions(options: KafkaAbortAdminTransactionOptions): void {
   if (!options.topic || !Number.isSafeInteger(options.partition) || options.partition < 0 ||
     options.producerId < 0n || !Number.isSafeInteger(options.producerEpoch) || options.producerEpoch < 0 ||
     options.producerEpoch > 0x7fff || !Number.isSafeInteger(options.coordinatorEpoch) ||

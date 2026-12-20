@@ -93,7 +93,7 @@ export function decodeUpdateFeaturesRequest(
       : { upgradeType: input.readInt8() };
     input.readTaggedFields();
     return { feature, maxVersionLevel, ...downgradeOrUpgrade };
-  });
+  }, true);
   const validateOnly = apiVersion >= 1 ? decoder.readBoolean() : false;
   decoder.readTaggedFields();
   decoder.expectEnd(`UpdateFeatures v${apiVersion} request`);
@@ -141,7 +141,7 @@ export function decodeUpdateFeaturesResponse(
       };
       input.readTaggedFields();
       return result;
-    })
+    }, true)
     : [];
   decoder.readTaggedFields();
   decoder.expectEnd(`UpdateFeatures v${apiVersion} response`);

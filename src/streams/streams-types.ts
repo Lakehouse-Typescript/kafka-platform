@@ -170,7 +170,6 @@ export interface KafkaStreamsStateStore {
   readonly logConfig?: Readonly<Record<string, string>>;
 }
 
-/** @internal */
 export interface KafkaStreamsGlobalStateStore {
   readonly name: string;
   readonly sourceTopic: string;
@@ -181,7 +180,6 @@ export interface KafkaStreamsGlobalStateStore {
 export type KafkaStreamsTableJoinType = 'inner' | 'left' | 'outer';
 export type KafkaStreamsWindowJoinType = 'inner' | 'left' | 'outer';
 
-/** @internal */
 export type KafkaStreamsOperation =
   | {
     readonly kind: 'map';

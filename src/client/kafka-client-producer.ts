@@ -3,7 +3,7 @@ import { KafkaBrokerError, KafkaProtocolError, KafkaTransportError } from '../er
 import { negotiateApiVersion } from '../protocol/api-versions.js';
 import { type KafkaBroker, type KafkaMetadata, type KafkaPartitionMetadata } from '../protocol/metadata.js';
 import type { KafkaResponse } from '../network/kafka-connection.js';
-import { decodeProduceResponse, encodeProduceRequest, encodeRecordBatch, produceApiKey, produceApiMaxVersion, produceApiMaxVersionBeforeTransactionV2, produceApiVersion, type KafkaProduceMessage } from '../protocol/produce.js';
+import { decodeProduceResponse, encodeProduceRequest, encodeRecordBatch, produceApiKey, produceApiMaxVersion, produceApiMaxVersionBeforeTransactionV2, produceApiVersion, type KafkaProduceMessage, type KafkaProducePartitionResponse } from '../protocol/produce.js';
 import { decodeInitProducerIdResponse, encodeInitProducerIdRequest, initProducerIdApiKey, initProducerIdApiMaxVersion, initProducerIdApiMinVersion } from '../protocol/producer-id.js';
 import { KafkaBrokerConnectionError, estimateProduceMessagePayloadBytes, estimatedProduceBatchHeaderBytes, estimatedProduceRecordOverheadBytes, estimatedProduceRequestOverheadBytes, isKafkaCoordinatorError, isRetriableIdempotentError, retryableProduceErrors, snapshotProduceMessage, waitForKafkaCoordinatorRetry } from './kafka-client-shared.js';
 import type { BufferedProduceCall, KafkaRecordMetadata, KafkaSendOptions, PendingIdempotentBatch } from './kafka-client-shared.js';
@@ -361,7 +361,7 @@ export abstract class KafkaClientProducer extends KafkaClientConnection {
     const requestsByBroker = new Map<number, ProduceBrokerBatch>();
     let lastRetriableError: Error | undefined;
     for (const [partitionIndex, messages] of pendingPartitions) {
-      const partition = topic.partitions.find((candidate) => candidate.partitionIndex === partitionIndex);
+      const partition = this.partitionMetadata(topic.partitions, partitionIndex);
       if (!partition) {
         throw new KafkaProtocolError(`Kafka metadata omitted partition ${partitionIndex}`);
       }
@@ -473,8 +473,13 @@ export abstract class KafkaClientProducer extends KafkaClientConnection {
       topic.topicId !== undefined && topicId !== undefined
         ? topicId === topic.topicId
         : name === topicName);
+    const responsesByPartition = partitions.length > 1 && topicResponse
+      ? new Map<number, KafkaProducePartitionResponse>(topicResponse.partitions.map((entry) => [entry.partitionIndex, entry]))
+      : undefined;
     return partitions.map(({ partition }) => {
-      const result = topicResponse?.partitions.find(({ partitionIndex }) => partitionIndex === partition);
+      const result = responsesByPartition === undefined
+        ? topicResponse?.partitions.find(({ partitionIndex }) => partitionIndex === partition)
+        : responsesByPartition.get(partition);
       if (!result) {
         throw new KafkaProtocolError(`Kafka Produce response omitted ${topicName} partition ${partition}`);
       }
@@ -677,16 +682,14 @@ export abstract class KafkaClientProducer extends KafkaClientConnection {
     batch.calls.push(call);
     batch.deliveryDeadlineMs = Math.min(batch.deliveryDeadlineMs, deliveryDeadlineMs);
     batch.estimatedBytes += estimatedBytes;
+    let partitionLimitReached = false;
     for (const [partition, partitionBytes] of estimatedBytesByPartition) {
-      batch.estimatedBytesByPartition.set(
-        partition,
-        (batch.estimatedBytesByPartition.get(partition) ?? estimatedProduceBatchHeaderBytes) + partitionBytes,
-      );
+      const totalBytes = (batch.estimatedBytesByPartition.get(partition) ?? estimatedProduceBatchHeaderBytes) + partitionBytes;
+      batch.estimatedBytesByPartition.set(partition, totalBytes);
+      partitionLimitReached ||= totalBytes >= this.batchSizeBytes;
     }
     onEnqueued();
-    if (batch.estimatedBytes >= this.maxFrameBytes ||
-      [...batch.estimatedBytesByPartition.values()].some((partitionBytes) =>
-        partitionBytes >= this.batchSizeBytes)) {
+    if (batch.estimatedBytes >= this.maxFrameBytes || partitionLimitReached) {
       void this.flushPendingBufferedProduceBatch().catch(() => undefined);
     }
     return result;
@@ -1063,8 +1066,7 @@ export abstract class KafkaClientProducer extends KafkaClientConnection {
     for (let attempt = 0; Date.now() < deliveryDeadlineMs; attempt += 1) {
       try {
         const metadata = await this.topicMetadata(pending.topic, deliveryDeadlineMs, pending.partition);
-        const partitionMetadata = metadata.partitions.find((entry) =>
-          entry.partitionIndex === pending.partition);
+        const partitionMetadata = this.partitionMetadata(metadata.partitions, pending.partition);
         if (!partitionMetadata) {
           throw new KafkaBrokerError(3, `Kafka topic ${pending.topic} has no partition ${pending.partition}`, {
             topic: pending.topic,

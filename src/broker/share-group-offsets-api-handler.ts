@@ -27,6 +27,7 @@ import {
 import {
   decodeListOffsetsResponse,
   encodeListOffsetsRequest,
+  listOffsetsEarliestTimestamp,
   listOffsetsLatestTimestamp,
   listOffsetsApiKey,
 } from '../protocol/list-offsets.js';
@@ -535,6 +536,7 @@ function describeShareGroupOffsetLag(
 export async function latestShareGroupPartitionOffsets(
   context: KafkaLatestShareGroupPartitionOffsetsContext,
   requests: readonly KafkaShareGroupPartitionOffsetRequest[],
+  timestamp = listOffsetsLatestTimestamp,
 ): Promise<Map<string, KafkaShareGroupPartitionOffsetResult>> {
   const { logManager } = context;
   const results = new Map<string, KafkaShareGroupPartitionOffsetResult>();
@@ -555,9 +557,16 @@ export async function latestShareGroupPartitionOffsets(
     }
     if (metadata.leaderId === context.nodeId) {
       const log = logManager.getTopic(request.topicName)?.[request.partitionIndex];
-      results.set(key, log
-        ? { errorCode: 0, offset: log.highWatermark }
-        : { errorCode: kafkaStorageError, offset: -1n });
+      if (!log) {
+        results.set(key, { errorCode: kafkaStorageError, offset: -1n });
+      } else if (timestamp === listOffsetsLatestTimestamp) {
+        results.set(key, { errorCode: 0, offset: log.highWatermark });
+      } else if (timestamp === listOffsetsEarliestTimestamp) {
+        results.set(key, { errorCode: 0, offset: log.logStartOffset });
+      } else {
+        const match = await log.findOffsetByTimestamp(timestamp, log.highWatermark);
+        results.set(key, { errorCode: 0, offset: match?.offset ?? log.highWatermark });
+      }
       continue;
     }
     const broker = context.brokerAddresses().find((candidate) => candidate.nodeId === metadata.leaderId);
@@ -587,7 +596,7 @@ export async function latestShareGroupPartitionOffsets(
           name,
           partitions: partitions.map((partition) => ({
             partitionIndex: partition.partitionIndex,
-            timestamp: listOffsetsLatestTimestamp,
+            timestamp,
           })),
         })),
       });
@@ -631,5 +640,18 @@ export async function latestShareGroupPartitionOffsets(
       }
     }
   }));
+  if (timestamp >= 0n) {
+    const unmatched = requests.filter((request) => {
+      const key = shareOffsetIdentityKey(logManager.getTopicId(request.topicName) ?? context.zeroTopicId, request.partitionIndex);
+      const result = results.get(key);
+      return result?.errorCode === 0 && result.offset < 0n;
+    });
+    if (unmatched.length > 0) {
+      const latest = await latestShareGroupPartitionOffsets(context, unmatched);
+      for (const [key, result] of latest) {
+        results.set(key, result);
+      }
+    }
+  }
   return results;
 }

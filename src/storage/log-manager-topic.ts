@@ -1,5 +1,6 @@
 import { type KafkaPartitionLog, KafkaProtocolError, type KafkaRemoveTopicRecord, type KafkaTopicCreationResult, type KafkaTopicDeletionResult, validateTopicName } from './log-manager-internal.js';
 import { KafkaLogManagerMetadataLog } from './log-manager-metadata-log.js';
+import { isKafkaTopicName } from '../utils/topic-name.js';
 
 export abstract class KafkaLogManagerTopic extends KafkaLogManagerMetadataLog {
   override deleteTopic(
@@ -74,7 +75,9 @@ export abstract class KafkaLogManagerTopic extends KafkaLogManagerMetadataLog {
     topicConfigs?: ReadonlyMap<string, string>,
   ): Promise<KafkaTopicCreationResult> {
     this.assertOpen();
-    validateTopicName(name);
+    if (!isKafkaTopicName(name)) {
+      throw new KafkaProtocolError('Kafka topic name must contain 1 to 249 ASCII letters, digits, dots, underscores, or hyphens and cannot be . or ..');
+    }
     if (!Number.isSafeInteger(partitionCount) || partitionCount < 1 || partitionCount > 0x7fff_ffff) {
       throw new KafkaProtocolError('Kafka topic partition count must be a positive INT32');
     }

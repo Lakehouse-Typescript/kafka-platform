@@ -211,6 +211,7 @@ export class KafkaRaftControllerState {
         grantingVoters: [this.identity.nodeId],
         epoch: this.epoch,
       });
+      this.lastLeaderContactAt = Date.now();
       this.resetBrokerHeartbeatSessions(logManager);
       this.beginLeaderHeartbeats(); this.beginPartitionLeadershipChecks();
     }
@@ -302,8 +303,9 @@ export class KafkaRaftControllerState {
     }
 
   protected async fenceOneExpiredBroker(): Promise<void> {
+    return this.serializeBrokerLifecycle(async () => {
       const logManager = this.logManager;
-      if (!logManager || !this.isLeader || this.closing || this.stopped) {
+      if (!logManager || !this.isLeader || !this.hasCurrentMetadataLeader || this.closing || this.stopped) {
         return;
       }
       const now = Date.now();
@@ -312,19 +314,29 @@ export class KafkaRaftControllerState {
         if (lastContactAt === undefined || Math.max(0, now - lastContactAt) < brokerSessionTimeoutMs) {
           continue;
         }
+        const current = logManager.getAppliedBrokerRegistration(registration.brokerId);
+        if (!current || current.brokerEpoch !== registration.brokerEpoch) {
+          continue;
+        }
+        if (!current.fenced) {
+          try {
+            await logManager.appendBrokerRegistrationChangeRecord({
+              type: 'broker-registration-change',
+              brokerId: current.brokerId,
+              brokerEpoch: current.brokerEpoch,
+              fenced: 1,
+            }, 1_000);
+          } catch {
+            // Keep the expired session so a later heartbeat can retry the fence.
+            return;
+          }
+        }
         this.brokerLastContactAt.delete(registration.brokerId);
         this.brokerMetadataOffsets.delete(registration.brokerId);
         this.brokerControlledShutdownOffsets.delete(registration.brokerId);
-        if (!registration.fenced) {
-          await logManager.appendBrokerRegistrationChangeRecord({
-            type: 'broker-registration-change',
-            brokerId: registration.brokerId,
-            brokerEpoch: registration.brokerEpoch,
-            fenced: 1,
-          }, 1_000).catch(() => undefined);
-        }
         return;
       }
+    });
     }
 
   protected get currentVoters(): KafkaStorageIdentity['controllerVoters'] {
@@ -1088,8 +1100,7 @@ export class KafkaRaftControllerState {
     }
 
   protected beginPartitionLeadershipChecks(): void {
-      if (this.closing || this.stopped || !this.isLeader || !this.hasCurrentMetadataLeader ||
-        this.partitionLeadershipTask) {
+      if (this.closing || this.stopped || !this.isLeader || this.partitionLeadershipTask) {
         return;
       }
       if (this.partitionLeadershipTimer !== undefined) {

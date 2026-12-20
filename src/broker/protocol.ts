@@ -1119,9 +1119,6 @@ export function decodeSyncGroupRequestV0(body: Uint8Array): {
     assignment: input.readBytes(),
   }));
   decoder.expectEnd('SyncGroup v0 request');
-  if (!assignments) {
-    throw new KafkaProtocolError('SyncGroup v0 request has a null assignment list');
-  }
   return { groupId, generationId, memberId, assignments };
 }
 

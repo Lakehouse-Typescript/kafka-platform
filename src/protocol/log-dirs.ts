@@ -91,8 +91,8 @@ export function decodeDescribeLogDirsRequest(
   const readTopic = (input: KafkaDecoder): KafkaDescribeLogDirsRequestTopic => {
     const name = flexible ? input.readCompactString() : input.readString();
     const partitions = flexible
-      ? input.readCompactArray((nested) => nested.readInt32())
-      : input.readArray((nested) => nested.readInt32());
+      ? input.readCompactArray((nested) => nested.readInt32(), true)
+      : input.readArray((nested) => nested.readInt32(), true);
     if (flexible) {
       input.readTaggedFields();
     }
@@ -197,13 +197,13 @@ export function decodeDescribeLogDirsResponse(
           };
           partitionInput.readTaggedFields();
           return partition;
-        })
+        }, true)
         : topicInput.readArray((partitionInput) => ({
           partitionIndex: partitionInput.readInt32(),
           partitionSize: partitionInput.readInt64(),
           offsetLag: partitionInput.readInt64(),
           isFuture: partitionInput.readBoolean(),
-        }));
+        }), true);
       if (flexible) {
         topicInput.readTaggedFields();
       }
@@ -213,8 +213,8 @@ export function decodeDescribeLogDirsResponse(
       return { name, partitions };
     };
     const topics = flexible
-      ? input.readCompactArray(readTopic)
-      : input.readArray(readTopic);
+      ? input.readCompactArray(readTopic, true)
+      : input.readArray(readTopic, true);
     if (topics === null) {
       throw new KafkaProtocolError('DescribeLogDirs response has a null topic list');
     }
@@ -232,7 +232,7 @@ export function decodeDescribeLogDirsResponse(
     }
     return { errorCode: resultErrorCode, logDir, topics, totalBytes, usableBytes, isCordoned };
   };
-  const results = flexible ? decoder.readCompactArray(readResult) : decoder.readArray(readResult);
+  const results = flexible ? decoder.readCompactArray(readResult, true) : decoder.readArray(readResult, true);
   if (results === null) {
     throw new KafkaProtocolError('DescribeLogDirs response has a null result list');
   }

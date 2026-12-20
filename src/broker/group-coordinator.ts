@@ -4,6 +4,10 @@ import {
   invalidGroupId,
 } from '../protocol/error-codes.js';
 import { KafkaShareGroupCoordinator } from './share-group-coordinator.js';
+import {
+  KafkaStreamsTopologyDescriptionPermanentFailure,
+} from '../error-definitions.js';
+
 export type { KafkaShareGroupStateDeletion, KafkaShareGroupStateDeletionResult, KafkaShareGroupStateInitialization, KafkaShareGroupStateInitializationResult } from './share-group-coordinator.js';
 import { KafkaClassicGroupCoordinator } from './classic-group-coordinator.js';
 import { KafkaConsumerGroupCoordinator } from './consumer-group-coordinator.js';
@@ -89,7 +93,6 @@ import type {
 } from '../protocol/share-offsets.js';
 
 import type {
-  StreamsGroupMemberState,
   StreamsGroupRecordWrite,
   StreamsGroupState,
 } from './streams-group-state.js';
@@ -100,7 +103,6 @@ import {
   validateShareGroupHeartbeatRequest,
 } from './share-group-state.js';
 import type {
-  ShareGroupMemberState,
   ShareGroupRecordWrite,
   ShareGroupState,
 } from './share-group-state.js';
@@ -183,9 +185,9 @@ function hasInvalidGroupCoordinatorSettings(settings: KafkaGroupCoordinatorSetti
     hasInvalidKafkaStreamsGroupSettings(settings.streamsGroupSettings);
 }
 
-export class KafkaStreamsTopologyDescriptionPermanentFailure extends Error {}
+export { KafkaStreamsTopologyDescriptionPermanentFailure } from '../error-definitions.js';
 
-export class KafkaStreamsTopologyDescriptionTransientFailure extends Error {}
+export { KafkaStreamsTopologyDescriptionTransientFailure } from '../error-definitions.js';
 
 
 
@@ -683,20 +685,12 @@ static async open(
     return this.streamsGroupCoordinator.isStreamsTopologyDescriptionRequired(groupId);
   }
 
-  private armStreamsTopologyDescriptionBackoff(groupId: string, topologyEpoch: number): void {
-    this.streamsGroupCoordinator.armStreamsTopologyDescriptionBackoff(groupId, topologyEpoch);
-  }
-
   private persistStreamsTopologyDescriptionState(
     groupId: string,
     storedEpoch: number | undefined,
     failedEpoch: number | undefined,
   ): Promise<boolean> {
     return this.streamsGroupCoordinator.persistStreamsTopologyDescriptionState(groupId, storedEpoch, failedEpoch);
-  }
-
-  private acquireStreamsTopologyDescriptionOperation(groupId: string): Promise<() => void> {
-    return this.streamsGroupCoordinator.acquireStreamsTopologyDescriptionOperation(groupId);
   }
 
   private updateStreamsGroupHeartbeat(
@@ -726,10 +720,6 @@ static async open(
 
   private async configureStreamsInternalTopics(topology: KafkaStreamsGroupTopology): Promise<boolean> {
     return (await this.streamsGroupCoordinator.configureStreamsInternalTopics(topology)) === 'ready';
-  }
-
-  private touchStreamsGroupMember(groupId: string, memberId: string, member: StreamsGroupMemberState): void {
-    this.streamsGroupCoordinator.touchStreamsGroupMember(groupId, memberId, member);
   }
 
   private runMemberExpiration(
@@ -782,10 +772,6 @@ static async open(
 
   private expireStreamsGroupMember(groupId: string, memberId: string, heartbeatAt: number): Promise<void> {
     return this.streamsGroupCoordinator.expireStreamsGroupMember(groupId, memberId, heartbeatAt);
-  }
-
-  private removeExpiredStreamsGroupMember(groupId: string, memberId: string, partition: number): Promise<void> {
-    return this.streamsGroupCoordinator.removeExpiredStreamsGroupMember(groupId, memberId, partition);
   }
 
   describeShareGroups(
@@ -1257,12 +1243,6 @@ static async open(
 
   private activateRecoveredConsumerGroupMembers(): void { this.consumerGroupCoordinator.activateRecoveredConsumerGroupMembers(); }
 
-  private touchShareGroupMember(
-    groupId: string,
-    memberId: string,
-    member: ShareGroupMemberState,
-  ): void { this.shareGroupCoordinator.touchShareGroupMember(groupId, memberId, member); }
-
   private activateRecoveredShareGroupMembers(): void { this.shareGroupCoordinator.activateRecoveredShareGroupMembers(); }
 
   private async expireShareGroupMember(groupId: string, memberId: string, heartbeatAt: number): Promise<void> { return this.shareGroupCoordinator.expireShareGroupMember(groupId, memberId, heartbeatAt); }
@@ -1347,32 +1327,12 @@ static async open(
     readonly topics: readonly KafkaOffsetCommitTopicRequest[];
   }): Promise<readonly OffsetCommitResponseTopic[]> { return this.offsetCoordinator.commitOffsets(request); }
 
-  private async commitOffsetsWithPartitionLock(request: {
-    readonly groupId: string;
-    readonly generationId: number;
-    readonly memberId: string;
-    readonly groupInstanceId?: string | null;
-    readonly apiVersion: number;
-    readonly retentionTimeMs?: bigint;
-    readonly topics: readonly KafkaOffsetCommitTopicRequest[];
-  }): Promise<readonly OffsetCommitResponseTopic[]> { return this.offsetCoordinator.commitOffsetsWithPartitionLock(request); }
-
   async commitTransactionalOffsets(
     request: KafkaTxnOffsetCommitRequestForCoordinator,
     transactionManager: KafkaTransactionManager,
   ): Promise<readonly OffsetCommitResponseTopic[]> { return this.offsetCoordinator.commitTransactionalOffsets(request, transactionManager); }
 
-  private async commitTransactionalOffsetsWithPartitionLock(
-    request: KafkaTxnOffsetCommitRequestForCoordinator,
-    transactionManager: KafkaTransactionManager,
-  ): Promise<readonly OffsetCommitResponseTopic[]> { return this.offsetCoordinator.commitTransactionalOffsetsWithPartitionLock(request, transactionManager); }
-
   async deleteOffsets(request: KafkaOffsetDeleteRequestOptions): Promise<KafkaOffsetDeleteResponse> { return this.offsetCoordinator.deleteOffsets(request); }
-
-  private async deleteOffsetsWithPartitionLock(
-    request: KafkaOffsetDeleteRequestOptions,
-    offsetLogPartition: number,
-  ): Promise<KafkaOffsetDeleteResponse> { return this.offsetCoordinator.deleteOffsetsWithPartitionLock(request, offsetLogPartition); }
 
   async fetchOffsets(groupId: string, topics: readonly KafkaOffsetFetchTopicRequest[]): Promise<readonly {
     readonly name: string;
@@ -1486,50 +1446,11 @@ static async open(
     }
   }
 
-  private validateOffsetCommitMember(request: {
-    readonly groupId: string;
-    readonly generationId: number;
-    readonly memberId: string;
-    readonly groupInstanceId?: string | null;
-    readonly apiVersion?: number;
-    readonly isTransactional?: boolean;
-  }): number { return this.offsetCoordinator.validateOffsetCommitMember(request); }
-
-  private validateModernOffsetCommitPartition(
-    request: {
-      readonly groupId: string;
-      readonly generationId: number;
-      readonly memberId: string;
-      readonly apiVersion: number;
-      readonly isTransactional?: boolean;
-    },
-    topicName: string,
-    partitionIndex: number,
-  ): number { return this.offsetCoordinator.validateModernOffsetCommitPartition(request, topicName, partitionIndex); }
-
-  private validateOffsetFetchMember(request: {
-    readonly groupId: string;
-    readonly memberId: string | null;
-    readonly memberEpoch: number;
-  }): number { return this.offsetCoordinator.validateOffsetFetchMember(request); }
-
   private scheduleRebalance(group: ConsumerGroup, timeoutMs: number): void { this.classicGroupCoordinator.scheduleRebalance(group, timeoutMs); }
-
-  private refreshRebalanceTimerRef(group: ConsumerGroup): void { this.classicGroupCoordinator.refreshRebalanceTimerRef(group); }
-
-  private maybeCompleteRebalance(group: ConsumerGroup): void { this.classicGroupCoordinator.maybeCompleteRebalance(group); }
 
   private beginRebalance(group: ConsumerGroup): void { this.classicGroupCoordinator.beginRebalance(group); }
 
   private completeRebalance(group: ConsumerGroup): void { this.classicGroupCoordinator.completeRebalance(group); }
-
-  private selectProtocol(
-    group: ConsumerGroup,
-    candidate?: ReadonlyMap<string, Uint8Array>,
-    replacingMemberId?: string,
-  ): string | undefined { return this.classicGroupCoordinator.selectProtocol(group, candidate, replacingMemberId); }
-
-  private maxRebalanceTimeout(group: ConsumerGroup): number { return this.classicGroupCoordinator.maxRebalanceTimeout(group); }
 
   private refreshMemberTimer(group: ConsumerGroup, member: GroupMember): void { this.classicGroupCoordinator.refreshMemberTimer(group, member); }
 
@@ -1539,25 +1460,13 @@ static async open(
 
   private removeGroup(group: ConsumerGroup, persistTombstone = true): void { this.classicGroupCoordinator.removeGroup(group, persistTombstone); }
 
-  private removeJoinWaiter(group: ConsumerGroup, waiter: JoinWaiter): void { this.classicGroupCoordinator.removeJoinWaiter(group, waiter); }
-
   private removeJoinAbortListener(waiter: JoinWaiter): void { this.classicGroupCoordinator.removeJoinAbortListener(waiter); }
-
-  private removeSyncWaiter(group: ConsumerGroup, waiter: SyncWaiter): void { this.classicGroupCoordinator.removeSyncWaiter(group, waiter); }
 
   private clearSyncWaiter(waiter: SyncWaiter): void { this.classicGroupCoordinator.clearSyncWaiter(waiter); }
 
   private joinError(errorCode: number, memberId: string): JoinGroupResponse { return this.classicGroupCoordinator.joinError(errorCode, memberId); }
 
   private syncError(errorCode: number): SyncGroupResponse { return this.classicGroupCoordinator.syncError(errorCode); }
-
-  private syncSuccess(group: ConsumerGroup, assignment: Uint8Array): SyncGroupResponse { return this.classicGroupCoordinator.syncSuccess(group, assignment); }
-
-  private classicMemberReservationKey(groupId: string, memberId: string): string { return this.classicGroupCoordinator.classicMemberReservationKey(groupId, memberId); }
-
-  private prunePendingClassicMemberIds(): void { this.classicGroupCoordinator.prunePendingClassicMemberIds(); }
-
-  private createMemberId(): string { return this.classicGroupCoordinator.createMemberId(); }
 
   private partitionFor(groupId: string): number {
     const partitionCount = this.offsetsPartitions.length ||
@@ -1589,11 +1498,7 @@ static async open(
 
   private deleteOffset(groupId: string, topic: string, partition: number): void { this.offsetCoordinator.deleteOffset(groupId, topic, partition); }
 
-  private getOffset(groupId: string, topic: string, partition: number): OffsetValue | undefined { return this.offsetCoordinator.getOffset(groupId, topic, partition); }
-
   private isOffsetGroupActive(groupId: string): boolean { return this.offsetCoordinator.isOffsetGroupActive(groupId); }
-
-  private shouldRetainActiveGroupOffset(groupId: string, topic: string): boolean { return this.offsetCoordinator.shouldRetainActiveGroupOffset(groupId, topic); }
 
   private updateOffsetGroupEmptySince(
     groupId: string,
@@ -1605,8 +1510,6 @@ static async open(
   private hasCommittedOffsets(groupId: string): boolean { return this.offsetCoordinator.hasCommittedOffsets(groupId); }
 
   private hasPendingTransactionalOffsets(groupId: string): boolean { return this.offsetCoordinator.hasPendingTransactionalOffsets(groupId); }
-
-  private hasPendingTransactionalOffset(groupId: string, topic: string, partitionIndex: number): boolean { return this.offsetCoordinator.hasPendingTransactionalOffset(groupId, topic, partitionIndex); }
 
   private pendingOffsetKeysForGroup(groupId: string): PendingOffsetKey[] { return this.offsetCoordinator.pendingOffsetKeysForGroup(groupId); }
 

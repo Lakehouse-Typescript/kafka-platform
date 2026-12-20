@@ -94,8 +94,8 @@ export function decodeDeleteGroupsRequest(apiVersion: number, body: Uint8Array):
   const decoder = new KafkaDecoder(body);
   const flexible = isDeleteGroupsFlexibleVersion(apiVersion);
   const groupIds = flexible
-    ? decoder.readCompactArray((input) => input.readCompactString())
-    : decoder.readArray((input) => input.readString());
+    ? decoder.readCompactArray((input) => input.readCompactString(), true)
+    : decoder.readArray((input) => input.readString(), true);
   if (flexible) {
     decoder.readTaggedFields();
   }
@@ -172,8 +172,8 @@ export function decodeDeleteGroupsResponse(apiVersion: number, body: Uint8Array)
     };
   };
   const results = flexible
-    ? decoder.readCompactArray(readResult)
-    : decoder.readArray(readResult);
+    ? decoder.readCompactArray(readResult, true)
+    : decoder.readArray(readResult, true);
   if (flexible) {
     decoder.readTaggedFields();
   }
@@ -293,8 +293,8 @@ export function decodeListGroupsResponse(apiVersion: number, body: Uint8Array): 
     };
   };
   const groups = flexible
-    ? decoder.readCompactArray(readGroup)
-    : decoder.readArray(readGroup);
+    ? decoder.readCompactArray(readGroup, true)
+    : decoder.readArray(readGroup, true);
   if (flexible) {
     decoder.readTaggedFields();
   }
@@ -315,8 +315,8 @@ export function decodeDescribeGroupsRequest(apiVersion: number, body: Uint8Array
   const flexible = isDescribeGroupsFlexibleVersion(apiVersion);
   const decoder = new KafkaDecoder(body);
   const groupIds = flexible
-    ? decoder.readCompactArray((input) => input.readCompactString())
-    : decoder.readArray((input) => input.readString());
+    ? decoder.readCompactArray((input) => input.readCompactString(), true)
+    : decoder.readArray((input) => input.readString(), true);
   const includeAuthorizedOperations = apiVersion >= 3 ? decoder.readBoolean() : false;
   if (flexible) {
     decoder.readTaggedFields();
@@ -477,8 +477,8 @@ export function decodeDescribeGroupsResponse(apiVersion: number, body: Uint8Arra
     };
   };
   const groups = flexible
-    ? decoder.readCompactArray(readGroup)
-    : decoder.readArray(readGroup);
+    ? decoder.readCompactArray(readGroup, true)
+    : decoder.readArray(readGroup, true);
   if (flexible) {
     decoder.readTaggedFields();
   }

@@ -141,6 +141,30 @@ export class KafkaReplicaProgressTracker {
     return `${logManager.getTopicId(topic) ?? topic}\u0000${partition}`;
   }
 
+  canServePreferredReadReplica(
+    topic: string,
+    partition: number,
+    replicaId: number,
+    fetchOffset: bigint,
+    metadata: KafkaTopicPartitionMetadata,
+    logManager: KafkaLogManager,
+  ): boolean {
+    if (metadata.leaderId !== this.options.nodeId || replicaId === metadata.leaderId ||
+      !metadata.isr.includes(replicaId)) {
+      return false;
+    }
+    const key = this.partitionKey(topic, partition, logManager);
+    const startOffset = this.replicaLogStartOffsets.get(key)?.get(replicaId);
+    const endOffset = this.replicaFetchOffsets.get(key)?.get(replicaId);
+    const lastContactAt = this.replicaFetchContactTimes.get(key)?.get(replicaId);
+    const registration = logManager.getBrokerRegistration(replicaId);
+    return this.partitionLeaderEpochs.get(key) === metadata.leaderEpoch &&
+      registration !== undefined && !registration.fenced && !registration.inControlledShutdown &&
+      this.replicaFetchEpochMatches(replicaId, key, logManager) &&
+      lastContactAt !== undefined && Date.now() - lastContactAt <= this.options.replicaLagTimeMaxMs &&
+      startOffset !== undefined && endOffset !== undefined && startOffset <= fetchOffset && fetchOffset <= endOffset;
+  }
+
   async waitForLogStartOffset(
     topic: string,
     partition: number,
@@ -152,7 +176,7 @@ export class KafkaReplicaProgressTracker {
     signal: AbortSignal,
   ): Promise<boolean> {
     const currentMetadata = (): KafkaTopicPartitionMetadata =>
-      logManager.getTopicPartitionMetadata(topic)[partition] ?? metadata;
+      logManager.getTopicPartitionMetadataForPartition(topic, partition) ?? metadata;
     while (this.options.logStartOffsetLowWatermark(
       topic, partition, currentMetadata(), partitionLog, logManager,
     ) < offset) {
@@ -357,7 +381,7 @@ export class KafkaReplicaProgressTracker {
     partitionLog: KafkaPartitionLog,
     logManager: KafkaLogManager,
   ): Promise<void> {
-    metadata = logManager.getTopicPartitionMetadata(topic)[partition] ?? metadata;
+    metadata = logManager.getTopicPartitionMetadataForPartition(topic, partition) ?? metadata;
     if (metadata.leaderId !== this.options.nodeId) {
       return;
     }
@@ -550,10 +574,8 @@ export class KafkaReplicaProgressTracker {
     }
     const fetchOffset = this.replicaFetchOffsets.get(key)?.get(replicaId);
     const lastContactAt = this.replicaFetchContactTimes.get(key)?.get(replicaId);
-    const lastCaughtUpAt = this.replicaLastCaughtUpTimes.get(key)?.get(replicaId);
-    if (fetchOffset === undefined || lastContactAt === undefined ||
-      now - lastContactAt > this.options.replicaLagTimeMaxMs || lastCaughtUpAt === undefined ||
-      now - lastCaughtUpAt > this.options.replicaLagTimeMaxMs) {
+    if (fetchOffset === undefined || fetchOffset < partitionLog.highWatermark || lastContactAt === undefined ||
+      now - lastContactAt > this.options.replicaLagTimeMaxMs) {
       return false;
     }
     const currentLeaderEpochStartOffset = metadata.leaderEpoch > 0

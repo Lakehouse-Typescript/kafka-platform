@@ -1,19 +1,9 @@
-import { KafkaBrokerError, KafkaProtocolError } from '../errors.js';
+export { KafkaStreamsApplicationShutdownError } from '../error-definitions.js';
+import { KafkaBrokerError } from '../errors.js';
 import { fencedMemberEpoch, illegalGeneration, rebalanceInProgress, staleMemberEpoch, unknownMemberId } from '../protocol/error-codes.js';
+import { KafkaStreamsTaskMigrationError } from '../error-definitions.js';
 
-export class KafkaStreamsApplicationShutdownError extends KafkaProtocolError {
-  constructor() {
-    super('Kafka Streams application shutdown was requested by the group');
-    this.name = 'KafkaStreamsApplicationShutdownError';
-  }
-}
-
-export class KafkaStreamsTaskMigrationError extends Error {
-  constructor(cause: unknown) {
-    super('Kafka Streams task lost its group membership during commit', { cause });
-    this.name = 'KafkaStreamsTaskMigrationError';
-  }
-}
+export { KafkaStreamsTaskMigrationError } from '../error-definitions.js';
 
 export function throwKafkaStreamsOffsetCommitError(cause: unknown): never {
   if (cause instanceof KafkaBrokerError &&
