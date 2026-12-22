@@ -170,6 +170,9 @@ class KafkaPreparedTxnState {
 partition batch when its estimated size reaches this threshold; smaller batches
 wait up to `lingerMs` (5 ms by default). `maxFrameBytes` remains the request-size
 limit.
+`KafkaClientOptions.bufferMemoryBytes` defaults to 32 MiB and bounds the
+estimated size of outstanding sends. A full buffer rejects the new send with
+`KafkaProducerBufferFullError`.
 `KafkaClientOptions.transactionTimeoutMs` defaults to 60 seconds and sets the
 broker timeout for transactions. The broker enforces its configured maximum.
 

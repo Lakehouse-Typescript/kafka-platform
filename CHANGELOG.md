@@ -4,6 +4,9 @@ Release notes follow package versions and highlight user-facing capabilities.
 
 ## Unreleased
 
+- Move Schema Registry server, client, and serializers to `schema-registry-kafka`.
+  Import `schema-registry-kafka/client` and start the service with `npx schema-registry-kafka`.
+
 ## 0.5.0
 
 - Add Kafka 4.4 schema vectors and expand broker, protocol, and multi-broker

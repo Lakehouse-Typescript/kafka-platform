@@ -49,6 +49,21 @@ Source and sink serdes receive record headers as the optional second argument to
 `deserialize` and `serialize`. State-store operations can call serdes without
 headers.
 
+## Handle deserialization errors
+
+Streams fails on a deserialization error by default. Set a handler before
+starting the application to continue past selected records.
+
+~~~ts
+streams.setDeserializationExceptionHandler((error, record) => {
+  console.warn('Skipping record', record.topic, record.partition, record.offset, error);
+  return 'CONTINUE';
+});
+~~~
+
+Return `FAIL` to stop processing. A continued record advances its source offset
+with the next commit, and all branches skip that record together.
+
 Pass a JavaScript RegExp to subscribe to matching topics as they appear. Topic
 names and patterns can be combined in one source list. Patterns use RE2-compatible
 syntax and match the full topic name. Classic groups resolve matching topics

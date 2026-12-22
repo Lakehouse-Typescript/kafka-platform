@@ -18,14 +18,14 @@ On this page
 Use Node.js 22.15 or later. Install Kafka Platform from npm:
 
 ```sh
-npm install kafka-platform@0.4.0
+npm install kafka-platform
 ```
 
 To install from this checkout, run `npm ci` and `npm pack` here. Then install
 the archive created by `npm pack` in your application:
 
 ```sh
-npm install /path/to/kafka-platform-0.4.0.tgz
+npm install /path/to/kafka-platform-0.6.0.tgz
 ```
 
 Give the client one or more broker addresses to bootstrap. The client
@@ -163,6 +163,12 @@ immediately. With linger enabled, `send()` resolves when its buffered records
 are acknowledged; call `flush()` to send queued records immediately.
 Calls with different topics, acknowledgement settings, or timeouts are sent
 in separate requests.
+The producer reserves an estimated amount of buffer space when `send()` is
+called and releases it when delivery settles. `bufferMemoryBytes` defaults to
+32 MiB and can be increased for larger concurrent sends. A send that exceeds
+the available space rejects with `KafkaProducerBufferFullError`, which exposes
+`requestedBytes` and `availableBytes` for retry decisions. The estimate covers
+record payloads and overhead. Encoding and compression can use additional memory.
 `flush()` waits for sends submitted before the call to settle. Each send
 provides its own delivery result.
 `send()` captures record keys, values, and headers at submission, so callers
@@ -200,6 +206,7 @@ try {
 
 The consumer reads uncompressed, gzip, Snappy, LZ4, and Zstandard batches.
 `fetchMaxWaitMs` defaults to `500`, matching Kafka's default fetch wait.
+When a consumer has no assigned partitions or all its partitions are paused, an empty poll yields for up to 100 ms. Polls remain cancellable with the supplied signal.
 Call `poll()` repeatedly in a long-running worker. It can return an empty
 array. Save the batch's work before calling `commit()`. The commit saves the
 next position for each assigned partition. If the process restarts before the
@@ -259,6 +266,14 @@ heartbeats.
 Use `position(partition)` to read the next offset for an assigned partition.
 `currentLag(partition)` returns the cached end offset minus the current position,
 or `null` while either value is unknown; it starts a boundary lookup when needed.
+Use `consumer.metrics()` for a synchronous local snapshot of completed rebalances,
+records fetched and returned by polls, commit latency, assigned partitions, and
+per-partition fetch lag. The snapshot does not send broker requests. Lag uses the
+last end offset observed during Fetch and the consumer's current position, and
+is `null` until both offsets are available.
+Counters are cumulative for the consumer instance. `commitLatency` reports
+`count`, `failures`, `totalMs`, `averageMs`, and `maxMs` across broker-backed
+commit attempts.
 `committed(partitions)` returns the stored offset, leader epoch, and metadata for
 each requested partition; its `offset` is `null` when Kafka has no stored value.
 `beginningOffsets(partitions)` and `endOffsets(partitions)` query retained

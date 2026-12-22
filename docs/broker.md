@@ -201,8 +201,8 @@ properties and can be configured in the properties file, through
 `--leader-imbalance-check-interval-seconds`.
 `controlled.shutdown.enable` defaults to `true`. On close, the broker asks the
 controller to transfer local partition leadership to available in-sync replicas.
-It waits for active brokers to apply the committed leadership metadata, up to
-the existing 30-second lifecycle deadline. Configure it in the properties file,
+It waits up to 10 seconds for active brokers to apply the committed leadership
+metadata. Configure controlled shutdown in the properties file,
 with `KAFKA_CONTROLLED_SHUTDOWN_ENABLE`, or with
 `--controlled-shutdown-enable`; `--no-controlled-shutdown-enable` disables
 controlled leadership transfer.
@@ -271,7 +271,9 @@ before cleanup. Its broker default is 60 seconds; configure the default with
 `KAFKA_LOG_SEGMENT_DELETE_DELAY_MS`. A topic value overrides the broker default.
 `max.decompressed.message.bytes` sets the maximum decompressed size for an
 individual record, from 1 through `2147483639` bytes. Its broker default is
-`2147483639`; topic values override that default. Produce validation,
+64 MiB. Topic values override that default. Produce validation also bounds each
+decompressed batch to 64 MiB or the configured record limit, whichever is larger.
+Produce validation,
 compaction, and timestamp-based offset lookup use the effective topic value.
 Set the broker default in the properties file with
 `max.decompressed.message.bytes`, or use `--max-decompressed-message-bytes` or
@@ -450,7 +452,7 @@ to display the metadata version required by that feature level.
 | Segment roll size | 1 GiB | `--log-segment-bytes` |
 | Record batch compression | Producer codec | `compression.type`, `--compression-type` (`KAFKA_COMPRESSION_TYPE`); topic overrides accept `producer`, `uncompressed`, `gzip`, `snappy`, `lz4`, or `zstd` |
 | Record batch compression levels | Gzip -1; LZ4 9; Zstandard 3 | `compression.gzip.level`, `compression.lz4.level`, `compression.zstd.level`; matching broker CLI flags and `KAFKA_COMPRESSION_*_LEVEL` variables |
-| Maximum decompressed record size | 2,147,483,639 bytes | `max.decompressed.message.bytes`, `--max-decompressed-message-bytes` (`KAFKA_MAX_DECOMPRESSED_MESSAGE_BYTES`); topic values override the broker default |
+| Maximum decompressed record size | 64 MiB | `max.decompressed.message.bytes`, `--max-decompressed-message-bytes` (`KAFKA_MAX_DECOMPRESSED_MESSAGE_BYTES`); topic values override the broker default |
 | Index entry interval and maximum index size | 4 KiB; 10 MiB | `--log-index-interval-bytes`, `--log-index-size-max-bytes` (`KAFKA_LOG_INDEX_INTERVAL_BYTES`, `KAFKA_LOG_INDEX_SIZE_MAX_BYTES`) |
 | Segment roll age and retention age | 7 days each | `--log-segment-ms`, `--log-roll-jitter-ms`, `--log-retention-ms` |
 | Deleted segment file cleanup delay | 60 seconds | `log.segment.delete.delay.ms`, `--log-segment-delete-delay-ms` (`KAFKA_LOG_SEGMENT_DELETE_DELAY_MS`); topic override: `file.delete.delay.ms` |

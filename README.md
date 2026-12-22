@@ -13,7 +13,8 @@ broker uses KRaft to manage cluster metadata.
 - Run a single-node or multi-node broker with local or remote storage.
 - Produce and consume records, use transactions, and manage topics and groups.
 - Build Kafka Streams apps with joins, windows, and state stores.
-- Run Schema Registry and manage Kafka Connect through its REST API.
+- Manage Kafka Connect through its REST API.
+- Run Schema Registry and serialize records with `schema-registry-kafka`.
 - Configure TLS, SASL, access control, and quotas.
 
 See the [protocol guide](docs/protocol.md) for supported Kafka APIs. CI checks
@@ -21,7 +22,9 @@ compatibility with Apache Kafka 4.0.2 and 4.4.0.
 
 ## Quickstart
 
-You need Node.js 22.15 or later and Docker Compose.
+You need Node.js 22.15 or later. To connect to an existing broker, install
+`kafka-platform` in your app and configure its broker address and credentials.
+Docker Compose can start a local broker for the example below.
 
 In a terminal, clone the repository and start a local broker:
 
@@ -44,7 +47,7 @@ docker compose cp kafka:/var/lib/kafka/tls/client.key ../kafka-platform-quicksta
 chmod 600 ../kafka-platform-quickstart/client.key
 cd ../kafka-platform-quickstart
 npm init -y
-npm install kafka-platform@0.4.0
+npm install kafka-platform
 ```
 
 Run the copy commands after the broker reports that it is listening. Keep
@@ -98,7 +101,7 @@ its data. Add `--volumes` to remove the data too.
 - Kafka client: `kafka-platform/client`
 - Kafka Streams: `kafka-platform/streams`
 - Kafka Connect client and worker launcher: `kafka-platform/connect`
-- Schema Registry client: `kafka-platform/schema-registry`
+- Schema Registry: [schema-registry-kafka](https://www.npmjs.com/package/schema-registry-kafka)
 - Protocol and storage APIs: `kafka-platform/protocol`, `kafka-platform/storage`
 - Embedded single-broker test setup: `kafka-platform/testing`
 
@@ -113,16 +116,20 @@ const client = kafka.client();
 try {
   console.log(`Test broker ready at ${kafka.brokers[0]}`);
 } finally {
-  client.disconnect();
   await kafka.close();
 }
 ```
 
-To start Schema Registry for local development, run this from an app with the
-package installed:
+Closing the test broker disconnects clients created through `kafka.client()` and
+removes the temporary storage.
+For persistence recovery tests, `crash()` stops the running broker while keeping
+its storage. `restart()` opens a new broker instance on the same client address
+and restores the stored state. Final `close()` removes that storage.
+
+To start Schema Registry for local development, run this with the standalone package:
 
 ```sh
-SCHEMA_REGISTRY_STORAGE=memory npx schema-registry
+npx schema-registry-kafka --storage memory
 ```
 
 The service listens at `0.0.0.0:8081`. See the
