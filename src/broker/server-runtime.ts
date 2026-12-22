@@ -1,4 +1,4 @@
-import { coordinatorNotAvailable, invalidGroupId, invalidRequest, transactionAbortable, unsupportedVersion } from '../protocol/error-codes.js';
+import { brokerNotAvailable, coordinatorNotAvailable, invalidGroupId, invalidRequest, notController, requestTimedOut, transactionAbortable, unsupportedVersion } from '../protocol/error-codes.js';
 import type { Server } from 'node:net';
 import { debuglog } from 'node:util';
 
@@ -7,7 +7,7 @@ import { debuglog } from 'node:util';
 
 
 
-import { KafkaBrokerError, KafkaProtocolError } from '../errors.js';
+import { KafkaBrokerError, KafkaProtocolError, KafkaTransportError } from '../errors.js';
 
 import { clusterResourceName } from './security-constants.js';
 import type { KafkaAlterPartitionBrokerState } from '../raft/alter-partition-protocol.js';
@@ -425,42 +425,56 @@ setBrokerFenced(fenced: boolean): void {
 
 async allocateProducerIdRange(): Promise<{ readonly producerIdStart: bigint; readonly producerIdLen: number }> {
     const controller = this.requireController();
-    const endpoint = controller.leaderEndpoint;
     const brokerEpoch = this.host.brokerEpochValue;
-    if (!endpoint || brokerEpoch === undefined) {
+    if (brokerEpoch === undefined) {
       throw new KafkaProtocolError('Kafka controller or registered broker epoch is not available');
     }
-    producerIdDebug(
-      'Requesting a producer ID range from controller %s:%d for broker %d epoch %s',
-      endpoint.host,
-      endpoint.port,
-      this.host.nodeId,
-      brokerEpoch,
-    );
-    const response = await new KafkaRaftPeerClient({
-      endpoint,
-      requestTimeoutMs: 35_000,
-      ...(this.host.controllerTls === undefined ? {} : { tls: this.host.controllerTls }),
-      ...(this.host.controllerSasl === undefined ? {} : { sasl: this.host.controllerSasl }),
-    }).allocateProducerIds(this.host.nodeId, brokerEpoch);
-    if (response.errorCode !== 0) {
-      producerIdDebug(
-        'Controller rejected producer ID range allocation for broker %d with error %d',
-        this.host.nodeId,
-        response.errorCode,
-      );
-      throw new KafkaBrokerError(
-        response.errorCode,
-        `Kafka controller could not allocate producer IDs for broker ${this.host.nodeId}`,
-      );
+    const endpoints = getBrokerLifecycleEndpoints(controller, this.requireLogManager());
+    if (endpoints.length === 0) {
+      throw new KafkaProtocolError('Kafka controller endpoint is not available');
     }
-    producerIdDebug(
-      'Controller allocated producer ID range %s..%s for broker %d',
-      response.producerIdStart,
-      response.producerIdStart + BigInt(response.producerIdLen) - 1n,
-      this.host.nodeId,
-    );
-    return { producerIdStart: response.producerIdStart, producerIdLen: response.producerIdLen };
+    let lastError: Error | undefined;
+    for (const endpoint of endpoints) {
+      producerIdDebug(
+        'Requesting a producer ID range from controller %s:%d for broker %d epoch %s',
+        endpoint.host,
+        endpoint.port,
+        this.host.nodeId,
+        brokerEpoch,
+      );
+      try {
+        const response = await new KafkaRaftPeerClient({
+          endpoint,
+          requestTimeoutMs: 35_000,
+          ...(this.host.controllerTls === undefined ? {} : { tls: this.host.controllerTls }),
+          ...(this.host.controllerSasl === undefined ? {} : { sasl: this.host.controllerSasl }),
+        }).allocateProducerIds(this.host.nodeId, brokerEpoch);
+        if (response.errorCode === 0) {
+          producerIdDebug(
+            'Controller allocated producer ID range %s..%s for broker %d',
+            response.producerIdStart,
+            response.producerIdStart + BigInt(response.producerIdLen) - 1n,
+            this.host.nodeId,
+          );
+          return { producerIdStart: response.producerIdStart, producerIdLen: response.producerIdLen };
+        }
+        const error = new KafkaBrokerError(
+          response.errorCode,
+          `Kafka controller could not allocate producer IDs for broker ${this.host.nodeId}`,
+        );
+        if (response.errorCode !== notController && response.errorCode !== brokerNotAvailable &&
+          response.errorCode !== requestTimedOut) {
+          throw error;
+        }
+        lastError = error;
+      } catch (cause) {
+        if (!(cause instanceof KafkaTransportError)) {
+          throw cause;
+        }
+        lastError = cause;
+      }
+    }
+    throw lastError ?? new KafkaProtocolError('Kafka controller endpoint is not available');
   }
 
 async submitInSyncReplicaChange(

@@ -9,7 +9,7 @@ import { type KafkaConsumerGroupTopicPartitions } from '../protocol/consumer-gro
 import { brokerError, decodeFindCoordinatorResponseV0, encodeFindCoordinatorRequestV0, findCoordinatorApiKey, type KafkaCoordinator } from '../protocol/consumer.js';
 import type { KafkaLogHandler } from '../observability.js';
 import { coordinatorErrorCodes, defaultHeartbeatIntervalMs, isKafkaTransportFailure, partitionKey, throwIfAborted, validateConsumerPartitionKey, validateKafkaConsumerOptions, waitForAbort } from './kafka-consumer-shared.js';
-import type { KafkaAutoOffsetReset, KafkaConsumerGroupMetadata, KafkaConsumerMetadataOptions, KafkaConsumerOptions, KafkaConsumerPartition, KafkaConsumerRebalanceListener } from './kafka-consumer-shared.js';
+import type { KafkaAutoOffsetReset, KafkaConsumerGroupMetadata, KafkaConsumerMetadataOptions, KafkaConsumerMetrics, KafkaConsumerOptions, KafkaConsumerPartition, KafkaConsumerPartitionLag, KafkaConsumerRebalanceListener } from './kafka-consumer-shared.js';
 
 function snapshotKafkaPartitionMetadata(partition: KafkaPartitionMetadata): KafkaPartitionMetadata {
   return {
@@ -135,6 +135,20 @@ export abstract class KafkaConsumerBase {
 
   protected readonly lagOffsetQueriesPending = new Set<string>();
 
+  protected recordsFetchedCount = 0;
+
+  protected recordsDeliveredCount = 0;
+
+  private completedRebalanceCount = 0;
+
+  private commitLatencyCount = 0;
+
+  private commitLatencyFailures = 0;
+
+  private commitLatencyTotalMs = 0;
+
+  private commitLatencyMaxMs = 0;
+
   protected readonly seekRevisions = new Map<string, number>();
 
   protected readonly pausedPartitions = new Set<string>();
@@ -237,6 +251,54 @@ export abstract class KafkaConsumerBase {
 
   get assignment(): readonly KafkaConsumerPartition[] {
     return this.currentAssignment.map(({ topic, partition }) => ({ topic, partition }));
+  }
+
+  metrics(): KafkaConsumerMetrics {
+    const assignedPartitions = this.assignment;
+    const fetchLag: KafkaConsumerPartitionLag[] = assignedPartitions.map(({ topic, partition }) => {
+      const key = partitionKey(topic, partition);
+      const position = this.positions.get(key) ?? null;
+      const endOffset = this.endOffsetsByPartition.get(key) ?? null;
+      let lag: bigint | null = null;
+      if (position !== null && endOffset !== null) {
+        lag = endOffset > position ? endOffset - position : 0n;
+      }
+      return {
+        topic,
+        partition,
+        position,
+        endOffset,
+        lag,
+      };
+    });
+    return {
+      rebalances: this.completedRebalanceCount,
+      recordsFetched: this.recordsFetchedCount,
+      recordsDelivered: this.recordsDeliveredCount,
+      commitLatency: {
+        count: this.commitLatencyCount,
+        failures: this.commitLatencyFailures,
+        totalMs: this.commitLatencyTotalMs,
+        averageMs: this.commitLatencyCount === 0
+          ? null
+          : this.commitLatencyTotalMs / this.commitLatencyCount,
+        maxMs: this.commitLatencyMaxMs,
+      },
+      assignedPartitions,
+      fetchLag,
+    };
+  }
+
+  protected recordCompletedRebalance(): void {
+    this.completedRebalanceCount += 1;
+  }
+
+  protected recordCommitLatency(durationMs: number, failed: boolean): void {
+    const duration = Math.max(0, durationMs);
+    this.commitLatencyCount += 1;
+    this.commitLatencyFailures += Number(failed);
+    this.commitLatencyTotalMs += duration;
+    this.commitLatencyMaxMs = Math.max(this.commitLatencyMaxMs, duration);
   }
 
   get assignmentUserData(): Uint8Array | null {

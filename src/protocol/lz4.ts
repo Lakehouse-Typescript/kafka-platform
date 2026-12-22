@@ -485,7 +485,9 @@ function compressKafkaLz4Block(
     output[outputOffset++] = length;
   };
 
-  while (position + 4 < end - 5) {
+  // LZ4 blocks reserve five final literals and start the last match at least
+  // twelve bytes before the end for decoders that copy in wider chunks.
+  while (position + 12 <= end) {
     const match = findKafkaLz4BlockMatch(bytes, position, end, searchDepth, hashHeads, previousPositions);
     insertPosition(position);
     if (match === null) {
@@ -512,7 +514,7 @@ function compressKafkaLz4Block(
     }
 
     const matchEnd = position + bestLength;
-    for (let skipped = position + 1; skipped < matchEnd && skipped + 4 < end - 5; skipped += 1) {
+    for (let skipped = position + 1; skipped < matchEnd && skipped + 12 <= end; skipped += 1) {
       insertPosition(skipped);
     }
     position = matchEnd;

@@ -44,6 +44,8 @@ export interface KafkaStreamsSourceBranchProcessingOptions {
   readonly isBranchTaskActive: (branch: KafkaStreamsTopologyBranch, partition: number) => boolean;
   readonly taskMetrics: KafkaStreamsTaskMetricsRuntime;
   readonly outputBatches: Map<string, KafkaStreamsWindowJoinBatch>;
+  readonly onDeserializationError?: (cause: unknown, source: KafkaConsumerRecord) => 'CONTINUE' | 'FAIL';
+  readonly onRecordDeserialized?: () => void;
 }
 
 export class KafkaStreamsTopologyExecutor {
@@ -68,14 +70,9 @@ export class KafkaStreamsTopologyExecutor {
     branchResults: Map<object, readonly number[]>,
     outputBatches: Map<string, KafkaStreamsWindowJoinBatch>,
     threadIndex: number,
+    deserialized?: KafkaStreamsRecord<unknown, unknown>,
   ): Promise<readonly KafkaStreamsWindowJoinBatch[]> {
-    const messages: KafkaStreamsRecord<unknown, unknown>[] = [{
-      key: branch.sourceKeySerde.deserialize(source.key, source.headers),
-      value: branch.sourceValueSerde.deserialize(source.value, source.headers),
-      timestamp: source.timestamp,
-      headers: source.headers,
-      recordContext: context,
-    }];
+    const messages: KafkaStreamsRecord<unknown, unknown>[] = [deserialized ?? this.deserializeSource(branch, source, context)];
     return this.processBranchMessages(
       branch,
       messages,
@@ -89,10 +86,40 @@ export class KafkaStreamsTopologyExecutor {
     );
   }
 
+  private deserializeSource(
+    branch: KafkaStreamsTopologyBranch,
+    source: KafkaConsumerRecord,
+    context: KafkaStreamsRecordContext | null,
+  ): KafkaStreamsRecord<unknown, unknown> {
+    return {
+      key: branch.sourceKeySerde.deserialize(source.key, source.headers),
+      value: branch.sourceValueSerde.deserialize(source.value, source.headers),
+      timestamp: source.timestamp,
+      headers: source.headers,
+      recordContext: context,
+    };
+  }
+
   async processSourceBranches(options: KafkaStreamsSourceBranchProcessingOptions): Promise<void> {
     const { source, context, outputBatches } = options;
     const activeBranches = [...options.sourceBranches].filter((branch) =>
       options.isBranchTaskActive(branch, source.partition));
+    const deserialized = new Map<KafkaStreamsTopologyBranch, KafkaStreamsRecord<unknown, unknown>>();
+    try {
+      for (const branch of activeBranches) {
+        deserialized.set(branch, this.deserializeSource(branch, source, context));
+      }
+    } catch (cause) {
+      const response = options.onDeserializationError?.(cause, source) ?? 'FAIL';
+      if (response === 'CONTINUE') {
+        return;
+      }
+      if (response !== 'FAIL') {
+        throw new KafkaProtocolError('Kafka Streams deserialization exception handler returned an unsupported response');
+      }
+      throw cause;
+    }
+    options.onRecordDeserialized?.();
     const taskIds = new Set(activeBranches.map((branch) =>
       options.taskMetrics.taskIdForBranch(branch, source.partition)));
     for (const taskId of taskIds) {
@@ -117,6 +144,7 @@ export class KafkaStreamsTopologyExecutor {
           branchResults,
           outputBatches,
           options.threadIndex,
+          deserialized.get(branch),
         ));
         for (const output of outputs) {
           const batch = outputBatches.get(output.topic) ?? { topic: output.topic, messages: [] };

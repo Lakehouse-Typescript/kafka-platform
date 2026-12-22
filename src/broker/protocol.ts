@@ -439,11 +439,26 @@ export function encodeApiVersionsResponse(
   return encoder.toUint8Array();
 }
 
+function isLegacyAllTopicsMetadataRequest(apiVersion: number, body: Uint8Array): boolean {
+  // librdkafka leaves a four-byte zero count for an all-topics request in
+  // flexible versions. Accept that specific encoding before reading the flags.
+  return apiVersion >= 9 &&
+    body.length === (apiVersion <= 10 ? 8 : 7) &&
+    body[0] === 0 && body[1] === 0 && body[2] === 0 && body[3] === 0 &&
+    (body[4] === 0 || body[4] === 1) &&
+    (body[5] === 0 || body[5] === 1) &&
+    (apiVersion > 10 || body[6] === 0 || body[6] === 1) &&
+    body[body.length - 1] === 0;
+}
+
 export function decodeMetadataRequest(apiVersion: number, body: Uint8Array): KafkaMetadataRequest {
   if (!Number.isInteger(apiVersion) || apiVersion < 0 || apiVersion > 13) {
     throw new KafkaProtocolError(`Metadata request version ${apiVersion} is not supported`);
   }
   const flexible = apiVersion >= 9;
+  if (isLegacyAllTopicsMetadataRequest(apiVersion, body)) {
+    body = body.subarray(3);
+  }
   const decoder = new KafkaDecoder(body);
   const readString = (input: KafkaDecoder): string =>
     flexible ? input.readCompactString() : input.readString();

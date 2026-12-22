@@ -112,7 +112,7 @@ export function printKafkaServerHelp(): void {
     '  --log-message-timestamp-type <type> CreateTime or LogAppendTime (default: CreateTime)',
     '  --log-message-timestamp-before-max-ms <ms> Maximum producer timestamp age (default: Long.MAX_VALUE)',
     '  --log-message-timestamp-after-max-ms <ms> Maximum future producer timestamp (default: 3600000)',
-    '  --max-decompressed-message-bytes <bytes> Maximum decompressed record size (default: 2147483639)',
+    '  --max-decompressed-message-bytes <bytes> Maximum decompressed record size (default: 67108864)',
     '  --log-retention-check-interval-ms <number> Retention check interval',
     '  --log-append-sync-interval-ms <ms> Append sync batching delay (default: 1; set 0 to sync immediately)',
     '  --metadata-snapshot-max-record-bytes-between-snapshots <bytes> (default: 20971520)',

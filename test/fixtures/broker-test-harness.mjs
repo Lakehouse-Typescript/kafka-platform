@@ -1,10 +1,12 @@
 import { KafkaBrokerServer } from '../../dist/broker/server.js';
+import { kafkaProduceFailureHookTarget } from '../../dist/broker/produce-failure-hooks.js';
 
 export function createTestBrokerServer(options) {
   const broker = new KafkaBrokerServer(options);
   const components = [broker.apiDispatcher, broker.runtime];
   return new Proxy(broker, {
     get(target, property) {
+      if (property === kafkaProduceFailureHookTarget) {return target;}
       const descriptor = Reflect.getOwnPropertyDescriptor(target, property);
       if (descriptor?.configurable === false && 'value' in descriptor && descriptor.writable === false) {
         return descriptor.value;

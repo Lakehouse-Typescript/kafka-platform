@@ -384,7 +384,7 @@ export class KafkaKTable<Key, Value> {
       'KTABLE-SUPPRESS-STATE-STORE',
     );
     const storeName = bufferStore.name;
-    const suppressedStream = this.stream.processValues<Value>(
+    const suppressedStream = this.stream.processPreservingKeys<Value>(
       createKafkaStreamsSuppressionProcessor<Key, Value>({
         storeName,
         keySerde: inputStateStore.keySerde as KafkaStreamsSerde<Key>,

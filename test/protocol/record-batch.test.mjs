@@ -380,6 +380,21 @@ test('decompressed record limits apply to individual records across codecs', () 
   }
 });
 
+test('decompressed batch limits apply before parsing records across codecs', () => {
+  const original = batch();
+  const length = original.byteLength - 61;
+  for (const codec of [0, 1, 2, 3, 4]) {
+    const encoded = codec === 0 ? original : withCompression(original, codec);
+    assert.equal(decodeRecordSetWithPosition(encoded, { maxDecompressedBatchBytes: length }).records.length, 3);
+    assert.throws(() => decodeRecordSetWithPosition(encoded, { maxDecompressedBatchBytes: length - 1 }),
+      /decompressed (size )?limit|decompressed size limit/u);
+  }
+  for (const limit of [0, -1, 1.5, NaN, Infinity, 2_147_483_640]) {
+    assert.throws(() => decodeRecordSetWithPosition(original, { maxDecompressedBatchBytes: limit }),
+      /maximum decompressed batch size must be a positive INT32/u);
+  }
+});
+
 test('unsupported codecs and compression failures preserve the error context', () => {
   const payload = Uint8Array.of(1, 2, 3);
   assert.throws(() => compressRecords(99, payload), /unsupported compression codec 99/u);

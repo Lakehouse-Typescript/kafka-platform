@@ -1,6 +1,6 @@
 import { clusterAuthorizationFailed, electionNotNeeded, eligibleLeadersNotAvailable, fencedLeaderEpoch, ineligibleReplica, invalidReplicaAssignment, invalidReplicationFactor, invalidRequest, newLeaderElected, noReassignmentInProgress, notController, notLeaderOrFollower, preferredLeaderNotAvailable, staleBrokerEpoch, unknownTopicId, unknownTopicOrPartition } from '../protocol/error-codes.js';
 import { KafkaProtocolError } from '../errors.js';
-import type { KafkaLogManager, KafkaPartitionChangeRequest } from '../storage/log-manager.js';
+import type { KafkaLogManager, KafkaPartitionChangeRequest, KafkaPartitionChangeResult } from '../storage/log-manager.js';
 import type { KafkaPartitionRecord } from '../protocol/metadata-record.js';
 import { encodeAlterPartitionResponseV2, type KafkaAlterPartitionRequest, type KafkaAlterPartitionResponse } from './alter-partition-protocol.js';
 import { decodeElectLeadersRequest, encodeElectLeadersResponse, preferredLeaderElection, uncleanLeaderElection, type KafkaElectLeadersPartitionResult, type KafkaElectLeadersTopicPartitions } from '../protocol/elect-leaders.js';
@@ -8,7 +8,23 @@ import { decodeAlterPartitionReassignmentsRequest, decodeListPartitionReassignme
 import { metadataCommitResultErrorCode, metadataCommitResultErrorMessage, sameReplicaSet, completePartitionReassignment, alterPartitionResult, alterPartitionCommitResult } from './controller-helpers.js';
 import { KafkaRaftControllerQuorumApi } from './controller-quorum-api.js';
 
+type KafkaAlterPartitionPartitionResponse = KafkaAlterPartitionResponse['topics'][number]['partitions'][number];
+const MAX_ALTER_PARTITION_COMMIT_BATCH_SIZE = 64;
+
+interface PendingAlterPartitionCommit {
+  readonly key: string;
+  readonly logManager: KafkaLogManager;
+  readonly request: KafkaPartitionChangeRequest;
+  readonly partitionIndex: number;
+  readonly leaderChanged: boolean;
+  readonly resolve: (response: KafkaAlterPartitionPartitionResponse) => void;
+  readonly reject: (cause: unknown) => void;
+}
+
 export class KafkaRaftControllerPartitionApi extends KafkaRaftControllerQuorumApi {
+  private readonly pendingAlterPartitionCommits: PendingAlterPartitionCommit[] = [];
+  private alterPartitionCommitFlushTimer: ReturnType<typeof setTimeout> | undefined;
+
   async handleAlterPartitionRequestV2(request: KafkaAlterPartitionRequest): Promise<Uint8Array> {
     return this.handleAlterPartitionRequest(2, request);
   }
@@ -116,7 +132,7 @@ export class KafkaRaftControllerPartitionApi extends KafkaRaftControllerQuorumAp
     partition: KafkaAlterPartitionRequest['topics'][number]['partitions'][number],
     current: KafkaPartitionRecord,
     logManager: KafkaLogManager,
-  ): Promise<KafkaAlterPartitionResponse['topics'][number]['partitions'][number]> {
+  ): Promise<KafkaAlterPartitionPartitionResponse> {
     const completion = completePartitionReassignment(
       current.replicas,
       current.addingReplicas,
@@ -132,25 +148,93 @@ export class KafkaRaftControllerPartitionApi extends KafkaRaftControllerQuorumAp
     const nextIsr = completion?.isr ?? partition.newIsr;
     const nextLeader = this.alterPartitionNextLeader(current, completion, nextIsr);
     const leaderChanged = nextLeader !== current.leader;
-    const result = await logManager.commitPartitionChange({
-      topicId,
-      partitionId: partition.partitionIndex,
-      expectedLeaderEpoch: partition.leaderEpoch,
-      expectedPartitionEpoch: partition.partitionEpoch,
-      isr: nextIsr,
-      ...(recoveryStateChanged ? { leaderRecoveryState: partition.leaderRecoveryState } : {}),
-      ...(completion === undefined ? {} : {
-        replicas: completion.replicas,
-        addingReplicas: [],
-        removingReplicas: [],
-      }),
-      ...(leaderChanged ? { leader: nextLeader } : {}),
-      timeoutMs: 5_000,
+    return this.queueAlterPartitionCommit({
+      key: `${topicId}:${partition.partitionIndex}`,
+      logManager,
+      request: {
+        topicId,
+        partitionId: partition.partitionIndex,
+        expectedLeaderEpoch: partition.leaderEpoch,
+        expectedPartitionEpoch: partition.partitionEpoch,
+        isr: nextIsr,
+        ...(recoveryStateChanged ? { leaderRecoveryState: partition.leaderRecoveryState } : {}),
+        ...(completion === undefined ? {} : {
+          replicas: completion.replicas,
+          addingReplicas: [],
+          removingReplicas: [],
+        }),
+        ...(leaderChanged ? { leader: nextLeader } : {}),
+      },
+      partitionIndex: partition.partitionIndex,
+      leaderChanged,
     });
-    const response = alterPartitionCommitResult(partition.partitionIndex, result);
-    return leaderChanged && result.status === 'updated'
-      ? { ...response, errorCode: newLeaderElected }
-      : response;
+  }
+
+  private queueAlterPartitionCommit(
+    pending: Omit<PendingAlterPartitionCommit, 'resolve' | 'reject'>,
+  ): Promise<KafkaAlterPartitionPartitionResponse> {
+    const promise = new Promise<KafkaAlterPartitionPartitionResponse>((resolve, reject) => {
+      this.pendingAlterPartitionCommits.push({ ...pending, resolve, reject });
+    });
+    if (this.alterPartitionCommitFlushTimer === undefined) {
+      this.alterPartitionCommitFlushTimer = setTimeout(() => {
+        this.alterPartitionCommitFlushTimer = undefined;
+        void this.flushAlterPartitionCommits();
+      }, 5);
+    }
+    return promise;
+  }
+
+  private async flushAlterPartitionCommits(): Promise<void> {
+    const pending = this.pendingAlterPartitionCommits.splice(0);
+    const byLogManager = new Map<KafkaLogManager, PendingAlterPartitionCommit[]>();
+    for (const item of pending) {
+      const group = byLogManager.get(item.logManager) ?? [];
+      group.push(item);
+      byLogManager.set(item.logManager, group);
+    }
+
+    await Promise.all([...byLogManager].map(async ([logManager, requests]) => {
+      let remaining = requests;
+      while (remaining.length > 0) {
+        const seen = new Set<string>();
+        const batch: PendingAlterPartitionCommit[] = [];
+        const deferred: PendingAlterPartitionCommit[] = [];
+        for (const item of remaining) {
+          if (seen.has(item.key) || batch.length >= MAX_ALTER_PARTITION_COMMIT_BATCH_SIZE) {
+            deferred.push(item);
+          } else {
+            seen.add(item.key);
+            batch.push(item);
+          }
+        }
+
+        let results: readonly KafkaPartitionChangeResult[];
+        try {
+          results = batch.length === 1
+            ? [await logManager.commitPartitionChange({ ...batch[0]!.request, timeoutMs: 5_000 })]
+            : await logManager.commitPartitionChanges(batch.map(({ request: change }) => change), { timeoutMs: 5_000 });
+        } catch (cause: unknown) {
+          for (const item of [...batch, ...deferred]) {
+            item.reject(cause);
+          }
+          return;
+        }
+
+        for (const [index, item] of batch.entries()) {
+          const result = results[index];
+          if (!result) {
+            item.reject(new KafkaProtocolError(`Kafka ISR update ${item.partitionIndex} did not return a commit result`));
+            continue;
+          }
+          const response = alterPartitionCommitResult(item.partitionIndex, result);
+          item.resolve(item.leaderChanged && result.status === 'updated'
+            ? { ...response, errorCode: newLeaderElected }
+            : response);
+        }
+        remaining = deferred;
+      }
+    }));
   }
 
   private alterPartitionNextLeader(

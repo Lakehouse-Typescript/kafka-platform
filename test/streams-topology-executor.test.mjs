@@ -5,11 +5,13 @@ import { join } from 'node:path';
 import test from 'node:test';
 import {
   KafkaStreamsBuilder, KafkaStreamsJoinWindows, KafkaStreamsTimeWindows,
+  KafkaStreamsSuppressed, KafkaStreamsSuppressionBufferConfig,
   kafkaStreamsLongSerde, kafkaStreamsStringSerde as serde,
 } from '../dist/streams/index.js';
 import { KafkaStreamsGlobalStoreRuntime } from '../dist/streams/streams-global-store-runtime.js';
 import { createKafkaStreamsProcessorBindings, KafkaStreamsProcessorRuntime } from '../dist/streams/streams-processor-runtime.js';
 import { KafkaStreamsRestoreListenerRuntime } from '../dist/streams/streams-restore-listener-runtime.js';
+import { configureKafkaStreamsStateStores } from '../dist/streams/streams-runtime-validation.js';
 import { KafkaStreamsTopologyExecutor } from '../dist/streams/streams-topology-executor.js';
 import { KafkaStreamsWindowJoinProcessor } from '../dist/streams/streams-window-join-runtime.js';
 
@@ -131,7 +133,7 @@ test('state-only tables update their changelog and shared aggregate branches upd
   const shared = builder.stream('shared', strings).groupByKey().count({ storeName: 'shared-counts' });
   shared.toStream().to('first');
   shared.toStream().to('second');
-  const { process, stateValues } = createExecutor(t, builder.build());
+  const { process, stateValues } = createExecutor(t, configureKafkaStreamsStateStores(builder.build(), 'DEFAULT'));
 
   const first = await process('state-only', 'key', 'value', 1n);
   const second = await process('state-only', 'key', 'value', 2n);
@@ -143,6 +145,76 @@ test('state-only tables update their changelog and shared aggregate branches upd
   assert.equal(kafkaStreamsLongSerde.deserialize(outputs.get('first').messages[0].value), 1n);
   assert.equal(kafkaStreamsLongSerde.deserialize(outputs.get('second').messages[0].value), 1n);
   assert.equal(outputs.get('app-shared-counts-changelog').messages.length, 1);
+  const next = await process('shared', 'key', 'value', 4n);
+  assert.equal(kafkaStreamsLongSerde.deserialize(next.get('first').messages[0].value), 2n);
+  assert.equal(kafkaStreamsLongSerde.deserialize(next.get('second').messages[0].value), 2n);
+});
+
+test('suppression forwards the stored key when a later record advances time', async (t) => {
+  const builder = new KafkaStreamsBuilder();
+  builder.table('orders', { keySerde: serde, valueSerde: serde, storeName: 'orders' })
+    .suppress(KafkaStreamsSuppressed.untilTimeLimit(10, KafkaStreamsSuppressionBufferConfig.unbounded()))
+    .toStream().to('output');
+  const topology = configureKafkaStreamsStateStores(builder.build(), 'DEFAULT');
+  const bindings = createKafkaStreamsProcessorBindings(topology, (name) => name);
+  const stateValues = new Map();
+  for (const { operation } of bindings) {
+    for (const store of [...operation.stateStores, ...operation.streamTimeStores]) {
+      stateValues.set(store.name, new Map([[0, new Map()]]));
+    }
+  }
+  const runtime = new KafkaStreamsProcessorRuntime('app', stateValues, bindings, undefined, {},
+    '/tmp', {}, {}, () => true, { recordTaskPunctuation() {} });
+  t.after(() => runtime.close());
+  const assignment = [{ topic: 'orders', partition: 0 }];
+  const outputBatches = new Map();
+  await runtime.syncAssignment(assignment);
+  await runtime.initializeAssigned(assignment, outputBatches);
+  const executor = new KafkaStreamsTopologyExecutor({
+    applicationId: 'app', topology, stateValues, processorRuntime: runtime,
+    stateStorePositionTracker: { advance() {} }, globalStoreRuntime: {}, windowJoinProcessor: {},
+    repartitionTopics: [], repartitionPartitionCounts: new Map(), physicalTopicName: (name) => name,
+    sinkPartitionCount: async () => 1, isInternalTopic: () => false,
+  });
+  const taskMetrics = {
+    taskIdForBranch: () => '0_0', recordSourceNodeProcess() {}, recordTaskRecordLateness() {},
+    measureTaskRecord: (_thread, _ids, run) => run((_id, process) => process()),
+  };
+  for (const [offset, key, timestamp] of [[0n, 'first', 1n], [1n, 'clock', 11n]]) {
+    runtime.advanceStreamTime('orders', 0, timestamp, outputBatches);
+    await executor.processSourceBranches({
+      source: { ...assignment[0], offset, leaderEpoch: 1, timestamp,
+        key: Buffer.from(key), value: Buffer.from('value'), headers: [] },
+      sourceBranches: new Set(topology.branches.filter(({ sourceTopics }) => sourceTopics.includes('orders'))),
+      context: { ...assignment[0], offset, leaderEpoch: 1 },
+      threadIndex: 0, assignment, isBranchTaskActive: () => true, taskMetrics, outputBatches,
+    });
+  }
+  const output = outputBatches.get('output').messages;
+  assert.deepEqual(output.map(({ key, value }) => [Buffer.from(key).toString(), Buffer.from(value).toString()]),
+    [['first', 'value']]);
+});
+
+test('deserialization failures can be skipped before any branch processes the record', async () => {
+  const failure = new Error('invalid value');
+  const valid = { sourceKeySerde: serde, sourceValueSerde: serde };
+  const invalid = { sourceKeySerde: serde, sourceValueSerde: { deserialize() { throw failure; } } };
+  const source = { topic: 'orders', partition: 0, offset: 1n, leaderEpoch: 0, timestamp: 1n,
+    key: Buffer.from('key'), value: Buffer.from('bad'), headers: [] };
+  const executor = new KafkaStreamsTopologyExecutor({});
+  let processed = false;
+  executor.processBranch = async () => {processed = true; return [];};
+  const options = { source, sourceBranches: new Set([valid, invalid]), context: null,
+    isBranchTaskActive: () => true, onRecordDeserialized: () => {processed = true;} };
+  await assert.rejects(executor.processSourceBranches(options), (error) => error === failure);
+  await executor.processSourceBranches({ ...options, onDeserializationError: (error, record) => {
+    assert.equal(error, failure);
+    assert.equal(record, source);
+    return 'CONTINUE';
+  } });
+  assert.equal(processed, false);
+  await assert.rejects(executor.processSourceBranches({ ...options, onDeserializationError: () => 'invalid' }),
+    /unsupported response/u);
 });
 
 test('table and global joins route updates through source branches and sinks', async (t) => {

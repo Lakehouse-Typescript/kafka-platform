@@ -1,6 +1,13 @@
 import { type FileHandle, type KafkaMetadataRecord, KafkaPartitionLog, KafkaProtocolError, compareOrderedScalars, compareScramCredentialKeys, decodeKafkaMetadataRecord, decodeKafkaMetadataSnapshotFile, decodeKafkaVotersRecord, decodeRecordSetWithPosition, defaultLogSegmentDeleteDelayMs, defaultLogSegmentJitterMs, defaultLogSegmentMs, defaultMetadataSnapshotMaxIntervalMs, defaultMetadataSnapshotMaxRecordBytesBetweenSnapshots, defaultReplicaHighWatermarkCheckpointIntervalMs, dirname, encodeKafkaMetadataSnapshotBatches, join, kafkaVotersControlRecordType, legacyMetadataFile, open, randomBytes, readKafkaControlRecordType, readdir, rename, unlink } from './log-manager-internal.js';
 import type { KafkaDecodedRecord } from '../protocol/record-batch.js';
+import { emitKafkaLog } from '../observability.js';
 import { KafkaLogManagerTopic } from './log-manager-topic.js';
+
+function isSnapshotSpaceError(cause: unknown): boolean {
+  const error = cause instanceof Error && cause.cause !== undefined ? cause.cause : cause;
+  return typeof error === 'object' && error !== null && 'code' in error &&
+    (error.code === 'ENOSPC' || error.code === 'EDQUOT');
+}
 
 export abstract class KafkaLogManagerRecovery extends KafkaLogManagerTopic {
     /** @internal */
@@ -81,6 +88,9 @@ export abstract class KafkaLogManagerRecovery extends KafkaLogManagerTopic {
     /** @internal */
   protected override async createMetadataSnapshotIfNeeded(): Promise<boolean> {
     this.assertOpen();
+    if (Date.now() < this.metadataSnapshotRetryAfter) {
+      return false;
+    }
     const metadataLog = this.metadataLog;
     if (!metadataLog || metadataLog.logEndOffset === 0n ||
       metadataLog.logEndOffset !== this.metadataLogHighWatermarkValue ||
@@ -116,7 +126,23 @@ export abstract class KafkaLogManagerRecovery extends KafkaLogManagerTopic {
       maxBatchBytes: this.options.maxBatchBytes,
     });
     const path = this.metadataSnapshotPath(endOffset, epoch);
-    const sizeBytes = await this.writeMetadataSnapshot(path, batches);
+    let sizeBytes: bigint;
+    try {
+      sizeBytes = await this.writeMetadataSnapshot(path, batches);
+    } catch (cause) {
+      if (!isSnapshotSpaceError(cause)) {
+        throw cause;
+      }
+      this.metadataSnapshotRetryAfter = Date.now() + 30_000;
+      emitKafkaLog(this.options.onLog, {
+        level: 'warn',
+        component: 'storage',
+        message: 'Kafka metadata snapshot ran out of disk space and will be retried',
+        cause,
+      });
+      return false;
+    }
+    this.metadataSnapshotRetryAfter = 0;
     this.metadataSnapshotValue = {
       endOffset,
       epoch,

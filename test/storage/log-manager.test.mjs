@@ -588,6 +588,39 @@ test('log manager validates partition changes and reports missing, stale, update
     id === topicId && partitionId === 0)?.leaderRecoveryState, 0);
 });
 
+test('ISR-only partition commits skip local partition reconciliation', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'kafka-isr-partition-reconcile-'));
+  const manager = await openManager(root);
+  t.after(async () => {
+    await manager.close();
+    await rm(root, { recursive: true, force: true });
+  });
+  await manager.createTopicIfAbsent('isr-reconcile', 1, 100);
+  const topicId = manager.getTopicId('isr-reconcile');
+  assert.ok(topicId);
+  const current = manager.getPartitionRecord(topicId, 0);
+  assert.ok(current);
+  const openPartitions = manager.openLocalTopicPartitions;
+  let opens = 0;
+  manager.openLocalTopicPartitions = async function () {
+    opens += 1;
+    return openPartitions.call(this);
+  };
+  try {
+    const result = await manager.commitPartitionChange({
+      topicId,
+      partitionId: 0,
+      expectedLeaderEpoch: current.leaderEpoch,
+      expectedPartitionEpoch: current.partitionEpoch,
+      isr: current.isr,
+    });
+    assert.equal(result.status, 'updated');
+    assert.equal(opens, 0);
+  } finally {
+    manager.openLocalTopicPartitions = openPartitions;
+  }
+});
+
 test('log manager resets replica logs and restores redirects after a rejected reset', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'kafka-log-manager-replica-reset-'));
   const manager = await openManager(root);

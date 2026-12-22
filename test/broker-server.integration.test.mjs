@@ -1283,14 +1283,16 @@ test('broker quota throttle wait handles an abort during listener registration',
   const { broker } = await startBroker(t);
   const originalAbortController = globalThis.AbortController;
   const originalRecordRequestTime = broker.clientQuotaManager.recordRequestTime;
-  let abortReads = 0;
+  let aborted = false;
+  let listenerRegistered = false;
   let abortListener;
   const signal = {
     get aborted() {
-      abortReads += 1;
-      return abortReads >= 6;
+      return aborted;
     },
     addEventListener(_type, listener) {
+      listenerRegistered = true;
+      aborted = true;
       abortListener = listener;
     },
     removeEventListener(_type, listener) {
@@ -1302,6 +1304,7 @@ test('broker quota throttle wait handles an abort during listener registration',
   globalThis.AbortController = class {
     signal = signal;
     abort() {
+      aborted = true;
       abortListener?.();
     }
   };
@@ -1341,7 +1344,8 @@ test('broker quota throttle wait handles an abort during listener registration',
     }
     assert.equal(socket.writes, 1);
     await Promise.all(broker.requestTasks);
-    assert.ok(abortReads >= 6);
+    assert.equal(listenerRegistered, true);
+    assert.equal(aborted, true);
   } finally {
     socket.emit('close');
     broker.clientQuotaManager.recordRequestTime = originalRecordRequestTime;
@@ -2100,7 +2104,7 @@ test('broker routes transaction markers across coordinator, local, and remote ou
   const partitionMetadata = new Map();
   const logManager = {
     getTopic(name) {
-      return name === '__transaction_state' ? transactionState : undefined;
+      return name === '__transaction_state' ? transactionState : partitionMetadata.get(name);
     },
     getTopicPartitionMetadata(name) {
       return name === '__transaction_state' ? coordinatorMetadata : partitionMetadata.get(name) ?? [];
@@ -2155,11 +2159,15 @@ test('broker routes transaction markers across coordinator, local, and remote ou
       (error) => error instanceof KafkaProduceError && error.errorCode === 15);
     coordinatorMetadata = [{ leaderId: 1, leaderEpoch: 5 }];
 
-    await assert.rejects(broker.writeTransactionMarkers(logManager, {
+    await broker.writeTransactionMarkers(logManager, {
       ...request,
       partitions: [{ topic: 'missing-route-orders', partition: 0 }],
-    }), (error) => error instanceof KafkaProduceError && error.errorCode === 3);
+    });
     partitionMetadata.set('unavailable-route-orders', [{ leaderId: -1, leaderEpoch: 1 }]);
+    await assert.rejects(broker.writeTransactionMarkers(logManager, {
+      ...request,
+      partitions: [{ topic: 'unavailable-route-orders', partition: 1 }],
+    }), (error) => error instanceof KafkaProduceError && error.errorCode === 3);
     await assert.rejects(broker.writeTransactionMarkers(logManager, {
       ...request,
       partitions: [{ topic: 'unavailable-route-orders', partition: 0 }],
@@ -3869,6 +3877,37 @@ test('the broker accepts legacy transactional produce for an active partition', 
     'User:legacy-produce', '127.0.0.1', 'legacy-produce', { throttleTimeMs: 0, awaitedWaitMs: 0 });
   assert.equal(decodeProduceResponse(9, response).topics[0].partitions[0].errorCode, 0);
   await producer.commitTransaction();
+});
+
+test('a deleted topic does not block transaction completion or reuse after restart', { timeout: 60_000 }, async (t) => {
+  const { broker, client, createClient } = await startBroker(t);
+  await client.connect();
+  const topics = ['transaction-deleted', 'transaction-retained'];
+  const created = await client.createTopics({
+    topics: topics.map((name) => ({ name, numPartitions: 1, replicationFactor: 1 })),
+  });
+  assert.deepEqual(created.topics.map(({ errorCode }) => errorCode), [0, 0]);
+  const producer = createClient({ transactionalId: 'deleted-topic-transaction' });
+  await producer.connect();
+  producer.beginTransaction();
+  for (const topic of topics) {
+    await producer.send({ topic, messages: [{ partition: 0, value: 'before' }] });
+  }
+  const deleted = await client.deleteTopics({ topics: [topics[0]] });
+  assert.equal(deleted.topics[0]?.errorCode, 0);
+  await producer.commitTransaction();
+  producer.disconnect();
+  client.disconnect();
+  await broker.close();
+
+  const address = await broker.start();
+  const resumed = createClient({
+    brokers: [`${address.host}:${address.port}`], transactionalId: 'deleted-topic-transaction',
+  });
+  await resumed.connect();
+  resumed.beginTransaction();
+  await resumed.send({ topic: topics[1], messages: [{ partition: 0, value: 'after' }] });
+  await resumed.commitTransaction();
 });
 
 test('single-node broker commits and aborts transactions for read-committed consumers', async (t) => {

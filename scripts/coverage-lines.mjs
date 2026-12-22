@@ -154,7 +154,6 @@ if (interop) {
     'kafka4-broker.integration.mjs',
     'kafka-connect.integration.mjs',
     'java-streams.integration.mjs',
-    'confluent-schema-registry.integration.mjs',
   ].map((file) => join(root, 'test/compat', file)));
   if (process.env.KAFKA_TEST_BROKER) {
     integrationTests.push(...['kafka4.integration.mjs', 'typescript-streams.integration.mjs']

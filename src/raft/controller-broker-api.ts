@@ -245,7 +245,7 @@ export class KafkaRaftControllerBrokerApi extends KafkaRaftControllerState {
         const lastContactAt = this.brokerLastContactAt.get(request.brokerId);
         const sessionIsActive = lastContactAt !== undefined &&
           Math.max(0, Date.now() - lastContactAt) < brokerSessionTimeoutMs;
-        if (existing && !sameIncarnation && sessionIsActive && !existing.inControlledShutdown) {
+        if (existing && !sameIncarnation && sessionIsActive && !existing.fenced && !existing.inControlledShutdown) {
           return failure(duplicateBrokerRegistration);
         }
         const brokerEpoch = sameIncarnation && existing ? existing.brokerEpoch : 0n;

@@ -28,7 +28,7 @@ type LogStartOffsetLowWatermark = (
   logManager: KafkaLogManager,
 ) => bigint;
 
-const MAX_CONCURRENT_IN_SYNC_REPLICA_REFRESHES = 8;
+const MAX_CONCURRENT_IN_SYNC_REPLICA_REFRESHES = 32;
 
 interface PendingInSyncReplicaRefresh {
   readonly key: string;

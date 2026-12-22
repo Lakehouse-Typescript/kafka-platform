@@ -296,6 +296,7 @@ export class PartitionLogRecovery extends PartitionLogRuntime {
         batch.coordinatorEpoch,
       );
       this.producerStates.set(batch.producerId, state);
+      this.recordProducerAppend(batch.producerId, batch.endOffset);
     }
     if (batch.endOffset > this.stateSnapshotOffset) {
       this.recordLeaderEpoch(this.leaderEpochEndOffsets, batch);
@@ -812,9 +813,13 @@ export class PartitionLogRecovery extends PartitionLogRuntime {
     this.batches.pushMany(appendedBatches);
     this.applyPlannedProducerStates(plan.plannedProducerStates);
     const previousTransactionCount = this.ongoingTransactions.size;
+    const appendTimeMs = BigInt(Date.now());
     for (const batch of appendedBatches) {
       this.applyTransactionBatch(batch);
       this.recordLeaderEpoch(this.leaderEpochEndOffsets, batch);
+      if (batch.producerId >= 0n) {
+        this.recordProducerAppend(batch.producerId, batch.endOffset, appendTimeMs);
+      }
     }
     this.notePlannedProducerExpirations(plan.plannedProducerStates);
     this.nextOffsetValue = plan.nextOffset;
@@ -849,7 +854,7 @@ export class PartitionLogRecovery extends PartitionLogRuntime {
     for (const producerId of plannedProducerStates.keys()) {
       const state = this.producerStates.get(producerId);
       if (state) {
-        this.noteProducerStateExpiration(producerId, state);
+        this.noteProducerStateExpiration(producerId);
       }
     }
   }
@@ -1004,6 +1009,7 @@ export class PartitionLogRecovery extends PartitionLogRuntime {
   /** @internal */
   protected rebuildProducerStates(): void {
     this.invalidateProducerStateExpirationIndex();
+    this.resetProducerAppendTimes();
     this.producerStates.clear();
     for (const [producerId, state] of this.producerStateBase) {
       this.producerStates.set(producerId, state);
@@ -1025,6 +1031,7 @@ export class PartitionLogRecovery extends PartitionLogRuntime {
           batch.coordinatorEpoch,
         );
         this.producerStates.set(batch.producerId, state);
+        this.recordProducerAppend(batch.producerId, batch.endOffset);
       }
       if (batch.endOffset > this.stateSnapshotOffset) {
         this.recordLeaderEpoch(this.leaderEpochEndOffsets, batch);

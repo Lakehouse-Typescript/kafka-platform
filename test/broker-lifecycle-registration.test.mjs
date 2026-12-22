@@ -97,7 +97,7 @@ test('controlled shutdown retries, honors stale epochs and completes after its d
     });
     lifecycle.brokerEpochValue = 42n;
     lifecycle.setBrokerFenced(false);
-    await lifecycle.stopBrokerLifecycle({}, {}, true, () => {started += 1;});
+    await lifecycle.stopBrokerLifecycle({ getConfiguredBrokerIds: () => [1, 2] }, {}, true, () => {started += 1;});
     assert.equal(started, 1);
     assert.equal(lifecycle.brokerEpochValue, undefined);
     assert.equal(lifecycle.brokerFenced, true);
@@ -107,6 +107,37 @@ test('controlled shutdown retries, honors stale epochs and completes after its d
     ]);
   }
   assert.deepEqual(delays, [2_000, 2_000, 2_000]);
+});
+
+test('controlled shutdown reserves time for the remaining close steps', async (t) => {
+  let now = 0;
+  t.mock.method(Date, 'now', () => now);
+  const nativeTimeout = globalThis.setTimeout;
+  t.mock.method(globalThis, 'setTimeout', (callback, _delay, ...args) =>
+    nativeTimeout(callback, 0, ...args));
+  const requests = [];
+  const lifecycle = new KafkaBrokerLifecycleManager({ ...registrationContext(),
+    onFenced: () => {},
+    sendHeartbeat: async (_logs, _controller, wantFence) => {
+      requests.push(wantFence);
+      if (!wantFence) {now += 2_500;}
+      return { shouldShutDown: false };
+    },
+  });
+  lifecycle.brokerEpochValue = 42n;
+  await lifecycle.stopBrokerLifecycle({ getConfiguredBrokerIds: () => [1, 2] }, {}, true);
+  assert.deepEqual(requests, [false, false, false, false, true]);
+  assert.equal(now, 10_000);
+});
+
+test('a single broker can shut down without waiting for a leadership transfer', async () => {
+  const requests = [];
+  const lifecycle = new KafkaBrokerLifecycleManager({ ...registrationContext(), onFenced: () => {},
+    sendHeartbeat: async (_logs, _controller, wantFence) => {requests.push(wantFence);},
+  });
+  lifecycle.brokerEpochValue = 42n;
+  await lifecycle.stopBrokerLifecycle({ getConfiguredBrokerIds: () => [1] }, {}, true);
+  assert.deepEqual(requests, [true]);
 });
 
 test('broker heartbeats follow controller changes and preserve terminal errors', async (t) => {

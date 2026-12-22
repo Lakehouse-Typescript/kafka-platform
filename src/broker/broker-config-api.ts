@@ -1,5 +1,6 @@
 import type { decodeIncrementalAlterConfigsRequest } from '../protocol/configs.js';
 import { kafkaConfigResourceTypes } from '../protocol/config-resources.js';
+import { defaultKafkaMaxDecompressedMessageBytes } from '../protocol/record-limits.js';
 import { kafkaAclOperations, kafkaAclResourceTypes } from './acl-authorizer.js';
 import { defaultReplicaHighWatermarkCheckpointIntervalMs } from '../storage/log-manager-internal.js';
 import {
@@ -160,7 +161,7 @@ const dynamicBrokerConfigDescriptors: ReadonlyMap<string, {
     configType: 3, readOnly: false,
   }],
   ['max.decompressed.message.bytes', {
-    value: '2147483639', documentation: 'The maximum decompressed size in bytes of a record accepted by the broker and its topics.',
+    value: String(defaultKafkaMaxDecompressedMessageBytes), documentation: 'The maximum decompressed size in bytes of a record accepted by the broker and its topics.',
     configType: 3, readOnly: false,
   }],
   ['min.insync.replicas', {

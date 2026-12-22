@@ -308,7 +308,7 @@ export class KafkaStreamsThreadRuntime {
       const pollStartedAtMs = Date.now();
       let records: readonly KafkaConsumerRecord[];
       try {
-        records = await consumer.poll({ signal });
+        records = await consumer.poll({ signal, timestampOrder: true });
       } catch (cause) {
         if (membership !== undefined && cause instanceof KafkaBrokerError && cause.errorCode === staleMemberEpoch) {
           // The next heartbeat can update membership while an OffsetFetch is in flight.

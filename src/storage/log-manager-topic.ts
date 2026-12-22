@@ -1,6 +1,7 @@
 import { type KafkaPartitionLog, KafkaProtocolError, type KafkaRemoveTopicRecord, type KafkaTopicCreationResult, type KafkaTopicDeletionResult, validateTopicName } from './log-manager-internal.js';
 import { KafkaLogManagerMetadataLog } from './log-manager-metadata-log.js';
 import { isKafkaTopicName } from '../utils/topic-name.js';
+import { emitKafkaLog } from '../observability.js';
 
 export abstract class KafkaLogManagerTopic extends KafkaLogManagerMetadataLog {
   override deleteTopic(
@@ -45,7 +46,6 @@ export abstract class KafkaLogManagerTopic extends KafkaLogManagerMetadataLog {
       const metadataEndOffset = this.metadataLogEndOffset;
       this.topicMetadataEndOffsets.set(topicName, metadataEndOffset);
       this.pendingTopicDeletes.set(topicId, { name: topicName, offset: metadataEndOffset, fileDeleteDelayMs });
-      await this.openLocalTopicPartitions();
       this.notifyRecordsAppended();
       this.scheduleCommittedTopicDeleteCleanup();
       return { status: 'pending', topicId, metadataEndOffset } as const;
@@ -58,7 +58,17 @@ export abstract class KafkaLogManagerTopic extends KafkaLogManagerMetadataLog {
       if (!await this.waitForMetadataHighWatermark(result.metadataEndOffset, timeoutMs)) {
         return { status: 'timeout', topicId: result.topicId };
       }
-      await this.cleanupCommittedTopicDeletes();
+      try {
+        await this.cleanupCommittedTopicDeletes();
+      } catch (cause) {
+        emitKafkaLog(this.options.onLog, {
+          level: 'warn',
+          component: 'storage',
+          message: 'Kafka topic deletion committed, but local cleanup needs a retry',
+          cause,
+        });
+        this.scheduleCommittedTopicDeleteCleanup();
+      }
       this.scheduleRetentionCleanup();
       return { status: 'deleted', topicId: result.topicId };
     });

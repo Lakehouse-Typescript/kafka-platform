@@ -36,13 +36,15 @@ import type { KafkaRequestQuotaContext } from './connection-manager.js';
 import type { KafkaLogManager, KafkaTopicPartitionMetadata } from '../storage/log-manager.js';
 import type { KafkaPartitionLog } from '../storage/partition-log.js';
 import type { KafkaTransactionManager } from '../storage/transaction-manager.js';
+import type { KafkaProduceFailurePoint } from './produce-failure-hooks.js';
+import { internalTopicNames } from './internal-topics.js';
 import { decodeRecordSetWithPosition, rewriteRecordSetCompression, rewriteRecordSetToLogAppendTime } from '../protocol/record-batch.js';
 import { defaultKafkaMaxDecompressedMessageBytes, maxKafkaDecompressedMessageBytes } from '../protocol/record-limits.js';
 import { isKafkaTopicName } from '../utils/topic-name.js';
 
 const producerIdDebug = debuglog('kafka:producer-id');
 const maxConcurrentProducePartitions = 16;
-export const internalOffsetsTopic = '__consumer_offsets';
+export { internalOffsetsTopic } from './internal-topics.js';
 
 export interface KafkaProduceApiHandlerContext {
   readonly nodeId: () => number;
@@ -89,6 +91,7 @@ export interface KafkaProduceApiHandlerContext {
     timeoutMs: number,
     signal: AbortSignal,
   ) => Promise<boolean>;
+  readonly afterProduceHighWatermark?: (point: KafkaProduceFailurePoint) => Promise<void>;
 }
 
 type KafkaProducePartitionInput = ReturnType<typeof decodeProduceRequest>['topics'][number]['partitions'][number];
@@ -314,12 +317,14 @@ function prepareProduceTimestamp(
   configs: ReadonlyMap<string, string>,
   now: bigint,
   maxDecompressedMessageBytes: number,
-): { readonly recordSet: Uint8Array; readonly logAppendTimeMs: bigint } {
+): { readonly recordSet: Uint8Array; readonly logAppendTimeMs: bigint; readonly offsetSpan: bigint } {
   const decoded = decodeRecordSetWithPosition(recordSet, {
     includeControlRecords: true,
     borrowRecordPayloads: true,
     maxDecompressedMessageBytes,
+    maxDecompressedBatchBytes: Math.max(defaultKafkaMaxDecompressedMessageBytes, maxDecompressedMessageBytes),
   });
+  const offsetSpan = decoded.batches.reduce((span, batch) => span + BigInt(batch.lastOffsetDelta) + 1n, 0n);
   const timestampType = configs.get('message.timestamp.type') ?? 'CreateTime';
   if (timestampType === 'LogAppendTime') {
     if (decoded.batches.some((batch) => !batch.isControlBatch && batch.usesLogAppendTime)) {
@@ -327,11 +332,12 @@ function prepareProduceTimestamp(
         `Kafka producer batches for topic ${topicName} cannot set the LogAppendTime attribute`);
     }
     if (!decoded.batches.some((batch) => !batch.isControlBatch)) {
-      return { recordSet, logAppendTimeMs: -1n };
+      return { recordSet, logAppendTimeMs: -1n, offsetSpan };
     }
     return {
       recordSet: rewriteRecordSetToLogAppendTime(recordSet, now),
       logAppendTimeMs: now,
+      offsetSpan,
     };
   }
   if (timestampType !== 'CreateTime') {
@@ -350,7 +356,7 @@ function prepareProduceTimestamp(
     throw new KafkaProduceError(invalidTimestamp,
       `Kafka record timestamp for topic ${topicName} is outside the configured broker time bounds`);
   }
-  return { recordSet, logAppendTimeMs: -1n };
+  return { recordSet, logAppendTimeMs: -1n, offsetSpan };
 }
 
 function topicMaxDecompressedMessageBytes(configs: ReadonlyMap<string, string>): number {
@@ -379,6 +385,20 @@ function topicCompressionLevels(configValues: ReadonlyMap<string, string>) {
     compressionLz4Level: Number(configValues.get('compression.lz4.level') ?? 9),
     compressionZstdLevel: Number(configValues.get('compression.zstd.level') ?? 3),
   };
+}
+
+async function runAfterProduceHighWatermarkHook(
+  context: KafkaProduceApiHandlerContext,
+  acknowledgements: number,
+  errorCode: number,
+  point: Omit<KafkaProduceFailurePoint, 'phase' | 'nodeId'>,
+): Promise<void> {
+  if (acknowledgements !== -1 || errorCode !== 0) {return;}
+  await context.afterProduceHighWatermark?.({
+    phase: 'after-high-watermark',
+    nodeId: context.nodeId(),
+    ...point,
+  });
 }
 
 async function producePartitionResponse(
@@ -496,7 +516,7 @@ async function producePartitionResponse(
         context,
         logManager,
         partitionLog,
-        partitionLog.logEndOffset,
+        baseOffset + timestampedRecordSet.offsetSpan,
         deadline,
         signal,
         quotaContext,
@@ -511,6 +531,14 @@ async function producePartitionResponse(
     } else if (!replicated) {
       errorCode = requestTimedOut;
     }
+    await runAfterProduceHighWatermarkHook(context, request.acks, errorCode, {
+      topic: topicName,
+      partition: requested.partitionIndex,
+      baseOffset,
+      logEndOffset: partitionLog.logEndOffset,
+      highWatermark: partitionLog.highWatermark,
+      signal,
+    });
     producerIdDebug(
       'Produce %s-%d acks=%d returned error %d base offset %s replicated=%s',
       topicName,
@@ -732,7 +760,7 @@ async function prepareProduceTopic(
     };
   }
   const topicId = logManager.getTopicId(topicName) ?? topic.topicId;
-  if (topicName === internalOffsetsTopic) {
+  if (internalTopicNames.has(topicName)) {
     return {
       kind: 'rejected',
       response: produceTopicFailureResponse(apiVersion, leaderIds, topicName, topicId, topic.partitions, invalidTopic),

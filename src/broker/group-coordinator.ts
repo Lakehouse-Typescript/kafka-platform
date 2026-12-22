@@ -16,7 +16,7 @@ import type { KafkaOffsetCommitTopicRequest, KafkaOffsetFetchTopicRequest, Kafka
 export type { KafkaOffsetCommitPartitionRequest, KafkaOffsetCommitTopicRequest, KafkaOffsetFetchTopicRequest } from './offset-coordinator.js';
 import type { ConsumerGroup, GroupMember, JoinGroupResponse, JoinWaiter, SyncGroupResponse, SyncWaiter } from './classic-group-coordinator.js';
 import { KafkaProtocolError } from '../errors.js';
-import { KafkaStreamsGroupCoordinator } from './streams-group-coordinator.js';
+import { KafkaStreamsGroupCoordinator, type StreamsTopicMutationAuthorization } from './streams-group-coordinator.js';
 import { KafkaGroupDeletionCoordinator } from './group-deletion-coordinator.js';
 import { KafkaGroupAdminCoordinator } from './group-admin-coordinator.js';
 import { ensureKafkaOffsetsTopic } from './group-coordinator-bootstrap.js';
@@ -671,8 +671,9 @@ static async open(
     request: KafkaStreamsGroupHeartbeatRequest,
     clientId: string,
     clientHost: string,
+    authorizeTopicMutation?: StreamsTopicMutationAuthorization,
   ): Promise<KafkaStreamsGroupHeartbeatResponse> {
-    return this.streamsGroupCoordinator.streamsGroupHeartbeat(apiVersion, request, clientId, clientHost);
+    return this.streamsGroupCoordinator.streamsGroupHeartbeat(apiVersion, request, clientId, clientHost, authorizeTopicMutation);
   }
 
   async streamsGroupTopologyDescriptionUpdate(

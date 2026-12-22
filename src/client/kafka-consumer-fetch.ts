@@ -7,6 +7,7 @@ import { appendFetchedBatchRecords, compareKafkaConsumerRecords, groupAssignedFe
 import type { AssignedFetchPartition, KafkaConsumerBrokerFetchResult, KafkaConsumerFetchRecordCursor, KafkaConsumerPartition, KafkaConsumerPollOptions, KafkaConsumerRecord, KafkaDecodedFetchPartitionResponse, KafkaDecodedRecordSet, NamedKafkaMetadataTopic } from './kafka-consumer-shared.js';
 import { KafkaConsumerOffsets } from './kafka-consumer-offsets.js';
 import { performance } from 'node:perf_hooks';
+import { setImmediate as yieldToEventLoop, setTimeout as waitForTimer } from 'node:timers/promises';
 
 interface KafkaConsumerFetchBatch extends KafkaConsumerBrokerFetchResult {
   readonly assignmentRevision: number;
@@ -22,7 +23,80 @@ interface BufferedKafkaConsumerPartitionFetch {
   readonly seekRevision: number;
 }
 
+function takeTimestampOrderedRecords(
+  partitions: readonly (readonly [string, BufferedKafkaConsumerPartitionFetch])[],
+  limit: number,
+  endOffsets: ReadonlyMap<string, bigint>,
+): KafkaConsumerRecord[] {
+  type Partition = (typeof partitions)[number];
+  const heap: Partition[] = [];
+  const head = ([, partition]: Partition): KafkaConsumerRecord => partition.records[partition.nextRecordIndex]!;
+  const compare = (left: Partition, right: Partition): number => {
+    const a = head(left);
+    const b = head(right);
+    if (a.timestamp !== b.timestamp) {
+      return a.timestamp < b.timestamp ? -1 : 1;
+    }
+    return compareKafkaConsumerRecords(a, b);
+  };
+  const push = (partition: Partition): void => {
+    let index = heap.length;
+    heap.push(partition);
+    while (index > 0) {
+      const parent = (index - 1) >>> 1;
+      if (compare(heap[parent]!, partition) <= 0) {
+        break;
+      }
+      heap[index] = heap[parent]!;
+      index = parent;
+    }
+    heap[index] = partition;
+  };
+  const pop = (): Partition => {
+    const first = heap[0]!;
+    const last = heap.pop()!;
+    if (heap.length > 0) {
+      let index = 0;
+      while (index * 2 + 1 < heap.length) {
+        let child = index * 2 + 1;
+        if (child + 1 < heap.length && compare(heap[child + 1]!, heap[child]!) < 0) {
+          child += 1;
+        }
+        if (compare(last, heap[child]!) <= 0) {
+          break;
+        }
+        heap[index] = heap[child]!;
+        index = child;
+      }
+      heap[index] = last;
+    }
+    return first;
+  };
+  for (const partition of partitions) {
+    push(partition);
+  }
+  const records: KafkaConsumerRecord[] = [];
+  while (heap.length > 0 && records.length < limit) {
+    const partition = pop();
+    const buffered = partition[1];
+    const record = head(partition);
+    records.push(record);
+    buffered.records[buffered.nextRecordIndex++] = undefined;
+    if (buffered.nextRecordIndex < buffered.records.length) {
+      push(partition);
+    } else if (heap.length > 0) {
+      const endOffset = endOffsets.get(partition[0]);
+      if (endOffset === undefined || (buffered.nextOffset ?? record.offset + 1n) < endOffset) {
+        // Fetch the next batch before comparing this partition with the other heads.
+        break;
+      }
+    }
+  }
+  return records;
+}
+
 const minimumBufferedRecordsBeforeCompaction = 1024;
+const maxUnassignedPollWaitMs = 100;
 
 interface PreferredReadReplica {
   readonly nodeId: number;
@@ -94,7 +168,7 @@ export abstract class KafkaConsumerFetch extends KafkaConsumerOffsets {
           }
         }
         await this.maybeAutoCommit(signal);
-        return await this.fetchAssignedPartitions(signal);
+        return await this.fetchAssignedPartitions(signal, options.timestampOrder === true);
       } finally {
         this.endPollActivity();
         const finishedAt = performance.now();
@@ -133,7 +207,7 @@ export abstract class KafkaConsumerFetch extends KafkaConsumerOffsets {
     return this.records();
   }
 
-  protected async fetchAssignedPartitions(signal?: AbortSignal): Promise<readonly KafkaConsumerRecord[]> {
+  protected async fetchAssignedPartitions(signal?: AbortSignal, timestampOrder = false): Promise<readonly KafkaConsumerRecord[]> {
     this.discardStalePartitionFetches();
     let batch: KafkaConsumerFetchBatch;
     try {
@@ -150,8 +224,25 @@ export abstract class KafkaConsumerFetch extends KafkaConsumerOffsets {
       );
       batch = await this.fetchAssignedPartitionsWithCurrentMetadata(signal);
     }
+    this.recordsFetchedCount += batch.records.length;
     this.bufferFetchedPartitions(batch);
-    return this.collectPolledRecords();
+    const records = this.collectPolledRecords(timestampOrder);
+    this.recordsDeliveredCount += records.length;
+    if (records.length === 0 && this.currentAssignment.every(({ topic, partition }) =>
+      this.pausedPartitions.has(partitionKey(topic, partition)))) {
+      try {
+        const waitMs = Math.min(this.fetchMaxWaitMs, maxUnassignedPollWaitMs);
+        if (waitMs === 0) {
+          await yieldToEventLoop(undefined, { signal });
+        } else {
+          await waitForTimer(waitMs, undefined, { signal });
+        }
+      } catch (cause) {
+        throwIfAborted(signal);
+        throw cause;
+      }
+    }
+    return records;
   }
 
   protected groupAssignedFetchPartitionsByBroker(
@@ -660,7 +751,7 @@ export abstract class KafkaConsumerFetch extends KafkaConsumerOffsets {
     }
   }
 
-  private collectPolledRecords(): readonly KafkaConsumerRecord[] {
+  private collectPolledRecords(timestampOrder = false): readonly KafkaConsumerRecord[] {
     const availablePartitions = [...this.pendingPartitionFetches.entries()]
       .filter(([key, buffered]) => !this.pausedPartitions.has(key) &&
         buffered.nextRecordIndex < buffered.records.length)
@@ -678,9 +769,15 @@ export abstract class KafkaConsumerFetch extends KafkaConsumerOffsets {
     let activeCount = partitionCount;
     let index = initialIndex;
     let previous = initialIndex === 0 ? partitionCount - 1 : initialIndex - 1;
-    const polledRecords: KafkaConsumerRecord[] = [];
+    let polledRecords: KafkaConsumerRecord[] = [];
+    if (timestampOrder && !this.hasUnfetchedTimestampHead()) {
+      polledRecords = takeTimestampOrderedRecords(availablePartitions, this.maxPollRecords, this.endOffsetsByPartition);
+    }
     const lastReturnedByPartition = new Map<string, KafkaConsumerRecord>();
-    while (polledRecords.length < this.maxPollRecords && activeCount > 0) {
+    for (const record of polledRecords) {
+      lastReturnedByPartition.set(partitionKey(record.topic, record.partition), record);
+    }
+    while (!timestampOrder && polledRecords.length < this.maxPollRecords && activeCount > 0) {
       const [key, buffered] = availablePartitions[index]!;
       const record = buffered.records[buffered.nextRecordIndex];
       if (record) {
@@ -702,7 +799,7 @@ export abstract class KafkaConsumerFetch extends KafkaConsumerOffsets {
     if (availableKeys.length > 0) {
       this.nextPollPartitionKey = availableKeys[cursor];
     }
-    const records = polledRecords.sort(compareKafkaConsumerRecords);
+    const records = timestampOrder ? polledRecords : polledRecords.sort(compareKafkaConsumerRecords);
     for (const [key, buffered] of this.pendingPartitionFetches) {
       const lastReturned = lastReturnedByPartition.get(key);
       if (buffered.nextRecordIndex < buffered.records.length) {
@@ -730,5 +827,22 @@ export abstract class KafkaConsumerFetch extends KafkaConsumerOffsets {
       this.pendingPartitionFetches.delete(key);
     }
     return records;
+  }
+
+  private hasUnfetchedTimestampHead(): boolean {
+    return this.currentAssignment.some(({ topic, partition }) => {
+      const key = partitionKey(topic, partition);
+      if (this.pausedPartitions.has(key)) {
+        return false;
+      }
+      const buffered = this.pendingPartitionFetches.get(key);
+      if (buffered && buffered.nextRecordIndex < buffered.records.length) {
+        return false;
+      }
+      const nextOffset = buffered?.nextOffset ?? this.positions.get(key);
+      const endOffset = this.endOffsetsByPartition.get(key);
+      // Fetch a lagging partition's head before comparing it with other partitions.
+      return nextOffset !== undefined && endOffset !== undefined && nextOffset < endOffset;
+    });
   }
 }

@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { metadataApiResponse } from '../dist/broker/metadata-api-handler.js';
+import { decodeMetadataRequest } from '../dist/broker/protocol.js';
 import { produceApiResponse } from '../dist/broker/produce-api-handler.js';
 import { snapshotProduceMessage } from '../dist/client/kafka-client-shared.js';
 import { KafkaProtocolError } from '../dist/errors.js';
@@ -13,6 +14,19 @@ import { KafkaRaftControllerState } from '../dist/raft/controller-state.js';
 import { KafkaLogManager } from '../dist/storage/log-manager.js';
 import { formatKafkaStorage, generateKafkaUuid } from '../dist/storage/storage-format.js';
 import { KafkaStreamsBuilder, kafkaStreamsStringSerde } from '../dist/streams/index.js';
+
+test('metadata accepts librdkafka all-topics requests in flexible versions', () => {
+  for (const version of [9, 10, 11, 12, 13]) {
+    const flags = version <= 10 ? [1, 0, 0, 0] : [1, 0, 0];
+    const request = Uint8Array.from([0, 0, 0, 0, ...flags]);
+    assert.deepEqual(decodeMetadataRequest(version, request), {
+      topics: null, allowAutoTopicCreation: true,
+      includeClusterAuthorizedOperations: false, includeTopicAuthorizedOperations: false,
+    });
+    assert.deepEqual(decodeMetadataRequest(version, encodeMetadataRequest(version, [])).topics, []);
+    assert.equal(decodeMetadataRequest(version, encodeMetadataRequest(version, null)).topics, null);
+  }
+});
 
 test('an expiry queued behind a heartbeat rechecks the current session', async () => {
   const registration = { brokerId: 1, brokerEpoch: 5n, fenced: false };

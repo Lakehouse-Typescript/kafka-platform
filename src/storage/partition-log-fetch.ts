@@ -89,7 +89,7 @@ export class PartitionLogFetch extends PartitionLogRecovery {
     if (!Number.isSafeInteger(maxFirstBatchBytes) || maxFirstBatchBytes < 0) {
       return Promise.reject(new KafkaProtocolError('Kafka fetch first-batch size limit must be non-negative'));
     }
-    return this.trackRead(this.fetchBatches(
+    return this.trackReadAfterAppend(() => this.fetchBatches(
       offset,
       maxBytes,
       allowOversizedFirstBatch,
@@ -112,7 +112,7 @@ export class PartitionLogFetch extends PartitionLogRecovery {
     if (this.isClosed) {
       return Promise.reject(new KafkaProtocolError('Kafka partition log is closed'));
     }
-    return this.trackRead(this.searchOffsetByTimestamp(timestamp, maxOffset));
+    return this.trackReadAfterAppend(() => this.searchOffsetByTimestamp(timestamp, maxOffset));
   }
 
   findOffsetByMaxTimestamp(
@@ -127,7 +127,7 @@ export class PartitionLogFetch extends PartitionLogRecovery {
     if (this.isClosed) {
       return Promise.reject(new KafkaProtocolError('Kafka partition log is closed'));
     }
-    return this.trackRead(this.searchOffsetByMaxTimestamp(maxOffset));
+    return this.trackReadAfterAppend(() => this.searchOffsetByMaxTimestamp(maxOffset));
   }
 
   /** @internal */
@@ -144,16 +144,13 @@ export class PartitionLogFetch extends PartitionLogRecovery {
     if (typeof callback !== 'function') {
       return Promise.reject(new KafkaProtocolError('Kafka remote log segment callback must be a function'));
     }
-    const operation = Promise.resolve().then(() => this.withCompletedRemoteLogSegmentsInOrder(callback));
-    return this.trackRead(operation);
+    return this.trackReadAfterAppend(() => this.withCompletedRemoteLogSegmentsInOrder(callback));
   }
 
   /** @internal */
   private async withCompletedRemoteLogSegmentsInOrder(
     callback: (segment: KafkaPartitionLogRemoteSegmentSnapshot) => Promise<void>,
   ): Promise<number> {
-    this.sealPendingAppendGroup();
-    await this.appendTail;
     await this.highWatermarkTail;
     if (this.isClosed) {
       throw new KafkaProtocolError('Kafka partition log is closed');
@@ -362,8 +359,6 @@ export class PartitionLogFetch extends PartitionLogRecovery {
     maxOffset: bigint,
     maxFirstBatchBytes: number,
   ): Promise<KafkaFetchedBatches> {
-    this.sealPendingAppendGroup();
-    await this.appendTail;
     if (this.isClosed) {
       throw new KafkaProtocolError('Kafka partition log is closed');
     }
@@ -672,5 +667,16 @@ export class PartitionLogFetch extends PartitionLogRecovery {
       () => this.readOperations.delete(operation),
     );
     return operation;
+  }
+
+  protected trackReadAfterAppend<Value>(startRead: () => Promise<Value>): Promise<Value> {
+    this.sealPendingAppendGroup();
+    const appendTail = this.appendTail;
+    return appendTail.then(() => {
+      if (this.isClosed) {
+        throw new KafkaProtocolError('Kafka partition log is closed');
+      }
+      return this.trackRead(startRead());
+    });
   }
 }

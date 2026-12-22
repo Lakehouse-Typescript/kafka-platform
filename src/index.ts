@@ -2,6 +2,7 @@ export {
   KafkaBrokerError,
   KafkaBootstrapResolutionError,
   KafkaProtocolError,
+  KafkaProducerBufferFullError,
   KafkaTransportError,
   type KafkaBrokerErrorOptions,
 } from './errors.js';
@@ -218,4 +219,3 @@ export {
   type KafkaConnectWorkerLaunchOptions,
   type KafkaConnectWorkerMode,
 } from './connect/worker.js';
-export * from './schema-registry/index.js';

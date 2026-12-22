@@ -2,6 +2,7 @@ import { type KafkaBootstrapVoter, type KafkaFetchedBatches, KafkaMetadataCommit
 import { KafkaLogManagerMetadata } from './log-manager-metadata.js';
 import { moveToDelayedDeletion, scheduleDelayedDeletion } from './delayed-file-deletion.js';
 import { inspectTopicDirectory } from './topic-directory-id.js';
+import { emitKafkaLog } from '../observability.js';
 
 interface PreparedPartitionChange {
   readonly resultIndex: number;
@@ -78,6 +79,8 @@ function completePartitionChangeResults(
 }
 
 export abstract class KafkaLogManagerMetadataLog extends KafkaLogManagerMetadata {
+  private topicDeleteCleanupRetry: ReturnType<typeof setTimeout> | undefined;
+
   override get maxBatchBytes(): number {
     return this.options.maxBatchBytes;
   }
@@ -182,6 +185,8 @@ export abstract class KafkaLogManagerMetadataLog extends KafkaLogManagerMetadata
     if (changes.length === 0) {
       return completePartitionChangeResults(results);
     }
+    const reconcileLocalPartitions = changes.some(({ request }) =>
+      request.replicas !== undefined || request.directories !== undefined);
     const metadataLog = this.metadataLog;
     if (!metadataLog) {
       throw new KafkaProtocolError('Kafka metadata log is not open');
@@ -194,14 +199,18 @@ export abstract class KafkaLogManagerMetadataLog extends KafkaLogManagerMetadata
     }
     this.notifyRecordsAppended();
     if (!await this.waitForMetadataHighWatermark(changeEndOffset, timeoutMs)) {
-      this.scheduleTopicReconciliationAtCommit(changeEndOffset);
+      if (reconcileLocalPartitions) {
+        this.scheduleTopicReconciliationAtCommit(changeEndOffset);
+      }
       for (const { resultIndex, topicName, request } of changes) {
         const record = this.partitionMetadata.get(topicName)?.get(request.partitionId);
         results[resultIndex] = record ? { status: 'timeout', record } : { status: 'missing' };
       }
       return completePartitionChangeResults(results);
     }
-    await this.openLocalTopicPartitions();
+    if (reconcileLocalPartitions) {
+      await this.openLocalTopicPartitions();
+    }
     this.notifyRecordsAppended();
     for (const { resultIndex, topicName, request } of changes) {
       const updated = this.partitionMetadata.get(topicName)?.get(request.partitionId);
@@ -407,7 +416,20 @@ export abstract class KafkaLogManagerMetadataLog extends KafkaLogManagerMetadata
     if (this.closed) {
       return;
     }
-    void this.cleanupCommittedTopicDeletes().catch(() => undefined);
+    void this.cleanupCommittedTopicDeletes().catch((cause: unknown) => {
+      if (this.closed || this.topicDeleteCleanupRetry !== undefined) {return;}
+      emitKafkaLog(this.options.onLog, {
+        level: 'warn',
+        component: 'storage',
+        message: 'Kafka topic cleanup failed; retrying',
+        cause,
+      });
+      this.topicDeleteCleanupRetry = setTimeout(() => {
+        this.topicDeleteCleanupRetry = undefined;
+        this.scheduleCommittedTopicDeleteCleanup();
+      }, 1_000);
+      this.topicDeleteCleanupRetry.unref();
+    });
   }
 
     /** @internal */
@@ -502,6 +524,7 @@ export abstract class KafkaLogManagerMetadataLog extends KafkaLogManagerMetadata
           scheduleDelayedDeletion(pendingDeletion.path, pendingDeletion.deleteAfterMs);
         }
       }));
+      this.clearUnavailablePartitionPaths(topicId);
       this.pendingTopicDeletes.delete(topicId);
       if (directoryStateChanged) {
         await this.persistDirectoryState();

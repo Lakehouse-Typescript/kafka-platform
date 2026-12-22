@@ -19,6 +19,7 @@ import {
   streamsGroupTopologyDescriptionUpdateMinVersion,
 } from '../protocol/streams-group.js';
 import { kafkaAclOperations, kafkaAclResourceTypes } from './acl-authorizer.js';
+import { clusterResourceName } from './security-constants.js';
 import type { KafkaGroupCoordinator } from './group-coordinator.js';
 import type { decodeBrokerRequest } from './protocol.js';
 import type { KafkaSaslSession } from './scram-authenticator.js';
@@ -203,6 +204,11 @@ const dispatchConsumerGroupApiRequestHandlers: ReadonlyMap<number, dispatchConsu
             groupRequest,
             request.clientId ?? '',
             clientHost,
+            (topic, operation) => (operation === 'create' && context.isAuthorized(
+              saslSession.principal, clientHost, kafkaAclResourceTypes.cluster, clusterResourceName, kafkaAclOperations.create,
+            )) || context.isAuthorized(
+              saslSession.principal, clientHost, kafkaAclResourceTypes.topic, topic, kafkaAclOperations[operation],
+            ),
           );
           return encodeStreamsGroupHeartbeatResponse(request.apiVersion, response);
   }],

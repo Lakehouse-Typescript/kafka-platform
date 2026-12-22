@@ -30,7 +30,7 @@ import { KafkaConsumer, type KafkaConsumerOptions } from './kafka-consumer.js';
 import { KafkaShareConsumer, type KafkaShareConsumerOptions } from './kafka-share-consumer.js';
 import { KafkaAdminApi } from './kafka-admin-api.js';
 import { kafkaErrorNames as brokerErrorNames } from '../protocol/error-codes.js';
-import { defaultConnectionTimeoutMs, defaultDeliveryTimeoutMs, defaultMaxFrameBytes, defaultMetadataRefreshIntervalMs, defaultProducerBatchSizeBytes, defaultProducerLingerMs, defaultRequestTimeoutMs, defaultTransactionTimeoutMs, deriveScramSaltedPassword, metadataApiKey, metadataRequestBody, parseBrokerAddress, positiveInteger, scramMechanismId, validateScramCredentialInput } from './kafka-client-shared.js';
+import { defaultConnectionTimeoutMs, defaultDeliveryTimeoutMs, defaultMaxFrameBytes, defaultMetadataRefreshIntervalMs, defaultProducerBatchSizeBytes, defaultProducerBufferMemoryBytes, defaultProducerLingerMs, defaultRequestTimeoutMs, defaultTransactionTimeoutMs, deriveScramSaltedPassword, metadataApiKey, metadataRequestBody, parseBrokerAddress, positiveInteger, scramMechanismId, validateScramCredentialInput } from './kafka-client-shared.js';
 import type { KafkaAlterConfigsOptions, KafkaAlterGroupOffsetsOptions, KafkaAlterPartitionReassignmentsOptions, KafkaAlterReplicaLogDirsOptions, KafkaAlterUserScramCredentialsOptions, KafkaClientConnectionRole, KafkaClientOptions, KafkaCreateAclsOptions, KafkaCreatePartitionsOptions, KafkaCreateTopicsOptions, KafkaDeleteAclsOptions, KafkaDeleteGroupsOptions, KafkaDeleteOffsetsOptions, KafkaDeleteRecordsOptions, KafkaDeleteTopicsOptions, KafkaDescribeConfigsOptions, KafkaDescribeConsumerGroupsOptions, KafkaDescribeFeaturesOptions, KafkaDescribeGroupsOptions, KafkaDescribeLogDirsOptions, KafkaDescribeStreamsGroupsOptions, KafkaDescribeTransactionsOptions, KafkaElectLeadersOptions, KafkaFetchGroupOffsetsOptions, KafkaIncrementalAlterConfigsOptions, KafkaListGroupsOptions, KafkaListOffsetsOptions, KafkaListPartitionReassignmentsOptions, KafkaListTransactionsOptions, KafkaRemoveGroupMembersOptions } from './kafka-client-shared.js';
 import { KafkaClientTransactions } from './kafka-client-transactions.js';
 import { KafkaClientTelemetryReporter, type KafkaClientTelemetryMetric } from './kafka-client-telemetry.js';
@@ -90,6 +90,10 @@ function normalizeTimeoutOptions(options: KafkaClientOptions) {
     options.batchSizeBytes ?? defaultProducerBatchSizeBytes,
     'batchSizeBytes',
   );
+  const bufferMemoryBytes = positiveInteger(
+    options.bufferMemoryBytes ?? defaultProducerBufferMemoryBytes,
+    'bufferMemoryBytes',
+  );
   return {
     bootstrapResolveTimeoutMs,
     connectionTimeoutMs,
@@ -98,6 +102,7 @@ function normalizeTimeoutOptions(options: KafkaClientOptions) {
     metadataRefreshIntervalMs,
     maxFrameBytes,
     batchSizeBytes,
+    bufferMemoryBytes,
     enableMetricsPush,
   };
 }

@@ -151,6 +151,8 @@ export abstract class KafkaLogManagerState extends KafkaLogManagerContract {
   /** @internal */
   protected metadataSnapshotCheckStartedAt = BigInt(Date.now());
   /** @internal */
+  protected metadataSnapshotRetryAfter = 0;
+  /** @internal */
   protected readonly options: KafkaLogManagerOptions;
   /** @internal */
   protected readonly identity: KafkaStorageIdentity;

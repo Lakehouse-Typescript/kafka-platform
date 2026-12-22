@@ -253,6 +253,7 @@ export function configureKafkaStreamsStateStores(
       headersAware: storeFormat === 'HEADERS' || (storeFormat === 'DSL' && dslStoreFormat === 'HEADERS'),
     }));
   }
+  const clonedReferences = new WeakMap<object, unknown>();
   const replaceStateStoreReferences = (value: unknown): unknown => {
     if (value === null || typeof value !== 'object') {
       return value;
@@ -261,16 +262,30 @@ export function configureKafkaStreamsStateStores(
     if (resolvedStore !== undefined) {
       return resolvedStore;
     }
+    const existing = clonedReferences.get(value);
+    if (existing !== undefined) {
+      return existing;
+    }
     if (Array.isArray(value)) {
-      return Object.freeze(value.map(replaceStateStoreReferences));
+      const clone: unknown[] = [];
+      clonedReferences.set(value, clone);
+      for (const child of value) {
+        clone.push(replaceStateStoreReferences(child));
+      }
+      return Object.freeze(clone);
     }
     const prototype = Object.getPrototypeOf(value) as unknown;
     if (prototype !== Object.prototype && prototype !== null) {
       return value;
     }
-    return Object.freeze(Object.fromEntries(
-      Object.entries(value).map(([key, child]) => [key, replaceStateStoreReferences(child)]),
-    ));
+    const clone = Object.create(prototype) as Record<string, unknown>;
+    clonedReferences.set(value, clone);
+    for (const [key, child] of Object.entries(value)) {
+      Object.defineProperty(clone, key, {
+        value: replaceStateStoreReferences(child), enumerable: true, configurable: true, writable: true,
+      });
+    }
+    return Object.freeze(clone);
   };
   return Object.freeze({
     ...topology,

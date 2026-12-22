@@ -5,6 +5,7 @@ export {
   KafkaInvalidRecordError,
   KafkaMetadataCommitTimeoutError,
   KafkaProduceError,
+  KafkaProducerBufferFullError,
   KafkaProtocolError,
   KafkaTransportError,
 } from './error-definitions.js';

@@ -87,6 +87,8 @@ export abstract class KafkaClientBase {
 
   protected batchSizeBytes!: number;
 
+  protected bufferMemoryBytes!: number;
+
   protected lingerMs!: number;
 
   protected idempotent!: boolean;
@@ -129,7 +131,7 @@ export abstract class KafkaClientBase {
 
   protected pendingSends = new Set<Promise<void>>();
 
-  protected pendingBufferedProduceBatch!: PendingBufferedProduceBatch | undefined;
+  protected pendingBufferedProduceBatches = new Map<string, PendingBufferedProduceBatch>();
 
   protected producerId!: bigint | undefined;
 

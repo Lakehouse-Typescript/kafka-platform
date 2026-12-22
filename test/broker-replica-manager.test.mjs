@@ -142,6 +142,7 @@ test('waiting for a replicated log start observes notifications, cancellation an
 });
 
 test('replica refreshes coalesce repeated partitions and bound concurrent work', async (t) => {
+  const concurrencyLimit = 32;
   const tracker = new KafkaReplicaProgressTracker({
     nodeId: 1, replicaLagTimeMaxMs: 10_000, isClosing: () => false, reportRefreshError: assert.fail,
   });
@@ -154,12 +155,12 @@ test('replica refreshes coalesce repeated partitions and bound concurrent work',
   const metadata = { leaderId: 1 };
   const manager = { getTopicId: () => 'orders-id' };
   const refresh = (partition) => tracker.refreshInSyncReplicas('orders', partition, metadata, {}, manager);
-  const tasks = Array.from({ length: 9 }, (_, partition) => refresh(partition));
+  const tasks = Array.from({ length: concurrencyLimit + 1 }, (_, partition) => refresh(partition));
   tasks.push(refresh(0));
-  assert.deepEqual(calls, [0, 1, 2, 3, 4, 5, 6, 7]);
+  assert.deepEqual(calls, Array.from({ length: concurrencyLimit }, (_, partition) => partition));
   running[0].resolve();
   await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(calls.at(-1), 8);
+  assert.equal(calls.at(-1), concurrencyLimit);
   running[1].resolve();
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(calls.at(-1), 0);

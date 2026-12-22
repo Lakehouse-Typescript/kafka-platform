@@ -1,8 +1,46 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { KafkaClient } from '../dist/client/kafka-client.js';
-import { KafkaProtocolError } from '../dist/errors.js';
+import { KafkaProducerBufferFullError, KafkaProtocolError } from '../dist/errors.js';
 import { encodeProduceResponse } from '../dist/protocol/produce.js';
+
+test('producer reserves buffer space before copying and releases it after delivery or failure', async (t) => {
+  const client = new KafkaClient({ brokers: ['localhost:9092'], lingerMs: 0, bufferMemoryBytes: 220 });
+  t.after(() => client.disconnect());
+  let resume;
+  const connected = new Promise((resolve) => { resume = resolve; });
+  client.connectForDeliveryDeadline = () => connected;
+  let delivered;
+  let fail = false;
+  client.sendImmediately = async (options) => {
+    delivered = options.messages[0];
+    if (fail) {throw new Error('delivery failed');}
+    return [{ topic: options.topic, partition: 0, baseOffset: 0n }];
+  };
+  const value = new Uint8Array([1, 2, 3]);
+  const first = client.send({ topic: 'events', messages: [{ value, headers: [{ key: 'é', value: 'z' }] }] });
+  value[0] = 9;
+  await assert.rejects(client.send({ topic: 'events', messages: [{ value: 'a' }] }), (error) =>
+    error instanceof KafkaProducerBufferFullError && error.requestedBytes === 193 && error.availableBytes === 6);
+  resume();
+  await first;
+  assert.deepEqual(delivered.value, new Uint8Array([1, 2, 3]));
+  fail = true;
+  await assert.rejects(client.send({ topic: 'events', messages: [{ value: 'a' }] }), /delivery failed/u);
+  fail = false;
+  await client.send({ topic: 'events', messages: [{ value: 'a' }] });
+  await assert.rejects(client.send({ topic: 'events', messages: [{ value: 'a'.repeat(29) }] }),
+    (error) => error instanceof KafkaProducerBufferFullError && error.availableBytes === 220);
+  await assert.rejects(client.send({ topic: 'events', messages: [{ value: null, headers: [{}] }] }),
+    KafkaProtocolError);
+  await client.send({ topic: 'events', messages: [{ value: null }] });
+});
+
+test('producer buffer size must be a positive INT32', () => {
+  for (const bufferMemoryBytes of [0, -1, 1.5, 2 ** 31]) {
+    assert.throws(() => new KafkaClient({ brokers: ['localhost:9092'], bufferMemoryBytes }), KafkaProtocolError);
+  }
+});
 
 function partition(partitionIndex, leaderId = 1) {
   return { partitionIndex, leaderId, errorCode: 0, replicas: [leaderId], inSyncReplicas: [leaderId] };
@@ -26,7 +64,7 @@ test('buffered sends check only the partitions they update', async (t) => {
 
   const sends = [client.send({ topic: 'events', messages: [{ partition: 0, value: 'a' }] })];
   await new Promise((resolve) => setImmediate(resolve));
-  const queued = client.pendingBufferedProduceBatch.estimatedBytesByPartition;
+  const queued = client.pendingBufferedProduceBatches.get('events').estimatedBytesByPartition;
   const values = queued.values.bind(queued);
   let scans = 0;
   queued.values = () => { scans += 1; return values(); };

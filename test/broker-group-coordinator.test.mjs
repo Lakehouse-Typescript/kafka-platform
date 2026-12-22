@@ -5216,8 +5216,22 @@ test('group coordinator manages Streams topology, assignments, and topology desc
     topologyDescription,
   })).errorCode, 69);
 
+  const deniedOperations = [];
+  const denied = await coordinator.streamsGroupHeartbeat(1, heartbeat, 'streams-client', '127.0.0.2',
+    (topic, operation) => {deniedOperations.push([topic, operation]); return false;});
+  assert.equal(denied.errorCode, 29);
+  assert.equal(deniedOperations[0][1], 'create');
+  assert.equal(logManager.getTopicPartitionMetadata('orders-state').length, 0);
   const joined = await coordinator.streamsGroupHeartbeat(1, heartbeat, 'streams-client', '127.0.0.2');
   assert.equal(joined.errorCode, 0);
+  const existingStatePartitions = logManager.getTopicPartitionMetadata('orders-state').length;
+  const expandedTopology = { ...topology, subtopologies: [{ ...topology.subtopologies[0],
+    stateChangelogTopics: [{ ...topology.subtopologies[0].stateChangelogTopics[0], partitions: existingStatePartitions + 1 }],
+  }] };
+  assert.equal(await coordinator.streamsGroupCoordinator.configureStreamsInternalTopics(expandedTopology,
+    (topic, operation) => {deniedOperations.push([topic, operation]); return false;}), 'unauthorized');
+  assert.deepEqual(deniedOperations.at(-1), ['orders-state', 'alter']);
+  assert.equal(logManager.getTopicPartitionMetadata('orders-state').length, existingStatePartitions);
   assert.equal(joined.memberEpoch, 1);
   assert.equal(joined.topologyDescriptionRequired, true);
   const cloneRaceGroupId = 'streams-leave-clone-race';

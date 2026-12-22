@@ -8,6 +8,7 @@ import {
   invalidRequest,
   policyViolation,
   streamsTopologyDescriptionUpdateFailed,
+  topicAuthorizationFailed,
   unknownMemberId,
   unknownServerError,
   unreleasedInstanceId,
@@ -39,7 +40,8 @@ import type {
   KafkaStreamsGroupTopologyDescriptionUpdateResponse,
 } from '../protocol/streams-group.js';
 import type { KafkaLogManager } from '../storage/log-manager.js';
-import { maxPartitionsPerRequest } from './resource-limits.js';
+import { configureStreamsTopicSpecs, type StreamsTopicMutationAuthorization } from './streams-topic-configuration.js';
+export type { StreamsTopicMutationAuthorization } from './streams-topic-configuration.js';
 import type { KafkaPartitionLog } from '../storage/partition-log.js';
 import type { KafkaStreamsGroupTopologyDescriptionPlugin } from './group-coordinator.js';
 import type {
@@ -562,6 +564,7 @@ export class KafkaStreamsGroupCoordinator {
     request: KafkaStreamsGroupHeartbeatRequest,
     clientId: string,
     clientHost: string,
+    authorizeTopicMutation?: StreamsTopicMutationAuthorization,
   ): Promise<KafkaStreamsGroupHeartbeatResponse> {
     if (request.groupId.length === 0) {
       return streamsHeartbeatError(invalidGroupId, request.memberId, request.memberEpoch);
@@ -589,7 +592,7 @@ export class KafkaStreamsGroupCoordinator {
       if (request.memberEpoch === -1 || request.memberEpoch === -2) {
         return this.leaveStreamsGroupHeartbeat(apiVersion, request, partition);
       }
-      return this.updateStreamsGroupHeartbeat(apiVersion, request, clientId, clientHost, partition);
+      return this.updateStreamsGroupHeartbeat(apiVersion, request, clientId, clientHost, partition, authorizeTopicMutation);
     });
     if (apiVersion < 1 || request.memberEpoch < 0 || response.errorCode !== 0) {
       return response;
@@ -784,10 +787,14 @@ export class KafkaStreamsGroupCoordinator {
 
   private async computeStreamsGroupHeartbeatTarget(
     next: StreamsGroupState,
+    authorizeTopicMutation?: StreamsTopicMutationAuthorization,
   ): Promise<StreamsGroupHeartbeatTarget | number> {
     const internalTopicsResult = next.topology
-      ? await this.configureStreamsInternalTopics(next.topology)
+      ? await this.configureStreamsInternalTopics(next.topology, authorizeTopicMutation)
       : 'pending';
+    if (internalTopicsResult === 'unauthorized') {
+      return topicAuthorizationFailed;
+    }
     if (internalTopicsResult === 'too-many') {
       return policyViolation;
     }
@@ -870,6 +877,7 @@ export class KafkaStreamsGroupCoordinator {
     staticReplacement: [string, StreamsGroupMemberState] | undefined,
     next: StreamsGroupState,
     existingTopology: StreamsGroupState['topology'],
+    authorizeTopicMutation?: StreamsTopicMutationAuthorization,
   ): Promise<StreamsGroupHeartbeatUpdatePlan> {
     const priorMetadata = previousMember?.metadata ?? staticReplacement?.[1].metadata;
     const memberMetadata = createStreamsGroupHeartbeatMemberMetadata(
@@ -890,7 +898,7 @@ export class KafkaStreamsGroupCoordinator {
     }
     next.members.set(request.memberId, member);
 
-    const targetResult = await this.computeStreamsGroupHeartbeatTarget(next);
+    const targetResult = await this.computeStreamsGroupHeartbeatTarget(next, authorizeTopicMutation);
     if (typeof targetResult === 'number') {
       return { errorCode: targetResult };
     }
@@ -952,6 +960,7 @@ export class KafkaStreamsGroupCoordinator {
     clientId: string,
     clientHost: string,
     partition: number,
+    authorizeTopicMutation?: StreamsTopicMutationAuthorization,
   ): Promise<KafkaStreamsGroupHeartbeatResponse> {
     const previous = this.streamsGroups.get(request.groupId);
     const previousMember = previous?.members.get(request.memberId);
@@ -1000,6 +1009,7 @@ export class KafkaStreamsGroupCoordinator {
       staticReplacement,
       next,
       existingTopology,
+      authorizeTopicMutation,
     );
     if (updatePlan.errorCode !== null) {
       return streamsHeartbeatError(updatePlan.errorCode, request.memberId, request.memberEpoch);
@@ -1203,7 +1213,8 @@ export class KafkaStreamsGroupCoordinator {
 
   async configureStreamsInternalTopics(
     topology: KafkaStreamsGroupTopology,
-  ): Promise<'ready' | 'pending' | 'too-many'> {
+    authorizeTopicMutation?: StreamsTopicMutationAuthorization,
+  ): Promise<'ready' | 'pending' | 'too-many' | 'unauthorized'> {
     const topicNames = this.logManager.listTopics().map(({ name }) => name);
     const topicSpecs = new Map<string, {
       partitions: number;
@@ -1262,49 +1273,9 @@ export class KafkaStreamsGroupCoordinator {
       }
     }
 
-    let totalAdditionalPartitions = 0;
-    for (const [name, spec] of topicSpecs) {
-      const currentPartitions = this.logManager.getTopicPartitionMetadata(name).length;
-      totalAdditionalPartitions = Math.min(
-        maxPartitionsPerRequest + 1,
-        totalAdditionalPartitions + Math.max(0, spec.partitions - currentPartitions),
-      );
-      if (totalAdditionalPartitions > maxPartitionsPerRequest) {
-        return 'too-many';
-      }
-    }
-
-    const results = await Promise.all([...topicSpecs].map(async ([name, spec]) => {
-      try {
-        const currentPartitions = this.logManager.getTopicPartitionMetadata(name).length;
-        if (currentPartitions >= spec.partitions) {
-          return true;
-        }
-        if (currentPartitions > 0) {
-          const expansion = await this.logManager.createPartitions(
-            name,
-            spec.partitions,
-            this.streamsGroupInternalTopicCreationTimeoutMs,
-            null,
-            false,
-          );
-          return expansion.status === 'expanded' ||
-            (expansion.status === 'invalid-count' && expansion.currentCount >= spec.partitions);
-        }
-        const result = await this.logManager.createTopicIfAbsent(
-          name,
-          spec.partitions,
-          this.streamsGroupInternalTopicCreationTimeoutMs,
-          spec.replicationFactor,
-          undefined,
-          spec.configs,
-        );
-        return result.committed;
-      } catch {
-        return false;
-      }
-    }));
-    return results.every(Boolean) ? 'ready' : 'pending';
+    return configureStreamsTopicSpecs(
+      this.logManager, topicSpecs, this.streamsGroupInternalTopicCreationTimeoutMs, authorizeTopicMutation,
+    );
   }
 
   touchStreamsGroupMember(groupId: string, memberId: string, member: StreamsGroupMemberState): void {

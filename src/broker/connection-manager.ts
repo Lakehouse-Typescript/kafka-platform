@@ -357,6 +357,10 @@ export class KafkaBrokerConnectionManager {
       this.options.requestReceiveTimeoutMs,
       state.address,
     );
+    if (state.abortController.signal.aborted || state.socket.destroyed) {
+      this.releaseBufferedRequestBytes(chunkReservation, state.address);
+      return;
+    }
     state.connectionBufferedRequestBytes += chunkReservation;
     const frames = this.decodeInputChunk(state, chunk);
     if (frames.length === 0) {
@@ -375,6 +379,10 @@ export class KafkaBrokerConnectionManager {
       this.options.requestReceiveTimeoutMs,
       state.address,
     );
+    if (state.abortController.signal.aborted || state.socket.destroyed) {
+      this.releaseBufferedRequestBytes(frameOverheadBytes, state.address);
+      return;
+    }
     state.connectionBufferedRequestBytes += frameOverheadBytes;
     for (const frame of frames) {
       this.queueRequestFrame(state, frame);

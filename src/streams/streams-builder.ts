@@ -1321,55 +1321,41 @@ export class KafkaKStream<Key, Value> {
     supplier: () => KafkaStreamsProcessor<Key, Value, NextKey, NextValue>,
     options: KafkaStreamsProcessOptions<NextKey, NextValue> = {},
   ): KafkaKStream<NextKey, NextValue> {
-    const inputPaths = createKafkaStreamsProcessorInputPaths(
-      this.builder,
-      this.paths,
-      this.keySerde as KafkaStreamsSerde<unknown>,
-      this.valueSerde as KafkaStreamsSerde<unknown>,
-    );
-    const operation = createKafkaStreamsProcessorOperation(
-      this.builder,
-      inputPaths,
-      supplier,
-      false,
-      options,
-      this.keySerde as unknown as KafkaStreamsSerde<unknown>,
-      this.valueSerde as unknown as KafkaStreamsSerde<unknown>,
-    );
-    return this.append<NextKey, NextValue>(
-      operation,
-      options.keySerde ?? this.keySerde as unknown as KafkaStreamsSerde<NextKey>,
-      options.valueSerde ?? this.valueSerde as unknown as KafkaStreamsSerde<NextValue>,
-      false,
-      inputPaths,
-    );
+    return this.processWithOptions(supplier, options, false, false);
   }
 
   processValues<NextValue>(
     supplier: () => KafkaStreamsFixedKeyProcessor<Key, Value, NextValue>,
     options: Omit<KafkaStreamsProcessOptions<Key, NextValue>, 'keySerde'> = {},
   ): KafkaKStream<Key, NextValue> {
+    return this.processWithOptions(supplier, options, true, true);
+  }
+
+  /** @internal */
+  processPreservingKeys<NextValue>(
+    supplier: () => KafkaStreamsProcessor<Key, Value, Key, NextValue>,
+    options: Omit<KafkaStreamsProcessOptions<Key, NextValue>, 'keySerde'> = {},
+  ): KafkaKStream<Key, NextValue> {
+    return this.processWithOptions(supplier, options, false, true);
+  }
+
+  private processWithOptions<NextKey, NextValue>(
+    supplier: () => unknown,
+    options: KafkaStreamsProcessOptions<NextKey, NextValue>,
+    fixedKey: boolean,
+    preservesKeyPartitioning: boolean,
+  ): KafkaKStream<NextKey, NextValue> {
     const inputPaths = createKafkaStreamsProcessorInputPaths(
-      this.builder,
-      this.paths,
-      this.keySerde as KafkaStreamsSerde<unknown>,
-      this.valueSerde as KafkaStreamsSerde<unknown>,
+      this.builder, this.paths, this.keySerde as KafkaStreamsSerde<unknown>, this.valueSerde as KafkaStreamsSerde<unknown>,
     );
     const operation = createKafkaStreamsProcessorOperation(
-      this.builder,
-      inputPaths,
-      supplier,
-      true,
-      options,
-      this.keySerde as unknown as KafkaStreamsSerde<unknown>,
-      this.valueSerde as unknown as KafkaStreamsSerde<unknown>,
+      this.builder, inputPaths, supplier, fixedKey, options,
+      this.keySerde as KafkaStreamsSerde<unknown>, this.valueSerde as KafkaStreamsSerde<unknown>,
     );
-    return this.append<Key, NextValue>(
-      operation,
-      this.keySerde,
-      options.valueSerde ?? this.valueSerde as unknown as KafkaStreamsSerde<NextValue>,
-      true,
-      inputPaths,
+    return this.append<NextKey, NextValue>(
+      operation, preservesKeyPartitioning ? this.keySerde as unknown as KafkaStreamsSerde<NextKey>
+        : options.keySerde ?? this.keySerde as unknown as KafkaStreamsSerde<NextKey>,
+      options.valueSerde ?? this.valueSerde as unknown as KafkaStreamsSerde<NextValue>, preservesKeyPartitioning, inputPaths,
     );
   }
 

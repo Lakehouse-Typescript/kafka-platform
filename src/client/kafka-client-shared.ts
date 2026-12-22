@@ -1,5 +1,6 @@
 import { concurrentTransactions, coordinatorLoadInProgress, coordinatorNotAvailable, fencedLeaderEpoch, kafkaErrorNames as brokerErrorNames, kafkaStorageError, leaderNotAvailable, networkException, notCoordinator, notEnoughReplicas, notEnoughReplicasAfterAppend, notLeaderOrFollower, rebootstrapRequired, replicaNotAvailable, requestTimedOut, unknownLeaderEpoch, unknownTopicId, unknownTopicOrPartition } from '../protocol/error-codes.js';
 import { pbkdf2 } from 'node:crypto';
+import { Buffer } from 'node:buffer';
 import { debuglog } from 'node:util';
 import { KafkaBrokerError, KafkaProtocolError, KafkaTransportError } from '../errors.js';
 import { requestHeaderVersionForApi as requestHeaderVersion, responseHeaderVersionForApi as responseHeaderVersion } from '../protocol/frame.js';
@@ -43,6 +44,8 @@ export const defaultMaxFrameBytes = 100 * 1024 * 1024;
 export const defaultProducerLingerMs = 5;
 
 export const defaultProducerBatchSizeBytes = 16 * 1024;
+
+export const defaultProducerBufferMemoryBytes = 32 * 1024 * 1024;
 
 export const estimatedProduceBatchHeaderBytes = 64;
 
@@ -98,7 +101,6 @@ export const retryableIdempotentProduceErrors: ReadonlySet<number> = new Set([
   concurrentTransactions,
 ]);
 
-export const producerLingerTextEncoder = new TextEncoder();
 
 export const kafkaClientDebug = debuglog('kafka:client');
 
@@ -154,6 +156,7 @@ interface KafkaClientCommonOptions {
   readonly compressionLz4Level?: number;
   readonly compressionZstdLevel?: number;
   readonly batchSizeBytes?: number;
+  readonly bufferMemoryBytes?: number;
   readonly lingerMs?: number;
   readonly idempotent?: boolean;
   readonly transactionalId?: string;
@@ -432,15 +435,24 @@ export interface PendingBufferedProduceBatch {
   cancelled: Error | undefined;
 }
 
-export function snapshotProduceMessage(message: KafkaProduceMessage): KafkaProduceMessage {
-  const copyBytes = (value: string | Uint8Array | null) =>
-    value instanceof Uint8Array ? new Uint8Array(value) : value;
+function validateProduceMessageFields(message: KafkaProduceMessage): void {
+  const validBytes = (value: unknown): boolean =>
+    value === null || typeof value === 'string' || value instanceof Uint8Array;
+  if (!validBytes(message.value) || (message.key !== undefined && !validBytes(message.key))) {
+    throw new KafkaProtocolError('Kafka record keys and values must be strings, byte arrays, or null');
+  }
   if (message.headers !== undefined && (!Array.isArray(message.headers) ||
     message.headers.some((header) => header === null || typeof header !== 'object' ||
       typeof header.key !== 'string' ||
       header.value !== null && typeof header.value !== 'string' && !(header.value instanceof Uint8Array)))) {
     throw new KafkaProtocolError('Kafka record headers must be an array of { key: string, value: string | Uint8Array | null }');
   }
+}
+
+export function snapshotProduceMessage(message: KafkaProduceMessage): KafkaProduceMessage {
+  validateProduceMessageFields(message);
+  const copyBytes = (value: string | Uint8Array | null) =>
+    value instanceof Uint8Array ? new Uint8Array(value) : value;
   return {
     ...message,
     ...(message.key === undefined ? {} : { key: copyBytes(message.key) }),
@@ -455,13 +467,14 @@ export function snapshotProduceMessage(message: KafkaProduceMessage): KafkaProdu
 }
 
 export function estimateProduceMessagePayloadBytes(message: KafkaProduceMessage): number {
+  validateProduceMessageFields(message);
   const byteLength = (value: string | Uint8Array | null | undefined): number => {
     if (value === null || value === undefined) {return 0;}
-    return typeof value === 'string' ? producerLingerTextEncoder.encode(value).byteLength : value.byteLength;
+    return typeof value === 'string' ? Buffer.byteLength(value) : value.byteLength;
   };
   return byteLength(message.key) + byteLength(message.value) +
     (message.headers?.reduce((size, header) =>
-      size + producerLingerTextEncoder.encode(header.key).byteLength + byteLength(header.value) + 16, 0) ?? 0);
+      size + Buffer.byteLength(header.key) + byteLength(header.value) + 16, 0) ?? 0);
 }
 
 export function validateTransactionalGroupMetadata(groupMetadata: KafkaTransactionalGroupMetadata | undefined): void {
@@ -641,6 +654,13 @@ export function mergeKafkaMetadata(
 export function canRefreshMetadataFromAnotherBroker(cause: unknown): boolean {
   return cause instanceof KafkaTransportError || cause instanceof AggregateError ||
     (cause instanceof KafkaBrokerError && cause.errorCode === rebootstrapRequired);
+}
+
+export function isRetryableMetadataRefreshFailure(cause: unknown): boolean {
+  if (cause instanceof AggregateError) {
+    return cause.errors.length > 0 && cause.errors.every(isRetryableMetadataRefreshFailure);
+  }
+  return canRefreshMetadataFromAnotherBroker(cause);
 }
 
 export async function requestApiVersions(

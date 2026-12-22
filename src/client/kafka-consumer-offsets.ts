@@ -1,5 +1,6 @@
 import { unknownTopicId, unstableOffsetCommit, unsupportedForMessageFormat } from '../protocol/error-codes.js';
 import { KafkaBrokerError, KafkaProtocolError, KafkaTransportError } from '../errors.js';
+import { performance } from 'node:perf_hooks';
 import { brokerError, decodeListOffsetsResponse, decodeOffsetCommitResponse, decodeOffsetFetchResponse, encodeListOffsetsRequest, encodeOffsetCommitRequest, encodeOffsetFetchRequest, listOffsetsApiKey, offsetCommitApiKey, offsetFetchApiKey, type KafkaTopicPartitions } from '../protocol/consumer.js';
 import { listOffsetsEarliestTimestamp, listOffsetsLatestTimestamp } from '../protocol/list-offsets.js';
 import type { KafkaListOffsetsPartitionResponse } from '../protocol/list-offsets.js';
@@ -299,7 +300,16 @@ export abstract class KafkaConsumerOffsets extends KafkaConsumerGroup {
     if (offsetsByTopic.size === 0) {
       return;
     }
-    await this.sendConsumerOffsetCommit(offsetsByTopic, signal);
+    const startedAt = performance.now();
+    let failed = false;
+    try {
+      await this.sendConsumerOffsetCommit(offsetsByTopic, signal);
+    } catch (cause) {
+      failed = true;
+      throw cause;
+    } finally {
+      this.recordCommitLatency(performance.now() - startedAt, failed);
+    }
     this.lastSuccessfulCommitMs = Date.now();
   }
 

@@ -70,3 +70,32 @@ test('request buffer timeouts unblock later reservations from the same address',
   manager.releaseBufferedRequestBytes(50, 'a');
   assert.equal(manager.bufferedRequestBytesValue, 0);
 });
+
+test('closing during a request reservation releases the granted bytes', async () => {
+  for (const closeOnReservation of [1, 2]) {
+    const manager = new KafkaBrokerConnectionManager({
+      maxBufferedRequestBytes: 4096, maxBufferedRequestBytesPerIp: 4096, requestReceiveTimeoutMs: 0,
+      isClosing: () => false,
+    });
+    const controller = new AbortController();
+    const state = {
+      socket: { destroyed: false }, abortController: controller, address: 'client', listener: 'broker',
+      connectionBufferedRequestBytes: 0, queuedRequestBytes: 0,
+      decoder: { push: () => [new Uint8Array(2)] },
+      clearIncompleteFrameTimer() {},
+    };
+    const reserve = manager.reserveBufferedRequestBytes.bind(manager);
+    let reservations = 0;
+    manager.reserveBufferedRequestBytes = async (...args) => {
+      await reserve(...args);
+      if (++reservations === closeOnReservation) {
+        controller.abort();
+        manager.releaseBufferedRequestBytes(state.connectionBufferedRequestBytes, state.address);
+        state.connectionBufferedRequestBytes = 0;
+      }
+    };
+    await manager.processInputChunk(state, new Uint8Array(6));
+    assert.equal(manager.bufferedRequestBytesValue, 0);
+    assert.equal(manager.bufferedRequestBytesByAddress.size, 0);
+  }
+});

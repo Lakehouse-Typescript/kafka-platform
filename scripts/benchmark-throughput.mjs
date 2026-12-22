@@ -1,13 +1,8 @@
-import { mkdtemp, rm } from 'node:fs/promises';
-import { createServer } from 'node:net';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { rm } from 'node:fs/promises';
 import { performance } from 'node:perf_hooks';
 import { randomUUID } from 'node:crypto';
-import { KafkaBrokerServer } from '../dist/broker/server.js';
 import { KafkaClient } from '../dist/client/kafka-client.js';
-import { formatKafkaStorage, generateKafkaUuid } from '../dist/storage/storage-format.js';
-import { controllerTestTls } from '../test/fixtures/controller-tls.mjs';
+import { startBenchmarkBroker } from './benchmark-broker.mjs';
 
 const defaults = {
   records: 100_000,
@@ -85,60 +80,6 @@ if (batchPayloadBytes * options.concurrency > 256 * 1024 * 1024) {
   throw new Error('Concurrent batch payloads must not exceed 256 MiB.');
 }
 
-async function reservePort() {
-  const listener = createServer();
-  await new Promise((resolve, reject) => {
-    listener.once('error', reject);
-    listener.listen(0, '127.0.0.1', resolve);
-  });
-  const address = listener.address();
-  if (!address || typeof address === 'string') {
-    throw new Error('Could not reserve a controller port.');
-  }
-  await new Promise((resolve, reject) => {
-    listener.close((error) => error ? reject(error) : resolve());
-  });
-  return address.port;
-}
-
-async function startBroker() {
-  for (let attempt = 0; attempt < 5; attempt += 1) {
-    const root = await mkdtemp(join(tmpdir(), 'kafka-platform-throughput-'));
-    let broker;
-    try {
-      const logDirectory = join(root, 'store');
-      await formatKafkaStorage({
-        logDirectory,
-        clusterId: generateKafkaUuid(),
-        nodeId: 1,
-        controllerEndpoint: {
-          name: 'CONTROLLER',
-          host: '127.0.0.1',
-          port: await reservePort(),
-        },
-      });
-      broker = new KafkaBrokerServer({
-        nodeId: 1,
-        host: '127.0.0.1',
-        controllerBindHost: '127.0.0.1',
-        port: 0,
-        logDirectory,
-        logAppendSyncIntervalMs: options.logAppendSyncIntervalMs,
-        controlledShutdownEnable: false,
-        controllerTls: controllerTestTls,
-      });
-      return { root, broker, address: await broker.start() };
-    } catch (cause) {
-      await broker?.close().catch(() => undefined);
-      await rm(root, { recursive: true, force: true });
-      if (cause?.code !== 'EADDRINUSE' || attempt === 4) {
-        throw cause;
-      }
-    }
-  }
-  throw new Error('Could not start the benchmark broker.');
-}
-
 function median(values) {
   if (values.length === 0) {
     return null;
@@ -157,7 +98,10 @@ function latencyPercentiles(samples) {
 }
 
 async function runOnce(runNumber) {
-  const { root, broker, address } = await startBroker();
+  const { root, broker, address } = await startBenchmarkBroker({
+    logAppendSyncIntervalMs: options.logAppendSyncIntervalMs,
+    prefix: 'kafka-platform-throughput-',
+  });
   const bootstrap = `${address.host}:${address.port}`;
   const id = randomUUID().replaceAll('-', '');
   const topic = `throughput-${id}`;

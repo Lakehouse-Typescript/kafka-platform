@@ -9,7 +9,7 @@ import { type KafkaProduceMessage } from '../protocol/produce.js';
 import { KafkaConnection, type KafkaResponse } from '../network/kafka-connection.js';
 import { emitKafkaLog } from '../observability.js';
 import { authenticateKafkaConnection } from './sasl.js';
-import { KafkaBrokerConnectionError, assertMetadataSuccess, canRefreshMetadataFromAnotherBroker, isRetryableBootstrapConnectionFailure, kafkaClientDebug, mergeKafkaMetadata, metadataApiKey, metadataRequestBody, positiveInteger, positiveMurmur2, requestApiVersions, requestKafkaAdminOnController, topicMetadataRetryIntervalMs, waitForAbort } from './kafka-client-shared.js';
+import { KafkaBrokerConnectionError, assertMetadataSuccess, canRefreshMetadataFromAnotherBroker, isRetryableBootstrapConnectionFailure, isRetryableMetadataRefreshFailure, kafkaClientDebug, mergeKafkaMetadata, metadataApiKey, metadataRequestBody, positiveInteger, positiveMurmur2, requestApiVersions, requestKafkaAdminOnController, topicMetadataRetryIntervalMs, waitForAbort } from './kafka-client-shared.js';
 import type { KafkaBrokerAddress, KafkaBrokerConnection, KafkaBrokerRequestOptions } from './kafka-client-shared.js';
 import { KafkaClientBase } from './kafka-client-base.js';
 
@@ -647,7 +647,7 @@ export abstract class KafkaClientConnection extends KafkaClientBase {
       if (remainingMs <= 0) {
         throw this.produceError(unknownTopicOrPartition, topic);
       }
-      await this.fetchMetadata([topic], Math.min(this.requestTimeoutMs, remainingMs));
+      await this.refreshTopicMetadata(topic, deadline);
       metadata = this.metadataValue?.topics.find((candidate) => candidate.name === topic);
       if (metadata?.errorCode === 0) {
         return metadata;
@@ -661,6 +661,29 @@ export abstract class KafkaClientConnection extends KafkaClientBase {
       }
       await new Promise((resolve) => setTimeout(resolve, Math.min(topicMetadataRetryIntervalMs, retryWaitMs)));
     }
+  }
+
+  protected async refreshTopicMetadata(topic: string, deadlineMs: number): Promise<KafkaMetadata> {
+    let lastError: unknown;
+    while (!this.isClosed()) {
+      const remainingMs = deadlineMs - Date.now();
+      if (remainingMs <= 0) {
+        break;
+      }
+      try {
+        return await this.fetchMetadata([topic], Math.min(this.requestTimeoutMs, remainingMs));
+      } catch (cause) {
+        if (!isRetryableMetadataRefreshFailure(cause)) {
+          throw cause;
+        }
+        lastError = cause;
+      }
+      const delayMs = Math.min(topicMetadataRetryIntervalMs, deadlineMs - Date.now());
+      if (delayMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+      }
+    }
+    throw lastError ?? new KafkaTransportError('Kafka Metadata request timed out');
   }
 
   protected selectPartition(

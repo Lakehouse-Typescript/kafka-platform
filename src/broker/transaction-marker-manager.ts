@@ -95,6 +95,10 @@ export class KafkaTransactionMarkerManager {
     for (const partition of request.partitions) {
       const metadata = logManager.getTopicPartitionMetadata(partition.topic)[partition.partition];
       if (!metadata) {
+        if (logManager.getTopic(partition.topic) === undefined) {
+          // A deleted topic no longer needs a transaction marker.
+          continue;
+        }
         throw new KafkaProduceError(unknownTopicOrPartition,
           `Kafka transaction partition ${partition.topic}-${partition.partition} does not exist`);
       }

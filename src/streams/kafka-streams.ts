@@ -19,6 +19,7 @@ import {
 } from './streams-window-join-runtime.js';
 import { emitKafkaLog } from '../observability.js';
 import { KafkaStreamsGlobalStoreRuntime } from './streams-global-store-runtime.js';
+import { sendKafkaStreamsOutputBatch } from './streams-output-batches.js';
 import { KafkaStreamsRepartitionManager } from './streams-repartition-manager.js';
 import { KafkaStreamsSinkPartitionCounts } from './streams-sink-metadata.js';
 import { createKafkaStreamsLocalReadOnlyStore } from './streams-local-store-runtime.js';
@@ -146,6 +147,9 @@ export type KafkaStreamsThreadExceptionResponse =
   | 'SHUTDOWN_APPLICATION';
 
 export type KafkaStreamsUncaughtExceptionHandler = (cause: unknown) => KafkaStreamsThreadExceptionResponse;
+export type KafkaStreamsDeserializationExceptionHandler = (
+  cause: unknown, record: KafkaConsumerRecord,
+) => 'CONTINUE' | 'FAIL';
 
 export interface KafkaStreamsThreadMetadata {
   readonly threadName: string;
@@ -277,6 +281,7 @@ export class KafkaStreams {
   private rejectReadiness!: (cause: unknown) => void;
   private readinessSettled = false;
   private uncaughtExceptionHandler: KafkaStreamsUncaughtExceptionHandler | undefined;
+  private deserializationExceptionHandler: KafkaStreamsDeserializationExceptionHandler | undefined;
   private shutdownApplicationRequested = false;
   private readonly requestApplicationShutdown = (): void => {
     this.shutdownApplicationRequested = true;
@@ -675,6 +680,16 @@ export class KafkaStreams {
       throw new KafkaProtocolError('Kafka Streams uncaught exception handler must be a function');
     }
     this.uncaughtExceptionHandler = handler;
+  }
+
+  setDeserializationExceptionHandler(handler: KafkaStreamsDeserializationExceptionHandler): void {
+    if (this.stateValue !== 'created') {
+      throw new KafkaProtocolError('Kafka Streams deserialization exception handler must be set before run');
+    }
+    if (typeof handler !== 'function') {
+      throw new KafkaProtocolError('Kafka Streams deserialization exception handler must be a function');
+    }
+    this.deserializationExceptionHandler = handler;
   }
 
   async clientInstanceIds(
@@ -1326,26 +1341,12 @@ export class KafkaStreams {
         }
         const committedChangelogOffsets = new Map<string, Map<number, bigint>>();
         for (const batch of outputBatches.values()) {
-          const metadata = await producer.send({ topic: batch.topic, messages: batch.messages });
           const stateStore = this.stateStores.find((candidate) => candidate.loggingEnabled !== false &&
             stateStoreTopicName(this.applicationId, candidate) === batch.topic);
-          if (stateStore === undefined) {
-            continue;
-          }
-          const messageCounts = new Map<number, bigint>();
-          for (const message of batch.messages) {
-            if (message.partition !== undefined) {
-              messageCounts.set(message.partition, (messageCounts.get(message.partition) ?? 0n) + 1n);
-            }
-          }
-          const partitionOffsets = committedChangelogOffsets.get(stateStore.name) ?? new Map<number, bigint>();
-          for (const result of metadata) {
-            const count = messageCounts.get(result.partition);
-            if (result.baseOffset !== null && count !== undefined && count > 0n) {
-              partitionOffsets.set(result.partition, result.baseOffset + count);
-            }
-          }
-          committedChangelogOffsets.set(stateStore.name, partitionOffsets);
+          await sendKafkaStreamsOutputBatch(
+            producer, batch, stateStore?.name, committedChangelogOffsets, this.clientOptions.maxFrameBytes,
+            this.clientOptions.batchSizeBytes, this.clientOptions.bufferMemoryBytes,
+          );
         }
         const committedOffsets = [...offsets.values()];
         if (exactlyOnce) {
@@ -1414,12 +1415,6 @@ export class KafkaStreams {
         source: KafkaConsumerRecord,
       ): Promise<Map<string, KafkaStreamsSinkBatch>> => {
         const sourceOutputBatches = new Map<string, KafkaStreamsSinkBatch>();
-        this.processorRuntime.advanceStreamTime(
-          source.topic,
-          source.partition,
-          source.timestamp,
-          sourceOutputBatches,
-        );
         offsets.set(offsetKey(source.topic, source.partition), {
           topic: source.topic,
           partition: source.partition,
@@ -1442,6 +1437,12 @@ export class KafkaStreams {
           isBranchTaskActive: (branch, partition) => this.isStreamsGroupBranchTaskActive(branch, partition),
           taskMetrics: this.taskMetrics,
           outputBatches: sourceOutputBatches,
+          ...(this.deserializationExceptionHandler === undefined ? {} : {
+            onDeserializationError: this.deserializationExceptionHandler,
+          }),
+          onRecordDeserialized: () => this.processorRuntime.advanceStreamTime(
+            source.topic, source.partition, source.timestamp, sourceOutputBatches,
+          ),
         });
         return sourceOutputBatches;
       };

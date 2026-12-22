@@ -54,6 +54,8 @@ interface DecodeRecordSetOptions {
   /** @internal Payload arrays alias the input and must not outlive its validation call. */
   readonly borrowRecordPayloads?: boolean;
   readonly maxDecompressedMessageBytes?: number;
+  /** Bounds the total decompressed payload of each batch before decoding records. */
+  readonly maxDecompressedBatchBytes?: number;
 }
 
 interface RecordBatchEnvelope {
@@ -216,13 +218,24 @@ function decodeRecord(
   };
 }
 
-function decompressRecords(compressionType: number, bytes: Uint8Array): Uint8Array {
+function decompressRecords(
+  compressionType: number,
+  bytes: Uint8Array,
+  maximumOutputBytes = maximumDecompressedRecordBatchBytes,
+): Uint8Array {
+  if (!Number.isSafeInteger(maximumOutputBytes) || maximumOutputBytes < 1 ||
+    maximumOutputBytes > maxKafkaDecompressedMessageBytes) {
+    throw new KafkaProtocolError('Kafka maximum decompressed batch size must be a positive INT32');
+  }
   if (compressionType === 0) {
+    if (bytes.byteLength > maximumOutputBytes) {
+      throw new KafkaProtocolError('Kafka record batch exceeds the decompressed size limit');
+    }
     return bytes;
   }
   if (compressionType === 1) {
     try {
-      return gunzipSync(bytes, { maxOutputLength: maximumDecompressedRecordBatchBytes });
+      return gunzipSync(bytes, { maxOutputLength: maximumOutputBytes });
     } catch (cause) {
       throw new KafkaProtocolError(
         'Kafka record batch has invalid gzip data or exceeds the decompressed size limit',
@@ -231,14 +244,14 @@ function decompressRecords(compressionType: number, bytes: Uint8Array): Uint8Arr
     }
   }
   if (compressionType === 2) {
-    return decodeKafkaSnappy(bytes, maximumDecompressedRecordBatchBytes);
+    return decodeKafkaSnappy(bytes, maximumOutputBytes);
   }
   if (compressionType === 3) {
-    return decodeKafkaLz4(bytes, maximumDecompressedRecordBatchBytes);
+    return decodeKafkaLz4(bytes, maximumOutputBytes);
   }
   if (compressionType === 4) {
     try {
-      return zstdDecompressSync(bytes, { maxOutputLength: maximumDecompressedRecordBatchBytes });
+      return zstdDecompressSync(bytes, { maxOutputLength: maximumOutputBytes });
     } catch (cause) {
       throw new KafkaProtocolError(
         'Kafka record batch has invalid Zstandard data or exceeds the decompressed size limit',
@@ -500,7 +513,7 @@ function validateRecordBatchMetadata(
 }
 
 function decodeBatchRecords(parsed: ParsedRecordBatch, options: DecodeRecordSetOptions): DecodedBatchRecords {
-  const recordBytes = decompressRecords(parsed.compressionType, parsed.recordPayload);
+  const recordBytes = decompressRecords(parsed.compressionType, parsed.recordPayload, options.maxDecompressedBatchBytes);
   const decoder = new KafkaDecoder(recordBytes);
   const records: KafkaDecodedRecord[] = [];
   let controlRecordType: number | undefined;

@@ -888,11 +888,41 @@ export class KafkaRaftControllerState {
       await this.observeHigherEpoch(partition.currentLeaderEpoch, partition.currentLeaderId);
       return;
     }
+    if (partition.currentLeaderEpoch === this.epoch && partition.currentLeaderId !== leaderId &&
+      partition.currentLeaderId >= 0) {
+      await this.followVerifiedLeader(logManager, leaderId, partition.currentLeaderId, partition.currentLeaderEpoch);
+      return;
+    }
     if (response.errorCode !== 0 || partition.errorCode !== 0 ||
       partition.currentLeaderId !== leaderId || partition.currentLeaderEpoch !== this.epoch) {
       return;
     }
     await this.applyLeaderMetadataFetch(partition, logManager, leaderId, endpoint);
+  }
+
+  private async followVerifiedLeader(
+    logManager: KafkaLogManager,
+    previousLeaderId: number,
+    leaderId: number,
+    epoch: number,
+  ): Promise<void> {
+    const leader = this.currentVoters.find((voter) => voter.nodeId === leaderId);
+    const endpoint = leader && this.endpointFor(leader);
+    if (!endpoint || leaderId === this.identity.nodeId || !this.isCurrentFollowerLeader(previousLeaderId, epoch)) {
+      return;
+    }
+    const response = await this.requestLeaderMetadata(logManager, leaderId, endpoint);
+    const partition = response?.topics[0]?.partitions[0];
+    if (response?.errorCode !== 0 || !partition || partition.errorCode !== 0 ||
+      partition.currentLeaderId !== leaderId || partition.currentLeaderEpoch !== epoch) {
+      return;
+    }
+    await this.updateQuorumState((state) => state.leaderId === previousLeaderId && state.leaderEpoch === epoch
+      ? { ...state, leaderId }
+      : state);
+    if (this.isCurrentFollowerLeader(leaderId, epoch)) {
+      await this.applyLeaderMetadataFetch(partition, logManager, leaderId, endpoint);
+    }
   }
 
   private async requestLeaderMetadata(
@@ -1196,7 +1226,7 @@ export class KafkaRaftControllerState {
     const uncleanLeader = this.uncleanLeaderCandidate(current, logManager, liveIsr, uncleanElectionCheckDue);
     const nextLeader = leaderAvailable ? current.leader : liveIsr[0] ?? uncleanLeader ?? -1;
     if (nextLeader < 0) {
-      return undefined;
+      return this.drainingLeaderChange(current, logManager, leaderExcludedByBrokerState);
     }
     const nextIsr = uncleanLeader === undefined ? liveIsr : [uncleanLeader];
     const leaderChanged = nextLeader !== current.leader;
@@ -1212,6 +1242,28 @@ export class KafkaRaftControllerState {
       ...(isrChanged ? { isr: nextIsr } : {}),
       ...(leaderChanged ? { leader: nextLeader } : {}),
       ...(uncleanLeader !== undefined && current.leaderRecoveryState !== 1 ? { leaderRecoveryState: 1 } : {}),
+    };
+  }
+
+  private drainingLeaderChange(
+    current: KafkaPartitionRecord,
+    logManager: KafkaLogManager,
+    leaderExcludedByBrokerState: boolean,
+  ): KafkaPartitionChangeRequest | undefined {
+    if (current.leader < 0 || !leaderExcludedByBrokerState) {
+      return undefined;
+    }
+    if (!logManager.getBrokerRegistration(current.leader)?.inControlledShutdown) {
+      return undefined;
+    }
+    // Clear a draining leader even when no replacement exists. Keep the ISR
+    // so the same replica can recover leadership after restarting.
+    return {
+      topicId: current.topicId,
+      partitionId: current.partitionId,
+      expectedLeaderEpoch: current.leaderEpoch,
+      expectedPartitionEpoch: current.partitionEpoch,
+      leader: -1,
     };
   }
 

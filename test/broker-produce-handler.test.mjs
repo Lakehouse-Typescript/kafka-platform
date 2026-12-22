@@ -36,15 +36,25 @@ function fixture() {
     transactionPartitionVerificationEnabled: () => false,
     clientQuotaManager: { recordProducerBytes: (_principal, _client, bytes) => {calls.push(['bytes', bytes]); return 0;} },
   };
-  const produce = async (recordSet, acks = 1, transactionalId = null, apiVersion = 9) => {
+  const produce = async (recordSet, acks = 1, transactionalId = null, apiVersion = 9, topic = 'orders') => {
     const body = encodeProduceRequest(apiVersion, { transactionalId, acks, timeoutMs: 100,
-      topics: [{ name: 'orders', partitions: [{ partitionIndex: 0, recordSet }] }] });
+      topics: [{ name: topic, partitions: [{ partitionIndex: 0, recordSet }] }] });
     const response = await produceApiResponse(context, apiVersion, body, new AbortController().signal,
       'User:test', 'localhost', 'client', { throttleTimeMs: 0, awaitedWaitMs: 0 });
     return response === null ? null : decodeProduceResponse(apiVersion, response).topics[0].partitions[0];
   };
   return { configs, appends, calls, metadata, log, context, produce };
 }
+
+test('produce rejects broker-managed internal topics', async () => {
+  const f = fixture();
+  const batch = encodeRecordBatch([{ key: 'key', value: 'value' }], 1_000_000);
+  for (const topic of ['__consumer_offsets', '__transaction_state', '__share_group_state']) {
+    assert.notEqual((await f.produce(batch, 1, null, 9, topic)).errorCode, 0);
+  }
+  assert.equal(f.appends.length, 0);
+  assert.equal((await f.produce(batch)).errorCode, 0);
+});
 
 test('multi-partition produce refreshes only the requested partition metadata', async () => {
   const f = fixture();
@@ -85,6 +95,40 @@ test('produce checks the current ISR after appending', async () => {
   const batch = encodeRecordBatch([{ key: 'k', value: 'v' }], 1_000_000);
   assert.equal((await f.produce(batch, -1)).errorCode, notEnoughReplicasAfterAppend);
 });
+
+test('acks=all waits for its own batch when appends overlap', async () => {
+  const f = fixture();
+  const waits = [];
+  let releaseFirst;
+  const firstAppended = new Promise((resolve) => { releaseFirst = resolve; });
+  f.log.logEndOffset = 0n;
+  f.log.append = async () => {
+    const base = f.log.logEndOffset;
+    f.log.logEndOffset += base === 0n ? 2n : 1n;
+    if (base === 0n) {
+      await firstAppended;
+    } else {
+      releaseFirst();
+    }
+    return base;
+  };
+  f.context.waitForHighWatermark = async (_manager, _log, offset) => { waits.push(offset); return true; };
+  const first = encodeRecordBatch([{ value: 'a' }, { value: 'b' }], 1_000_000);
+  const second = encodeRecordBatch([{ value: 'c' }], 1_000_000);
+  const responses = await Promise.all([f.produce(first, -1), f.produce(second, -1)]);
+  assert.deepEqual(responses.map(({ errorCode }) => errorCode), [0, 0]);
+  assert.deepEqual(waits.sort(compareBigInt), [2n, 3n]);
+});
+
+function compareBigInt(left, right) {
+  if (left < right) {
+    return -1;
+  }
+  if (left > right) {
+    return 1;
+  }
+  return 0;
+}
 
 test('produce applies timestamp policy and reports invalid record times', async () => {
   const f = fixture();

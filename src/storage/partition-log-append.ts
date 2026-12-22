@@ -536,10 +536,11 @@ export class PartitionLogAppend extends PartitionLogFetch {
         target.producerStateBase.set(producerId, state);
         target.producerStates.set(producerId, state);
       }
+      target.stateSnapshotOffset = this.stateSnapshotOffset;
+      target.resetProducerAppendTimes();
       target.rebuildProducerStateExpirationIndex();
       replaceArrayContents(target.leaderEpochBaseEntries, leaderEpochs);
       replaceArrayContents(target.leaderEpochEndOffsets, leaderEpochs);
-      target.stateSnapshotOffset = this.stateSnapshotOffset;
       target.logStartOffsetValue = this.logStartOffsetValue;
       target.localLogStartOffsetValue = localStartOffset;
     });

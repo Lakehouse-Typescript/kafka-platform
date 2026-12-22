@@ -60,6 +60,61 @@ import {
 const clusterId = 'AQEBAQEBAQEBAQEBAQEBAQ';
 const incarnationId = 'AgICAgICAgICAgICAgICAg';
 
+test('a follower verifies a replacement controller in the same epoch', async (t) => {
+  const { identity, controller } = await createFixture(t);
+  const local = identity.controllerVoters[0];
+  const previous = { ...local, nodeId: 2, directoryId: incarnationId,
+    endpoints: [{ name: 'CONTROLLER', host: '127.0.0.1', port: 19094 }] };
+  const replacement = { ...previous, nodeId: 3, directoryId: 'AwMDAwMDAwMDAwMDAwMDAw',
+    endpoints: [{ name: 'CONTROLLER', host: '127.0.0.1', port: 19095 }] };
+  const original = {
+    state: controller.quorumState, voters: Object.getOwnPropertyDescriptor(controller, 'currentVoters'),
+    request: controller.requestLeaderMetadata, apply: controller.applyLeaderMetadataFetch,
+  };
+  const epoch = controller.epoch;
+  const response = (leaderId, leaderEpoch, errorCode) => ({ errorCode: 0, sessionId: 0,
+    topics: [{ name: '__cluster_metadata', partitions: [{ currentLeaderId: leaderId,
+      currentLeaderEpoch: leaderEpoch, errorCode }] }] });
+  let confirmation = response(3, epoch, 6);
+  let applied = 0;
+  let race = false;
+  Object.defineProperty(controller, 'currentVoters', { configurable: true, value: [local, previous, replacement] });
+  controller.quorumState = { ...controller.quorumState, leaderId: 2, votedId: 1 };
+  controller.requestLeaderMetadata = async (_log, id, endpoint) => {
+    assert.deepEqual(endpoint, id === 2 ? previous.endpoints[0] : replacement.endpoints[0]);
+    if (id === 2) {return response(3, epoch, 6);}
+    if (race) {controller.quorumState = { ...controller.quorumState, leaderId: 1 };}
+    return confirmation;
+  };
+  controller.applyLeaderMetadataFetch = async (_partition, _log, id) => {
+    assert.equal(id, 3);
+    applied += 1;
+  };
+  try {
+    await controller.fetchMetadataFromLeader();
+    assert.equal(controller.leaderId, 2);
+    confirmation = response(3, epoch + 1, 0);
+    await controller.fetchMetadataFromLeader();
+    assert.equal(controller.leaderId, 2);
+    confirmation = response(3, epoch, 0);
+    race = true;
+    await controller.fetchMetadataFromLeader();
+    assert.equal(controller.leaderId, 1);
+    assert.equal(applied, 0);
+    race = false;
+    controller.quorumState = { ...controller.quorumState, leaderId: 2 };
+    await controller.fetchMetadataFromLeader();
+    assert.equal(controller.leaderId, 3);
+    assert.equal(controller.quorumState.votedId, 1);
+    assert.equal(applied, 1);
+  } finally {
+    Object.assign(controller, { quorumState: original.state,
+      requestLeaderMetadata: original.request, applyLeaderMetadataFetch: original.apply });
+    if (original.voters) {Object.defineProperty(controller, 'currentVoters', original.voters);}
+    else {delete controller.currentVoters;}
+  }
+});
+
 test('a voter accepts the elected leader in its epoch without losing its earlier vote', async (t) => {
   const { identity, controller } = await createFixture(t);
   const local = identity.controllerVoters.find(({ nodeId }) => nodeId === identity.nodeId);
@@ -325,6 +380,46 @@ test('controlled shutdown waits for active brokers to apply the metadata offset'
     logManager.getBrokerRegistrations = () => [shutdown, active, { ...active, brokerId: 5 }, fenced, stopping];
     assert.equal((await heartbeat()).shouldShutDown, false);
     controller.brokerMetadataOffsets.set(5, offset);
+    assert.equal((await heartbeat()).shouldShutDown, true);
+  } finally {
+    logManager.getBrokerRegistration = original.registration;
+    logManager.getBrokerRegistrations = original.registrations;
+    logManager.getBrokerRegistrationRecordOffset = original.registrationOffset;
+    logManager.getCommittedPartitionRecords = original.partitions;
+  }
+});
+
+test('controlled shutdown waits for leadership to clear and metadata to propagate', async (t) => {
+  const { logManager, controller } = await createFixture(t);
+  const offset = logManager.metadataLogHighWatermark;
+  const shutdown = { brokerId: 1, brokerEpoch: 7n, fenced: false, inControlledShutdown: true };
+  const active = { brokerId: 2, fenced: false, inControlledShutdown: false };
+  const fenced = { brokerId: 3, fenced: true, inControlledShutdown: false };
+  const stopping = { brokerId: 4, fenced: false, inControlledShutdown: true };
+  const original = {
+    registration: logManager.getBrokerRegistration, registrations: logManager.getBrokerRegistrations,
+    registrationOffset: logManager.getBrokerRegistrationRecordOffset, partitions: logManager.getCommittedPartitionRecords,
+  };
+  const registrations = [shutdown, active, fenced, stopping];
+  let partitions = [{ leader: 1, isr: [1, 2] }];
+  logManager.getBrokerRegistration = (id) => registrations.find(({ brokerId }) => brokerId === id);
+  logManager.getBrokerRegistrations = () => registrations;
+  logManager.getBrokerRegistrationRecordOffset = () => 0n;
+  logManager.getCommittedPartitionRecords = () => partitions;
+  const heartbeat = async () => decodeBrokerHeartbeatResponse(await controller.handleBrokerHeartbeatRequest(2,
+    encodeBrokerHeartbeatRequest(2, { brokerId: 1, brokerEpoch: 7n, currentMetadataOffset: offset,
+      wantFence: false, wantShutDown: true, offlineLogDirs: [], cordonedLogDirs: null }), true));
+  try {
+    controller.brokerMetadataOffsets.set(2, offset);
+    assert.equal((await heartbeat()).shouldShutDown, false);
+    partitions = [{ leader: 1, isr: [1, 3, 4] }];
+    assert.equal((await heartbeat()).shouldShutDown, false);
+    partitions = [{ leader: -1, isr: [1, 3, 4] }];
+    controller.brokerMetadataOffsets.set(2, offset - 1n);
+    assert.equal((await heartbeat()).shouldShutDown, false);
+    controller.brokerMetadataOffsets.set(2, offset);
+    assert.equal((await heartbeat()).shouldShutDown, true);
+    partitions = [{ leader: 2, isr: [1, 2] }];
     assert.equal((await heartbeat()).shouldShutDown, true);
   } finally {
     logManager.getBrokerRegistration = original.registration;
@@ -1793,6 +1888,70 @@ test('Raft controller maps AlterPartition commit outcomes to partition responses
   }
 });
 
+test('Raft controller batches concurrent AlterPartition commits', async (t) => {
+  const { logManager, controller } = await createFixture(t);
+  const topicId = logManager.getTopicId('orders');
+  assert.ok(topicId);
+  const originalGetBrokerRegistration = logManager.getBrokerRegistration;
+  const originalGetPartitionRecord = logManager.getPartitionRecord;
+  const originalCommitPartitionChange = logManager.commitPartitionChange;
+  const originalCommitPartitionChanges = logManager.commitPartitionChanges;
+  const originalIsReplicaMetadataActive = controller.isReplicaMetadataActive;
+  const records = new Map([0, 1].map((partitionIndex) => {
+    const current = originalGetPartitionRecord.call(logManager, topicId, partitionIndex);
+    assert.ok(current);
+    return [partitionIndex, { ...current, replicas: [1, 2], isr: [1], leader: 1 }];
+  }));
+  const batches = [];
+  let singleCommitCount = 0;
+  logManager.getBrokerRegistration = (brokerId) => brokerId === 1 || brokerId === 2 ? { brokerEpoch: 5n } : undefined;
+  logManager.getPartitionRecord = (requestedTopicId, partitionIndex) =>
+    requestedTopicId === topicId ? records.get(partitionIndex) : undefined;
+  logManager.commitPartitionChange = async () => {
+    singleCommitCount += 1;
+    return { status: 'updated' };
+  };
+  logManager.commitPartitionChanges = async (requests) => {
+    batches.push(requests);
+    return requests.map((request) => ({
+      status: 'updated',
+      record: { ...records.get(request.partitionId), isr: request.isr },
+    }));
+  };
+  controller.isReplicaMetadataActive = () => true;
+
+  try {
+    const responses = await Promise.all([0, 1].map((partitionIndex) => {
+      const current = records.get(partitionIndex);
+      assert.ok(current);
+      return controller.handleAlterPartitionRequestV2({
+        brokerId: 1,
+        brokerEpoch: 5n,
+        topics: [{
+          topicId,
+          partitions: [{
+            partitionIndex,
+            leaderEpoch: current.leaderEpoch,
+            partitionEpoch: current.partitionEpoch,
+            leaderRecoveryState: 0,
+            newIsr: [1, 2],
+          }],
+        }],
+      });
+    }));
+    assert.deepEqual(responses.map((response) => decodeAlterPartitionResponseV2(response).topics[0]?.partitions[0]?.errorCode), [0, 0]);
+    assert.equal(batches.length, 1);
+    assert.deepEqual(batches[0]?.map(({ partitionId }) => partitionId), [0, 1]);
+    assert.equal(singleCommitCount, 0);
+  } finally {
+    logManager.getBrokerRegistration = originalGetBrokerRegistration;
+    logManager.getPartitionRecord = originalGetPartitionRecord;
+    logManager.commitPartitionChange = originalCommitPartitionChange;
+    logManager.commitPartitionChanges = originalCommitPartitionChanges;
+    controller.isReplicaMetadataActive = originalIsReplicaMetadataActive;
+  }
+});
+
 test('Raft controller validates AlterPartition leaders, epochs, ISR, and reassignment completion', async (t) => {
   const { logManager, controller } = await createFixture(t);
   const topicId = logManager.getTopicId('orders');
@@ -2034,6 +2193,43 @@ test('Raft controller checks live partition leaders, ISR membership, and commit 
     } else {
       delete controller.currentVoters;
     }
+  }
+});
+
+test('a draining last replica becomes leaderless and recovers after restart', async (t) => {
+  const { identity, logManager, controller } = await createFixture(t);
+  const base = logManager.getPartitionRecord(logManager.getTopicId('orders'), 0);
+  assert.ok(base);
+  let partition = { ...base, replicas: [identity.nodeId], isr: [identity.nodeId], leader: identity.nodeId };
+  let draining = true;
+  const changes = [];
+  const original = { registration: logManager.getBrokerRegistration,
+    partitions: logManager.getCommittedPartitionRecords, commit: logManager.commitPartitionChanges };
+  logManager.getBrokerRegistration = (id) => id === identity.nodeId
+    ? { fenced: false, inControlledShutdown: draining } : undefined;
+  logManager.getCommittedPartitionRecords = () => [partition];
+  logManager.commitPartitionChanges = async (requests) => {
+    changes.push(...requests);
+    return requests.map(() => ({ status: 'updated' }));
+  };
+  try {
+    await controller.checkPartitionLeadership();
+    assert.equal(changes.length, 1);
+    assert.equal(changes[0].leader, -1);
+    assert.equal(changes[0].isr, undefined);
+    partition = { ...partition, leader: -1, leaderEpoch: partition.leaderEpoch + 1,
+      partitionEpoch: partition.partitionEpoch + 1 };
+    await controller.checkPartitionLeadership();
+    assert.equal(changes.length, 1);
+    draining = false;
+    await controller.checkPartitionLeadership();
+    assert.equal(changes.length, 2);
+    assert.equal(changes[1].leader, identity.nodeId);
+    assert.equal(changes[1].isr, undefined);
+  } finally {
+    logManager.getBrokerRegistration = original.registration;
+    logManager.getCommittedPartitionRecords = original.partitions;
+    logManager.commitPartitionChanges = original.commit;
   }
 });
 
@@ -2970,6 +3166,20 @@ test('Raft controller validates broker registration capabilities and heartbeat s
   } finally {
     delete controller.isLeader;
   }
+  const initialHeartbeat = decodeBrokerHeartbeatResponse(await controller.handleBrokerHeartbeatRequest(
+    2,
+    encodeBrokerHeartbeatRequest(2, {
+      brokerId: 1,
+      brokerEpoch: initial.brokerEpoch,
+      currentMetadataOffset: logManager.metadataLogEndOffset,
+      wantFence: false,
+      wantShutDown: false,
+      offlineLogDirs: [],
+      cordonedLogDirs: null,
+    }),
+    true,
+  ));
+  assert.equal(initialHeartbeat.errorCode, 0);
   const changedIncarnation = await register({ ...registration, incarnationId: clusterId });
   assert.equal(changedIncarnation.errorCode, 101);
 
@@ -3000,7 +3210,7 @@ test('Raft controller validates broker registration capabilities and heartbeat s
     heartbeat({ wantShutDown: true }), true));
   assert.equal(caughtUp.errorCode, 0);
   assert.equal(caughtUp.isCaughtUp, true);
-  assert.equal(caughtUp.shouldShutDown, true);
+  assert.equal(caughtUp.shouldShutDown, false);
 
   const restarted = await register({ ...registration, incarnationId: clusterId });
   assert.equal(restarted.errorCode, 0);
@@ -3052,6 +3262,8 @@ test('Raft controller validates broker registration capabilities and heartbeat s
   } finally {
     logManager.appendBrokerRegistrationChangeRecord = originalAppendRegistrationChange;
   }
+  controller.brokerLastContactAt.set(1, Date.now());
+  assert.equal((await register({ ...registration, incarnationId: 'AwMDAwMDAwMDAwMDAwMDAw' })).errorCode, 0);
 
   assert.equal(decodeUnregisterBrokerResponse(await controller.handleUnregisterBrokerRequest(
     0, encodeUnregisterBrokerRequest(0, { brokerId: 2 }), false)).errorCode, 31);

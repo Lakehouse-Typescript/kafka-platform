@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { rename, rm } from 'node:fs/promises';
+import { link, rename, rm } from 'node:fs/promises';
 
 export interface KafkaDelayedFileDeletion {
   readonly path: string;
@@ -153,6 +153,19 @@ export async function moveToDelayedDeletion(
     }
     throw cause;
   }
+  return { path: tombstonePath, deleteAfterMs };
+}
+
+export async function linkToDelayedDeletion(
+  path: string,
+  delayMs: bigint,
+): Promise<KafkaDelayedFileDeletion> {
+  if (delayMs < 0n) {
+    throw new RangeError('Kafka file deletion delay must be non-negative');
+  }
+  const deleteAfterMs = BigInt(Date.now()) + delayMs;
+  const tombstonePath = `${path}.deleted.${deleteAfterMs}.${randomBytes(8).toString('hex')}`;
+  await link(path, tombstonePath);
   return { path: tombstonePath, deleteAfterMs };
 }
 

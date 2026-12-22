@@ -72,3 +72,33 @@ test('metadata fallback rejects incomplete broker responses without trying anoth
   await assert.rejects(client.fetchMetadata(), /no Metadata response/u);
   assert.deepEqual(attempts, [1]);
 });
+
+test('produce metadata retries transient failures and preserves protocol errors', async (t) => {
+  const client = createClient(t);
+  const topic = { name: 'events', errorCode: 0, partitions: [{ partitionIndex: 0, leaderId: 1 }] };
+  let attempts = 0;
+  client.fetchMetadata = async (topics, timeoutMs) => {
+    assert.deepEqual(topics, ['events']);
+    assert.ok(timeoutMs > 0 && timeoutMs <= 5_000);
+    if (++attempts === 1) {
+      throw new AggregateError([new AggregateError([new KafkaTransportError('connection lost')])]);
+    }
+    client.metadataValue = { brokers: [], topics: [topic] };
+    return client.metadataValue;
+  };
+  assert.equal(await client.topicMetadata('events', Date.now() + 5_000), topic);
+  assert.equal(attempts, 2);
+
+  const failure = new AggregateError([new KafkaTransportError('connection lost'), new KafkaProtocolError('invalid')]);
+  client.fetchMetadata = async () => {throw failure;};
+  await assert.rejects(client.refreshTopicMetadata('other', Date.now() + 5_000), (error) => error === failure);
+});
+
+test('produce metadata stops retrying at its deadline', async (t) => {
+  const client = createClient(t);
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const failure = new KafkaTransportError('connection lost');
+  client.fetchMetadata = async () => {now += 101; throw failure;};
+  await assert.rejects(client.refreshTopicMetadata('events', now + 100), (error) => error === failure);
+});

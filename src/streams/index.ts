@@ -1,6 +1,7 @@
 export {
   KafkaStreams,
   type KafkaStreamsCloseOptions,
+  type KafkaStreamsDeserializationExceptionHandler,
   type KafkaStreamsOptions,
   type KafkaStreamsProcessingGuarantee,
   type KafkaStreamsQueryIsolationLevel,

@@ -1,7 +1,7 @@
 import { parsePartitionStateSnapshot } from './partition-log-snapshot.js';
 import { defaultKafkaMaxDecompressedMessageBytes } from '../protocol/record-limits.js';
 import { type CleanShutdownSegment, type FileHandle, type KafkaPartitionLogOptions, type KafkaPartitionLogResolvedRuntimeConfig, KafkaProtocolError, type LeaderEpochEndOffset, type LogSegment, type OngoingTransaction, type PendingAppendGroup, type ProducerState, type StoredBatch, StoredBatchIndex, advanceProducerState, basename, batchIndexEntryBytes, batchIndexHeaderBytes, batchIndexMagic, cleanShutdownEntryBytes, cleanShutdownHeaderBytes, cleanShutdownMaximumBytes, cleanShutdownPath, cleanerOffsetBytes, cleanerOffsetMagic, compareBigIntOffsets, crc32c, decodeBatchIndexEntry, decodeCleanShutdownMarker, decodeRecordSetWithPosition, defaultIndexIntervalBytes, defaultIndexSizeMaxBytes, defaultMaxCompactionLagMs, defaultMinCleanableDirtyRatio, defaultMinCompactionLagMs, defaultProducerIdExpirationMs, defaultSegmentBytes, defaultSegmentDeleteDelayMs, defaultSegmentJitterMs, defaultSegmentMs, dirname, encodeBatchIndexEntry, encodeCleanShutdownMarker, encodeOffsetIndex, encodePartitionStateSnapshot, encodeTimeIndex, encodeTransactionIndex, filterRecordBatchByRemovedOffsets, firstBigIntOffsetAtOrAfter, highWatermarkBytes, highWatermarkMagic, indexChecksumBytes, join, legacyHighWatermarkBytes, legacyHighWatermarkMagic, logStartOffsetBytes, logStartOffsetMagic, maxRecordBatchBytes, offsetIndexEntryBytes, open, randomBytes, readFile, readdir, rename, replaceArrayContents, sparseIndexMaxEntries, stat, syncDirectory, timeIndexEntryBytes, unlink, writeDurableFile } from './partition-log-internal.js';
-import { type KafkaDelayedFileDeletion, moveToDelayedDeletion, scheduleDelayedDeletion } from './delayed-file-deletion.js';
+import { type KafkaDelayedFileDeletion, linkToDelayedDeletion, moveToDelayedDeletion, scheduleDelayedDeletion } from './delayed-file-deletion.js';
 import type { KafkaPartitionLog } from './partition-log.js';
 
 export class PartitionLogStateBase {
@@ -11,6 +11,8 @@ export class PartitionLogStateBase {
   protected readonly producerStates = new Map<bigint, ProducerState>();
   /** @internal */
   protected readonly producerStateBase = new Map<bigint, ProducerState>();
+  /** @internal */
+  protected readonly producerAppendTimes = new Map<bigint, { readonly timeMs: bigint; readonly endOffset: bigint }>();
   /** @internal */
   protected producerStateExpirationIndexInitialized = false;
   /** @internal */
@@ -747,6 +749,7 @@ export class PartitionLogStateBase {
       this.producerStateBase.set(producerId, state);
       this.producerStates.set(producerId, state);
     }
+    this.resetProducerAppendTimes();
     this.rebuildProducerStateExpirationIndex();
     replaceArrayContents(this.leaderEpochBaseEntries, snapshot.leaderEpochs);
     replaceArrayContents(this.leaderEpochEndOffsets, snapshot.leaderEpochs);
@@ -851,7 +854,8 @@ export class PartitionLogStateBase {
     let hasExpiredState = false;
     for (const states of [this.producerStates, this.producerStateBase]) {
       for (const [producerId, state] of states) {
-        if (this.isProducerStateExpired(producerId, state, now, expirationMs)) {
+        if ((states === this.producerStateBase || this.canDiscardProducerState(producerId)) &&
+          this.isProducerStateExpired(producerId, state, now, expirationMs)) {
           hasExpiredState = true;
           break;
         }
@@ -875,13 +879,19 @@ export class PartitionLogStateBase {
     let baseChanged = false;
     for (const states of [this.producerStates, this.producerStateBase]) {
       for (const [producerId, state] of states) {
-        if (!this.isProducerStateExpired(producerId, state, now, expirationMs)) {
+        if ((states !== this.producerStateBase && !this.canDiscardProducerState(producerId)) ||
+          !this.isProducerStateExpired(producerId, state, now, expirationMs)) {
           continue;
         }
         states.delete(producerId);
         if (states === this.producerStateBase) {
           baseChanged = true;
         }
+      }
+    }
+    for (const producerId of this.producerAppendTimes.keys()) {
+      if (!this.producerStates.has(producerId) && !this.producerStateBase.has(producerId)) {
+        this.producerAppendTimes.delete(producerId);
       }
     }
     if (baseChanged) {
@@ -895,12 +905,34 @@ export class PartitionLogStateBase {
   }
 
   /** @internal */
-  protected noteProducerStateExpiration(producerId: bigint, state: ProducerState): void {
+  protected canDiscardProducerState(producerId: bigint): boolean {
+    const append = this.producerAppendTimes.get(producerId);
+    // Retained batches still need their sequence history for validation and replay.
+    return append !== undefined && append.endOffset <= this.stateSnapshotOffset;
+  }
+
+  /** @internal */
+  protected recordProducerAppend(producerId: bigint, endOffset: bigint, timeMs = BigInt(Date.now())): void {
+    this.producerAppendTimes.set(producerId, { timeMs, endOffset });
+  }
+
+  /** @internal */
+  protected resetProducerAppendTimes(): void {
+    this.producerAppendTimes.clear();
+    const now = BigInt(Date.now());
+    for (const producerId of this.producerStateBase.keys()) {
+      this.recordProducerAppend(producerId, this.stateSnapshotOffset, now);
+    }
+  }
+
+  /** @internal */
+  protected noteProducerStateExpiration(producerId: bigint): void {
+    const append = this.producerAppendTimes.get(producerId);
     if (!this.producerStateExpirationIndexInitialized || this.ongoingTransactions.has(producerId) ||
-      state.lastTimestamp < 0n) {
+      append === undefined || !this.canDiscardProducerState(producerId) && !this.producerStateBase.has(producerId)) {
       return;
     }
-    const expirationAt = state.lastTimestamp +
+    const expirationAt = append.timeMs +
       BigInt(this.options.producerIdExpirationMs ?? defaultProducerIdExpirationMs);
     if (this.nextProducerStateExpirationAt === undefined || expirationAt < this.nextProducerStateExpirationAt) {
       this.nextProducerStateExpirationAt = expirationAt;
@@ -911,15 +943,16 @@ export class PartitionLogStateBase {
   protected rebuildProducerStateExpirationIndex(): void {
     const expirationMs = BigInt(this.options.producerIdExpirationMs ?? defaultProducerIdExpirationMs);
     let nextExpirationAt: bigint | undefined;
-    for (const states of [this.producerStates, this.producerStateBase]) {
-      for (const [producerId, state] of states) {
-        if (this.ongoingTransactions.has(producerId) || state.lastTimestamp < 0n) {
-          continue;
-        }
-        const expirationAt = state.lastTimestamp + expirationMs;
-        if (nextExpirationAt === undefined || expirationAt < nextExpirationAt) {
-          nextExpirationAt = expirationAt;
-        }
+    const producerIds = new Set([...this.producerStates.keys(), ...this.producerStateBase.keys()]);
+    for (const producerId of producerIds) {
+      const append = this.producerAppendTimes.get(producerId);
+      if (this.ongoingTransactions.has(producerId) || append === undefined ||
+        (!this.canDiscardProducerState(producerId) && !this.producerStateBase.has(producerId))) {
+        continue;
+      }
+      const expirationAt = append.timeMs + expirationMs;
+      if (nextExpirationAt === undefined || expirationAt < nextExpirationAt) {
+        nextExpirationAt = expirationAt;
       }
     }
     this.nextProducerStateExpirationAt = nextExpirationAt;
@@ -935,12 +968,13 @@ export class PartitionLogStateBase {
   /** @internal */
   protected isProducerStateExpired(
     producerId: bigint,
-    state: ProducerState,
+    _state: ProducerState,
     currentTimeMs: bigint,
     expirationMs: bigint,
   ): boolean {
-    return !this.ongoingTransactions.has(producerId) && state.lastTimestamp >= 0n &&
-      currentTimeMs - state.lastTimestamp >= expirationMs;
+    const append = this.producerAppendTimes.get(producerId);
+    return !this.ongoingTransactions.has(producerId) && append !== undefined &&
+      currentTimeMs - append.timeMs >= expirationMs;
   }
 
   /** @internal */
@@ -1003,7 +1037,7 @@ export class PartitionLogStateBase {
       await temporaryFile.close();
       temporaryFile = undefined;
       if (this.runtimeConfig.fileDeleteDelayMs > 0n) {
-        previousFileDeletion = await moveToDelayedDeletion(segment.path, this.runtimeConfig.fileDeleteDelayMs);
+        previousFileDeletion = await linkToDelayedDeletion(segment.path, this.runtimeConfig.fileDeleteDelayMs);
       }
       await rename(temporaryPath, segment.path);
       renamed = true;
@@ -1028,19 +1062,9 @@ export class PartitionLogStateBase {
       await replacementFile?.close().catch(() => undefined);
       await unlink(temporaryPath).catch(() => undefined);
       if (previousFileDeletion) {
-        const deletion = previousFileDeletion;
-        if (!renamed) {
-          try {
-            await rename(deletion.path, segment.path);
-            previousFileDeletion = undefined;
-          } catch {
-            scheduleDelayedDeletion(deletion.path, deletion.deleteAfterMs);
-          }
-        } else {
-          scheduleDelayedDeletion(deletion.path, deletion.deleteAfterMs);
-        }
+        scheduleDelayedDeletion(previousFileDeletion.path, previousFileDeletion.deleteAfterMs);
       }
-      if (renamed || previousFileDeletion) {
+      if (renamed) {
         this.isClosed = true;
         await this.closeSegments().catch(() => undefined);
       }

@@ -27,6 +27,7 @@ import { generateKafkaUuid } from '../storage/storage-format.js';
 
 const brokerHeartbeatIntervalMs = 2_000;
 const brokerLifecycleTimeoutMs = 30_000;
+const brokerControlledShutdownTimeoutMs = 10_000;
 const brokerSessionTimeoutMs = 9_000;
 const brokerStartupDebug = debuglog('kafka:broker-startup');
 
@@ -383,7 +384,7 @@ export class KafkaBrokerLifecycleManager {
     }
     await this.stopBrokerHeartbeats();
     if (controller && logManager && this.currentBrokerEpoch !== undefined) {
-      if (controlledShutdownEnable) {
+      if (controlledShutdownEnable && logManager.getConfiguredBrokerIds().length > 1) {
         await this.waitForControlledShutdown(logManager, controller);
       }
       await this.context.sendHeartbeat(logManager, controller, true, true).catch(() => undefined);
@@ -397,7 +398,7 @@ export class KafkaBrokerLifecycleManager {
     controller: KafkaRaftController,
   ): Promise<void> {
     const nodeId = this.context.nodeId();
-    const deadline = Date.now() + brokerLifecycleTimeoutMs;
+    const deadline = Date.now() + brokerControlledShutdownTimeoutMs;
     let waitingForController = false;
     while (Date.now() < deadline) {
       try {

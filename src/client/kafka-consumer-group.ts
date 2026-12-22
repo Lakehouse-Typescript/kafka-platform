@@ -368,6 +368,7 @@ export abstract class KafkaConsumerGroup extends KafkaConsumerBase {
       callbackError = assignmentCallbacks.error;
     }
     await this.loadPositions(true, signal);
+    this.recordCompletedRebalance();
     this.client.observeConsumerRebalanceLatency(Math.max(0, performance.now() - rebalanceStartedAt));
     if (callbackFailed) {
       throw callbackError;
@@ -715,6 +716,7 @@ export abstract class KafkaConsumerGroup extends KafkaConsumerBase {
     if (startedAt === undefined) {
       return;
     }
+    this.recordCompletedRebalance();
     this.client.observeConsumerRebalanceLatency(Math.max(0, performance.now() - startedAt));
   }
 

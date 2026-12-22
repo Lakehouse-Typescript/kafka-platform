@@ -1063,7 +1063,10 @@ test('partition log expires old producer state while preserving recent producers
   });
 
   const now = Date.now();
+  let clock = now - 10_000;
+  t.mock.method(Date, 'now', () => clock);
   for (const [producerId, timestamp] of [[31n, now - 10_000], [32n, now - 1_000]]) {
+    clock = timestamp;
     await log.append(encodeRecordBatch([{ key: `producer-${producerId}`, value: 'value', timestamp }], 1_000_000, {
       baseTimestamp: timestamp,
       producerId,
@@ -1071,51 +1074,45 @@ test('partition log expires old producer state while preserving recent producers
       baseSequence: 0,
     }));
   }
+  clock = now + 15_000;
   await log.expireProducerStates(now + 15_000);
-  assert.equal(log.producerStates.has(31n), false);
-  assert.equal(log.producerStates.has(32n), true);
+  assert.deepEqual(log.getActiveProducerStates().map(({ producerId }) => producerId), [32n]);
+  assert.equal(log.producerStates.has(31n), true);
   assert.equal(log.producerStateBase.has(31n), false);
   assert.equal(log.producerStateBase.has(32n), false);
   await log.close();
   log = await KafkaPartitionLog.open(logOptions);
   await log.expireProducerStates(now + 15_000);
-  assert.equal(log.producerStates.has(31n), false);
-  assert.equal(log.producerStates.has(32n), true);
+  assert.deepEqual(log.getActiveProducerStates().map(({ producerId }) => producerId), [31n, 32n]);
 });
 
-test('partition log skips producer expiration scans until the next state can expire', async (t) => {
+test('partition log retains sequence validation for expired producers in the log', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'kafka-partition-log-producer-expiration-index-'));
   const path = join(root, 'orders-0.log');
   const expirationMs = 60_000;
-  const log = await KafkaPartitionLog.open(options(path, { producerIdExpirationMs: expirationMs }));
+  let log = await KafkaPartitionLog.open(options(path, { producerIdExpirationMs: expirationMs }));
   t.after(async () => {
     await log.close();
     await rm(root, { recursive: true, force: true });
   });
 
-  const timestamp = Date.now();
-  await log.append(encodeRecordBatch([{ key: 'producer', value: 'value', timestamp }], 1_000_000, {
+  const timestamp = Date.now() - 100_000;
+  const encoded = encodeRecordBatch([{ key: 'producer', value: 'value', timestamp }], 1_000_000, {
     baseTimestamp: timestamp,
     producerId: 80n,
     producerEpoch: 0,
     baseSequence: 0,
-  }));
-  const originalIsProducerStateExpired = log.isProducerStateExpired.bind(log);
-  let expirationChecks = 0;
-  log.isProducerStateExpired = (...args) => {
-    expirationChecks += 1;
-    return originalIsProducerStateExpired(...args);
-  };
-
-  for (let attempt = 0; attempt < 50; attempt += 1) {
-    await log.expireProducerStates(timestamp + expirationMs - 1);
-  }
-  assert.equal(expirationChecks, 0);
-  assert.equal(log.producerStates.has(80n), true);
-
-  await log.expireProducerStates(timestamp + expirationMs);
-  assert.ok(expirationChecks > 0);
-  assert.equal(log.producerStates.has(80n), false);
+  });
+  await log.append(encoded);
+  await log.expireProducerStates(Date.now());
+  assert.deepEqual(log.getActiveProducerStates().map(({ producerId }) => producerId), [80n]);
+  await log.expireProducerStates(Date.now() + expirationMs + 1);
+  await assert.rejects(log.append(encoded), /already appended/u);
+  assert.equal(log.logEndOffset, 1n);
+  await log.close();
+  log = await KafkaPartitionLog.open(options(path, { producerIdExpirationMs: expirationMs }));
+  assert.equal(log.logEndOffset, 1n);
+  await assert.rejects(log.append(encoded), /already appended/u);
 });
 
 test('partition log reopens after producer expiration follows retention', async (t) => {
@@ -2542,6 +2539,7 @@ test('partition log restores or closes safely when a delayed compaction replacem
     let injected = false;
     fsPromises.rename = async (from, to) => {
       if (String(from).includes('.cleaning.')) {
+        assert.deepEqual(await readFile(to), contents);
         if (failure === 'rename') {injected = true; throw new Error('rename failed');}
         await originalRename(from, to);
         renamed = true;

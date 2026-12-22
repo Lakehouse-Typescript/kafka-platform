@@ -96,6 +96,72 @@ function lz4Frame({
   return Buffer.concat(frame);
 }
 
+function checkLz4BlockEndRules(frame, inputLength) {
+  const bytes = Buffer.from(frame);
+  let frameOffset = 7;
+  let decoded = 0;
+  while (true) {
+    const header = bytes.readUInt32LE(frameOffset);
+    frameOffset += 4;
+    if (header === 0) {
+      break;
+    }
+    const size = header & 0x7fff_ffff;
+    const block = bytes.subarray(frameOffset, frameOffset + size);
+    frameOffset += size;
+    const expected = Math.min(65_536, inputLength - decoded);
+    if (header >>> 31) {
+      assert.equal(size, expected);
+      decoded += size;
+      continue;
+    }
+    let cursor = 0;
+    let output = 0;
+    let lastMatchStart;
+    let finalLiterals;
+    function length(initial) {
+      let result = initial;
+      if (initial === 15) {
+        let next;
+        do { next = block[cursor++]; result += next; } while (next === 255);
+      }
+      return result;
+    }
+    while (cursor < block.length) {
+      const token = block[cursor++];
+      const literals = length(token >>> 4);
+      cursor += literals;
+      output += literals;
+      if (cursor === block.length) { finalLiterals = literals; break; }
+      const distance = block.readUInt16LE(cursor);
+      cursor += 2;
+      assert.ok(distance > 0 && distance <= output);
+      lastMatchStart = output;
+      output += 4 + length(token & 15);
+    }
+    assert.equal(output, expected);
+    if (lastMatchStart !== undefined) {
+      assert.ok(finalLiterals >= 5, 'last sequence must contain at least five literals');
+      assert.ok(output - lastMatchStart >= 12, 'last match must start at least 12 bytes before block end');
+    }
+    decoded += output;
+  }
+  assert.equal(decoded, inputLength);
+}
+
+test('Kafka LZ4 leaves enough room for strict decoders at block ends', () => {
+  const prefix = 'A'.repeat(50) + 'abcdefghijklmnop';
+  for (let repeat = 4; repeat <= 12; repeat += 1) {
+    for (const padding of [0, 65_500]) {
+      const input = Buffer.from('Z'.repeat(padding) + prefix +
+        'abcdefghijklmnop'.slice(0, repeat) + '12345');
+      const frame = encodeKafkaLz4(input);
+      checkLz4BlockEndRules(frame, input.length);
+      assert.deepEqual(Buffer.from(decodeKafkaLz4(frame, input.length)), input);
+    }
+  }
+});
+
 test('Kafka LZ4 frames round-trip empty, compressed, uncompressed, and multi-block input', () => {
   for (const input of [
     new Uint8Array(),

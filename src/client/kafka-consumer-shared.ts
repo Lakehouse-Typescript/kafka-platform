@@ -231,6 +231,8 @@ export interface KafkaConsumerClassicGroupAssignor {
 
 export interface KafkaConsumerPollOptions {
   readonly signal?: AbortSignal;
+  /** @internal */
+  readonly timestampOrder?: boolean;
 }
 
 export interface KafkaConsumerMetadataOptions {
@@ -252,6 +254,27 @@ export interface KafkaConsumerRebalanceListener {
 export interface KafkaConsumerPartition {
   readonly topic: string;
   readonly partition: number;
+}
+
+export interface KafkaConsumerPartitionLag extends KafkaConsumerPartition {
+  readonly position: bigint | null;
+  readonly endOffset: bigint | null;
+  readonly lag: bigint | null;
+}
+
+export interface KafkaConsumerMetrics {
+  readonly rebalances: number;
+  readonly recordsFetched: number;
+  readonly recordsDelivered: number;
+  readonly commitLatency: {
+    readonly count: number;
+    readonly failures: number;
+    readonly totalMs: number;
+    readonly averageMs: number | null;
+    readonly maxMs: number;
+  };
+  readonly assignedPartitions: readonly KafkaConsumerPartition[];
+  readonly fetchLag: readonly KafkaConsumerPartitionLag[];
 }
 
 export interface KafkaConsumerGroupMetadata {

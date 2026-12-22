@@ -102,6 +102,48 @@ test('compaction preserves records before the retained start inside a batch', as
   assert.equal(log.logStartOffset, 1n);
 });
 
+test('a fetch queued behind retention does not block retained segment pruning', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'kafka-retention-fetch-race-'));
+  const log = await KafkaPartitionLog.open(options(join(root, 'orders.log'), {
+    logSegmentBytes: 1,
+    retentionMs: 10n,
+    fileDeleteDelayMs: 0n,
+  }));
+  t.after(async () => {await log.close(); await rm(root, {recursive: true, force: true});});
+
+  await append(log, 'old-a', 'a', 1);
+  await append(log, 'old-b', 'b', 2);
+  await append(log, 'fresh', 'c', 100);
+  await log.advanceHighWatermark(3n);
+
+  let releaseSnapshot;
+  let enterSnapshot;
+  const snapshotEntered = new Promise((resolve) => {enterSnapshot = resolve;});
+  const originalAdvanceStateSnapshot = log.advanceStateSnapshot.bind(log);
+  log.advanceStateSnapshot = async (...args) => {
+    enterSnapshot();
+    await new Promise((resolve) => {releaseSnapshot = resolve;});
+    return originalAdvanceStateSnapshot(...args);
+  };
+
+  const retention = log.cleanupExpiredSegments(100);
+  await snapshotEntered;
+  const fetch = log.fetch(2n, 1_000_000);
+  releaseSnapshot();
+
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error('Fetch blocked retention pruning')), 2_000);
+  });
+  try {
+    const [, fetched] = await Promise.race([Promise.all([retention, fetch]), timeout]);
+    assert.equal(log.logStartOffset, 2n);
+    assert.deepEqual(decodeRecordSetWithPosition(fetched.records).records.map(({offset}) => offset), [2n]);
+  } finally {
+    clearTimeout(timer);
+  }
+});
+
 test('retention operations wait for a relocated log', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'kafka-retention-redirect-'));
   const source = await KafkaPartitionLog.open(options(join(root, 'source.log')));

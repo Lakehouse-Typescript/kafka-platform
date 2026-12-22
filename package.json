@@ -1,6 +1,6 @@
 {
   "name": "kafka-platform",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "A TypeScript Kafka broker and client built on the Apache Kafka protocol",
   "repository": {
     "type": "git",
@@ -62,14 +62,6 @@
       "types": "./dist/streams/index.d.ts",
       "default": "./dist/streams/index.js"
     },
-    "./schema-registry": {
-      "types": "./dist/schema-registry/index.d.ts",
-      "default": "./dist/schema-registry/index.js"
-    },
-    "./schema-registry/server": {
-      "types": "./dist/schema-registry/server.d.ts",
-      "default": "./dist/schema-registry/server.js"
-    },
     "./command-config": {
       "types": "./dist/bin/command-config.d.ts",
       "default": "./dist/bin/command-config.js"
@@ -90,7 +82,6 @@
   "bin": {
     "kafka-server": "./dist/bin/kafka-server.js",
     "kafka-server-start": "./dist/bin/kafka-server.js",
-    "schema-registry": "./dist/schema-registry/bin/schema-registry.js",
     "kafka-broker-api-versions": "./dist/bin/kafka-broker-api-versions.js",
     "kafka-console-producer": "./dist/bin/kafka-console-producer.js",
     "kafka-console-consumer": "./dist/bin/kafka-console-consumer.js",
@@ -142,7 +133,6 @@
     "lint": "oxlint . --disable-nested-config && npm run lint:errors",
     "lint:errors": "node scripts/check-error-contracts.mjs",
     "start": "node dist/bin/kafka-server.js",
-    "start:schema-registry": "node dist/schema-registry/bin/schema-registry.js",
     "coverage": "npm run build && node --test --experimental-test-coverage --test-concurrency=4 \"test/**/*.test.mjs\"",
     "coverage:lines": "npm run build && node scripts/coverage-lines.mjs",
     "test": "npm run build && node --test --test-concurrency=4 \"test/**/*.test.mjs\"",
@@ -153,10 +143,10 @@
     "test:kafka4": "npm run build && node --test test/compat/kafka4.integration.mjs test/compat/kafka4-broker.integration.mjs test/compat/kafka-connect.integration.mjs",
     "test:java-streams": "npm run build && node --test test/compat/java-streams.integration.mjs",
     "test:typescript-streams": "npm run build && node --test test/compat/typescript-streams.integration.mjs",
-    "test:confluent-serdes": "npm run build && node --test test/compat/confluent-schema-registry.integration.mjs",
-    "test:multi-broker": "npm run build && node --test test/compat/multi-broker.integration.mjs",
+    "test:multi-broker": "npm run build && node --test test/compat/multi-broker.integration.mjs test/compat/producer-failover.integration.mjs",
     "test:multi-broker-tiered": "npm run build && node --test test/compat/multi-broker-tiered.integration.mjs",
     "benchmark:throughput": "npm run build && node scripts/benchmark-throughput.mjs",
+    "benchmark:soak": "npm run build && node scripts/benchmark-soak.mjs",
     "benchmark:producer-routing": "npm run build && node scripts/benchmark-producer-routing.mjs",
     "benchmark:producer-batching": "npm run build && node scripts/benchmark-producer-batching.mjs",
     "benchmark:streams-sinks": "npm run build && node scripts/benchmark-streams-sinks.mjs",
@@ -175,10 +165,6 @@
   },
   "dependencies": {
     "@node-rs/xxhash": "^1.7.8",
-    "ajv": "^8.17.1",
-    "ajv-draft-04": "^1.0.0",
-    "avro-type": ">=0.1.0",
-    "buffers-protocol": ">=0.1.0",
     "lz4js": "^0.2.0",
     "re2js": "^2.10.0",
     "snappyjs": "^0.7.0"

@@ -41,6 +41,7 @@ import {
 import { KafkaTopicAdminResponseHandler } from './topic-admin-response-handler.js';
 import { KafkaDescribeApiHandler } from './describe-api-handler.js';
 import type { KafkaProduceApiHandlerContext } from './produce-api-handler.js';
+import { runKafkaProduceFailureHooks } from './produce-failure-hooks.js';
 import type { KafkaFetchApiHandlerContext } from './fetch-api-handler.js';
 
 
@@ -437,6 +438,7 @@ export class KafkaBrokerServer {
       this.runtime.refreshInSyncReplicas(topic, partition, metadata, partitionLog, logManager),
     waitForHighWatermark: (logManager, partitionLog, offset, timeoutMs, signal) =>
       this.runtime.waitForHighWatermark(logManager, partitionLog, offset, timeoutMs, signal),
+    afterProduceHighWatermark: (point) => runKafkaProduceFailureHooks(this, point),
   };
   private readonly topicAdminResponseHandler: KafkaTopicAdminResponseHandler;
   private readonly describeApiHandler: KafkaDescribeApiHandler;
@@ -1540,9 +1542,7 @@ export class KafkaBrokerServer {
   }
 
   close(): Promise<void> {
-    if (this.closeTask) {
-      return this.closeTask;
-    }
+    if (this.closeTask) {return this.closeTask;}
     this.closing = true;
     // Keep quorum traffic flowing while the broker drains.
     this.drainingController = true;

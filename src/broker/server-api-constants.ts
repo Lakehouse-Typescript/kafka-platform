@@ -29,7 +29,7 @@ import { alterClientQuotasApiKey, describeClientQuotasApiKey } from '../protocol
 
 
 
-import { internalOffsetsTopic } from './produce-api-handler.js';
+export { internalTopicNames } from './internal-topics.js';
 
 
 
@@ -139,8 +139,6 @@ export const defaultConnectionsMaxIdleMs = 10 * 60 * 1_000;
 export const defaultRequestReceiveTimeoutMs = 5 * 60 * 1_000;
 
 export const defaultResponseWriteTimeoutMs = 30_000;
-
-export const internalTopicNames = new Set([internalOffsetsTopic, '__transaction_state', '__share_group_state']);
 
 export const classicGroupApiKeys = new Set([
   findCoordinatorApiKey,
