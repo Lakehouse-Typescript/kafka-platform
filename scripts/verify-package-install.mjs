@@ -7,6 +7,10 @@ import { fileURLToPath } from 'node:url';
 
 const repositoryRoot = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const packageManifest = JSON.parse(await readFile(join(repositoryRoot, 'package.json'), 'utf8'));
+for (const [executable, target] of Object.entries(packageManifest.bin ?? {})) {
+  assert.equal(typeof target, 'string', `${executable} should have a bin target`);
+  assert.equal(target.startsWith('./'), false, `${executable} should use an npm-safe bin target`);
+}
 const temporaryDirectory = await mkdtemp(join(tmpdir(), 'kafka-platform-package-'));
 const packDirectory = join(temporaryDirectory, 'pack');
 const consumerDirectory = join(temporaryDirectory, 'consumer');
@@ -46,6 +50,10 @@ try {
     consumerDirectory,
     tarballPath,
   ], consumerDirectory);
+
+  for (const executable of Object.keys(packageManifest.bin ?? {})) {
+    await access(join(consumerDirectory, 'node_modules', '.bin', executable));
+  }
 
   const smokeModule = `
 import assert from 'node:assert/strict';
