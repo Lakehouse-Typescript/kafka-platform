@@ -22,9 +22,50 @@ compatibility with Apache Kafka 4.0.2 and 4.4.0.
 
 ## Quickstart
 
-You need Node.js 22.15 or later. To connect to an existing broker, install
-`kafka-platform` in your app and configure its broker address and credentials.
-Docker Compose can start a local broker for the example below.
+Use Node.js 22.15 or later. Run `npm install kafka-platform`, save the
+following as `example.mjs`, and run `node example.mjs`. This example starts a
+broker on a temporary loopback port, prints `Order created`, and removes its
+temporary data when it finishes.
+
+```js
+import { randomBytes } from 'node:crypto';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { KafkaBrokerServer, formatKafkaStorage } from 'kafka-platform';
+import { KafkaClient } from 'kafka-platform/client';
+
+const logDirectory = await mkdtemp(join(tmpdir(), 'kafka-'));
+const broker = new KafkaBrokerServer({ host: '127.0.0.1', port: 0, logDirectory });
+try {
+  await formatKafkaStorage({ logDirectory, clusterId: randomBytes(16).toString('base64url'), nodeId: 1 });
+  const { host, port } = await broker.start();
+  const kafka = new KafkaClient({ brokers: [`${host}:${port}`] });
+  const consumer = kafka.consumer({ groupId: 'quickstart', autoOffsetReset: 'earliest' });
+  try {
+    await kafka.send({
+      topic: 'orders',
+      messages: [{ key: 'order-42', value: 'Order created' }],
+    });
+    await consumer.subscribe(['orders']);
+    for (;;) {
+      const [record] = await consumer.poll();
+      if (record) {
+        console.log(Buffer.from(record.value).toString('utf8'));
+        await consumer.commit();
+        break;
+      }
+    }
+  } finally {
+    await consumer.close().finally(() => kafka.disconnect());
+  }
+} finally {
+  await broker.close();
+  await rm(logDirectory, { recursive: true, force: true });
+}
+```
+
+### Docker Compose with mutual TLS
 
 In a terminal, clone the repository and start a local broker:
 
