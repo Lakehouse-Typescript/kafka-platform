@@ -2,8 +2,9 @@
 
 Release notes follow package versions and highlight user-facing capabilities.
 
-## Unreleased
+## 0.6.0 (2026-12-23)
 
+- Negotiate flexible API versions after SASL authentication for Kafka 4.1.1.
 - Move Schema Registry server, client, and serializers to `schema-registry-kafka`.
   Import `schema-registry-kafka/client` and start the service with `npx schema-registry-kafka`.
 
