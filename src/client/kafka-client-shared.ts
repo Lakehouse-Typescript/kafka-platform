@@ -666,6 +666,7 @@ export function isRetryableMetadataRefreshFailure(cause: unknown): boolean {
 export async function requestApiVersions(
   connection: KafkaConnection,
   identity?: KafkaApiVersionsNodeIdentity,
+  legacyOnly = false,
 ): Promise<KafkaApiVersionsResponse> {
   const legacyResponse = await connection.request({
     apiKey: apiVersionsKey,
@@ -684,6 +685,10 @@ export async function requestApiVersions(
     finalizedFeatures: [],
     zkMigrationReady: false,
   };
+  // SASL brokers expect the handshake immediately after the first ApiVersions request.
+  if (legacyOnly) {
+    return legacyApiVersions;
+  }
   const supportedRange = legacyVersions.find(({ apiKey }) => apiKey === apiVersionsKey);
   if (!supportedRange || supportedRange.maxVersion < 3) {
     return legacyApiVersions;

@@ -7,6 +7,12 @@ import { KafkaProtocolError, KafkaTransportError } from '../dist/errors.js';
 import { KafkaConnection } from '../dist/network/kafka-connection.js';
 import { KafkaDecoder, KafkaEncoder } from '../dist/protocol/codec.js';
 import {
+  decodeSaslAuthenticateRequest,
+  decodeSaslHandshakeRequest,
+  encodeSaslAuthenticateResponse,
+  encodeSaslHandshakeResponse,
+} from '../dist/protocol/sasl.js';
+import {
   KafkaFrameDecoder,
   encodeFrame,
   requestHeaderVersionForApi,
@@ -256,6 +262,82 @@ test('bootstrap negotiates API versions and loads broker and topic metadata', as
     replicas: [1],
     inSyncReplicas: [1],
   });
+});
+
+test('SASL connections authenticate before requesting flexible API versions', async (t) => {
+  const connections = [];
+  const versions = [
+    { apiKey: 3, minVersion: 0, maxVersion: 0 },
+    { apiKey: 17, minVersion: 0, maxVersion: 1 },
+    { apiKey: 18, minVersion: 0, maxVersion: 3 },
+    { apiKey: 36, minVersion: 0, maxVersion: 0 },
+  ];
+  let port = 0;
+  const server = createServer((socket) => {
+    const requests = [];
+    connections.push(requests);
+    const frames = new KafkaFrameDecoder();
+    let authenticated = false;
+    socket.on('data', (chunk) => {
+      for (const frame of frames.push(chunk)) {
+        const request = new KafkaDecoder(frame);
+        const apiKey = request.readInt16();
+        const apiVersion = request.readInt16();
+        const correlationId = request.readInt32();
+        request.readNullableString();
+        if (requestHeaderVersionForApi(apiKey, apiVersion) > 1) {
+          request.readTaggedFields();
+        }
+        requests.push([apiKey, apiVersion]);
+        if (!authenticated && apiKey === 18 && (apiVersion !== 0 || requests.length !== 1)) {
+          socket.destroy();
+          continue;
+        }
+        if (apiKey === 18) {
+          socket.write(encodeFrame(apiVersionsResponse(correlationId, apiVersion, 0, versions)));
+          continue;
+        }
+        let body;
+        if (apiKey === 17) {
+          assert.equal(decodeSaslHandshakeRequest(apiVersion, request.readRawBytes(request.remaining)), 'PLAIN');
+          body = encodeSaslHandshakeResponse(apiVersion, { errorCode: 0, mechanisms: ['PLAIN'] });
+        } else if (apiKey === 36) {
+          assert.equal(Buffer.from(decodeSaslAuthenticateRequest(apiVersion, request.readRawBytes(request.remaining))).toString(),
+            '\0user\0password');
+          authenticated = true;
+          body = encodeSaslAuthenticateResponse(apiVersion, {
+            errorCode: 0, errorMessage: null, authBytes: new Uint8Array(),
+          });
+        } else if (apiKey === 3 && authenticated) {
+          socket.write(encodeFrame(metadataResponse(correlationId, port)));
+          continue;
+        } else {
+          socket.destroy();
+          continue;
+        }
+        socket.write(encodeFrame(new KafkaEncoder().writeInt32(correlationId).writeRawBytes(body).toUint8Array()));
+      }
+    });
+  });
+  port = await listen(server);
+  const address = `127.0.0.1:${port}`;
+  const client = new KafkaClient({
+    brokers: [address], controllers: [address], requestTimeoutMs: 1_000, metadataRefreshIntervalMs: 0,
+    sasl: { mechanism: 'plain', username: 'user', password: 'password' },
+  });
+  t.after(async () => {
+    await client.disconnect();
+    await closeServer(server);
+  });
+
+  await client.connect();
+  await client.connectionForBroker({ nodeId: 2, host: '127.0.0.1', port });
+  await client.connectionForControllerBootstrap();
+  assert.deepEqual(connections, [
+    [[18, 0], [17, 1], [36, 0], [3, 0], [18, 0], [18, 3]],
+    [[18, 0], [17, 1], [36, 0], [18, 0], [18, 3]],
+    [[18, 0], [17, 1], [36, 0], [18, 0], [18, 3]],
+  ]);
 });
 
 test('client periodically refreshes full metadata and discovers new topics', async (t) => {

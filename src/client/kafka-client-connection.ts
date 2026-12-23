@@ -250,7 +250,7 @@ export abstract class KafkaClientConnection extends KafkaClientBase {
       : setTimeout(() => connection.close(), brokerAttemptTimeoutMs);
     try {
       await connection.connect();
-      const bootstrapApiVersionsResponse = await requestApiVersions(connection);
+      const bootstrapApiVersionsResponse = await requestApiVersions(connection, undefined, Boolean(this.saslOptions));
       const apiVersions = bootstrapApiVersionsResponse.versions;
       negotiateApiVersion(apiVersions, apiVersionsKey, { minimum: 0, maximum: 0 });
       await authenticateKafkaConnection(connection, apiVersions, this.saslOptions);
@@ -266,9 +266,14 @@ export abstract class KafkaClientConnection extends KafkaClientBase {
       assertMetadataSuccess(metadata);
       const matchingBroker = metadata.brokers.find((candidate) =>
         candidate.port === broker.port && candidate.host.toLowerCase() === broker.host.toLowerCase());
-      const verifiedApiVersionsResponse = matchingBroker && metadata.clusterId
-        ? await requestApiVersions(connection, { clusterId: metadata.clusterId, nodeId: matchingBroker.nodeId })
-        : bootstrapApiVersionsResponse;
+      let verifiedApiVersionsResponse = bootstrapApiVersionsResponse;
+      if (matchingBroker && metadata.clusterId) {
+        verifiedApiVersionsResponse = await requestApiVersions(connection, {
+          clusterId: metadata.clusterId, nodeId: matchingBroker.nodeId,
+        });
+      } else if (this.saslOptions) {
+        verifiedApiVersionsResponse = await requestApiVersions(connection);
+      }
       const apiVersionsResponse = mergeApiVersionsResponses(
         verifiedApiVersionsResponse,
         bootstrapApiVersionsResponse,
@@ -918,10 +923,9 @@ export abstract class KafkaClientConnection extends KafkaClientBase {
       try {
         await connection.connect();
         const expectedClusterId = this.metadataValue?.clusterId;
-        const apiVersionsResponse = expectedClusterId
-          ? await requestApiVersions(connection, { clusterId: expectedClusterId, nodeId: broker.nodeId })
-          : await requestApiVersions(connection);
-        const apiVersions = apiVersionsResponse.versions;
+        const identity = expectedClusterId ? { clusterId: expectedClusterId, nodeId: broker.nodeId } : undefined;
+        let apiVersionsResponse = await requestApiVersions(connection, identity, Boolean(this.saslOptions));
+        let apiVersions = apiVersionsResponse.versions;
         if (this.state === 'closed') {
           throw new KafkaTransportError('Kafka client closed while opening a broker connection');
         }
@@ -929,6 +933,10 @@ export abstract class KafkaClientConnection extends KafkaClientBase {
           throw new KafkaTransportError('Kafka cluster metadata changed while opening a broker connection');
         }
         await authenticateKafkaConnection(connection, apiVersions, this.saslOptions);
+        if (this.saslOptions) {
+          apiVersionsResponse = await requestApiVersions(connection, identity);
+          apiVersions = apiVersionsResponse.versions;
+        }
         if (this.isClosed()) {
           throw new KafkaTransportError('Kafka client closed while authenticating a broker connection');
         }
@@ -1237,10 +1245,14 @@ export abstract class KafkaClientConnection extends KafkaClientBase {
         this.openingNodeConnections.add(connection);
         try {
           await connection.connect();
-          const apiVersionsResponse = await requestApiVersions(connection);
-          const apiVersions = apiVersionsResponse.versions;
+          let apiVersionsResponse = await requestApiVersions(connection, undefined, Boolean(this.saslOptions));
+          let apiVersions = apiVersionsResponse.versions;
           negotiateApiVersion(apiVersions, apiVersionsKey, { minimum: 0, maximum: 0 });
           await authenticateKafkaConnection(connection, apiVersions, this.saslOptions);
+          if (this.saslOptions) {
+            apiVersionsResponse = await requestApiVersions(connection);
+            apiVersions = apiVersionsResponse.versions;
+          }
           if (this.isClosed()) {
             throw new KafkaTransportError('Kafka client closed while opening a controller connection');
           }
