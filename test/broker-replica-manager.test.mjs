@@ -1036,3 +1036,26 @@ test('replica worker repairs diverging offsets and advances follower log waterma
   });
   assert.equal(metadataChange.requests, 2);
 });
+
+test('continuous follower fetches let each completed ISR refresh release its own callers', async (t) => {
+  const tracker = new KafkaReplicaProgressTracker({
+    nodeId: 1, replicaLagTimeMaxMs: 10_000, isClosing: () => false, reportRefreshError: assert.fail,
+  });
+  const releases = [];
+  t.mock.method(tracker, 'refreshInSyncReplicasNow', () => new Promise((resolve) => releases.push(resolve)));
+  const completed = [];
+  const refresh = (id) => tracker.refreshInSyncReplicas('orders', 0, { leaderId: 1 }, {}, { getTopicId: () => 'id' })
+    .then(() => completed.push(id));
+  const first = refresh(1);
+  const second = refresh(2);
+  releases[0]();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(completed, [1]);
+  const third = refresh(3);
+  releases[1]();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(completed, [1, 2]);
+  releases[2]();
+  await Promise.all([first, second, third]);
+  await tracker.stop();
+});

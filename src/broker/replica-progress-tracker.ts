@@ -30,6 +30,16 @@ type LogStartOffsetLowWatermark = (
 
 const MAX_CONCURRENT_IN_SYNC_REPLICA_REFRESHES = 32;
 
+function refreshCompletion() {
+  let resolve!: () => void;
+  let reject!: (cause: unknown) => void;
+  const promise = new Promise<void>((resolvePromise, rejectPromise) => {
+    resolve = resolvePromise;
+    reject = rejectPromise;
+  });
+  return { promise, resolve, reject };
+}
+
 interface PendingInSyncReplicaRefresh {
   readonly key: string;
   topic: string;
@@ -39,10 +49,8 @@ interface PendingInSyncReplicaRefresh {
   logManager: KafkaLogManager;
   queued: boolean;
   running: boolean;
-  rerun: boolean;
-  readonly promise: Promise<void>;
-  readonly resolve: () => void;
-  readonly reject: (cause: unknown) => void;
+  current: ReturnType<typeof refreshCompletion>;
+  next: ReturnType<typeof refreshCompletion> | undefined;
 }
 
 export interface KafkaReplicaProgressTrackerOptions {
@@ -118,7 +126,7 @@ export class KafkaReplicaProgressTracker {
       this.replicaIsrRefreshTimer = undefined;
     }
     await this.replicaIsrRefreshTask;
-    await Promise.allSettled([...this.pendingInSyncReplicaRefreshes.values()].map(({ promise }) => promise));
+    await Promise.allSettled([...this.pendingInSyncReplicaRefreshes.values()].map(({ current, next }) => (next ?? current).promise));
   }
 
   logStartOffsetLowWatermark(
@@ -337,12 +345,6 @@ export class KafkaReplicaProgressTracker {
     const key = this.partitionKey(topic, partition, logManager);
     let pending = this.pendingInSyncReplicaRefreshes.get(key);
     if (!pending) {
-      let resolve!: () => void;
-      let reject!: (cause: unknown) => void;
-      const promise = new Promise<void>((resolvePromise, rejectPromise) => {
-        resolve = resolvePromise;
-        reject = rejectPromise;
-      });
       pending = {
         key,
         topic,
@@ -352,10 +354,8 @@ export class KafkaReplicaProgressTracker {
         logManager,
         queued: false,
         running: false,
-        rerun: false,
-        promise,
-        resolve,
-        reject,
+        current: refreshCompletion(),
+        next: undefined,
       };
       this.pendingInSyncReplicaRefreshes.set(key, pending);
     }
@@ -365,13 +365,16 @@ export class KafkaReplicaProgressTracker {
     pending.partitionLog = partitionLog;
     pending.logManager = logManager;
     if (pending.running) {
-      pending.rerun = true;
-    } else if (!pending.queued) {
+      // Later follower fetches must not extend the wait for an earlier Produce request.
+      pending.next ??= refreshCompletion();
+      return pending.next.promise;
+    }
+    if (!pending.queued) {
       pending.queued = true;
       this.inSyncReplicaRefreshQueue.push(key);
     }
     this.startQueuedInSyncReplicaRefreshes();
-    return pending.promise;
+    return pending.current.promise;
   }
 
   private async refreshInSyncReplicasNow(
@@ -489,7 +492,6 @@ export class KafkaReplicaProgressTracker {
       }
       pending.queued = false;
       pending.running = true;
-      pending.rerun = false;
       this.activeInSyncReplicaRefreshes += 1;
       void this.refreshInSyncReplicasNow(
         pending.topic,
@@ -515,17 +517,24 @@ export class KafkaReplicaProgressTracker {
   private finishInSyncReplicaRefresh(pending: PendingInSyncReplicaRefresh, cause?: unknown): void {
     pending.running = false;
     this.activeInSyncReplicaRefreshes -= 1;
-    if (pending.rerun && !this.options.isClosing()) {
+    const { current, next } = pending;
+    if (next && !this.options.isClosing()) {
+      pending.current = next;
+      pending.next = undefined;
       pending.queued = true;
-      pending.rerun = false;
       this.inSyncReplicaRefreshQueue.push(pending.key);
     } else {
       this.pendingInSyncReplicaRefreshes.delete(pending.key);
       if (cause === undefined) {
-        pending.resolve();
+        next?.resolve();
       } else {
-        pending.reject(cause);
+        next?.reject(cause);
       }
+    }
+    if (cause === undefined) {
+      current.resolve();
+    } else {
+      current.reject(cause);
     }
     this.startQueuedInSyncReplicaRefreshes();
   }
