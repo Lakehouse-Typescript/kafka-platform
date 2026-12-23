@@ -2,6 +2,11 @@
 
 Release notes follow package versions and highlight user-facing capabilities.
 
+## 0.6.1 (unreleased)
+
+- Let each completed in-sync replica refresh release the Produce requests that
+  waited for it, even while later follower fetches queue another refresh.
+
 ## 0.6.0 (2026-12-23)
 
 - Negotiate flexible API versions after SASL authentication for Kafka 4.1.1.

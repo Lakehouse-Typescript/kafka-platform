@@ -1,6 +1,6 @@
 {
   "name": "kafka-platform",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "description": "A TypeScript Kafka broker and client built on the Apache Kafka protocol",
   "repository": {
     "type": "git",
