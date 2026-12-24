@@ -60,7 +60,6 @@ export class PartitionLogStateBase {
   /** @internal */
   protected indexPersistenceFailed = false;
   /** @internal */
-  protected recoveredDamagedTail = false;
   /** @internal */
   protected isClosed = false;
   /** @internal */
@@ -176,11 +175,7 @@ export class PartitionLogStateBase {
       throw new KafkaProtocolError(`Kafka high watermark for ${this.options.topic}-${this.options.partition} is outside the log bounds`);
     }
     if (offset > this.nextOffsetValue) {
-      if (!this.recoveredDamagedTail) {
-        throw new KafkaProtocolError(`Kafka high watermark for ${this.options.topic}-${this.options.partition} is outside the log bounds`);
-      }
-      await this.persistHighWatermark(this.nextOffsetValue, true);
-      return;
+      throw new KafkaProtocolError(`Kafka high watermark for ${this.options.topic}-${this.options.partition} is outside the log bounds`);
     }
     this.highWatermarkValue = offset;
     if (isLegacyCheckpoint) {

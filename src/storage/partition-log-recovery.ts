@@ -157,7 +157,7 @@ export class PartitionLogRecovery extends PartitionLogRuntime {
   /** @internal */
   protected async recoverSegment(segment: LogSegment, segmentIndex: number, readAt: RecoveryReader): Promise<void> {
     const isLastSegment = segmentIndex === this.segments.length - 1;
-    const result = await this.scanRecoverySegment(segment, isLastSegment, readAt);
+    const result = await this.scanRecoverySegment(segment, readAt);
     if (segment.size > 0 && result.firstBatchOffset === undefined && result.truncateAt === undefined) {
       throw new KafkaProtocolError('Kafka log segment ' + segment.path + ' contains no complete record batches');
     }
@@ -172,13 +172,12 @@ export class PartitionLogRecovery extends PartitionLogRuntime {
   /** @internal */
   protected async scanRecoverySegment(
     segment: LogSegment,
-    isLastSegment: boolean,
     readAt: RecoveryReader,
   ): Promise<RecoveryScanResult> {
     let position = 0;
     let firstBatchOffset: bigint | undefined;
     while (position < segment.size) {
-      const batch = await this.recoverBatchAt(segment, position, firstBatchOffset === undefined, isLastSegment, readAt);
+      const batch = await this.recoverBatchAt(segment, position, firstBatchOffset === undefined, readAt);
       if (!batch) {
         return { firstBatchOffset, truncateAt: position };
       }
@@ -196,7 +195,6 @@ export class PartitionLogRecovery extends PartitionLogRuntime {
     segment: LogSegment,
     position: number,
     isFirstBatch: boolean,
-    isLastSegment: boolean,
     readAt: RecoveryReader,
   ): Promise<StoredBatch | undefined> {
     const remainingBytes = segment.size - position;
@@ -207,9 +205,7 @@ export class PartitionLogRecovery extends PartitionLogRuntime {
     const headerView = new DataView(header.buffer, header.byteOffset, header.byteLength);
     const baseOffset = headerView.getBigInt64(0, false);
     const batchLength = headerView.getInt32(8, false);
-    if (!this.isRecoverableBatchLength(batchLength, segment, isLastSegment)) {
-      return undefined;
-    }
+    this.validateRecoveryBatchLength(batchLength, segment);
     const batchBytesLength = batchHeaderBytes + batchLength;
     if (batchBytesLength > remainingBytes) {
       return undefined;
@@ -217,19 +213,11 @@ export class PartitionLogRecovery extends PartitionLogRuntime {
     const batchBytes = await readAt(segment, position, batchBytesLength);
     const batchView = new DataView(batchBytes.buffer, batchBytes.byteOffset, batchBytes.byteLength);
     const lastOffsetDelta = batchView.getInt32(23, false);
-    let recordBatch: ReturnType<typeof decodeRecordSetWithPosition>['batches'][number];
-    try {
-      const decoded = decodeRecordSetWithPosition(batchBytes, {
-        includeControlRecords: true,
-        skipOrdinaryRecordParsing: true,
-      });
-      recordBatch = this.validateRecoveryRecordBatch(decoded, lastOffsetDelta, baseOffset, segment, isFirstBatch);
-    } catch (cause) {
-      if (isLastSegment && cause instanceof KafkaProtocolError) {
-        return undefined;
-      }
-      throw cause;
-    }
+    const decoded = decodeRecordSetWithPosition(batchBytes, {
+      includeControlRecords: true,
+      skipOrdinaryRecordParsing: true,
+    });
+    const recordBatch = this.validateRecoveryRecordBatch(decoded, lastOffsetDelta, baseOffset, segment, isFirstBatch);
     const endOffset = baseOffset + BigInt(lastOffsetDelta) + 1n;
     return {
       baseOffset,
@@ -251,10 +239,10 @@ export class PartitionLogRecovery extends PartitionLogRuntime {
   }
 
   /** @internal */
-  protected isRecoverableBatchLength(batchLength: number, segment: LogSegment, isLastSegment: boolean): boolean {
+  protected validateRecoveryBatchLength(batchLength: number, segment: LogSegment): void {
     const isValid = batchLength >= minimumBatchLength && batchLength <= maxRecordBatchBytes - batchHeaderBytes;
-    if (isValid || isLastSegment) {
-      return isValid;
+    if (isValid) {
+      return;
     }
     throw new KafkaProtocolError('Kafka log segment ' + segment.path + ' contains invalid batch length ' + batchLength);
   }
@@ -310,10 +298,11 @@ export class PartitionLogRecovery extends PartitionLogRuntime {
     if (!isLastSegment) {
       throw new KafkaProtocolError('Kafka log segment ' + segment.path + ' has an incomplete non-final tail');
     }
+    // Validate the persisted watermark before discarding any bytes.
+    await this.loadHighWatermark();
     await segment.file.truncate(truncateAt);
     await segment.file.sync();
     segment.size = truncateAt;
-    this.recoveredDamagedTail = true;
   }
 
   /** @internal */

@@ -30,11 +30,11 @@ test('classic joins rediscover the coordinator and retry a failed sync', { timeo
     if (attempt === 1) {throw new KafkaTransportError('connection closed');}
     let errorCode = 0;
     if (attempt === 2) {errorCode = 16;}
-    if (attempt === 3) {errorCode = 79;}
+    if (attempt === 3 || attempt === 5) {errorCode = 79;}
     return { apiVersion: 8, response: { body: encodeJoinGroupResponse(8, {
       errorCode,
       generationId: 8, protocolType: 'consumer', protocolName: 'range',
-      leader: 'member', memberId: attempt >= 3 ? 'reserved' : '', members: [],
+      leader: 'member', memberId: attempt >= 5 ? 'replacement' : attempt >= 3 ? 'reserved' : '', members: [],
     }) } };
   };
   member.syncJoinedConsumerGroup = async () => {
@@ -47,7 +47,7 @@ test('classic joins rediscover the coordinator and retry a failed sync', { timeo
   member.leaveGroup = async () => {};
   try {
     await member.joinAndSync();
-    assert.deepEqual(requests, ['', '', '', 'reserved', 'reserved']);
+    assert.deepEqual(requests, ['', '', '', 'reserved', 'reserved', 'replacement']);
     assert.equal(discoveries, 3);
     assert.equal(syncs, 2);
     assert.equal(loads, 1);

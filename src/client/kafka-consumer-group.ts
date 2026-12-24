@@ -226,7 +226,7 @@ export abstract class KafkaConsumerGroup extends KafkaConsumerBase {
     let lastCoordinatorError: Error | undefined;
     let joined: ReturnType<typeof decodeJoinGroupResponse> | undefined;
     let syncedAssignment: Uint8Array | undefined;
-    let memberIdRetryUsed = false;
+    let receivedMemberId = false;
     while (true) {
       if (!this.currentCoordinator) {
         this.currentCoordinator = await this.findCoordinator(retryDeadline, signal);
@@ -316,14 +316,18 @@ export abstract class KafkaConsumerGroup extends KafkaConsumerBase {
       }
       const { response: joinResponse, apiVersion: joinApiVersion } = joinResult;
       joined = decodeJoinGroupResponse(joinApiVersion, joinResponse.body);
-      if (joined.errorCode === memberIdRequired && !memberIdRetryUsed && joined.memberId.length > 0) {
-        memberIdRetryUsed = true;
-        this.memberId = joined.memberId;
-        continue;
-      }
-      if (isRetryableClassicGroupError(joined.errorCode)) {
+      const assignedId = joined.errorCode === memberIdRequired && joined.memberId.length > 0;
+      if (assignedId || isRetryableClassicGroupError(joined.errorCode)) {
         lastCoordinatorError = brokerError(joined.errorCode, 'JoinGroup');
-        await this.handleCoordinatorError(joined.errorCode);
+        if (assignedId) {
+          this.memberId = joined.memberId;
+          if (!receivedMemberId && Date.now() < retryDeadline) {
+            receivedMemberId = true;
+            continue;
+          }
+        } else {
+          await this.handleCoordinatorError(joined.errorCode);
+        }
         joined = undefined;
         const remainingMs = retryDeadline - Date.now();
         if (remainingMs <= 0) {
