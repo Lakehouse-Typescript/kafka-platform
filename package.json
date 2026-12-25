@@ -1,6 +1,6 @@
 {
   "name": "kafka-platform",
-  "version": "0.6.1",
+  "version": "0.6.2",
   "description": "Run a Kafka broker or connect to Kafka clusters with a TypeScript client.",
   "repository": {
     "type": "git",
