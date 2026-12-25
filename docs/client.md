@@ -123,6 +123,24 @@ for (const { partition, baseOffset } of results) {
 }
 ```
 
+For applications using KafkaJS, [sendChecked](send-checked.mjs) checks the
+returned topic, partition and error code against every explicit partition in
+a batch. Use it with a connected producer and a stable event ID.
+
+```js
+import { sendChecked } from './send-checked.mjs';
+
+await sendChecked(producer, 'orders', [
+  { partition: 0, key: 'order-7', value: JSON.stringify({ eventId: 'order-7-created' }) },
+  { partition: 1, key: 'order-8', value: JSON.stringify({ eventId: 'order-8-created' }) },
+]);
+```
+
+After a leader change, KafkaJS can resolve a send with only part of the
+expected metadata. Advance the source checkpoint after the check succeeds.
+A missing receipt means the outcome is uncertain. Keep the batch and its IDs
+until reconciliation, and make downstream writes idempotent across replays.
+
 An idempotent retry can be acknowledged without the original batch offset
 metadata. In that case, `baseOffset` is `null`.
 

@@ -589,6 +589,27 @@ async function waitForProduceReplication(
   }
 }
 
+async function duplicateBatchResult(
+  processing: KafkaProducePartitionContext,
+  partitionIndex: number,
+  metadata: KafkaTopicPartitionMetadata,
+  partitionLog: KafkaPartitionLog,
+  endOffset: bigint,
+): Promise<number> {
+  const { context, request, signal, quotaContext, logManager, deadline, topicName } = processing;
+  if (request.acks !== -1) {return 0;}
+  const replicated = await waitForProduceReplication(
+    context, logManager, partitionLog, endOffset, deadline, signal, quotaContext,
+  );
+  const current = logManager.getTopicPartitionMetadataForPartition(topicName, partitionIndex);
+  if (!current || !isCurrentProduceLeader(context, current) || current.leaderEpoch !== metadata.leaderEpoch) {
+    return notLeaderOrFollower;
+  }
+  if (!replicated) {return requestTimedOut;}
+  const minimum = Number(logManager.getTopicConfigValues(topicName).get('min.insync.replicas') ?? context.minInSyncReplicas());
+  return hasEnoughProduceIsr(current, Math.min(minimum, current.replicas.length)) ? 0 : notEnoughReplicasAfterAppend;
+}
+
 async function handleProducePartitionError(
   cause: unknown,
   processing: KafkaProducePartitionContext,
@@ -596,7 +617,7 @@ async function handleProducePartitionError(
   metadata: KafkaTopicPartitionMetadata,
   partitionLog: KafkaPartitionLog,
 ): Promise<KafkaProducePartitionResponse> {
-  const { context, request, signal, quotaContext, logManager, deadline, leaderIds, apiVersion } = processing;
+  const { request, leaderIds, apiVersion } = processing;
   producerIdDebug(
     'Produce %s-%d acks=%d failed: %O',
     processing.topicName,
@@ -605,21 +626,18 @@ async function handleProducePartitionError(
     cause,
   );
   if (cause instanceof KafkaProduceError) {
-    if (cause.errorCode === duplicateSequenceNumber && request.acks === -1 &&
-      cause.baseOffset !== undefined && cause.endOffset !== undefined) {
-      const replicated = await waitForProduceReplication(
-        context,
-        logManager,
-        partitionLog,
-        cause.endOffset,
-        deadline,
-        signal,
-        quotaContext,
-      );
+    // A retry after a lost reply must return the original offset. A duplicate
+    // of just one batch cannot confirm an entire multi-batch record set.
+    const bytes = requested.recordSet;
+    if (cause.errorCode === duplicateSequenceNumber && cause.baseOffset !== undefined &&
+      cause.endOffset !== undefined && cause.endOffset > cause.baseOffset &&
+      bytes && bytes.byteLength >= 12 &&
+      new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getInt32(8) === bytes.byteLength - 12) {
+      const errorCode = await duplicateBatchResult(processing, requested.partitionIndex, metadata, partitionLog, cause.endOffset);
       return {
         partitionIndex: requested.partitionIndex,
-        errorCode: replicated ? duplicateSequenceNumber : requestTimedOut,
-        baseOffset: replicated ? cause.baseOffset : -1n,
+        errorCode,
+        baseOffset: errorCode === 0 ? cause.baseOffset : -1n,
         logAppendTimeMs: -1n,
         logStartOffset: partitionLog.logStartOffset,
       };

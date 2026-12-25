@@ -2981,7 +2981,8 @@ test('Produce handler reports authorization, topic, leader, and storage outcomes
     }
     partitionLog.append = async () => { throw new KafkaProduceError(46, 'duplicate sequence', 0n, 1n); };
     const duplicate = await invoke(9, { acks: -1 });
-    assert.equal(duplicate?.topics[0]?.partitions[0]?.errorCode, 46);
+    assert.equal(duplicate?.topics[0]?.partitions[0]?.errorCode, 0);
+    assert.equal(duplicate?.topics[0]?.partitions[0]?.baseOffset, 0n);
     partitionLog.append = async () => { throw new KafkaProduceError(46, 'duplicate sequence', 0n, 100n); };
     const duplicateTimedOut = await invoke(9, { acks: -1 });
     assert.equal(duplicateTimedOut?.topics[0]?.partitions[0]?.errorCode, 7);

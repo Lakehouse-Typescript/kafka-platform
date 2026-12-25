@@ -729,3 +729,55 @@ test('idempotent produce survives a leader stop after replication and before ack
     followingSequenceBaseOffset: next[0]?.baseOffset?.toString(),
   }));
 });
+
+test('three static voters elect a controller and recover topic metadata after a cold restart', {
+  timeout: 180_000,
+}, async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'kafka-static-voters-'));
+  const ports = await reservePorts(6);
+  const brokers = [1, 2, 3].map((nodeId, index) => ({ nodeId, host: '127.0.0.1', port: ports[2 * index] }));
+  const staticControllerVoters = brokers.map(({ nodeId, host }, index) => ({
+    nodeId, endpoints: [{ name: 'CONTROLLER', host, port: ports[2 * index + 1] }],
+  }));
+  const clusterId = generateKafkaUuid();
+  const configs = brokers.map(({ nodeId, host, port }) => ({
+    nodeId, host, port, brokers, staticControllerVoters, controllerBindHost: host,
+    logDirectory: join(root, String(nodeId)), controllerTls: controllerTestTls,
+    controlledShutdownEnable: false, minInSyncReplicas: 2,
+  }));
+  let servers = [];
+  let admin;
+  const stop = async () => {
+    admin?.disconnect();
+    await Promise.all(servers.map((server) => server.close()));
+    servers = [];
+  };
+  t.after(async () => {
+    await stop();
+    await rm(root, { recursive: true, force: true });
+  });
+  for (const { logDirectory, nodeId } of configs) {
+    await formatKafkaStorage({ logDirectory, nodeId, clusterId, staticControllerVoters });
+  }
+  const name = 'static-voter-recovery';
+  for (const restart of [false, true]) {
+    servers = configs.map((config) => createTestBrokerServer(config));
+    await Promise.all(servers.map(async (server, index) => {
+      if (restart) {await new Promise((resolve) => setTimeout(resolve, index * 250));}
+      await server.start();
+    }));
+    admin = new KafkaClient({ brokers: brokers.map(({ host, port }) => `${host}:${port}`) });
+    await admin.connect();
+    if (!restart) {
+      const result = await admin.createTopics({ topics: [{ name, numPartitions: 1, replicationFactor: 3 }] });
+      assert.equal(result.topics[0]?.errorCode, 0);
+    }
+    await waitForValue(async () => {
+      const metadata = await admin.fetchMetadata([name]);
+      const partition = metadata.topics.find((topic) => topic.name === name)?.partitions[0];
+      return metadata.controllerId > 0 && partition?.leaderId > 0 && partition.inSyncReplicas.length === 3
+        ? metadata : undefined;
+    }, 'static controller and three in-sync replicas');
+    await stop();
+  }
+});

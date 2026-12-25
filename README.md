@@ -2,6 +2,8 @@
 
 [![CI](https://github.com/Lakehouse-Typescript/kafka-platform/actions/workflows/ci.yml/badge.svg)](https://github.com/Lakehouse-Typescript/kafka-platform/actions/workflows/ci.yml)
 
+Node.js 22.15.0+ · [npm][lh-pkg] · [Ecosystem][lh-hub]
+
 Kafka Platform provides a Kafka broker and TypeScript tools for Kafka apps.
 Run one or more brokers, or connect an app to an existing Kafka cluster. The
 broker uses KRaft to manage cluster metadata.
@@ -51,7 +53,7 @@ try {
     for (;;) {
       const [record] = await consumer.poll();
       if (record) {
-        console.log(Buffer.from(record.value).toString('utf8'));
+        console.log(Buffer.from(record.value ?? []).toString('utf8'));
         await consumer.commit();
         break;
       }
@@ -120,7 +122,7 @@ try {
     messages: [{ key: 'order-42', value: 'Order created' }],
   });
   await consumer.subscribe(['orders']);
-  let records = [];
+  let records = await consumer.poll();
   while (records.length === 0) {
     records = await consumer.poll();
   }
@@ -232,3 +234,6 @@ npm run benchmark:producer-batching -- --partitions=10000
 ## License
 
 [Apache License 2.0](LICENSE)
+
+[lh-pkg]: https://www.npmjs.com/package/kafka-platform
+[lh-hub]: https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs

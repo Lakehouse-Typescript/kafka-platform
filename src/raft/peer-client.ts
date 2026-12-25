@@ -1,3 +1,4 @@
+import { requestHeaderVersionForApi, responseHeaderVersionForApi } from '../protocol/frame.js';
 import { KafkaConnection } from '../network/kafka-connection.js';
 import type { KafkaTLSOptions } from '../network/kafka-connection.js';
 import type { KafkaControllerEndpoint } from '../storage/bootstrap-snapshot.js';
@@ -135,9 +136,7 @@ export class KafkaRaftPeerClient {
       createTopicsApiKey,
       createTopicsApiVersion,
       encodeCreateTopicsRequestV2(topics, { timeoutMs }),
-      0,
       timeoutMs + 1_000,
-      1,
     );
     return decodeCreateTopicsResponseV2(body);
   }
@@ -147,7 +146,6 @@ export class KafkaRaftPeerClient {
       remoteLogMetadataApiKey,
       remoteLogMetadataApiVersion,
       encodeRemoteLogMetadataRequest(request),
-      1,
       Math.max(this.options.requestTimeoutMs ?? 5_000, 35_000),
     );
     return decodeRemoteLogMetadataResponse(body);
@@ -158,7 +156,6 @@ export class KafkaRaftPeerClient {
       controllerRegistrationApiKey,
       0,
       encodeControllerRegistrationRequest(0, request),
-      1,
     );
     return decodeControllerLifecycleResponse(body);
   }
@@ -168,13 +165,12 @@ export class KafkaRaftPeerClient {
       unregisterControllerApiKey,
       0,
       encodeUnregisterControllerRequest(0, { controllerId }),
-      1,
     );
     return decodeControllerLifecycleResponse(body);
   }
 
   async getSupportedKRaftVersionRange(): Promise<KafkaSupportedFeature | undefined> {
-    const body = await this.request(18, 3, encodeApiVersionsRequestBodyV3(), 0);
+    const body = await this.request(18, 3, encodeApiVersionsRequestBodyV3());
     return decodeApiVersionsResponseBody(3, body).supportedFeatures.find(({ name }) => name === 'kraft.version');
   }
 
@@ -186,7 +182,6 @@ export class KafkaRaftPeerClient {
       encodeDescribeQuorumRequest(apiVersion, {
         topics: [{ name: '__cluster_metadata', partitions: [{ partitionIndex: 0 }] }],
       }),
-      1,
     );
     return decodeDescribeQuorumResponse(apiVersion, body);
   }
@@ -197,7 +192,6 @@ export class KafkaRaftPeerClient {
       addRaftVoterApiKey,
       apiVersion,
       encodeAddRaftVoterRequest(apiVersion, request),
-      1,
       Math.max(this.options.requestTimeoutMs ?? 5_000, request.timeoutMs + 1_000),
     );
     return decodeAddRaftVoterResponse(apiVersion, body);
@@ -208,7 +202,6 @@ export class KafkaRaftPeerClient {
       removeRaftVoterApiKey,
       0,
       encodeRemoveRaftVoterRequest(request),
-      1,
     );
     return decodeRemoveRaftVoterResponse(body);
   }
@@ -218,25 +211,24 @@ export class KafkaRaftPeerClient {
       updateRaftVoterApiKey,
       0,
       encodeUpdateRaftVoterRequest(0, request),
-      1,
     );
     return decodeUpdateRaftVoterResponse(0, body);
   }
 
   async requestVote(request: KafkaVoteRequest): Promise<KafkaVoteResponse> {
-    const body = await this.request(52, request.apiVersion, encodeVoteRequest(request), 1);
+    const body = await this.request(52, request.apiVersion, encodeVoteRequest(request));
     return decodeVoteResponse(request.apiVersion, body);
   }
 
   async beginQuorumEpoch(request: KafkaBeginQuorumEpochRequest): Promise<KafkaBeginQuorumEpochResponse> {
     const apiVersion = request.apiVersion ?? 1;
-    const body = await this.request(53, apiVersion, encodeBeginQuorumEpochRequest(request), 1);
+    const body = await this.request(53, apiVersion, encodeBeginQuorumEpochRequest(request));
     return decodeBeginQuorumEpochResponse(body, apiVersion);
   }
 
   async endQuorumEpoch(request: KafkaEndQuorumEpochRequest): Promise<KafkaEndQuorumEpochResponse> {
     const apiVersion = request.apiVersion ?? 1;
-    const body = await this.request(54, apiVersion, encodeEndQuorumEpochRequest(request), 1);
+    const body = await this.request(54, apiVersion, encodeEndQuorumEpochRequest(request));
     return decodeEndQuorumEpochResponse(body, apiVersion);
   }
 
@@ -278,7 +270,6 @@ export class KafkaRaftPeerClient {
         })),
         clusterId: request.clusterId,
       }),
-      1,
       Math.max(this.options.requestTimeoutMs ?? 5_000, request.maxWaitMs + 1_000),
     );
     const response = decodeFetchResponse(apiVersion, body);
@@ -312,7 +303,6 @@ export class KafkaRaftPeerClient {
       fetchSnapshotApiKey,
       apiVersion,
       encodeFetchSnapshotRequest(apiVersion, request),
-      1,
     );
     return decodeFetchSnapshotResponse(apiVersion, body);
   }
@@ -324,7 +314,6 @@ export class KafkaRaftPeerClient {
       (apiVersion) => apiVersion === 3
         ? encodeAlterPartitionRequestV3(request)
         : encodeAlterPartitionRequestV2(request),
-      1,
     );
     return decodeAlterPartitionResponseV2(body);
   }
@@ -334,7 +323,6 @@ export class KafkaRaftPeerClient {
       allocateProducerIdsApiKey,
       allocateProducerIdsApiVersion,
       encodeAllocateProducerIdsRequest({ brokerId, brokerEpoch }),
-      1,
     );
     return decodeAllocateProducerIdsResponse(body);
   }
@@ -347,7 +335,6 @@ export class KafkaRaftPeerClient {
       brokerRegistrationApiKey,
       apiVersion,
       encodeBrokerRegistrationRequest(apiVersion, request),
-      1,
       // The controller can wait 30 seconds for the registration to commit.
       Math.max(this.options.requestTimeoutMs ?? 5_000, 35_000),
     );
@@ -362,7 +349,6 @@ export class KafkaRaftPeerClient {
       brokerHeartbeatApiKey,
       apiVersion,
       encodeBrokerHeartbeatRequest(apiVersion, request),
-      1,
     );
     return decodeBrokerHeartbeatResponse(body);
   }
@@ -371,9 +357,7 @@ export class KafkaRaftPeerClient {
     apiKey: number,
     apiVersion: number | ((versions: readonly KafkaApiVersion[]) => number),
     body: Uint8Array | ((apiVersion: number) => Uint8Array),
-    responseHeaderVersion: 0 | 1,
     requestTimeoutMs = this.options.requestTimeoutMs ?? 5_000,
-    requestHeaderVersion: 1 | 2 = 2,
   ): Promise<Uint8Array> {
     const endpoint = this.options.endpoint;
     const connection = new KafkaConnection({
@@ -400,8 +384,8 @@ export class KafkaRaftPeerClient {
         apiKey,
         apiVersion: selectedApiVersion,
         body: typeof body === 'function' ? body(selectedApiVersion) : body,
-        requestHeaderVersion,
-        responseHeaderVersion,
+        requestHeaderVersion: requestHeaderVersionForApi(apiKey, selectedApiVersion),
+        responseHeaderVersion: responseHeaderVersionForApi(apiKey, selectedApiVersion),
       });
       return response.body;
     } finally {

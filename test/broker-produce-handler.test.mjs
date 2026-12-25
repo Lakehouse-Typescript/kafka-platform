@@ -238,6 +238,16 @@ test('produce handles corrupt batches, replication outcomes and duplicate sequen
   assert.equal((await f.produce(batch, -1)).errorCode, requestTimedOut);
   f.context.waitForHighWatermark = async () => true;
   const duplicate = await f.produce(batch, -1);
-  assert.equal(duplicate.errorCode, duplicateSequenceNumber);
+  assert.equal(duplicate.errorCode, 0);
   assert.equal(duplicate.baseOffset, 4n);
+  assert.equal((await f.produce(Buffer.concat([batch, batch]), -1)).errorCode, duplicateSequenceNumber);
+  f.context.waitForHighWatermark = async () => {f.metadata.leaderId = 2; return true;};
+  assert.equal((await f.produce(batch, -1)).errorCode, notLeaderOrFollower);
+  f.metadata.leaderId = 1;
+  assert.equal((await f.produce(batch, 1)).errorCode, 0);
+  f.context.waitForHighWatermark = async () => {f.metadata.isr = [1]; return true;};
+  assert.equal((await f.produce(batch, -1)).errorCode, notEnoughReplicasAfterAppend);
+  f.metadata.isr = [1, 2];
+  f.log.append = async () => {throw new KafkaProduceError(duplicateSequenceNumber, 'unknown offset');};
+  assert.equal((await f.produce(batch, -1)).errorCode, duplicateSequenceNumber);
 });

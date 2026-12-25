@@ -271,3 +271,31 @@ function encodeApiVersionsBody(maxFetchVersion = 12) {
     .writeInt16(version.minVersion).writeInt16(version.maxVersion).writeTaggedFields()).writeInt32(0)
     .writeTaggedFields(new Map([[0, supportedFeatures]])).toUint8Array();
 }
+
+test('Raft peer frames both epoch requests for static and dynamic quorums', async (t) => {
+  const { decodeBrokerRequest, encodeBrokerResponse } = await import('../dist/broker/protocol.js');
+  const { encodeRequestFrame, decodeResponseBody } = await import('../dist/protocol/frame.js');
+  const { decodeBeginQuorumEpochRequest, decodeEndQuorumEpochRequest } = await import('../dist/raft/epoch-protocol.js');
+  t.mock.method(KafkaConnection.prototype, 'connect', async () => {});
+  t.mock.method(KafkaConnection.prototype, 'close', () => {});
+  t.mock.method(KafkaConnection.prototype, 'request', async (options) => {
+    const { apiKey, apiVersion, requestHeaderVersion, responseHeaderVersion } = options;
+    const wire = encodeRequestFrame({ apiKey, apiVersion, clientId: 'peer', correlationId: 7,
+      headerVersion: requestHeaderVersion }, options.body);
+    const request = decodeBrokerRequest(wire.subarray(4));
+    const decode = apiKey === 53 ? decodeBeginQuorumEpochRequest : decodeEndQuorumEpochRequest;
+    assert.equal(decode(request.body, apiVersion).topics[0].partitions[0].leaderEpoch, 5);
+    const reply = encodeBeginQuorumEpochResponse({ apiVersion, errorCode: 0, topics: [] });
+    const response = encodeBrokerResponse(7, reply, 1024, apiVersion === 1);
+    return { body: decodeResponseBody(response.subarray(4), 7, responseHeaderVersion) };
+  });
+  const peer = new KafkaRaftPeerClient({ endpoint: registration.listeners[0] });
+  for (const apiVersion of [0, 1]) {
+    const request = { apiVersion, voterId: 2, clusterId: directoryId, topics: [{
+      name: '__cluster_metadata', partitions: [{ partitionIndex: 0, leaderId: 1, leaderEpoch: 5,
+        voterDirectoryId: directoryId, preferredCandidates: [], preferredSuccessors: [] }],
+    }] };
+    assert.equal((await peer.beginQuorumEpoch(request)).errorCode, 0);
+    assert.equal((await peer.endQuorumEpoch(request)).errorCode, 0);
+  }
+});

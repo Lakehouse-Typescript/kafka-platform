@@ -63,3 +63,52 @@ test('KafkaJS produces compressed records and consumes them by group', { timeout
     clearTimeout(timeout);
   }
 });
+
+test('KafkaJS reuses an idempotent producer after losing a successful reply', { timeout: 60_000 }, async (t) => {
+  const { createKafkaTestBroker } = await import('../../dist/testing/index.js');
+  const { default: Broker } = await import('kafkajs/src/broker/index.js');
+  const { default: { KafkaJSConnectionError } } = await import('kafkajs/src/errors.js');
+  const cluster = await createKafkaTestBroker({ brokerOptions: { controlledShutdownEnable: false } });
+  const kafka = new Kafka({ brokers: cluster.brokers, logLevel: logLevel.NOTHING });
+  const admin = kafka.admin();
+  const producer = kafka.producer({ idempotent: true, maxInFlightRequests: 1, retry: { retries: 3, initialRetryTime: 10 } });
+  t.after(async () => {
+    await Promise.allSettled([producer.disconnect(), admin.disconnect()]);
+    await cluster.close();
+  });
+  await admin.connect();
+  const topic = 'lost-reply';
+  await admin.createTopics({ topics: [{ topic, numPartitions: 1, replicationFactor: 1 }] });
+  await producer.connect();
+  const original = Broker.prototype.produce;
+  let dropped = false;
+  t.mock.method(Broker.prototype, 'produce', async function (args) {
+    const result = await original.call(this, args);
+    if (!dropped) {
+      dropped = true;
+      throw new KafkaJSConnectionError('reply lost after append', { broker: cluster.brokers[0] });
+    }
+    return result;
+  });
+  for (const value of ['first', 'second']) {
+    const [receipt] = await producer.send({ topic, acks: -1, messages: [{ partition: 0, value }] });
+    assert.equal(receipt.baseOffset, value === 'first' ? '0' : '1');
+  }
+  assert.equal(dropped, true);
+  assert.equal((await admin.fetchTopicOffsets(topic))[0].high, '2');
+});
+
+test('the KafkaJS example requires every requested partition exactly once', async () => {
+  const { sendChecked } = await import('../../docs/send-checked.mjs');
+  const messages = Array.from({ length: 4096 }, (_, id) => ({
+    partition: id < 3277 ? 0 : 1 + (id - 3277) % 15, value: String(id),
+  }));
+  const receipts = Array.from({ length: 16 }, (_, partition) => ({ topicName: 'orders', partition, errorCode: 0 }));
+  const send = (result) => sendChecked({ send: async () => result }, 'orders', messages);
+  const partial = receipts.filter(({ partition }) => partition % 3 !== 0);
+  await assert.rejects(send(partial), /0, 3, 6, 9, 12, 15/);
+  await assert.rejects(send([...partial, ...partial]), /Unexpected/);
+  await assert.rejects(send([{ ...receipts[0], errorCode: 6 }, ...receipts.slice(1)]), /code 6/);
+  await assert.rejects(sendChecked({}, 'orders', [{ value: 'automatic' }]), /explicit partition/);
+  assert.equal(await send(receipts), receipts);
+});
