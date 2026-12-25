@@ -204,6 +204,17 @@ export abstract class KafkaConsumerGroup extends KafkaConsumerBase {
     return trackedOperation;
   }
 
+  private async joinCoordinator(retryDeadline: number, signal?: AbortSignal): Promise<KafkaCoordinator> {
+    if (!this.currentCoordinator) {
+      this.currentCoordinator = await this.findCoordinator(retryDeadline, signal);
+    }
+    const coordinator = this.currentCoordinator;
+    if (!coordinator) {
+      throw new KafkaTransportError('Kafka group coordinator is unavailable');
+    }
+    return coordinator;
+  }
+
   protected async joinAndSync(signal?: AbortSignal): Promise<void> {
     const rebalanceStartedAt = performance.now();
     this.stopHeartbeats();
@@ -228,13 +239,7 @@ export abstract class KafkaConsumerGroup extends KafkaConsumerBase {
     let syncedAssignment: Uint8Array | undefined;
     let receivedMemberId = false;
     while (true) {
-      if (!this.currentCoordinator) {
-        this.currentCoordinator = await this.findCoordinator(retryDeadline, signal);
-      }
-      const coordinator = this.currentCoordinator;
-      if (!coordinator) {
-        throw new KafkaTransportError('Kafka group coordinator is unavailable');
-      }
+      const coordinator = await this.joinCoordinator(retryDeadline, signal);
       const requestJoinGroup = () => this.requestBrokerWithVersion(
         coordinator,
         joinGroupApiKey,

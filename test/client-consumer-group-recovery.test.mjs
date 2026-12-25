@@ -28,13 +28,16 @@ test('classic joins rediscover the coordinator and retry a failed sync', { timeo
     requests.push(decodeJoinGroupRequest(8, bodyForVersion(8)).memberId);
     const attempt = requests.length;
     if (attempt === 1) {throw new KafkaTransportError('connection closed');}
+    let memberId = '';
+    if (attempt >= 3) {memberId = 'reserved';}
+    if (attempt >= 5) {memberId = 'replacement';}
     let errorCode = 0;
     if (attempt === 2) {errorCode = 16;}
     if (attempt === 3 || attempt === 5) {errorCode = 79;}
     return { apiVersion: 8, response: { body: encodeJoinGroupResponse(8, {
       errorCode,
       generationId: 8, protocolType: 'consumer', protocolName: 'range',
-      leader: 'member', memberId: attempt >= 5 ? 'replacement' : attempt >= 3 ? 'reserved' : '', members: [],
+      leader: 'member', memberId, members: [],
     }) } };
   };
   member.syncJoinedConsumerGroup = async () => {
