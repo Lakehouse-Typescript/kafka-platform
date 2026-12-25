@@ -421,6 +421,37 @@ test('consumer combines leader retry results for divergent and out-of-range part
   assert.equal(consumer.preferredReadReplicas.size, 0);
 });
 
+test('broker waits only when there are no deliverable buffered records', async (t) => {
+  const metadataValue = metadata(2);
+  const { consumer, requests } = makeAssignedConsumer({
+    metadataValue,
+    fetchResponse: () => encodeFetchResponse(16, [{ topicId, partitions: [{
+      partitionIndex: 0, errorCode: 0, highWatermark: 0n, lastStableOffset: 0n,
+      abortedTransactions: null, records: null,
+    }] }]),
+  });
+  t.after(() => consumer.close({ timeoutMs: 0 }));
+  const key = 'orders\u00001';
+  consumer.currentAssignment.push({ topic: 'orders', partition: 1 });
+  const wait = async () => {
+    await consumer.fetchPartitionsFromBroker(broker, [{
+      topic: 'orders', partition: 0, fetchOffset: 0n, currentLeaderId: 1,
+      currentLeaderEpoch: 5, lastFetchedEpoch: -1,
+    }], metadataValue, new Map([['orders', metadataValue.topics[0]]]), new Map(), 1);
+    return decodeFetchRequest(16, requests.at(-1).body).maxWaitMs;
+  };
+  const idle = await wait();
+  assert.ok(idle > 0);
+  const buffer = { records: [{ offset: 0n }], nextRecordIndex: 0 };
+  consumer.pendingPartitionFetches.set(key, buffer);
+  assert.equal(await wait(), 0);
+  consumer.pausedPartitions.add(key);
+  assert.equal(await wait(), idle);
+  consumer.pausedPartitions.clear();
+  buffer.nextRecordIndex++;
+  assert.equal(await wait(), idle);
+});
+
 test('polling rotates across uneven and paused partition buffers', async (t) => {
   const { consumer } = makeAssignedConsumer();
   t.after(() => consumer.close({ timeoutMs: 0 }));

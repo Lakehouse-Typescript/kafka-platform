@@ -420,7 +420,7 @@ export abstract class KafkaConsumerFetch extends KafkaConsumerOffsets {
         fetchApiKey,
         { minimum: 4, maximum: 18 },
         (version) => encodeFetchRequest(version, {
-          maxWaitMs: this.fetchMaxWaitMs,
+          maxWaitMs: this.hasBufferedRecords() ? 0 : this.fetchMaxWaitMs,
           minBytes: this.fetchMinBytes,
           maxBytes: this.fetchMaxBytes,
           isolationLevel: this.isolationLevel === 'read_committed' ? 1 : 0,
@@ -749,6 +749,16 @@ export abstract class KafkaConsumerFetch extends KafkaConsumerOffsets {
         seekRevision,
       });
     }
+  }
+
+  // Fetch idle partitions too, but let the caller drain ready records immediately.
+  private hasBufferedRecords(): boolean {
+    for (const [key, buffered] of this.pendingPartitionFetches) {
+      if (!this.pausedPartitions.has(key) && buffered.nextRecordIndex < buffered.records.length) {
+        return true;
+      }
+    }
+    return false;
   }
 
   private collectPolledRecords(timestampOrder = false): readonly KafkaConsumerRecord[] {
