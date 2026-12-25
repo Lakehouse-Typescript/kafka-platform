@@ -59,7 +59,7 @@ try {
       }
     }
   } finally {
-    await consumer.close().finally(() => kafka.disconnect());
+    await consumer.close().finally(() => kafka.disconnectAsync());
   }
 } finally {
   await broker.close();
@@ -131,7 +131,7 @@ try {
   }
   await consumer.commit();
 } finally {
-  await consumer.close().finally(() => kafka.disconnect());
+  await consumer.close().finally(() => kafka.disconnectAsync());
 }
 ```
 
@@ -203,6 +203,13 @@ needs a smaller payload or a higher topic limit.
 other partitions. Frame rejection happens before a partition response is
 available. For a transient `NOT_LEADER_OR_FOLLOWER` (6), refresh metadata
 and retry within the delivery deadline.
+
+## Finish client work
+
+Use `await kafka.disconnectAsync()` after closing consumers. It awaits
+telemetry termination before disconnecting the client. The synchronous
+`kafka.disconnect()` requests immediate shutdown. The owner of an embedded
+broker closes that broker after its clients finish.
 
 ## Development
 
