@@ -191,6 +191,19 @@ The service listens at `0.0.0.0:8081`. See the
 - [API reference](docs/api.md) — find classes, methods, and types.
 - [Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md) · [Security policy](SECURITY.md)
 
+## Distinguish a large batch from a temporary outage
+
+A broker can decode a produce request and still reject its record batch
+with `MESSAGE_TOO_LARGE` (10). Split that batch before sending it again.
+For example, split a 1.4 MiB batch into two smaller batches when the topic
+allows 1 MiB, accounting for encoding overhead. A single oversized record
+needs a smaller payload or a higher topic limit.
+
+`maxRequestBytes` bounds the whole incoming frame, including batches for
+other partitions. Frame rejection happens before a partition response is
+available. For a transient `NOT_LEADER_OR_FOLLOWER` (6), refresh metadata
+and retry within the delivery deadline.
+
 ## Development
 
 Run the standard checks and generate a local coverage report:
