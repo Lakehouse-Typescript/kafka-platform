@@ -8,7 +8,7 @@ Kafka Platform provides a Kafka broker and TypeScript tools for Kafka apps.
 Run one or more brokers, or connect an app to an existing Kafka cluster. The
 broker uses KRaft to manage cluster metadata.
 
-[Quick start](#quickstart) · [Guides](#guides) · [Development](#development) · [License](#license)
+[Quick start](#quickstart) · [Features](https://github.com/Lakehouse-Typescript/kafka-platform/blob/main/FEATURES.md) · [Guides](#guides) · [Development](#development) · [License](#license)
 
 ## Features
 
@@ -189,7 +189,7 @@ The service listens at `0.0.0.0:8081`. See the
 - [Security](docs/security.md) — configure TLS, SASL, and access control.
 - [Protocol](docs/protocol.md) — check supported Kafka APIs.
 - [API reference](docs/api.md) — find classes, methods, and types.
-- [Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md) · [Security policy](SECURITY.md)
+- [Contributing](CONTRIBUTING.md) · [Security policy](SECURITY.md)
 
 ## Distinguish a large batch from a temporary outage
 
