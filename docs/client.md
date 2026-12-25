@@ -21,11 +21,14 @@ Use Node.js 22.15 or later. Install Kafka Platform from npm:
 npm install kafka-platform
 ```
 
-To install from this checkout, run `npm ci` and `npm pack` here. Then install
-the archive created by `npm pack` in your application:
+To try a local build, run these commands from the Kafka Platform checkout.
+Replace `/path/to/application` with your application's directory.
 
 ```sh
-npm install /path/to/kafka-platform-0.6.0.tgz
+npm ci
+archive="$PWD/$(npm pack --silent)"
+cd /path/to/application
+npm install "$archive"
 ```
 
 Give the client one or more broker addresses to bootstrap. The client
