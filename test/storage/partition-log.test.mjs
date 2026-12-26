@@ -4,7 +4,7 @@ import fsPromises, { appendFile, mkdir, mkdtemp, readFile, readdir, rename, rm, 
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
-import { KafkaProtocolError } from '../../dist/errors.js';
+import { KafkaCorruptMessageError, KafkaProtocolError } from '../../dist/errors.js';
 import { crc32c } from '../../dist/protocol/crc32c.js';
 import { decodeRecordSetWithPosition } from '../../dist/protocol/record-batch.js';
 import { encodeRecordBatch } from '../../dist/protocol/produce.js';
@@ -1866,32 +1866,38 @@ test('partition log repairs incomplete tails and removes stale segment artifacts
   }
 });
 
-test('partition log truncates a corrupt active tail and lowers the saved high watermark', async (t) => {
+test('partition log rejects a corrupt committed tail without lowering the saved high watermark', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'kafka-partition-log-corrupt-tail-'));
   const path = join(root, 'active-tail.log');
-  let log = await KafkaPartitionLog.open(options(path, { logSegmentBytes: 1_000_000 }));
+  const settings = options(path, { logSegmentBytes: 1_000_000 });
+  let log = await KafkaPartitionLog.open(settings);
   t.after(async () => {
     await log.close().catch(() => undefined);
     await rm(root, { recursive: true, force: true });
   });
 
-  const validBatch = batch('valid', 'prefix', 1);
-  await log.append(validBatch, 1);
+  await log.append(batch('valid', 'prefix', 1), 1);
   await log.append(batch('corrupt', 'tail', 2), 1);
   await log.advanceHighWatermark(2n);
   await log.close();
 
-  const damaged = await readFile(path);
+  const original = await readFile(path);
+  const checkpoint = await readFile(`${path}.highwatermark`);
+  const damaged = Buffer.from(original);
   damaged[damaged.byteLength - 1] ^= 0xff;
   await writeFile(path, damaged);
+  await rm(`${path}.clean`, { force: true });
 
-  log = await KafkaPartitionLog.open(options(path, { logSegmentBytes: 1_000_000 }));
-  assert.equal(log.logEndOffset, 1n);
-  assert.equal(log.highWatermark, 1n);
+  await assert.rejects(KafkaPartitionLog.open(settings), KafkaCorruptMessageError);
+  assert.deepEqual(await readFile(path), damaged);
+  assert.deepEqual(await readFile(`${path}.highwatermark`), checkpoint);
+
+  await writeFile(path, original);
+  log = await KafkaPartitionLog.open(settings);
+  assert.equal(log.logEndOffset, 2n);
+  assert.equal(log.highWatermark, 2n);
   assert.deepEqual(decodeRecordSetWithPosition((await log.fetch(0n, 1_000_000)).records)
-    .records.map(({ offset }) => offset), [0n]);
-  assert.equal((await readFile(path)).byteLength, validBatch.byteLength);
-  await log.close();
+    .records.map(({ offset }) => offset), [0n, 1n]);
 });
 
 test('partition log keeps failing on corruption in an older segment', async (t) => {
