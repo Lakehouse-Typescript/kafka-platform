@@ -198,7 +198,10 @@ export class PartitionLogRecovery extends PartitionLogRuntime {
     readAt: RecoveryReader,
   ): Promise<StoredBatch | undefined> {
     const remainingBytes = segment.size - position;
-    if (remainingBytes < batchHeaderBytes) {
+    // A torn header may contain an arbitrary length. Only treat it as a
+    // short tail when even the smallest encoded batch could not fit.
+    // truncateRecoveryTail still checks the segment and saved watermark.
+    if (remainingBytes < batchHeaderBytes + minimumBatchLength) {
       return undefined;
     }
     const header = await readAt(segment, position, batchHeaderBytes);
@@ -300,6 +303,8 @@ export class PartitionLogRecovery extends PartitionLogRuntime {
     }
     // Validate the persisted watermark before discarding any bytes.
     await this.loadHighWatermark();
+    process.emitWarning('Discarding incomplete tail of ' + segment.path + ' at byte ' + truncateAt +
+      ' (' + (segment.size - truncateAt) + ' bytes)', { code: 'KAFKA_INCOMPLETE_LOG_TAIL' });
     await segment.file.truncate(truncateAt);
     await segment.file.sync();
     segment.size = truncateAt;
