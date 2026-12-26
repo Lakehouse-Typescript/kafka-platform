@@ -669,7 +669,7 @@ export class KafkaTransactionManager {
       } else if (transactionalId.length === 0) {
         throw new KafkaProduceError(invalidTransactionState, 'Kafka transactional Produce ID is empty');
       }
-      const batches = decodeRecordSetWithPosition(recordSet).batches;
+      const batches = decodeRecordSetWithPosition(recordSet, { validateOnly: {} }).batches;
       const producerId = batches[0]?.producerId;
       const producerEpoch = batches[0]?.producerEpoch;
       if (producerId === undefined || producerEpoch === undefined || batches.length === 0 ||

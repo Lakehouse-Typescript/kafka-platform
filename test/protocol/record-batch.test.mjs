@@ -194,6 +194,21 @@ test('Record batch encoder writes exact record lengths across varint boundaries'
   assert.equal(records[1]?.value?.byteLength, 128);
 });
 
+test('UTF-8 record fields match binary input at the exact batch size limit', () => {
+  const text = 'é漢字🙂'.repeat(40) + '\ud800';
+  const binary = Buffer.from(text);
+  const records = (field) => [
+    { key: field, value: field, headers: [{ key: text, value: field }, { key: '', value: '' }] },
+    { key: field, value: null },
+  ];
+  const expected = encodeRecordBatch(records(binary), 10_000, { baseTimestamp: 1 });
+  const actual = encodeRecordBatch(records(text), expected.length, { baseTimestamp: 1 });
+  assert.deepEqual(actual, expected);
+  assert.throws(() => encodeRecordBatch(records(text), expected.length - 1, { baseTimestamp: 1 }),
+    /configured size limit/u);
+  assert.equal(decodeRecordSet(actual)[0].headers[0].key, binary.toString());
+});
+
 test('record timestamps follow Kafka signed-long arithmetic across the INT64 boundary', () => {
   const minimum = -(1n << 63n);
   const maximum = (1n << 63n) - 1n;
@@ -235,6 +250,26 @@ test('record decoding enforces each length even when another record follows', ()
     assert.throws(() => decode(1), /Kafka record has 1 unread bytes/u);
     assert.deepEqual(decode(0).records.map(({ offset }) => offset), [0n, 1n]);
   }
+});
+
+test('validation retains batch metadata and checks record boundaries without retaining ordinary records', () => {
+  const marker = encodeRecordBatch([{
+    key: Uint8Array.of(0, 0, 0, 1), value: Uint8Array.of(0, 1, 0, 0, 0, 7),
+  }], 1_000, { baseOffset: 13n, producerId: 99n, producerEpoch: 2, isTransactional: true, isControlBatch: true });
+  for (const compression of ['none', 'gzip', 'snappy', 'lz4', 'zstd']) {
+    const input = Buffer.concat([batch({ compression }), marker]);
+    const timestamps = [];
+    const result = decodeRecordSetWithPosition(input, { validateOnly: { onTimestamp: (t) => timestamps.push(t) } });
+    assert.deepEqual(result.records, []);
+    assert.deepEqual(timestamps, [100n, 110n, 105n]);
+    assert.deepEqual(result.batches, decodeRecordSetWithPosition(input).batches);
+    assert.equal(result.nextOffset, 14n);
+    assert.throws(() => decodeRecordSetWithPosition(input, { validateOnly: {}, maxDecompressedMessageBytes: 1 }),
+      /decompressed record limit/u);
+  }
+  const valid = encodeRecordBatch([{ value: 'abc' }, { value: 'def' }], 1_000, { baseTimestamp: 0 });
+  const truncated = rewriteBatch(valid, (bytes) => { bytes[61] -= 4; });
+  assert.throws(() => decodeRecordSetWithPosition(truncated, { validateOnly: {} }), /ended before a field/u);
 });
 
 test('record payload decoding copies by default and supports scoped internal views', () => {
@@ -558,10 +593,14 @@ test('Record batch framing, checksums, metadata, and record encodings reject mal
     .writeVarInt(-1).toUint8Array();
   const invalidUtf8HeaderBytes = new KafkaEncoder().writeVarInt(invalidUtf8HeaderRecord.byteLength)
     .writeRawBytes(invalidUtf8HeaderRecord).toUint8Array();
-  assert.throws(() => decodeRecordSet(withRawRecords(batch(), invalidUtf8HeaderBytes, 1)), TypeError);
+  const invalidUtf8 = withRawRecords(batch(), invalidUtf8HeaderBytes, 1);
+  assert.throws(() => decodeRecordSet(invalidUtf8), TypeError);
+  assert.throws(() => decodeRecordSetWithPosition(invalidUtf8, { validateOnly: {} }), TypeError);
 
   const pastLastOffset = withRawRecords(batch(), batch().subarray(61), 3, 0);
   assert.throws(() => decodeRecordSet(pastLastOffset), /offset exceeds its record batch range/);
+  assert.throws(() => decodeRecordSetWithPosition(pastLastOffset, { validateOnly: {} }),
+    /offset exceeds its record batch range/u);
   const tooManyRecords = rewriteBatch(batch(), (bytes) => bytes.writeInt32BE(1_000_001, 57));
   assert.throws(() => decodeRecordSet(tooManyRecords), /invalid producer metadata or offset fields/);
 

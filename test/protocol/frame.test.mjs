@@ -46,6 +46,39 @@ test('frame decoder compacts retained bytes across coalesced and fragmented read
   assert.equal(decoder.hasIncompleteFrame, false);
 });
 
+test('every split of coalesced frames preserves owned output and partial input', () => {
+  const expected = [Uint8Array.of(1, 2, 3), new Uint8Array(), Uint8Array.of(4, 5)];
+  const wire = Buffer.concat(expected.map((value) => encodeFrame(value)));
+  for (let split = 0; split <= wire.length; split += 1) {
+    const decoder = new KafkaFrameDecoder(3);
+    const input = Buffer.from(wire);
+    const frames = decoder.push(input.subarray(0, split));
+    input.fill(0xff, 0, split);
+    frames.push(...decoder.push(input.subarray(split)));
+    input.fill(0xff);
+    assert.deepEqual(frames, expected);
+    assert.equal(decoder.incompleteFrameBytes, 0);
+  }
+});
+
+test('an invalid coalesced length leaves the previously buffered prefix intact', () => {
+  const decoder = new KafkaFrameDecoder(2);
+  decoder.push(Uint8Array.of(0, 0, 0, 2, 1));
+  assert.throws(() => decoder.push(Uint8Array.of(2, 0, 0, 0, 3)), /Invalid Kafka frame length/u);
+  assert.equal(decoder.incompleteFrameBytes, 5);
+  assert.deepEqual(decoder.push(Uint8Array.of(2)), [Uint8Array.of(1, 2)]);
+});
+
+test('request size includes the header and excludes the four-byte length prefix', () => {
+  const header = { apiKey: 3, apiVersion: 1, correlationId: 1, clientId: 'é', headerVersion: 2 };
+  const body = new Uint8Array(1024).fill(42);
+  const limit = 13 + body.length;
+  const frame = encodeRequestFrame(header, body, limit);
+  assert.equal(frame.length, limit + 4);
+  assert.deepEqual(frame.subarray(17), body);
+  assert.throws(() => encodeRequestFrame(header, body, limit - 1), /configured size limit/u);
+});
+
 test('frame decoder assembles large bodies across incremental reads', () => {
   const body = Uint8Array.from({ length: 1024 * 1024 }, (_, index) => index & 0xff);
   const frame = encodeFrame(body, body.byteLength);

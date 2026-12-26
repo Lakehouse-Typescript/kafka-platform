@@ -36,6 +36,36 @@ test('producer reserves buffer space before copying and releases it after delive
   await client.send({ topic: 'events', messages: [{ value: null }] });
 });
 
+test('batched sends snapshot overlapping byte ranges before delivery', async (t) => {
+  const client = new KafkaClient({ brokers: ['localhost:9092'], lingerMs: 0 });
+  t.after(() => client.disconnect());
+  client.connectForDeliveryDeadline = async () => {};
+  let delivered;
+  client.sendImmediately = async ({ messages }) => {
+    delivered = messages;
+    return [{ topic: 'events', partition: 0, baseOffset: 0n }];
+  };
+  const source = Buffer.from([0, 1, 2, 3, 4]);
+  const part = source.subarray(1, 4);
+  const messages = [
+    { key: part, value: 'é', headers: [{ key: 'trace', value: source.subarray(3) }] },
+    { key: 'key', value: part, headers: [{ key: 'nil', value: null }] },
+    { key: new Uint8Array(), value: null },
+  ];
+  const sending = client.send({ topic: 'events', messages });
+  source.fill(9);
+  messages[0].headers[0].key = 'changed';
+  await sending;
+  assert.deepEqual(delivered, [
+    { key: Uint8Array.of(1, 2, 3), value: 'é', headers: [{ key: 'trace', value: Uint8Array.of(3, 4) }] },
+    { key: 'key', value: Uint8Array.of(1, 2, 3), headers: [{ key: 'nil', value: null }] },
+    { key: new Uint8Array(), value: null },
+  ]);
+  delivered[0].key.fill(0);
+  assert.deepEqual(delivered[1].value, Uint8Array.of(1, 2, 3));
+  assert.deepEqual(delivered[0].headers[0].value, Uint8Array.of(3, 4));
+});
+
 test('producer buffer size must be a positive INT32', () => {
   for (const bufferMemoryBytes of [0, -1, 1.5, 2 ** 31]) {
     assert.throws(() => new KafkaClient({ brokers: ['localhost:9092'], bufferMemoryBytes }), KafkaProtocolError);

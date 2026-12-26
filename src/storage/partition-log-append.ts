@@ -277,7 +277,7 @@ export class PartitionLogAppend extends PartitionLogFetch {
       const byteLength = validRequests.reduce((total, request) => total + request.recordSet.byteLength, 0);
       const recordSet = validRequests.length === 1 && firstRequest
         ? firstRequest.recordSet
-        : Buffer.concat(validRequests.map(({ recordSet: bytes }) => Buffer.from(bytes)), byteLength);
+        : Buffer.concat(validRequests.map(({ recordSet: bytes }) => bytes), byteLength);
       let nextOffset = await this.appendBatches(recordSet, true, group.leaderEpoch, false, true);
       for (const request of validRequests) {
         request.resolve(nextOffset);
@@ -294,8 +294,7 @@ export class PartitionLogAppend extends PartitionLogFetch {
   protected isValidBatchedAppendRequest(recordSet: Uint8Array): boolean {
     try {
       const decoded = decodeRecordSetWithPosition(recordSet, {
-        includeControlRecords: true,
-        borrowRecordPayloads: true,
+        validateOnly: {},
       });
       return decoded.batches.length > 0 && decoded.nextOffset !== null && decoded.batches.every((batch) =>
         batch.producerId === -1n && !batch.isTransactional && !batch.isControlBatch);
@@ -363,7 +362,7 @@ export class PartitionLogAppend extends PartitionLogFetch {
       this.sealPendingAppendGroup();
       const operation = this.appendTail.then(() => {
         this.validateClientRecordSet(recordSet);
-        const decoded = decodeRecordSetWithPosition(recordSet);
+        const decoded = decodeRecordSetWithPosition(recordSet, { validateOnly: {} });
         if (decoded.batches.length === 0 || decoded.batches.some((batch) =>
           !batch.isTransactional || batch.isControlBatch || batch.producerId !== producerId ||
           batch.producerEpoch !== producerEpoch)) {
@@ -415,7 +414,7 @@ export class PartitionLogAppend extends PartitionLogFetch {
     }
     this.sealPendingAppendGroup();
     const operation = this.appendTail.then(async () => {
-      const decoded = decodeRecordSetWithPosition(recordSet);
+      const decoded = decodeRecordSetWithPosition(recordSet, { validateOnly: {} });
       if (decoded.batches.length === 0 || decoded.batches.some((batch) =>
         !batch.isTransactional || batch.isControlBatch || batch.baseSequence !== -1 ||
         batch.producerId !== producerId || batch.producerEpoch !== producerEpoch)) {

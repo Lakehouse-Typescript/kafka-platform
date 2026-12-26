@@ -449,10 +449,17 @@ function validateProduceMessageFields(message: KafkaProduceMessage): void {
   }
 }
 
+type ProduceValue = KafkaProduceMessage['value'];
+
 export function snapshotProduceMessage(message: KafkaProduceMessage): KafkaProduceMessage {
+  return copyProduceMessage(message, (value) => value instanceof Uint8Array ? new Uint8Array(value) : value);
+}
+
+function copyProduceMessage(
+  message: KafkaProduceMessage,
+  copyBytes: (value: ProduceValue) => ProduceValue,
+): KafkaProduceMessage {
   validateProduceMessageFields(message);
-  const copyBytes = (value: string | Uint8Array | null) =>
-    value instanceof Uint8Array ? new Uint8Array(value) : value;
   return {
     ...message,
     ...(message.key === undefined ? {} : { key: copyBytes(message.key) }),
@@ -466,11 +473,38 @@ export function snapshotProduceMessage(message: KafkaProduceMessage): KafkaProdu
   };
 }
 
-export function estimateProduceMessagePayloadBytes(message: KafkaProduceMessage): number {
+/** Copy mutable payloads into disjoint slices of one private buffer per send. */
+export function snapshotProduceMessages(
+  messages: readonly KafkaProduceMessage[],
+  byteLength: number,
+): KafkaProduceMessage[] {
+  if (messages.length === 1 || byteLength === 0) {
+    return messages.map(snapshotProduceMessage);
+  }
+  const bytes = new Uint8Array(byteLength);
+  let offset = 0;
+  const copyBytes = (value: ProduceValue): ProduceValue => {
+    if (!(value instanceof Uint8Array)) {
+      return value;
+    }
+    const start = offset;
+    bytes.set(value, start);
+    offset += value.byteLength;
+    return bytes.subarray(start, offset);
+  };
+  return messages.map((message) => copyProduceMessage(message, copyBytes));
+}
+
+export function estimateProduceMessagePayloadBytes(
+  message: KafkaProduceMessage,
+  reservation?: { binaryBytes: number },
+): number {
   validateProduceMessageFields(message);
   const byteLength = (value: string | Uint8Array | null | undefined): number => {
     if (value === null || value === undefined) {return 0;}
-    return typeof value === 'string' ? Buffer.byteLength(value) : value.byteLength;
+    if (typeof value === 'string') {return Buffer.byteLength(value);}
+    if (reservation) {reservation.binaryBytes += value.byteLength;}
+    return value.byteLength;
   };
   return byteLength(message.key) + byteLength(message.value) +
     (message.headers?.reduce((size, header) =>

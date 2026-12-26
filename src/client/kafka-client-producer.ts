@@ -5,7 +5,7 @@ import { type KafkaBroker, type KafkaMetadata, type KafkaPartitionMetadata } fro
 import type { KafkaResponse } from '../network/kafka-connection.js';
 import { decodeProduceResponse, encodeProduceRequest, encodeRecordBatch, produceApiKey, produceApiMaxVersion, produceApiMaxVersionBeforeTransactionV2, produceApiVersion, type KafkaProduceMessage, type KafkaProducePartitionResponse } from '../protocol/produce.js';
 import { decodeInitProducerIdResponse, encodeInitProducerIdRequest, initProducerIdApiKey, initProducerIdApiMaxVersion, initProducerIdApiMinVersion } from '../protocol/producer-id.js';
-import { KafkaBrokerConnectionError, estimateProduceMessagePayloadBytes, estimatedProduceBatchHeaderBytes, estimatedProduceRecordOverheadBytes, estimatedProduceRequestOverheadBytes, isKafkaCoordinatorError, isRetriableIdempotentError, retryableProduceErrors, snapshotProduceMessage, topicMetadataRetryIntervalMs, waitForKafkaCoordinatorRetry } from './kafka-client-shared.js';
+import { KafkaBrokerConnectionError, estimateProduceMessagePayloadBytes, estimatedProduceBatchHeaderBytes, estimatedProduceRecordOverheadBytes, estimatedProduceRequestOverheadBytes, isKafkaCoordinatorError, isRetriableIdempotentError, retryableProduceErrors, snapshotProduceMessages, topicMetadataRetryIntervalMs, waitForKafkaCoordinatorRetry } from './kafka-client-shared.js';
 import type { BufferedProduceCall, KafkaRecordMetadata, KafkaSendOptions, PendingIdempotentBatch } from './kafka-client-shared.js';
 import { KafkaClientConnection } from './kafka-client-connection.js';
 import { performance } from 'node:perf_hooks';
@@ -63,10 +63,10 @@ export abstract class KafkaClientProducer extends KafkaClientConnection {
   async send(options: KafkaSendOptions): Promise<readonly KafkaRecordMetadata[]> {
     const deliveryDeadlineMs = Date.now() + this.deliveryTimeoutMs;
     const timeoutMs = this.validateSendOptions(options);
-    const bufferedBytes = this.reserveProducerBuffer(options.messages);
+    const { bufferedBytes, binaryBytes } = this.reserveProducerBuffer(options.messages);
     let snapshot: KafkaSendOptions;
     try {
-      snapshot = { ...options, messages: options.messages.map(snapshotProduceMessage) };
+      snapshot = { ...options, messages: snapshotProduceMessages(options.messages, binaryBytes) };
     } catch (cause) {
       this.producerBufferedBytes -= bufferedBytes;
       throw cause;
@@ -88,17 +88,18 @@ export abstract class KafkaClientProducer extends KafkaClientConnection {
     return operation;
   }
 
-  private reserveProducerBuffer(messages: readonly KafkaProduceMessage[]): number {
-    let bytes = estimatedProduceRequestOverheadBytes;
+  private reserveProducerBuffer(messages: readonly KafkaProduceMessage[]) {
+    const reservation = { bufferedBytes: estimatedProduceRequestOverheadBytes, binaryBytes: 0 };
     for (const message of messages) {
-      bytes += estimatedBufferedRecordOverheadBytes + estimateProduceMessagePayloadBytes(message);
+      reservation.bufferedBytes += estimatedBufferedRecordOverheadBytes +
+        estimateProduceMessagePayloadBytes(message, reservation);
     }
     const available = this.bufferMemoryBytes - this.producerBufferedBytes;
-    if (bytes > available) {
-      throw new KafkaProducerBufferFullError(bytes, available);
+    if (reservation.bufferedBytes > available) {
+      throw new KafkaProducerBufferFullError(reservation.bufferedBytes, available);
     }
-    this.producerBufferedBytes += bytes;
-    return bytes;
+    this.producerBufferedBytes += reservation.bufferedBytes;
+    return reservation;
   }
 
   private reserveProducerPreparation(topic: string): { readonly previous: Promise<void>; readonly release: () => void } {

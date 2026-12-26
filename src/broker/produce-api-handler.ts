@@ -211,7 +211,7 @@ function createImplicitTransactionPartitionRegistration(
 }
 
 function hasValidTransactionalProduceBatch(recordSet: Uint8Array): boolean {
-  const batch = decodeRecordSetWithPosition(recordSet).batches[0];
+  const batch = decodeRecordSetWithPosition(recordSet, { validateOnly: {} }).batches[0];
   return batch !== undefined && batch.isTransactional && !batch.isControlBatch && batch.producerId >= 0n;
 }
 
@@ -318,9 +318,17 @@ function prepareProduceTimestamp(
   now: bigint,
   maxDecompressedMessageBytes: number,
 ): { readonly recordSet: Uint8Array; readonly logAppendTimeMs: bigint; readonly offsetSpan: bigint } {
+  // Check the bounds after decoding so corrupt batches still take precedence.
+  let earliest: bigint | undefined;
+  let latest: bigint | undefined;
   const decoded = decodeRecordSetWithPosition(recordSet, {
-    includeControlRecords: true,
-    borrowRecordPayloads: true,
+    validateOnly: {
+      onTimestamp(timestamp) {
+        if (timestamp === -1n) {return;}
+        if (earliest === undefined || timestamp < earliest) {earliest = timestamp;}
+        if (latest === undefined || timestamp > latest) {latest = timestamp;}
+      },
+    },
     maxDecompressedMessageBytes,
     maxDecompressedBatchBytes: Math.max(defaultKafkaMaxDecompressedMessageBytes, maxDecompressedMessageBytes),
   });
@@ -351,8 +359,8 @@ function prepareProduceTimestamp(
   const afterMaxMs = timestampLimit(configs, 'message.timestamp.after.max.ms', 3_600_000n);
   const minimumTimestamp = now - beforeMaxMs;
   const maximumTimestamp = now + afterMaxMs;
-  if (decoded.records.some((record) => !record.isControlBatch && record.timestamp !== -1n &&
-    (record.timestamp < minimumTimestamp || record.timestamp > maximumTimestamp))) {
+  if ((earliest !== undefined && earliest < minimumTimestamp) ||
+    (latest !== undefined && latest > maximumTimestamp)) {
     throw new KafkaProduceError(invalidTimestamp,
       `Kafka record timestamp for topic ${topicName} is outside the configured broker time bounds`);
   }

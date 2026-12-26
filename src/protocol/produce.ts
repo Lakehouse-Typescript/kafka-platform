@@ -108,21 +108,20 @@ export interface KafkaProduceResponse {
   readonly nodeEndpoints?: readonly KafkaProduceNodeEndpoint[];
 }
 
-const textEncoder = new TextEncoder();
+type RecordValue = KafkaProduceMessage['value'];
 
-function toBytes(value: string | Uint8Array | null | undefined): Uint8Array | null {
-  if (value === null || value === undefined) {
-    return null;
-  }
-  return typeof value === 'string' ? textEncoder.encode(value) : value;
+function recordValueLength(value: RecordValue): number {
+  if (value === null) {return -1;}
+  return typeof value === 'string' ? Buffer.byteLength(value) : value.byteLength;
 }
 
-function writeNullableVarBytes(output: KafkaEncoder, value: Uint8Array | null): void {
-  if (value === null) {
-    output.writeVarInt(-1);
-    return;
+function writeNullableVarBytes(output: KafkaEncoder, value: RecordValue, length = recordValueLength(value)): void {
+  output.writeVarInt(length);
+  if (typeof value === 'string') {
+    output.writeRawUtf8(value, length);
+  } else if (value !== null) {
+    output.writeRawBytes(value);
   }
-  output.writeVarInt(value.byteLength).writeRawBytes(value);
 }
 
 function encodedVarIntLength(value: number): number {
@@ -132,13 +131,14 @@ function encodedVarIntLength(value: number): number {
   let remaining = ((value << 1) ^ (value >> 31)) >>> 0;
   let length = 1;
   while (remaining > 0x7f) {
-    remaining = Math.floor(remaining / 0x80);
+    remaining >>>= 7;
     length += 1;
   }
   return length;
 }
 
 function encodedVarLongLength(value: bigint): number {
+  if (value === 0n) {return 1;}
   let remaining = BigInt.asUintN(64, (value << 1n) ^ (value >> 63n));
   let length = 1;
   while (remaining > 0x7fn) {
@@ -148,8 +148,8 @@ function encodedVarLongLength(value: bigint): number {
   return length;
 }
 
-function nullableVarBytesLength(value: Uint8Array | null): number {
-  return value === null ? 1 : encodedVarIntLength(value.byteLength) + value.byteLength;
+function nullableVarBytesLength(length: number): number {
+  return length === -1 ? 1 : encodedVarIntLength(length) + length;
 }
 
 const kafkaTimestampMinimum = -(1n << 63n);
@@ -177,32 +177,36 @@ function encodeRecordBody(
   if (message.value === undefined) {
     throw new KafkaProtocolError('Kafka record value must be provided; use null for a tombstone');
   }
-  const timestamp = kafkaTimestamp(message.timestamp ?? baseTimestamp, 'Kafka record timestamp');
   // Kafka computes timestamp deltas with signed 64-bit arithmetic.
-  const timestampDelta = BigInt.asIntN(64, timestamp - baseTimestamp);
-  const headers = message.headers ?? [];
-  const key = toBytes(message.key);
-  const value = toBytes(message.value);
-  const encodedHeaders = headers.map((header) => ({
-    key: textEncoder.encode(header.key),
-    value: toBytes(header.value),
-  }));
+  const timestamp = message.timestamp;
+  const timestampDelta = timestamp == null ? 0n :
+    BigInt.asIntN(64, kafkaTimestamp(timestamp, 'Kafka record timestamp') - baseTimestamp);
+  const key = message.key ?? null;
+  const value = message.value;
+  const keyLength = recordValueLength(key);
+  const valueLength = recordValueLength(value);
+  const headers = message.headers;
+  const headerCount = headers?.length ?? 0;
   let bodyLength = 1 + encodedVarLongLength(timestampDelta) + encodedVarIntLength(offsetDelta) +
-    nullableVarBytesLength(key) + nullableVarBytesLength(value) + encodedVarIntLength(encodedHeaders.length);
-  for (const header of encodedHeaders) {
-    bodyLength += encodedVarIntLength(header.key.byteLength) + header.key.byteLength +
-      nullableVarBytesLength(header.value);
+    nullableVarBytesLength(keyLength) + nullableVarBytesLength(valueLength) + encodedVarIntLength(headerCount);
+  if (headers) {
+    for (const header of headers) {
+      bodyLength += nullableVarBytesLength(recordValueLength(header.key)) +
+        nullableVarBytesLength(recordValueLength(header.value ?? null));
+    }
   }
   output.writeVarInt(bodyLength)
     .writeInt8(0)
     .writeVarLong(timestampDelta)
     .writeVarInt(offsetDelta);
-  writeNullableVarBytes(output, key);
-  writeNullableVarBytes(output, value);
-  output.writeVarInt(encodedHeaders.length);
-  for (const header of encodedHeaders) {
-    output.writeVarInt(header.key.byteLength).writeRawBytes(header.key);
-    writeNullableVarBytes(output, header.value);
+  writeNullableVarBytes(output, key, keyLength);
+  writeNullableVarBytes(output, value, valueLength);
+  output.writeVarInt(headerCount);
+  if (headers) {
+    for (const header of headers) {
+      writeNullableVarBytes(output, header.key);
+      writeNullableVarBytes(output, header.value ?? null);
+    }
   }
 }
 
@@ -220,13 +224,13 @@ export function encodeRecordBatch(
   if (compressionType === undefined) {
     throw new KafkaProtocolError(`Kafka record batch uses unsupported compression codec ${options.compression}`);
   }
-  const records = new KafkaEncoder(maxBytes);
-  messages.forEach((message, offsetDelta) => {
-    encodeRecordBody(records, message, offsetDelta, baseTimestamp);
-  });
-  const encodedRecords = compressRecords(compressionType, records.toUint8Array(), options);
-
-  const attributesAndRecords = new KafkaEncoder(maxBytes)
+  // Reserve the length and checksum until the record bytes are final.
+  const batch = new KafkaEncoder(maxBytes)
+    .writeInt64(options.baseOffset ?? 0n)
+    .writeInt32(0)
+    .writeInt32(options.partitionLeaderEpoch ?? -1)
+    .writeInt8(2)
+    .writeUInt32(0)
     .writeInt16(compressionType | (options.isTransactional ? 0x10 : 0) | (options.isControlBatch ? 0x20 : 0))
     .writeInt32(messages.length - 1)
     .writeInt64(baseTimestamp)
@@ -234,18 +238,23 @@ export function encodeRecordBatch(
     .writeInt64(options.producerId ?? -1n)
     .writeInt16(options.producerEpoch ?? -1)
     .writeInt32(options.isControlBatch ? -1 : options.baseSequence ?? -1)
-    .writeInt32(messages.length)
-    .writeRawBytes(encodedRecords)
-    .toUint8Array();
-  const batchLength = 9 + attributesAndRecords.byteLength;
-  return new KafkaEncoder(maxBytes)
-    .writeInt64(options.baseOffset ?? 0n)
-    .writeInt32(batchLength)
-    .writeInt32(options.partitionLeaderEpoch ?? -1)
-    .writeInt8(2)
-    .writeUInt32(crc32c(attributesAndRecords))
-    .writeRawBytes(attributesAndRecords)
-    .toUint8Array();
+    .writeInt32(messages.length);
+  const records = compressionType === 0 ? batch : new KafkaEncoder(maxBytes);
+  messages.forEach((message, offsetDelta) => {
+    encodeRecordBody(records, message, offsetDelta, baseTimestamp);
+  });
+  if (compressionType !== 0) {
+    batch.writeRawBytes(compressRecords(compressionType, records.writtenBytesView(), options));
+  }
+  const batchLength = batch.length - 12;
+  if (batchLength > 0x7fff_ffff) {
+    throw new KafkaProtocolError('Kafka record batch length exceeds the INT32 limit');
+  }
+  const bytes = batch.toUint8Array();
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  view.setInt32(8, batchLength, false);
+  view.setUint32(17, crc32c(bytes.subarray(21)), false);
+  return bytes;
 }
 
 function validateRecordBatchProducerOptions(options: KafkaRecordBatchOptions): void {
@@ -327,7 +336,8 @@ function resolveRecordBatchTimestamps(
   let maxTimestamp: bigint | undefined;
   let baseTimestamp: bigint | undefined;
   for (const message of messages) {
-    const timestamp = kafkaTimestamp(message.timestamp ?? defaultTimestamp, 'Kafka record timestamp');
+    const time = message.timestamp;
+    const timestamp = time == null ? defaultTimestamp : kafkaTimestamp(time, 'Kafka record timestamp');
     if (baseTimestamp === undefined) {
       baseTimestamp = timestamp;
     }

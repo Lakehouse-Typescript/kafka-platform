@@ -17,9 +17,24 @@ export function encodeFrame(message: Uint8Array, maxFrameBytes = defaultMaxFrame
   return frame;
 }
 
+/** @internal Assemble an encoded header and body directly in the outgoing frame. */
+export function encodeFrameWithHeader(encoder: KafkaEncoder, body: Uint8Array, maxFrameBytes: number): Uint8Array {
+  const length = encoder.length + body.byteLength;
+  if (length > maxFrameBytes) {
+    throw new KafkaProtocolError('Encoded Kafka message exceeds the configured size limit');
+  }
+  if (length > 0x7fff_ffff) {
+    throw new KafkaProtocolError('Kafka frame exceeds the configured size limit');
+  }
+  const frame = new Uint8Array(length + 4);
+  new DataView(frame.buffer).setInt32(0, length, false);
+  frame.set(encoder.writtenBytesView(), 4);
+  frame.set(body, 4 + encoder.length);
+  return frame;
+}
+
 export class KafkaFrameDecoder {
   private pending = new Uint8Array(0);
-  private pendingStart = 0;
   private pendingEnd = 0;
 
   constructor(private readonly maxFrameBytes: number | (() => number) = defaultMaxFrameBytes) {
@@ -27,7 +42,7 @@ export class KafkaFrameDecoder {
   }
 
   get incompleteFrameBytes(): number {
-    return this.pendingEnd - this.pendingStart;
+    return this.pendingEnd;
   }
 
   get hasIncompleteFrame(): boolean {
@@ -47,80 +62,65 @@ export class KafkaFrameDecoder {
       return [];
     }
     const maxFrameBytes = this.getMaxFrameBytes();
-    const pendingLength = this.pendingEnd - this.pendingStart;
+    const pendingLength = this.pendingEnd;
     const combinedLength = pendingLength + chunk.byteLength;
     const readByte = (index: number): number => index < pendingLength
-      ? this.pending[this.pendingStart + index]!
+      ? this.pending[index]!
       : chunk[index - pendingLength]!;
-    let checkedOffset = 0;
-    while (combinedLength - checkedOffset >= 4) {
-      const length = (readByte(checkedOffset) << 24) |
-        (readByte(checkedOffset + 1) << 16) |
-        (readByte(checkedOffset + 2) << 8) |
-        readByte(checkedOffset + 3);
+    const frames: Uint8Array[] = [];
+    let offset = 0;
+    while (combinedLength - offset >= 4) {
+      const length = (readByte(offset) << 24) |
+        (readByte(offset + 1) << 16) |
+        (readByte(offset + 2) << 8) |
+        readByte(offset + 3);
       if (length < 0 || length > maxFrameBytes) {
         throw new KafkaProtocolError(`Invalid Kafka frame length: ${length}`);
       }
-      const frameEnd = checkedOffset + 4 + length;
+      const bodyStart = offset + 4;
+      const frameEnd = bodyStart + length;
       if (frameEnd > combinedLength) {
         break;
       }
-      checkedOffset = frameEnd;
-    }
-
-    if (this.pending.byteLength - this.pendingEnd < chunk.byteLength) {
-      if (this.pendingStart > 0 && this.pending.byteLength - pendingLength >= chunk.byteLength) {
-        this.pending.copyWithin(0, this.pendingStart, this.pendingEnd);
-        this.pendingStart = 0;
-        this.pendingEnd = pendingLength;
+      // Only the first frame can straddle the pending prefix and the new chunk.
+      const chunkEnd = frameEnd - pendingLength;
+      if (bodyStart < pendingLength) {
+        const frame = new Uint8Array(length);
+        frame.set(this.pending.subarray(bodyStart, pendingLength));
+        frame.set(chunk.subarray(0, chunkEnd), pendingLength - bodyStart);
+        frames.push(frame);
       } else {
-        const nextCapacity = Math.max(combinedLength, this.pending.byteLength === 0
-          ? 64
-          : this.pending.byteLength * 2);
-        const next = new Uint8Array(nextCapacity);
-        next.set(this.pending.subarray(this.pendingStart, this.pendingEnd));
-        this.pending = next;
-        this.pendingStart = 0;
-        this.pendingEnd = pendingLength;
+        frames.push(new Uint8Array(chunk.subarray(bodyStart - pendingLength, chunkEnd)));
       }
-    }
-    this.pending.set(chunk, this.pendingEnd);
-    this.pendingEnd += chunk.byteLength;
-
-    const view = new DataView(this.pending.buffer, this.pending.byteOffset, this.pending.byteLength);
-    const frames: Uint8Array[] = [];
-    let offset = this.pendingStart;
-    while (this.pendingEnd - offset >= 4) {
-      const length = view.getInt32(offset, false);
-      const frameEnd = offset + 4 + length;
-      if (frameEnd > this.pendingEnd) {
-        break;
-      }
-      frames.push(this.pending.slice(offset + 4, frameEnd));
       offset = frameEnd;
     }
-    this.pendingStart = offset;
-    const remainingBytes = this.pendingEnd - this.pendingStart;
-    if (remainingBytes > maxFrameBytes + 4) {
-      throw new KafkaProtocolError('Incomplete Kafka frame exceeds the configured size limit');
-    }
-    if (remainingBytes === 0) {
-      this.pendingStart = 0;
+
+    // Commit the new pending state only after checking all available lengths.
+    if (offset > 0) {
       this.pendingEnd = 0;
       if (this.pending.byteLength > maximumRetainedFrameBufferBytes) {
         this.pending = new Uint8Array(0);
       }
-    } else if (this.pendingStart > this.pending.byteLength / 2) {
-      this.pending.copyWithin(0, this.pendingStart, this.pendingEnd);
-      this.pendingEnd = remainingBytes;
-      this.pendingStart = 0;
+    }
+    if (offset < combinedLength) {
+      this.appendPending(offset === 0 ? chunk : chunk.subarray(offset - pendingLength));
     }
     return frames;
   }
 
+  private appendPending(chunk: Uint8Array): void {
+    const required = this.pendingEnd + chunk.byteLength;
+    if (required > this.pending.byteLength) {
+      const next = new Uint8Array(Math.max(required, 64, this.pending.byteLength * 2));
+      next.set(this.pending.subarray(0, this.pendingEnd));
+      this.pending = next;
+    }
+    this.pending.set(chunk, this.pendingEnd);
+    this.pendingEnd = required;
+  }
+
   reset(): void {
     this.pending = new Uint8Array(0);
-    this.pendingStart = 0;
     this.pendingEnd = 0;
   }
 }
@@ -186,8 +186,7 @@ export function encodeRequestFrame(
     encoder.writeNullableString(header.clientId);
     encoder.writeTaggedFields();
   }
-  encoder.writeRawBytes(body);
-  return encodeFrame(encoder.toUint8Array(), maxFrameBytes);
+  return encodeFrameWithHeader(encoder, body, maxFrameBytes);
 }
 
 export function decodeResponseBody(

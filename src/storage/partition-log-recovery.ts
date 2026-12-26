@@ -415,8 +415,7 @@ export class PartitionLogRecovery extends PartitionLogRuntime {
     const sourceBaseOffset = batchView.getBigInt64(0, false);
     const lastOffsetDelta = batchView.getInt32(23, false);
     const decoded = decodeRecordSetWithPosition(bytes, {
-      includeControlRecords: true,
-      borrowRecordPayloads: true,
+      validateOnly: {},
     });
     if (lastOffsetDelta < 0 || decoded.nextOffset === null ||
       decoded.nextOffset !== sourceBaseOffset + BigInt(lastOffsetDelta) + 1n) {

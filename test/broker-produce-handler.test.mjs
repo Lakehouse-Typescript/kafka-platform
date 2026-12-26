@@ -159,6 +159,24 @@ test('produce applies timestamp policy and reports invalid record times', async 
   assert.equal((await f.produce(batch(now))).errorCode, invalidRecord);
 });
 
+test('CreateTime checks the full range across compressed batches and ignores missing timestamps', async () => {
+  const f = fixture();
+  const now = Date.now();
+  f.configs.set('message.timestamp.before.max.ms', '60000');
+  f.configs.set('message.timestamp.after.max.ms', '60000');
+  const batch = (times) => encodeRecordBatch(times.map((timestamp) => ({ value: 'v', timestamp })),
+    10_000, { compression: 'gzip' });
+  const good = batch([now, -1, now]);
+  assert.equal((await f.produce(good)).errorCode, 0);
+  for (const outlier of [now - 600_000, now + 600_000]) {
+    const mixed = Buffer.concat([good, batch([now, outlier, now]), good]);
+    assert.equal((await f.produce(mixed)).errorCode, invalidTimestamp);
+    mixed[mixed.length - 1] ^= 1;
+    assert.equal((await f.produce(mixed)).errorCode, corruptMessage);
+  }
+  assert.equal(f.appends.length, 1);
+});
+
 test('legacy transactional produce maps verification failures to its supported errors', async () => {
   const f = fixture();
   const batch = encodeRecordBatch([{ key: 'k', value: 'v' }], 1_000_000, {

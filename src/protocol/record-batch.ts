@@ -53,6 +53,8 @@ interface DecodeRecordSetOptions {
   readonly skipOrdinaryRecordParsing?: boolean;
   /** @internal Payload arrays alias the input and must not outlive its validation call. */
   readonly borrowRecordPayloads?: boolean;
+  /** @internal Parse and validate every ordinary record without retaining it. */
+  readonly validateOnly?: { readonly onTimestamp?: (timestamp: bigint) => void };
   readonly maxDecompressedMessageBytes?: number;
   /** Bounds the total decompressed payload of each batch before decoding records. */
   readonly maxDecompressedBatchBytes?: number;
@@ -102,7 +104,9 @@ const maximumRecordsPerBatch = 1_000_000;
 const maximumDecompressedRecordBatchBytes = maxKafkaDecompressedMessageBytes;
 const textDecoder = new TextDecoder('utf-8', { fatal: true });
 
-function readVarBytes(decoder: KafkaDecoder, label: string, borrow = false): Uint8Array | null {
+type PayloadMode = 'copy' | 'borrow' | 'skip';
+
+function readVarBytes(decoder: KafkaDecoder, label: string, mode: PayloadMode): Uint8Array | null {
   const length = decoder.readVarInt();
   if (length === -1) {
     return null;
@@ -110,7 +114,11 @@ function readVarBytes(decoder: KafkaDecoder, label: string, borrow = false): Uin
   if (length < 0) {
     throw new KafkaProtocolError(`${label} has an invalid negative length`);
   }
-  return borrow ? decoder.readRawBytesView(length) : decoder.readRawBytes(length);
+  if (mode === 'skip') {
+    decoder.skipRawBytes(length);
+    return null;
+  }
+  return mode === 'borrow' ? decoder.readRawBytesView(length) : decoder.readRawBytes(length);
 }
 
 function writeVarBytes(encoder: KafkaEncoder, bytes: Uint8Array | null): void {
@@ -130,8 +138,8 @@ function rebaseRecordTimestampDelta(
   const attributes = decoder.readInt8();
   const timestampDelta = decoder.readVarLong();
   const offsetDelta = decoder.readVarInt();
-  const key = readVarBytes(decoder, 'Kafka record key', true);
-  const value = readVarBytes(decoder, 'Kafka record value', true);
+  const key = readVarBytes(decoder, 'Kafka record key', 'borrow');
+  const value = readVarBytes(decoder, 'Kafka record value', 'borrow');
   const headerCount = decoder.readVarInt();
   if (offsetDelta < 0 || headerCount < 0 || headerCount > maximumRecordsPerBatch) {
     throw new KafkaProtocolError('Kafka record batch compaction found invalid record metadata');
@@ -144,7 +152,7 @@ function rebaseRecordTimestampDelta(
     }
     headers.push({
       key: decoder.readRawBytesView(keyLength),
-      value: readVarBytes(decoder, 'Kafka record header value', true),
+      value: readVarBytes(decoder, 'Kafka record header value', 'borrow'),
     });
   }
   decoder.expectEnd('Kafka record batch compaction timestamp rewrite');
@@ -163,11 +171,19 @@ function rebaseRecordTimestampDelta(
   return rewritten.toUint8Array();
 }
 
+function recordTimestamp(batch: ParsedRecordBatch, delta: bigint): bigint {
+  if (batch.logAppendTime) {
+    return batch.maxTimestamp;
+  }
+  return delta === 0n ? batch.baseTimestamp : BigInt.asIntN(64, batch.baseTimestamp + delta);
+}
+
 function decodeRecord(
   decoder: KafkaDecoder,
   batch: ParsedRecordBatch,
-  borrowRecordPayloads: boolean,
-): KafkaDecodedRecord {
+  mode: PayloadMode,
+  onTimestamp: ((timestamp: bigint) => void) | undefined,
+): KafkaDecodedRecord | undefined {
   const attributes = decoder.readInt8();
   if (attributes !== 0) {
     throw new KafkaProtocolError(`Kafka record has unsupported attributes ${attributes}`);
@@ -177,25 +193,32 @@ function decodeRecord(
   if (offsetDelta < 0) {
     throw new KafkaProtocolError('Kafka record has a negative offset delta');
   }
-  const key = readVarBytes(decoder, 'Kafka record key', borrowRecordPayloads);
-  const value = readVarBytes(decoder, 'Kafka record value', borrowRecordPayloads);
+  const key = readVarBytes(decoder, 'Kafka record key', mode);
+  const value = readVarBytes(decoder, 'Kafka record value', mode);
   const headerCount = decoder.readVarInt();
   if (headerCount < 0 || headerCount > maximumRecordsPerBatch) {
     throw new KafkaProtocolError('Kafka record has an invalid header count');
   }
-  const headers: KafkaConsumedHeader[] = [];
+  const headers: KafkaConsumedHeader[] | undefined = mode === 'skip' ? undefined : [];
   for (let index = 0; index < headerCount; index += 1) {
     const keyLength = decoder.readVarInt();
     if (keyLength < 0) {
       throw new KafkaProtocolError('Kafka record header key has an invalid length');
     }
     const headerKey = textDecoder.decode(decoder.readRawBytesView(keyLength));
-    const headerValue = readVarBytes(decoder, 'Kafka record header value', borrowRecordPayloads);
-    headers.push({ key: headerKey, value: headerValue });
+    const headerValue = readVarBytes(decoder, 'Kafka record header value', mode);
+    headers?.push({ key: headerKey, value: headerValue });
+  }
+  if (offsetDelta > batch.lastOffsetDelta) {
+    throw new KafkaProtocolError('Kafka record offset exceeds its record batch range');
+  }
+  if (headers === undefined) {
+    onTimestamp?.(recordTimestamp(batch, timestampDelta));
+    return undefined;
   }
   return {
     offset: batch.baseOffset + BigInt(offsetDelta),
-    timestamp: batch.logAppendTime ? batch.maxTimestamp : BigInt.asIntN(64, batch.baseTimestamp + timestampDelta),
+    timestamp: recordTimestamp(batch, timestampDelta),
     producerId: batch.producerId,
     isTransactional: batch.isTransactional,
     key,
@@ -507,8 +530,12 @@ function decodeBatchRecords(
 ): KafkaDecodedRecordBatch {
   const recordBytes = decompressRecords(parsed.compressionType, parsed.recordPayload, options.maxDecompressedBatchBytes);
   const decoder = new KafkaDecoder(recordBytes);
-  const readRecord = () => decodeRecord(decoder, parsed, options.borrowRecordPayloads === true);
-  const lastOffset = parsed.baseOffset + BigInt(parsed.lastOffsetDelta);
+  // Control markers still need their key and value for transaction metadata.
+  let mode: PayloadMode = options.borrowRecordPayloads ? 'borrow' : 'copy';
+  if (options.validateOnly && !parsed.isControlBatch) {
+    mode = 'skip';
+  }
+  const readRecord = () => decodeRecord(decoder, parsed, mode, options.validateOnly?.onTimestamp);
   let controlRecordType: number | undefined;
   let coordinatorEpoch: number | undefined;
   const maxDecompressedMessageBytes = options.maxDecompressedMessageBytes;
@@ -528,8 +555,8 @@ function decodeBatchRecords(
       );
     }
     const record = decoder.readBounded(recordLength, 'Kafka record', readRecord);
-    if (record.offset > lastOffset) {
-      throw new KafkaProtocolError('Kafka record offset exceeds its record batch range');
+    if (record === undefined) {
+      continue;
     }
     if (parsed.isControlBatch && index === 0) {
       const marker = decodeTransactionMarker(record);

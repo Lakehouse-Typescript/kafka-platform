@@ -1,6 +1,6 @@
 import { KafkaProtocolError } from '../errors.js';
 import { KafkaDecoder, KafkaEncoder } from '../protocol/codec.js';
-import { requestHeaderVersionForApi } from '../protocol/frame.js';
+import { encodeFrameWithHeader, requestHeaderVersionForApi } from '../protocol/frame.js';
 import { assignReplicasToDirsApiKey } from '../protocol/assign-replicas-to-dirs.js';
 import { kafka44ApiVersionsFeatureState, type KafkaApiVersionsFeatureState } from '../protocol/features.js';
 import {
@@ -342,20 +342,7 @@ export function encodeBrokerResponse(
   if (flexibleHeader) {
     encoder.writeTaggedFields();
   }
-  const header = encoder.toUint8Array();
-  const responseBytes = header.byteLength + body.byteLength;
-  if (responseBytes > maxFrameBytes) {
-    throw new KafkaProtocolError('Encoded Kafka message exceeds the configured size limit');
-  }
-  if (responseBytes > 0x7fff_ffff) {
-    throw new KafkaProtocolError('Kafka frame exceeds the configured size limit');
-  }
-  const frame = new Uint8Array(responseBytes + 4);
-  const view = new DataView(frame.buffer, frame.byteOffset, frame.byteLength);
-  view.setInt32(0, responseBytes, false);
-  frame.set(header, 4);
-  frame.set(body, 4 + header.byteLength);
-  return frame;
+  return encodeFrameWithHeader(encoder, body, maxFrameBytes);
 }
 
 export function decodeApiVersionsRequest(apiVersion: number, body: Uint8Array): ApiVersionsClientIdentity {

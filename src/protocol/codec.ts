@@ -135,6 +135,9 @@ export class KafkaEncoder {
   }
 
   writeVarLong(value: bigint): this {
+    if (value === 0n) {
+      return this.writeUInt8(0);
+    }
     assertBigInt(value, int64Min, int64Max, 'VARLONG');
     const encoded = BigInt.asUintN(64, (value << 1n) ^ (value >> 63n));
     let remaining = encoded;
@@ -149,6 +152,17 @@ export class KafkaEncoder {
     this.ensureCapacity(value.byteLength);
     this.bytes.set(value, this.position);
     this.position += value.byteLength;
+    return this;
+  }
+
+  /** @internal Write a string whose UTF-8 size was computed for the record length. */
+  writeRawUtf8(value: string, byteLength: number): this {
+    this.ensureCapacity(byteLength);
+    const { read, written } = encoder.encodeInto(value, this.bytes.subarray(this.position, this.position + byteLength));
+    if (read !== value.length || written !== byteLength) {
+      throw new KafkaProtocolError('Kafka record string length does not match its UTF-8 encoding');
+    }
+    this.position += written;
     return this;
   }
 
@@ -262,6 +276,11 @@ export class KafkaEncoder {
       this.writeRawBytes(data);
     }
     return this;
+  }
+
+  /** @internal Only for synchronous reads before the next write. */
+  writtenBytesView(): Uint8Array {
+    return this.bytes.subarray(0, this.position);
   }
 
   toUint8Array(): Uint8Array {
@@ -382,16 +401,20 @@ export class KafkaDecoder {
   }
 
   readUnsignedVarInt(): number {
-    let value = 0;
-    let multiplier = 1;
-    for (let index = 0; index < 5; index += 1) {
+    const first = this.readUInt8();
+    if (first < 0x80) {
+      return first;
+    }
+    let value = first & 0x7f;
+    let multiplier = 0x80;
+    for (let index = 1; index < 5; index += 1) {
       const byte = this.readUInt8();
       if (index === 4 && byte > 0x0f) {
         throw new KafkaProtocolError('UNSIGNED_VARINT exceeds 32 bits');
       }
       value += (byte & 0x7f) * multiplier;
       if ((byte & 0x80) === 0) {
-        if (index > 0 && byte === 0) {
+        if (byte === 0) {
           throw new KafkaProtocolError('UNSIGNED_VARINT is not canonically encoded');
         }
         return value;
@@ -408,6 +431,9 @@ export class KafkaDecoder {
 
   readVarLong(): bigint {
     const first = this.readUInt8();
+    if (first === 0) {
+      return 0n;
+    }
     if (first < 0x80) {
       return BigInt((first >>> 1) ^ -(first & 1));
     }
@@ -428,6 +454,15 @@ export class KafkaDecoder {
       shift += 7n;
     }
     throw new KafkaProtocolError('VARLONG exceeds ten bytes');
+  }
+
+  /** @internal Validate a payload's bounds without allocating a view. */
+  skipRawBytes(length: number): void {
+    if (!Number.isSafeInteger(length) || length < 0) {
+      throw new KafkaProtocolError('Byte length must be a non-negative integer');
+    }
+    this.ensureReadable(length);
+    this.position += length;
   }
 
   readRawBytes(length: number): Uint8Array {
