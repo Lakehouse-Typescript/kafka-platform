@@ -23,6 +23,15 @@ interface BufferedKafkaConsumerPartitionFetch {
   readonly seekRevision: number;
 }
 
+function emptyFetchResult(): KafkaConsumerBrokerFetchResult {
+  return {
+    recordsByPartition: new Map(),
+    nextOffsets: new Map(),
+    nextLeaderEpochs: new Map(),
+    resetPartitions: [],
+  };
+}
+
 function takeTimestampOrderedRecords(
   partitions: readonly (readonly [string, BufferedKafkaConsumerPartitionFetch])[],
   limit: number,
@@ -224,7 +233,9 @@ export abstract class KafkaConsumerFetch extends KafkaConsumerOffsets {
       );
       batch = await this.fetchAssignedPartitionsWithCurrentMetadata(signal);
     }
-    this.recordsFetchedCount += batch.records.length;
+    for (const records of batch.recordsByPartition.values()) {
+      this.recordsFetchedCount += records.length;
+    }
     this.bufferFetchedPartitions(batch);
     const records = this.collectPolledRecords(timestampOrder);
     this.recordsDeliveredCount += records.length;
@@ -358,14 +369,14 @@ export abstract class KafkaConsumerFetch extends KafkaConsumerOffsets {
     signal?: AbortSignal,
   ): Promise<KafkaConsumerBrokerFetchResult> {
     if (assignmentRevision !== this.assignmentRevision) {
-      return { records: [], nextOffsets: new Map(), nextLeaderEpochs: new Map(), resetPartitions: [] };
+      return emptyFetchResult();
     }
     const resetPartitions = results.flatMap(({ resetPartitions: reset }) => reset);
     const resetOffsets = resetPartitions.length > 0
       ? await this.fetchResetPositions(resetPartitions, signal)
       : new Map<string, bigint>();
     if (assignmentRevision !== this.assignmentRevision) {
-      return { records: [], nextOffsets: new Map(), nextLeaderEpochs: new Map(), resetPartitions: [] };
+      return emptyFetchResult();
     }
     const assignedKeys = new Set(this.currentAssignment.map(({ topic, partition }) =>
       partitionKey(topic, partition)));
@@ -376,30 +387,28 @@ export abstract class KafkaConsumerFetch extends KafkaConsumerOffsets {
         this.positionLeaderEpochs.set(key, -1);
       }
     }
-    const nextOffsets = new Map<string, bigint>();
-    const nextLeaderEpochs = new Map<string, number>();
+    const applied = emptyFetchResult();
+    const isCurrent = (key: string) => assignedKeys.has(key) &&
+      (this.seekRevisions.get(key) ?? 0) === seekRevisionsAtFetch.get(key);
     for (const result of results) {
       for (const [key, offset] of result.nextOffsets) {
-        if (assignedKeys.has(key) &&
-          (this.seekRevisions.get(key) ?? 0) === seekRevisionsAtFetch.get(key)) {
-          nextOffsets.set(key, offset);
+        if (isCurrent(key)) {
+          applied.nextOffsets.set(key, offset);
         }
       }
       for (const [key, leaderEpoch] of result.nextLeaderEpochs) {
-        if (assignedKeys.has(key) &&
-          (this.seekRevisions.get(key) ?? 0) === seekRevisionsAtFetch.get(key)) {
-          nextLeaderEpochs.set(key, leaderEpoch);
+        if (isCurrent(key)) {
+          applied.nextLeaderEpochs.set(key, leaderEpoch);
+        }
+      }
+      // Each partition is fetched from one broker. Keep its array intact through buffering.
+      for (const [key, records] of result.recordsByPartition) {
+        if (isCurrent(key)) {
+          applied.recordsByPartition.set(key, records);
         }
       }
     }
-    const records = results.flatMap(({ records }) => records)
-      .filter(({ topic, partition }) => {
-        const key = partitionKey(topic, partition);
-        return assignedKeys.has(key) &&
-          (this.seekRevisions.get(key) ?? 0) === seekRevisionsAtFetch.get(key);
-      })
-      .sort(compareKafkaConsumerRecords);
-    return { records, nextOffsets, nextLeaderEpochs, resetPartitions: [] };
+    return applied;
   }
 
   protected async fetchPartitionsFromBroker(
@@ -455,12 +464,7 @@ export abstract class KafkaConsumerFetch extends KafkaConsumerOffsets {
       this.clearPreferredReadReplicasForBroker(broker.nodeId, partitions);
       throw brokerError(decoded.errorCode, 'Fetch');
     }
-    const result: KafkaConsumerBrokerFetchResult = {
-      records: [],
-      nextOffsets: new Map(),
-      nextLeaderEpochs: new Map(),
-      resetPartitions: [],
-    };
+    const result = emptyFetchResult();
     const retryOnLeaders = new Map<number, AssignedFetchPartition[]>();
     const responseIndexes = new Map<string, ReadonlyMap<number, KafkaDecodedFetchPartitionResponse>>();
     for (const requested of partitions) {
@@ -516,8 +520,8 @@ export abstract class KafkaConsumerFetch extends KafkaConsumerOffsets {
         );
       }));
       for (const leaderResult of leaderResults) {
-        for (const record of leaderResult.records) {
-          result.records.push(record);
+        for (const [key, records] of leaderResult.recordsByPartition) {
+          result.recordsByPartition.set(key, records);
         }
         for (const [key, offset] of leaderResult.nextOffsets) {
           result.nextOffsets.set(key, offset);
@@ -607,6 +611,7 @@ export abstract class KafkaConsumerFetch extends KafkaConsumerOffsets {
         return 0;
       });
     const abortedProducerOffsets = this.abortedProducerOffsets.get(partitionKeyValue) ?? new Map<bigint, bigint>();
+    const records: KafkaConsumerRecord[] = [];
     const cursor: KafkaConsumerFetchRecordCursor = { nextAborted: 0, nextRecord: 0 };
     for (const batch of decodedRecords.batches) {
       appendFetchedBatchRecords(
@@ -617,8 +622,18 @@ export abstract class KafkaConsumerFetch extends KafkaConsumerOffsets {
         abortedProducerOffsets,
         cursor,
         this.isolationLevel,
-        result.records,
+        records,
       );
+    }
+    if (records.length > 0) {
+      // Kafka normally delivers ascending offsets. Preserve ordering for unusual batches too.
+      for (let index = 1; index < records.length; index += 1) {
+        if (records[index]!.offset < records[index - 1]!.offset) {
+          records.sort(compareKafkaConsumerRecords);
+          break;
+        }
+      }
+      result.recordsByPartition.set(partitionKeyValue, records);
     }
     while (cursor.nextAborted < pendingAborted.length) {
       const aborted = pendingAborted[cursor.nextAborted];
@@ -659,10 +674,7 @@ export abstract class KafkaConsumerFetch extends KafkaConsumerOffsets {
     });
     if (activeAssignment.length === 0) {
       return {
-        records: [],
-        nextOffsets: new Map(),
-        nextLeaderEpochs: new Map(),
-        resetPartitions: [],
+        ...emptyFetchResult(),
         assignmentRevision,
         seekRevisionsAtFetch: new Map(),
       };
@@ -714,13 +726,7 @@ export abstract class KafkaConsumerFetch extends KafkaConsumerOffsets {
     if (batch.assignmentRevision !== this.assignmentRevision) {
       return;
     }
-    const recordsByPartition = new Map<string, KafkaConsumerRecord[]>();
-    for (const record of batch.records) {
-      const key = partitionKey(record.topic, record.partition);
-      const records = recordsByPartition.get(key) ?? [];
-      records.push(record);
-      recordsByPartition.set(key, records);
-    }
+    const { recordsByPartition } = batch;
     const keys = new Set([
       ...recordsByPartition.keys(),
       ...batch.nextOffsets.keys(),
@@ -809,7 +815,9 @@ export abstract class KafkaConsumerFetch extends KafkaConsumerOffsets {
     if (availableKeys.length > 0) {
       this.nextPollPartitionKey = availableKeys[cursor];
     }
-    const records = timestampOrder ? polledRecords : polledRecords.sort(compareKafkaConsumerRecords);
+    if (!timestampOrder && partitionCount > 1) {
+      polledRecords.sort(compareKafkaConsumerRecords);
+    }
     for (const [key, buffered] of this.pendingPartitionFetches) {
       const lastReturned = lastReturnedByPartition.get(key);
       if (buffered.nextRecordIndex < buffered.records.length) {
@@ -836,7 +844,7 @@ export abstract class KafkaConsumerFetch extends KafkaConsumerOffsets {
       }
       this.pendingPartitionFetches.delete(key);
     }
-    return records;
+    return polledRecords;
   }
 
   private hasUnfetchedTimestampHead(): boolean {

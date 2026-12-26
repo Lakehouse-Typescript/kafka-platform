@@ -289,6 +289,7 @@ export class KafkaEncoder {
 
 export class KafkaDecoder {
   private readonly view: DataView;
+  private limit: number;
   private position = 0;
 
   constructor(
@@ -296,10 +297,28 @@ export class KafkaDecoder {
     private readonly maxCollectionLength = maxDefaultCollectionLength,
   ) {
     this.view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    this.limit = bytes.byteLength;
   }
 
   get remaining(): number {
-    return this.bytes.byteLength - this.position;
+    return this.limit - this.position;
+  }
+
+  /** @internal Decode a length-delimited field without allocating a nested decoder. */
+  readBounded<Value>(length: number, context: string, read: () => Value): Value {
+    if (!Number.isSafeInteger(length) || length < 0) {
+      throw new KafkaProtocolError('Byte length must be a non-negative integer');
+    }
+    this.ensureReadable(length);
+    const previousLimit = this.limit;
+    this.limit = this.position + length;
+    try {
+      const value = read();
+      this.expectEnd(context);
+      return value;
+    } finally {
+      this.limit = previousLimit;
+    }
   }
 
   readInt8(): number {
@@ -388,16 +407,20 @@ export class KafkaDecoder {
   }
 
   readVarLong(): bigint {
-    let value = 0n;
-    let shift = 0n;
-    for (let index = 0; index < 10; index += 1) {
+    const first = this.readUInt8();
+    if (first < 0x80) {
+      return BigInt((first >>> 1) ^ -(first & 1));
+    }
+    let value = BigInt(first & 0x7f);
+    let shift = 7n;
+    for (let index = 1; index < 10; index += 1) {
       const byte = this.readUInt8();
       if (index === 9 && byte > 1) {
         throw new KafkaProtocolError('VARLONG exceeds 64 bits');
       }
       value |= BigInt(byte & 0x7f) << shift;
       if ((byte & 0x80) === 0) {
-        if (index > 0 && byte === 0) {
+        if (byte === 0) {
           throw new KafkaProtocolError('VARLONG is not canonically encoded');
         }
         return (value >> 1n) ^ -(value & 1n);

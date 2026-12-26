@@ -14,15 +14,18 @@ function consumer(maxPollRecords) {
 
 function buffer(member, records, endOffsets) {
   member.currentAssignment = Object.keys(endOffsets).map((topic) => ({ topic, partition: 0 }));
+  const recordsByPartition = new Map();
   const nextOffsets = new Map();
   const seekRevisionsAtFetch = new Map();
   for (const [topic, endOffset] of Object.entries(endOffsets)) {
     const key = partitionKey(topic, 0);
     member.endOffsetsByPartition.set(key, BigInt(endOffset));
-    nextOffsets.set(key, records.filter((record) => record.topic === topic).at(-1).offset + 1n);
+    const partitionRecords = records.filter((record) => record.topic === topic);
+    recordsByPartition.set(key, partitionRecords);
+    nextOffsets.set(key, partitionRecords.at(-1).offset + 1n);
     seekRevisionsAtFetch.set(key, 0);
   }
-  member.bufferFetchedPartitions({ records, nextOffsets, nextLeaderEpochs: new Map(),
+  member.bufferFetchedPartitions({ recordsByPartition, nextOffsets, nextLeaderEpochs: new Map(),
     assignmentRevision: member.assignmentRevision, seekRevisionsAtFetch });
 }
 
@@ -42,7 +45,7 @@ test('timestamp ordering fetches a lagging partition again before draining other
   assert.deepEqual(member.collectPolledRecords(true), []);
   const key = partitionKey('a', 0);
   member.bufferFetchedPartitions({
-    records: [record('a', 1, 3)], nextOffsets: new Map([[key, 2n]]), nextLeaderEpochs: new Map(),
+    recordsByPartition: new Map([[key, [record('a', 1, 3)]]]), nextOffsets: new Map([[key, 2n]]), nextLeaderEpochs: new Map(),
     assignmentRevision: member.assignmentRevision, seekRevisionsAtFetch: new Map([[key, 0]]),
   });
   assert.deepEqual(member.collectPolledRecords(true).map(({ topic }) => topic), ['a', 'b']);
@@ -57,7 +60,7 @@ test('timestamp ordering waits for a lagging partition omitted by a fetch respon
   member.endOffsetsByPartition.set(key, 1n);
   assert.deepEqual(member.collectPolledRecords(true), []);
   member.bufferFetchedPartitions({
-    records: [record('b', 0, 5)], nextOffsets: new Map([[key, 1n]]), nextLeaderEpochs: new Map(),
+    recordsByPartition: new Map([[key, [record('b', 0, 5)]]]), nextOffsets: new Map([[key, 1n]]), nextLeaderEpochs: new Map(),
     assignmentRevision: member.assignmentRevision, seekRevisionsAtFetch: new Map([[key, 0]]),
   });
   assert.deepEqual(member.collectPolledRecords(true).map(({ topic }) => topic), ['b', 'a']);

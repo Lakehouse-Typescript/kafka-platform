@@ -78,11 +78,6 @@ interface ParsedRecordBatch {
   readonly logAppendTime: boolean;
 }
 
-interface DecodedBatchRecords {
-  readonly batch: KafkaDecodedRecordBatch;
-  readonly records: readonly KafkaDecodedRecord[];
-}
-
 interface RecordBatchCompactionHeader {
   readonly baseOffset: bigint;
   readonly partitionLeaderEpoch: number;
@@ -169,17 +164,10 @@ function rebaseRecordTimestampDelta(
 }
 
 function decodeRecord(
-  bytes: Uint8Array,
-  baseOffset: bigint,
-  baseTimestamp: bigint,
-  maxTimestamp: bigint,
-  logAppendTime: boolean,
-  isControlBatch: boolean,
-  producerId: bigint,
-  isTransactional: boolean,
+  decoder: KafkaDecoder,
+  batch: ParsedRecordBatch,
   borrowRecordPayloads: boolean,
 ): KafkaDecodedRecord {
-  const decoder = new KafkaDecoder(bytes);
   const attributes = decoder.readInt8();
   if (attributes !== 0) {
     throw new KafkaProtocolError(`Kafka record has unsupported attributes ${attributes}`);
@@ -205,16 +193,15 @@ function decodeRecord(
     const headerValue = readVarBytes(decoder, 'Kafka record header value', borrowRecordPayloads);
     headers.push({ key: headerKey, value: headerValue });
   }
-  decoder.expectEnd('Kafka record');
   return {
-    offset: baseOffset + BigInt(offsetDelta),
-    timestamp: logAppendTime ? maxTimestamp : BigInt.asIntN(64, baseTimestamp + timestampDelta),
-    producerId,
-    isTransactional,
+    offset: batch.baseOffset + BigInt(offsetDelta),
+    timestamp: batch.logAppendTime ? batch.maxTimestamp : BigInt.asIntN(64, batch.baseTimestamp + timestampDelta),
+    producerId: batch.producerId,
+    isTransactional: batch.isTransactional,
     key,
     value,
     headers,
-    isControlBatch,
+    isControlBatch: batch.isControlBatch,
   };
 }
 
@@ -390,12 +377,9 @@ export function decodeRecordSetWithPosition(
     if (envelope === null) {
       break;
     }
-    const result = decodeRecordBatch(envelope, options);
-    for (const record of result.records) {
-      records.push(record);
-    }
-    batches.push(result.batch);
-    const batchNextOffset = result.batch.baseOffset + BigInt(result.batch.lastOffsetDelta) + 1n;
+    const batch = decodeRecordBatch(envelope, options, records);
+    batches.push(batch);
+    const batchNextOffset = batch.baseOffset + BigInt(batch.lastOffsetDelta) + 1n;
     if (nextOffset === null || batchNextOffset > nextOffset) {
       nextOffset = batchNextOffset;
     }
@@ -424,7 +408,11 @@ function readRecordBatchEnvelope(decoder: KafkaDecoder, allowIncomplete: boolean
   return { baseOffset, bytes: decoder.readRawBytesView(batchLength) };
 }
 
-function decodeRecordBatch(envelope: RecordBatchEnvelope, options: DecodeRecordSetOptions): DecodedBatchRecords {
+function decodeRecordBatch(
+  envelope: RecordBatchEnvelope,
+  options: DecodeRecordSetOptions,
+  records: KafkaDecodedRecord[],
+): KafkaDecodedRecordBatch {
   const parsed = parseRecordBatch(envelope);
   if (options.skipOrdinaryRecordParsing === true && !parsed.isControlBatch) {
     if (parsed.compressionType > 4) {
@@ -432,9 +420,9 @@ function decodeRecordBatch(envelope: RecordBatchEnvelope, options: DecodeRecordS
         `Kafka record batch uses unsupported compression codec ${parsed.compressionType}`,
       );
     }
-    return { batch: parsed.decodedBatch, records: [] };
+    return parsed.decodedBatch;
   }
-  return decodeBatchRecords(parsed, options);
+  return decodeBatchRecords(parsed, options, records);
 }
 
 function parseRecordBatch(envelope: RecordBatchEnvelope): ParsedRecordBatch {
@@ -512,10 +500,15 @@ function validateRecordBatchMetadata(
   }
 }
 
-function decodeBatchRecords(parsed: ParsedRecordBatch, options: DecodeRecordSetOptions): DecodedBatchRecords {
+function decodeBatchRecords(
+  parsed: ParsedRecordBatch,
+  options: DecodeRecordSetOptions,
+  records: KafkaDecodedRecord[],
+): KafkaDecodedRecordBatch {
   const recordBytes = decompressRecords(parsed.compressionType, parsed.recordPayload, options.maxDecompressedBatchBytes);
   const decoder = new KafkaDecoder(recordBytes);
-  const records: KafkaDecodedRecord[] = [];
+  const readRecord = () => decodeRecord(decoder, parsed, options.borrowRecordPayloads === true);
+  const lastOffset = parsed.baseOffset + BigInt(parsed.lastOffsetDelta);
   let controlRecordType: number | undefined;
   let coordinatorEpoch: number | undefined;
   const maxDecompressedMessageBytes = options.maxDecompressedMessageBytes;
@@ -534,18 +527,8 @@ function decodeBatchRecords(parsed: ParsedRecordBatch, options: DecodeRecordSetO
         `Kafka record size ${recordLength} exceeds the configured decompressed record limit of ${maxDecompressedMessageBytes} bytes`,
       );
     }
-    const record = decodeRecord(
-      decoder.readRawBytesView(recordLength),
-      parsed.baseOffset,
-      parsed.baseTimestamp,
-      parsed.maxTimestamp,
-      parsed.logAppendTime,
-      parsed.isControlBatch,
-      parsed.producerId,
-      parsed.isTransactional,
-      options.borrowRecordPayloads === true,
-    );
-    if (record.offset > parsed.baseOffset + BigInt(parsed.lastOffsetDelta)) {
+    const record = decoder.readBounded(recordLength, 'Kafka record', readRecord);
+    if (record.offset > lastOffset) {
       throw new KafkaProtocolError('Kafka record offset exceeds its record batch range');
     }
     if (parsed.isControlBatch && index === 0) {
@@ -558,13 +541,13 @@ function decodeBatchRecords(parsed: ParsedRecordBatch, options: DecodeRecordSetO
     }
   }
   decoder.expectEnd('Kafka record batch records');
+  if (!parsed.isControlBatch) {
+    return parsed.decodedBatch;
+  }
   return {
-    batch: {
-      ...parsed.decodedBatch,
-      ...(controlRecordType === undefined ? {} : { controlRecordType }),
-      ...(coordinatorEpoch === undefined ? {} : { coordinatorEpoch }),
-    },
-    records,
+    ...parsed.decodedBatch,
+    ...(controlRecordType === undefined ? {} : { controlRecordType }),
+    ...(coordinatorEpoch === undefined ? {} : { coordinatorEpoch }),
   };
 }
 

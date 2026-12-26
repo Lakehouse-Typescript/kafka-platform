@@ -339,7 +339,7 @@ export interface AssignedFetchPartition {
 export type NamedKafkaMetadataTopic = KafkaMetadata['topics'][number] & { readonly name: string };
 
 export interface KafkaConsumerBrokerFetchResult {
-  readonly records: KafkaConsumerRecord[];
+  readonly recordsByPartition: Map<string, KafkaConsumerRecord[]>;
   readonly nextOffsets: Map<string, bigint>;
   readonly nextLeaderEpochs: Map<string, number>;
   readonly resetPartitions: KafkaConsumerPartition[];

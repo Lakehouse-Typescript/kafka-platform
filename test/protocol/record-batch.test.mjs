@@ -225,6 +225,18 @@ test('record timestamps follow Kafka signed-long arithmetic across the INT64 bou
   assert.deepEqual(decodeRecordSet(marked).map(({ timestamp }) => timestamp), [minimum, maximum, -1n]);
 });
 
+test('record decoding enforces each length even when another record follows', () => {
+  const bytes = encodeRecordBatch([{ value: null }, { value: null }], 1024, { baseTimestamp: 1 });
+  for (const borrowRecordPayloads of [false, true]) {
+    const decode = (delta) => decodeRecordSetWithPosition(rewriteBatch(bytes, (data) => {
+      data[61] += delta * 2; // One-byte zigzag length of the first record.
+    }), { borrowRecordPayloads });
+    assert.throws(() => decode(-1), /ended before a field was complete/u);
+    assert.throws(() => decode(1), /Kafka record has 1 unread bytes/u);
+    assert.deepEqual(decode(0).records.map(({ offset }) => offset), [0n, 1n]);
+  }
+});
+
 test('record payload decoding copies by default and supports scoped internal views', () => {
   const bytes = Buffer.from(batch());
   const copied = decodeRecordSetWithPosition(bytes).records[0]?.value;

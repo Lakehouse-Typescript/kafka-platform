@@ -18,6 +18,7 @@ import {
   encodeJoinGroupResponseV1,
   encodeSyncGroupResponseV0,
 } from '../dist/broker/protocol.js';
+import { crc32c } from '../dist/protocol/crc32c.js';
 import { encodeRecordBatch } from '../dist/protocol/produce.js';
 import {
   decodeOffsetCommitRequest,
@@ -343,11 +344,45 @@ test('consumer routes and reads partitions from out-of-order metadata and respon
   consumer.positions.set('orders\u00001', 0n);
   const batch = await consumer.fetchAssignedPartitionsWithCurrentMetadata();
   assert.equal(requests.filter(({ apiKey }) => apiKey === 1).length, 1);
-  assert.deepEqual(batch.records.map(({ partition, offset, value }) => [partition, offset, Buffer.from(value).toString()]), [
+  consumer.bufferFetchedPartitions(batch);
+  assert.deepEqual(consumer.collectPolledRecords().map(({ partition, offset, value }) => [partition, offset, Buffer.from(value).toString()]), [
     [1, 0n, 'partition-1'], [3, 0n, 'partition-3'],
   ]);
   assert.equal(batch.nextOffsets.get('orders\u00001'), 1n);
   assert.equal(batch.nextOffsets.get('orders\u00003'), 1n);
+});
+
+test('consumer applies seek revisions per partition and orders offsets before splitting polls', async (t) => {
+  const { consumer } = makeAssignedConsumer();
+  t.after(() => consumer.close({ timeoutMs: 0 }));
+  const first = 'orders\u00000';
+  const second = 'orders\u00001';
+  consumer.currentAssignment.push({ topic: 'orders', partition: 1 });
+  consumer.maxPollRecords = 1;
+  const revisions = new Map([[first, 0], [second, 0]]);
+  const result = {
+    recordsByPartition: new Map(), nextOffsets: new Map(), nextLeaderEpochs: new Map(), resetPartitions: [],
+  };
+  const records = encodeRecordBatch([{ value: null }, { value: null }], 1024, { baseTimestamp: 1 });
+  // Reverse the offset deltas in the two six-byte record bodies.
+  const firstOffsetDelta = 61 + 3;
+  const secondOffsetDelta = firstOffsetDelta + 7;
+  records[firstOffsetDelta] = 2;
+  records[secondOffsetDelta] = 0;
+  new DataView(records.buffer, records.byteOffset).setUint32(17, crc32c(records.subarray(21)));
+  for (const partition of [0, 1]) {
+    consumer.collectPartitionFetchRecords({ topic: 'orders', partition, fetchOffset: 0n }, records, {}, result);
+  }
+  consumer.seekRevisions.set(second, 1);
+  const applied = await consumer.applyBrokerFetchResults([result], revisions, 1);
+  assert.deepEqual([...applied.recordsByPartition.keys()], [first]);
+  assert.deepEqual([...applied.nextOffsets.keys()], [first]);
+  assert.deepEqual([...applied.nextLeaderEpochs.keys()], [first]);
+  consumer.bufferFetchedPartitions({ ...applied, assignmentRevision: 1, seekRevisionsAtFetch: revisions });
+  assert.deepEqual(consumer.collectPolledRecords().map(({ offset }) => offset), [0n]);
+  assert.deepEqual(consumer.collectPolledRecords().map(({ offset }) => offset), [1n]);
+  assert.equal(consumer.positions.get(first), 2n);
+  assert.equal(consumer.positions.has(second), false);
 });
 
 test('consumer merges large leader fetches after a replica returns an out-of-range offset', async (t) => {
@@ -371,7 +406,7 @@ test('consumer merges large leader fetches after a replica returns an out-of-ran
   const fetch = consumer.fetchPartitionsFromBroker.bind(consumer);
   consumer.fetchPartitionsFromBroker = (target, ...args) => target.nodeId === broker.nodeId
     ? Promise.resolve({
-      records, nextOffsets: new Map([['orders\u00000', 150_000n]]),
+      recordsByPartition: new Map([['orders\u00000', records]]), nextOffsets: new Map([['orders\u00000', 150_000n]]),
       nextLeaderEpochs: new Map(), resetPartitions: [],
     })
     : fetch(target, ...args);
@@ -384,7 +419,7 @@ test('consumer merges large leader fetches after a replica returns an out-of-ran
     new Map([['orders\u00000', 0]]),
     1,
   );
-  assert.equal(result.records.length, records.length);
+  assert.equal(result.recordsByPartition.get('orders\u00000'), records);
   assert.equal(result.nextOffsets.get('orders\u00000'), 150_000n);
 });
 
@@ -417,7 +452,8 @@ test('consumer combines leader retry results for divergent and out-of-range part
   assert.deepEqual(result.resetPartitions, [{topic: 'orders', partition: 1}]);
   assert.equal(result.nextOffsets.get('orders\u00000'), 2n);
   assert.equal(result.nextLeaderEpochs.get('orders\u00000'), 4);
-  assert.deepEqual(result.records.map(({partition, value}) => [partition, Buffer.from(value).toString()]), [[2, 'visible']]);
+  const records = result.recordsByPartition.get('orders\u00002');
+  assert.deepEqual(records.map(({partition, value}) => [partition, Buffer.from(value).toString()]), [[2, 'visible']]);
   assert.equal(consumer.preferredReadReplicas.size, 0);
 });
 
@@ -486,19 +522,20 @@ test('fetch buffers discard obsolete results and retain offsets from returned re
   const record = { topic: 'orders', partition: 0, offset: 5n, leaderEpoch: 7,
     timestamp: 0n, key: null, value: null, headers: [] };
   const batch = {
-    records: [record, { ...record, partition: 1 }], nextOffsets: new Map(), nextLeaderEpochs: new Map(),
+    recordsByPartition: new Map([[first, [record]], [second, [{ ...record, partition: 1 }]]]),
+    nextOffsets: new Map(), nextLeaderEpochs: new Map(),
     assignmentRevision: 1, seekRevisionsAtFetch: new Map([[first, 0], [second, 0]]), resetPartitions: [],
   };
   consumer.bufferFetchedPartitions({ ...batch, assignmentRevision: 0 });
   assert.equal(consumer.pendingPartitionFetches.size, 0);
   consumer.bufferFetchedPartitions(batch);
   assert.deepEqual([...consumer.pendingPartitionFetches.keys()], [first]);
-  consumer.bufferFetchedPartitions({ ...batch, records: [{ ...record, offset: 99n }] });
+  consumer.bufferFetchedPartitions({ ...batch, recordsByPartition: new Map([[first, [{ ...record, offset: 99n }]]]) });
   assert.deepEqual(consumer.collectPolledRecords(), [record]);
   assert.equal(consumer.positions.get(first), 6n);
   assert.equal(consumer.positionLeaderEpochs.get(first), 7);
 
-  consumer.bufferFetchedPartitions(batch);
+  consumer.bufferFetchedPartitions({ ...batch, recordsByPartition: new Map([[first, [record]]]) });
   consumer.seekRevisions.set(first, 1);
   consumer.preferredReadReplicas.set(second, { nodeId: 2, expiresAt: Infinity });
   consumer.discardStalePartitionFetches();
