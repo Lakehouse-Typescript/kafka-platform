@@ -1,12 +1,10 @@
-# kafka-platform
+# Kafka Platform — Apache Kafka broker and TypeScript client
+
+Run a Kafka broker in TypeScript or connect to an Apache Kafka cluster to produce and consume records. Start one broker or a cluster, manage metadata with KRaft, and build streaming applications with joins and windows.
 
 [![CI](https://github.com/Lakehouse-Typescript/kafka-platform/actions/workflows/ci.yml/badge.svg)](https://github.com/Lakehouse-Typescript/kafka-platform/actions/workflows/ci.yml)
 
-Node.js 22.15.0+ · [npm][lh-pkg] · [Ecosystem][lh-hub]
-
-Kafka Platform provides a Kafka broker and TypeScript tools for Kafka apps.
-Run one or more brokers, or connect an app to an existing Kafka cluster. The
-broker uses KRaft to manage cluster metadata.
+Node.js 22.15.0+ · [`kafka-platform` on npm][lh-pkg] · [Ecosystem][lh-hub]
 
 [Quick start](#quickstart) · [Features](https://github.com/Lakehouse-Typescript/kafka-platform/blob/main/FEATURES.md) · [Guides](#guides) · [Development](#development) · [License](#license)
 

@@ -1,5 +1,7 @@
 # Kafka Platform features
 
+[Quick start](README.md#quickstart) · [kafka-platform](README.md)
+
 ## Operate brokers
 
 - Run one broker or a cluster with KRaft metadata and local or remote storage.

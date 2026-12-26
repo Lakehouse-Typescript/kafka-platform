@@ -1,7 +1,7 @@
 {
   "name": "kafka-platform",
   "version": "0.6.2",
-  "description": "Run a Kafka broker or connect to Kafka clusters with a TypeScript client.",
+  "description": "Run a Kafka broker in TypeScript or connect to an Apache Kafka cluster to produce and consume records.",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/Lakehouse-Typescript/kafka-platform.git"
