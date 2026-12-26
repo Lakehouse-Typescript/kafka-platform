@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { readFile } from 'node:fs/promises';
-import { parseArgs } from 'node:util';
+import { parseArgs } from './cli-arguments.js';
 import { KafkaClient, parseBrokerAddress } from '../client/index.js';
 import { KafkaProtocolError } from '../errors.js';
 import { electionNotNeeded, kafkaErrorNames } from '../protocol/error-codes.js';
@@ -85,6 +85,7 @@ function showHelp(): void {
     '  --election-type <preferred|unclean>  Election type\n' +
     '  --command-config <path>              Kafka TLS and SASL properties\n' +
     '  --admin.config <path>                Deprecated alias for --command-config\n' +
+    '  --version                            Print the package version\n' +
     '  -h, --help                           Show this help\n',
   );
 }

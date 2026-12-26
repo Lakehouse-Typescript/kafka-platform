@@ -1,19 +1,30 @@
+import { commandName, printVersion } from './cli-arguments.js';
 import type { KafkaConnectWorkerMode } from '../connect/worker.js';
 import { launchKafkaConnectWorker } from '../connect/worker.js';
 
 function showHelp(mode: KafkaConnectWorkerMode): void {
-  const command = mode === 'mirror-maker' ? 'connect-mirror-maker' : `connect-${mode}`;
   const tail = mode === 'standalone' ? ' [connector-config ...]' : ' [options]';
   process.stdout.write(
-    `Usage: ${command} <worker-config>${tail}\n\n` +
+    `Usage: ${commandName} <worker-config>${tail}\n\n` +
     'Start the Apache Kafka Connect worker from the Kafka distribution in KAFKA_CONNECT_HOME.\n' +
-    'All arguments after the worker config are passed to the distribution launcher.\n',
+    'All arguments after the worker config are passed to the distribution launcher.\n\n' +
+    '  -h, --help  Show this help\n' +
+    '  --version   Print the package version\n',
   );
 }
 
 export function runKafkaConnectWorkerCommand(mode: KafkaConnectWorkerMode, args: readonly string[]): void {
   if (args.length === 0 || args[0] === '--help' || args[0] === '-h') {
     showHelp(mode);
+    return;
+  }
+  if (args.length === 1 && args[0] === '--version') {
+    printVersion();
+    return;
+  }
+  if (args[0]?.startsWith('-')) {
+    process.stderr.write(`${commandName}: Unknown option ${args[0]}\nRun ${commandName} --help for usage.\n`);
+    process.exitCode = 1;
     return;
   }
   const [config, ...workerArgs] = args;

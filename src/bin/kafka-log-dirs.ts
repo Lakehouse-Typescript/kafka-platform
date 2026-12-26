@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { parseArgs } from 'node:util';
+import { parseArgs } from './cli-arguments.js';
 import { KafkaClient, parseBrokerAddress, type KafkaBrokerAddress } from '../client/index.js';
 import { KafkaProtocolError } from '../errors.js';
 import { kafkaErrorNames } from '../protocol/error-codes.js';
@@ -92,6 +92,7 @@ function showHelp(): void {
     '  --describe                       Describe log directories\n' +
     '  --broker-list <ids>              Broker IDs (comma-separated; default: all)\n' +
     '  --topic-list <topics>            Topic names (comma-separated; default: all)\n' +
+    '  --version                        Print the package version\n' +
     '  -h, --help                       Show this help\n',
   );
 }

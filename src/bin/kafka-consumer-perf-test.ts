@@ -2,7 +2,7 @@
 import { randomInt } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { performance } from 'node:perf_hooks';
-import { parseArgs } from 'node:util';
+import { parseArgs } from './cli-arguments.js';
 import { KafkaProtocolError } from '../errors.js';
 import { KafkaClient } from '../client/kafka-client.js';
 import type { KafkaConsumer, KafkaConsumerOptions } from '../client/kafka-consumer.js';
@@ -44,7 +44,8 @@ function usage(): string {
     '  --command-property KEY=VALUE...  Override client properties',
     '  --consumer.config FILE           Compatibility alias for --command-config',
     '  --print-metrics                  Print client request metrics after the run',
-    '  --help                           Show this help',
+    '  --version                        Print the package version',
+    '  -h, --help                       Show this help',
     '',
   ].join('\n');
 }

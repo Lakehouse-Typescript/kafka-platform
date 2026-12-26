@@ -83,7 +83,7 @@ test('server CLI reports invalid configuration before opening storage', { timeou
   assert.match((await run(['--help'])).stdout, /Usage: kafka-server/u);
 });
 
-test('server CLI starts from properties and honors an explicit node ID', { timeout: 60_000 }, async (t) => {
+async function startServerFromProperties(t, attempt = 0) {
   const root = await mkdtemp(join(tmpdir(), 'kafka-server-cli-start-'));
   const controllerPort = await reservePort();
   const logDirectory = join(root, 'data');
@@ -132,9 +132,7 @@ test('server CLI starts from properties and honors an explicit node ID', { timeo
   child.stdout.setEncoding('utf8').on('data', (chunk) => {stdout += chunk;});
   child.stderr.setEncoding('utf8').on('data', (chunk) => {stderr += chunk;});
   const exited = new Promise((resolve) => child.once('close', (code, signal) => resolve({ code, signal })));
-  let client;
   t.after(async () => {
-    client?.disconnect();
     if (child.exitCode === null && child.signalCode === null) {child.kill('SIGKILL');}
     await exited;
     await rm(root, { recursive: true, force: true });
@@ -150,11 +148,28 @@ test('server CLI starts from properties and honors an explicit node ID', { timeo
     };
     child.stdout.on('data', check);
     child.once('error', (error) => {clearTimeout(timeout); reject(error);});
-    child.once('close', () => {clearTimeout(timeout); reject(new Error(`Server exited early\n${stderr}`));});
+    child.once('close', () => {
+      clearTimeout(timeout);
+      // The CLI binds the stored controller port after the reservation is released.
+      if (attempt < 4 && stderr.includes(`listen EADDRINUSE: address already in use 127.0.0.1:${controllerPort}`)) {
+        resolve(undefined);
+      } else {
+        reject(new Error(`Server exited early\n${stderr}`));
+      }
+    });
     check();
   });
+  if (port === undefined) {
+    return startServerFromProperties(t, attempt + 1);
+  }
   assert.match(stdout, /Kafka controller listening on 127\.0\.0\.1:/u);
-  client = new KafkaClient({ brokers: [`127.0.0.1:${port}`], connectionTimeoutMs: 5_000 });
+  return { child, exited, port };
+}
+
+test('server CLI starts from properties and honors an explicit node ID', { timeout: 60_000 }, async (t) => {
+  const { child, exited, port } = await startServerFromProperties(t);
+  const client = new KafkaClient({ brokers: [`127.0.0.1:${port}`], connectionTimeoutMs: 5_000 });
+  t.after(() => client.disconnect());
   await client.connect();
   const configs = await client.describeConfigs({ resources: [{ resourceType: 4, resourceName: '1' }] });
   assert.equal(configs.results[0].errorCode, 0);

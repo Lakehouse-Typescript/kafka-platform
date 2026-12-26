@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { createInterface } from 'node:readline';
-import { parseArgs } from 'node:util';
+import { parseArgs } from './cli-arguments.js';
 import type { KafkaBrokerRegistrationRecord, KafkaMetadataRecord, KafkaPartitionRecord, KafkaTopicRecord } from '../protocol/metadata-record.js';
 import { KafkaProtocolError } from '../errors.js';
 import { createUpdatedPartitionRecord } from '../storage/log-manager-application-utils.js';
@@ -99,6 +99,7 @@ function usage(): string {
     '',
     'Options:',
     '  --snapshot FILE KRaft metadata snapshot file',
+    '  --version       Print the package version',
     '  -h, --help      Show this help',
     '',
   ].join('\n');

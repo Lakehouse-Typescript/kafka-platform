@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { readFile } from 'node:fs/promises';
-import { parseArgs } from 'node:util';
+import { parseArgs } from './cli-arguments.js';
 import { KafkaBrokerError, KafkaProtocolError } from '../errors.js';
 import { KafkaClient, parseBrokerAddress, type KafkaBrokerAddress } from '../client/index.js';
 import { kafkaErrorNames } from '../protocol/error-codes.js';
@@ -1000,6 +1000,7 @@ function showHelp(): void {
     '  --to-datetime <datetime>          Reset to the offset at a timestamp\n' +
     '  --from-file <path>                Read a 3- or 4-column offset CSV file\n' +
     '  --timeout <ms>                    Request timeout (default: 30000)\n' +
+    '  --version                         Print the package version\n' +
     '  -h, --help                        Show this help\n',
   );
 }

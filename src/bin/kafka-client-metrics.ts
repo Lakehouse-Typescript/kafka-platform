@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { randomUUID } from 'node:crypto';
-import { parseArgs } from 'node:util';
+import { parseArgs } from './cli-arguments.js';
 import { KafkaClient, parseBrokerAddress } from '../client/kafka-client.js';
 import { KafkaBrokerError, KafkaProtocolError } from '../errors.js';
 import { kafkaConfigResourceTypes } from '../protocol/config-resources.js';

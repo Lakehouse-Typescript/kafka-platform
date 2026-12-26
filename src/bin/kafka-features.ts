@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { parseArgs } from 'node:util';
+import { parseArgs } from './cli-arguments.js';
 import { KafkaClient, parseBrokerAddress } from '../client/index.js';
 import { KafkaProtocolError } from '../errors.js';
 import { describeClusterControllerEndpoint } from '../protocol/describe-cluster.js';
@@ -115,6 +115,7 @@ function showHelp(): void {
     '  --metadata <release-version>         Deprecated metadata.version shortcut\n' +
     '  --dry-run                            Validate an update without applying it\n' +
     '  --unsafe                             Allow an unsafe downgrade\n' +
+    '  --version                            Print the package version\n' +
     '  -h, --help                           Show this help\n',
   );
 }

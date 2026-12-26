@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { parseArgs } from 'node:util';
+import { parseArgs } from './cli-arguments.js';
 import { KafkaProtocolError } from '../errors.js';
 import { KafkaClient, parseBrokerAddress } from '../client/index.js';
 import type { KafkaDelegationTokenPrincipal } from '../protocol/delegation-token.js';
@@ -76,6 +76,7 @@ function showHelp(): void {
     '  --expiry-time-period <ms>           Expiry period in ms; -1 expires immediately\n' +
     '  --hmac <base64>                     Token HMAC for renewal or expiry\n' +
     '  --command-config <path>             Kafka client TLS and SASL properties\n' +
+    '  --version                           Print the package version\n' +
     '  -h, --help                          Show this help\n',
   );
 }

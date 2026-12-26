@@ -553,3 +553,50 @@ test('share consumer retries after broker failures during fetch, acknowledgement
   await consumer.commitSync();
   assert.equal(state.openErrors.length, 0);
 });
+
+for (const acknowledgementMode of ['implicit', 'explicit']) {
+  test(`share iteration commits only yielded records in ${acknowledgementMode} mode`, async (t) => {
+    const { consumer, state } = shareFixture({ acknowledgementMode });
+    t.after(() => consumer.close());
+    await consumer.subscribe(['orders']);
+    const iterator = consumer.records({ maxWaitMs: 0 });
+    const first = (await iterator.next()).value;
+    assert.equal(first.offset, 0n);
+    if (acknowledgementMode === 'explicit') {
+      assert.throws(() => consumer.acknowledge('orders', 0, 1n), /latest poll/u);
+      consumer.acknowledge(first);
+    }
+    await consumer.commitSync();
+    const request = state.requests.find(([kind]) => kind === 'ack')[1];
+    assert.deepEqual(request.topics[0].partitions[0].acknowledgementBatches,
+      [{ firstOffset: 0n, lastOffset: 0n, acknowledgeTypes: [1] }]);
+    await iterator.return();
+    state.empty = true;
+    const remaining = await consumer.poll({ maxWaitMs: 0 });
+    assert.deepEqual(remaining.map(({ offset }) => offset), [1n]);
+    assert.equal(state.requests.filter(([kind]) => kind === 'fetch').length, 1);
+    if (acknowledgementMode === 'explicit') {consumer.acknowledge(remaining[0]);}
+    await consumer.commitAsync();
+  });
+}
+
+test('share iterators drain one acquisition across commits and stop on close', async () => {
+  const { consumer, state } = shareFixture();
+  try {
+    await consumer.subscribe(['orders']);
+    const iterator = consumer[Symbol.asyncIterator]();
+    const first = (await iterator.next()).value;
+    consumer.acknowledge(first);
+    await consumer.commitAsync();
+    const second = (await iterator.next()).value;
+    assert.equal(second.offset, 1n);
+    consumer.acknowledge(second);
+    assert.equal(state.requests.filter(([kind]) => kind === 'fetch').length, 1);
+    const nextBatch = consumer.records();
+    assert.equal((await nextBatch.next()).value.offset, 0n);
+    await consumer.close();
+    assert.equal((await nextBatch.next()).done, true);
+  } finally {
+    await consumer.close();
+  }
+});

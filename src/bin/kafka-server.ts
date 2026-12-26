@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { readFile } from 'node:fs/promises';
-import { parseArgs } from 'node:util';
+import { parseArgs } from './cli-arguments.js';
 import {
   KafkaBrokerServer,
   type KafkaBrokerServerOptions,

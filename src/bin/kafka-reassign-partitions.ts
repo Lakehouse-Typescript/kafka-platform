@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { readFile } from 'node:fs/promises';
 import { isAbsolute } from 'node:path';
-import { parseArgs } from 'node:util';
+import { parseArgs } from './cli-arguments.js';
 import { KafkaClient, parseBrokerAddress, type KafkaBrokerAddress } from '../client/index.js';
 import { KafkaProtocolError } from '../errors.js';
 import { kafkaErrorNames, replicaNotAvailable } from '../protocol/error-codes.js';
@@ -122,6 +122,7 @@ function showHelp(): void {
     '  --replica-alter-log-dirs-throttle <bytes-per-second>  Limit log directory moves\n' +
     '  --timeout <milliseconds>            Wait limit for replica directory moves (default: 10000)\n' +
     '  --preserve-throttles                Keep throttle configs after verification or cancellation\n' +
+    '  --version                          Print the package version\n' +
     '  -h, --help                         Show this help\n',
   );
 }

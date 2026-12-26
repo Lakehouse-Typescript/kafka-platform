@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { parseArgs } from 'node:util';
+import { parseArgs } from './cli-arguments.js';
 import { KafkaClient, parseBrokerAddress, type KafkaBrokerAddress } from '../client/index.js';
 import { KafkaProtocolError } from '../errors.js';
 import { kafkaErrorNames } from '../protocol/error-codes.js';
@@ -306,6 +306,7 @@ function showHelp(): void {
     '  --topic-partitions <patterns>       Topic and partition patterns\n' +
     '  --time <mode|timestamp>             latest, earliest, max-timestamp, earliest-local, latest-tiered, earliest-pending-upload, or a timestamp\n' +
     '  --exclude-internal-topics           Exclude internal topics\n' +
+    '  --version                           Print the package version\n' +
     '  -h, --help                          Show this help\n',
   );
 }

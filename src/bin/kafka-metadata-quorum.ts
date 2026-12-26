@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { parseArgs } from 'node:util';
+import { parseArgs } from './cli-arguments.js';
 import { KafkaClient, parseBrokerAddress } from '../client/index.js';
 import { KafkaBrokerError, KafkaProtocolError } from '../errors.js';
 import { kafkaErrorNames, unsupportedVersion, voterNotFound } from '../protocol/error-codes.js';
@@ -96,6 +96,7 @@ function showHelp(): void {
     '  --controller-directory-id, -d <id>  Controller metadata directory UUID\n' +
     '  --dry-run                            Show the proposed change without applying it\n' +
     '  --unregister                         Unregister the controller after voter removal\n' +
+    '  --version                            Print the package version\n' +
     '  -h, --help                           Show this help\n',
   );
 }

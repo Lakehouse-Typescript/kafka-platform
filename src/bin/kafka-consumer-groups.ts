@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { readFile } from 'node:fs/promises';
-import { parseArgs } from 'node:util';
+import { parseArgs } from './cli-arguments.js';
 import { KafkaBrokerError, KafkaProtocolError } from '../errors.js';
 import { KafkaClient, parseBrokerAddress, type KafkaBrokerAddress } from '../client/index.js';
 import { decodeConsumerAssignment } from '../protocol/consumer.js';
@@ -943,6 +943,7 @@ function showHelp(): void {
     '  --export                       Write preview offsets as CSV\n' +
     '  --command-config <path>        Kafka client connection properties\n' +
     '  --bootstrap-server <address>   Broker address (repeat or comma-separated)\n' +
+    '  --version                      Print the package version\n' +
     '  -h, --help                     Show this help\n',
   );
 }

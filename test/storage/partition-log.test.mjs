@@ -1866,7 +1866,7 @@ test('partition log repairs incomplete tails and removes stale segment artifacts
   }
 });
 
-test('partition log rejects a corrupt committed tail without lowering the saved high watermark', async (t) => {
+test('partition log preserves a corrupt committed tail and its watermark across repeated opens', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'kafka-partition-log-corrupt-tail-'));
   const path = join(root, 'active-tail.log');
   const settings = options(path, { logSegmentBytes: 1_000_000 });
@@ -1888,9 +1888,11 @@ test('partition log rejects a corrupt committed tail without lowering the saved 
   await writeFile(path, damaged);
   await rm(`${path}.clean`, { force: true });
 
-  await assert.rejects(KafkaPartitionLog.open(settings), KafkaCorruptMessageError);
-  assert.deepEqual(await readFile(path), damaged);
-  assert.deepEqual(await readFile(`${path}.highwatermark`), checkpoint);
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    await assert.rejects(KafkaPartitionLog.open(settings), KafkaCorruptMessageError);
+    assert.deepEqual(await readFile(path), damaged);
+    assert.deepEqual(await readFile(`${path}.highwatermark`), checkpoint);
+  }
 
   await writeFile(path, original);
   log = await KafkaPartitionLog.open(settings);

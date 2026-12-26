@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { readFile } from 'node:fs/promises';
-import { parseArgs } from 'node:util';
+import { parseArgs } from './cli-arguments.js';
 import { KafkaClient, parseBrokerAddress } from '../client/index.js';
 import { KafkaProtocolError } from '../errors.js';
 import { loadKafkaCommandConnectionOptions } from './command-config.js';
@@ -66,6 +66,7 @@ function showHelp(): void {
     '  --bootstrap-server <host:port>  Broker address (repeat or comma-separate)\n' +
     '  --offset-json-file <path>       Partition offsets to delete\n' +
     '  --command-config <path>         Kafka TLS and SASL properties\n' +
+    '  --version                       Print the package version\n' +
     '  -h, --help                      Show this help\n',
   );
 }

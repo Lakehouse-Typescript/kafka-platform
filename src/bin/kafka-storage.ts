@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { parseArgs } from 'node:util';
+import { parseArgs } from './cli-arguments.js';
 import { KafkaProtocolError } from '../errors.js';
 import type { KafkaBootstrapVoter, KafkaControllerEndpoint, KafkaStaticControllerVoter } from '../storage/bootstrap-snapshot.js';
 import {
@@ -102,6 +102,7 @@ function showHelp(): void {
     '  --initial-controllers, -I <list>  Set dynamic voters as id@host:port:directory entries\n' +
     '                                 Reuse the same list when formatting each controller\n' +
     '  --no-initial-controllers, -N Initialize dynamic metadata without initial voters\n' +
+    '  --version                    Print the package version\n' +
     '  -h, --help                   Show this help\n',
   );
 }

@@ -163,11 +163,6 @@ export abstract class KafkaConsumerGroup extends KafkaConsumerBase {
         leaveError = error;
       }
       this.replaceConsumerGroupNameAssignment([]);
-      this.positions.clear();
-      this.positionLeaderEpochs.clear();
-      this.seekRevisions.clear();
-      this.pausedPartitions.clear();
-      this.abortedProducerOffsets.clear();
       this.subscribedTopics = [];
       this.subscribedTopicRegex = null;
       this.localTopicPattern = undefined;
@@ -476,11 +471,7 @@ export abstract class KafkaConsumerGroup extends KafkaConsumerBase {
     this.assignmentRevision += 1;
     this.currentAssignment = [];
     this.currentAssignmentUserData = null;
-    this.positions.clear();
-    this.positionLeaderEpochs.clear();
-    this.seekRevisions.clear();
-    this.pausedPartitions.clear();
-    this.abortedProducerOffsets.clear();
+    this.clearPartitionState();
     return callbackFailed ? { failed: true, error: callbackError } : { failed: false };
   }
 
@@ -900,16 +891,31 @@ export abstract class KafkaConsumerGroup extends KafkaConsumerBase {
     return this.client.fetchMetadata(topics);
   }
 
+  /** @internal */
+  protected clearPartitionState(): void {
+    this.positions.clear();
+    this.positionLeaderEpochs.clear();
+    this.seekRevisions.clear();
+    this.pausedPartitions.clear();
+    this.abortedProducerOffsets.clear();
+    this.endOffsetsByPartition.clear();
+  }
+
   protected replaceConsumerGroupNameAssignment(assignment: readonly KafkaConsumerPartition[]): void {
     if (!consumerAssignmentsEqual(this.currentAssignment, assignment)) {
       this.assignmentRevision += 1;
     }
     this.currentAssignment = assignment;
     this.currentAssignmentUserData = null;
+    if (assignment.length === 0) {
+      this.clearPartitionState();
+      return;
+    }
     const assignedKeys = new Set(assignment.map(({ topic, partition }) => partitionKey(topic, partition)));
     for (const key of this.positions.keys()) {
       if (!assignedKeys.has(key)) {
         this.positions.delete(key);
+        this.endOffsetsByPartition.delete(key);
         this.positionLeaderEpochs.delete(key);
         this.seekRevisions.delete(key);
         this.abortedProducerOffsets.delete(key);
@@ -986,11 +992,7 @@ export abstract class KafkaConsumerGroup extends KafkaConsumerBase {
     this.assignmentRevision += 1;
     this.currentAssignment = [];
     this.currentAssignmentUserData = null;
-    this.positions.clear();
-    this.positionLeaderEpochs.clear();
-    this.seekRevisions.clear();
-    this.pausedPartitions.clear();
-    this.abortedProducerOffsets.clear();
+    this.clearPartitionState();
     if (callbackFailed) {
       throw callbackError;
     }
@@ -1265,11 +1267,7 @@ export abstract class KafkaConsumerGroup extends KafkaConsumerBase {
     this.unresolvedConsumerGroupAssignment = [];
     this.pendingConsumerGroupAssignment = undefined;
     this.pendingLostPartitions = [];
-    this.positions.clear();
-    this.positionLeaderEpochs.clear();
-    this.seekRevisions.clear();
-    this.pausedPartitions.clear();
-    this.abortedProducerOffsets.clear();
+    this.clearPartitionState();
     this.manualAssignmentActive = false;
     this.manualAssignmentPendingCount = 0;
     this.unsubscribePending = false;

@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { performance } from 'node:perf_hooks';
-import { parseArgs } from 'node:util';
+import { parseArgs } from './cli-arguments.js';
 import { KafkaProtocolError } from '../errors.js';
 import { KafkaClient } from '../client/kafka-client.js';
 import { extractListOptions, loadPerfClientSettings, parsePerfBoolean, parsePerfFloat, parsePerfInteger, PerfRequestMetrics } from './perf-test-utils.js';
@@ -54,7 +54,8 @@ function usage(): string {
     '  --producer.config FILE           Compatibility alias for --command-config',
     '  --producer-props KEY=VALUE...    Compatibility alias for --command-property',
     '  --print-metrics                  Print client request metrics after the run',
-    '  --help                           Show this help',
+    '  --version                        Print the package version',
+    '  -h, --help                       Show this help',
     '',
   ].join('\n');
 }

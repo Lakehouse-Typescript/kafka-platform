@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { parseArgs } from 'node:util';
+import { parseArgs } from './cli-arguments.js';
 import { KafkaBrokerError, KafkaProtocolError } from '../errors.js';
 import { KafkaClient, parseBrokerAddress } from '../client/index.js';
 import { kafkaErrorNames } from '../protocol/error-codes.js';
@@ -135,6 +135,7 @@ function showHelp(): void {
     '  --idempotent                         Include cluster IdempotentWrite with --producer\n' +
     '  --force                              Apply removals without prompting\n' +
     '  --command-config <path>              Kafka client TLS and SASL properties\n' +
+    '  --version                            Print the package version\n' +
     '  -h, --help                           Show this help\n',
   );
 }

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { randomInt } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { parseArgs } from 'node:util';
+import { parseArgs } from './cli-arguments.js';
 import { KafkaProtocolError } from '../errors.js';
 import { KafkaClient, parseBrokerAddress } from '../client/index.js';
 import type { KafkaConsumerOptions, KafkaConsumerRecord } from '../client/kafka-consumer.js';
@@ -135,7 +135,19 @@ type ConsoleConsumerValues = ReturnType<typeof getConsoleConsumerArgs>['values']
 function parseConsoleConsumerArgs() {
   const parsed = getConsoleConsumerArgs();
   if (parsed.values.help) {
-    process.stdout.write('Usage: kafka-console-consumer --bootstrap-server HOST:PORT (--topic TOPIC | --include REGEX) [options]\n');
+    process.stdout.write([
+      'Usage: kafka-console-consumer --bootstrap-server HOST:PORT (--topic TOPIC | --include REGEX) [options]',
+      '',
+      'Common options:',
+      '  --group ID                Join a consumer group',
+      '  --from-beginning          Start at the earliest available offset when no offset is stored',
+      '  --max-messages N          Stop after N messages',
+      '  --timeout-ms MS           Stop after MS without a message',
+      '  --command-config FILE     Read client properties from FILE',
+      '  -h, --help                Show this help',
+      '  --version                 Print the package version',
+      '',
+    ].join('\n'));
     return undefined;
   }
   validateConsoleConsumerArgs(parsed.values);

@@ -179,3 +179,16 @@ test('client tools validate endpoint, group and producer configuration choices',
     assert.equal(stderr, '');
   }
 });
+
+test('helpful argument errors and versions work before connecting or starting a worker', async () => {
+  for (const command of ['kafka-topics', 'connect-distributed']) {
+    const path = fileURLToPath(new URL(`../dist/bin/${command}.js`, import.meta.url));
+    const { stdout, stderr } = await execute(process.execPath, [path, '--version']);
+    assert.match(stdout, /^Kafka Platform \d+\.\d+\.\d+/u);
+    assert.equal(stderr, '');
+    const message = await rejected(command, ['--unknown-option']);
+    assert.ok(message.includes(`${command} --help`));
+    assert.match(message, /--unknown-option/u);
+    assert.doesNotMatch(message, /node:internal|\n\s+at /u);
+  }
+});

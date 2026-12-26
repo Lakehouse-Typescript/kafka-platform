@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { parseArgs } from 'node:util';
+import { parseArgs } from './cli-arguments.js';
 import { KafkaClient, parseBrokerAddress, type KafkaBrokerAddress } from '../client/index.js';
 import { KafkaBrokerError, KafkaProtocolError } from '../errors.js';
 import { describeClusterControllerEndpoint } from '../protocol/describe-cluster.js';
@@ -66,6 +66,7 @@ function showHelp(): void {
     '  --config <path>                          Deprecated alias for --command-config\n' +
     '  --id, -i <id>                            Broker or controller ID to unregister\n' +
     '  --include-fenced-brokers                 Include fenced brokers in list-endpoints\n' +
+    '  --version                                Print the package version\n' +
     '  -h, --help                               Show this help\n',
   );
 }

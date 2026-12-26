@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { parseArgs } from 'node:util';
+import { parseArgs } from './cli-arguments.js';
 import { KafkaClient, parseBrokerAddress, type KafkaBrokerAddress } from '../client/index.js';
 import type { KafkaCreateTopicsRequestTopic } from '../protocol/admin.js';
 import { kafkaConfigResourceTypes } from '../protocol/config-resources.js';
@@ -532,6 +532,7 @@ function showHelp(): void {
     '  --exclude-internal           Exclude Kafka internal topics from output\n' +
     '  --command-config <path>      Kafka client connection properties\n' +
     '  --bootstrap-server <address> Broker address (repeat or comma-separated)\n' +
+    '  --version                    Print the package version\n' +
     '  -h, --help                   Show this help\n',
   );
 }

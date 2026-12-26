@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { once } from 'node:events';
-import { parseArgs } from 'node:util';
+import { parseArgs } from './cli-arguments.js';
 import { KafkaProtocolError } from '../errors.js';
 import { KafkaClient, parseBrokerAddress } from '../client/index.js';
 import type { KafkaClientOptions } from '../client/kafka-client-shared.js';
@@ -289,7 +289,19 @@ async function consumeRecords(consumer: KafkaShareConsumer, settings: ConsoleSha
 async function main(): Promise<void> {
   const parsed = getConsoleShareConsumerArgs();
   if (parsed.values.help) {
-    process.stdout.write('Usage: kafka-console-share-consumer --bootstrap-server HOST:PORT --topic TOPIC [options]\n');
+    process.stdout.write([
+      'Usage: kafka-console-share-consumer --bootstrap-server HOST:PORT --topic TOPIC [options]',
+      '',
+      'Common options:',
+      '  --group ID                Join a share group',
+      '  --max-messages N          Stop after N messages',
+      '  --timeout-ms MS           Stop after MS without a message',
+      '  --reject | --release      Reject or release records instead of accepting them',
+      '  --command-config FILE     Read client properties from FILE',
+      '  -h, --help                Show this help',
+      '  --version                 Print the package version',
+      '',
+    ].join('\n'));
     return;
   }
   validateArguments(parsed.values);

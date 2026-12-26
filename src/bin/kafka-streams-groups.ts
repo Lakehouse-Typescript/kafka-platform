@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { readFile } from 'node:fs/promises';
-import { parseArgs } from 'node:util';
+import { parseArgs } from './cli-arguments.js';
 import { KafkaClient, parseBrokerAddress, type KafkaBrokerAddress } from '../client/index.js';
 import { KafkaBrokerError, KafkaProtocolError } from '../errors.js';
 import type { KafkaListedGroup } from '../protocol/group-admin.js';

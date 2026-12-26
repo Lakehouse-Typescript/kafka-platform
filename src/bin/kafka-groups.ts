@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { parseArgs } from 'node:util';
+import { parseArgs } from './cli-arguments.js';
 import { KafkaBrokerError, KafkaProtocolError } from '../errors.js';
 import { KafkaClient, parseBrokerAddress } from '../client/index.js';
 import type { KafkaListedGroup } from '../protocol/group-admin.js';

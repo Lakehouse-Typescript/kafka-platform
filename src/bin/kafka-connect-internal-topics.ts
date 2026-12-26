@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { parseArgs } from 'node:util';
+import { commandName, parseArgs } from './cli-arguments.js';
 import { KafkaClient, parseBrokerAddress } from '../client/index.js';
 import { KafkaProtocolError } from '../errors.js';
 import { kafkaErrorNames, topicAlreadyExists } from '../protocol/error-codes.js';
@@ -53,10 +53,11 @@ const workerTopicSettings: readonly WorkerTopicSettings[] = [
 
 function showHelp(): void {
   process.stdout.write(
-    'Usage: kafka-connect-internal-topics create --worker-config <path>\n\n' +
+    `Usage: ${commandName} create --worker-config <path>\n\n` +
     'Create the compacted internal topics for a Kafka Connect distributed worker.\n\n' +
     'Options:\n' +
     '  --worker-config <path>  Kafka Connect worker properties file (required)\n' +
+    '  --version               Print the package version\n' +
     '  -h, --help              Show this help\n',
   );
 }
@@ -177,11 +178,11 @@ async function main(): Promise<void> {
     return;
   }
   if (parsed.positionals.length !== 1 || parsed.positionals[0] !== 'create') {
-    throw new KafkaProtocolError('Choose the create command: kafka-connect-internal-topics create --worker-config <path>');
+    throw new KafkaProtocolError(`Choose the create command: ${commandName} create --worker-config <path>`);
   }
   const workerConfig = parsed.values['worker-config'];
   if (!workerConfig) {
-    throw new KafkaProtocolError('kafka-connect-internal-topics create requires --worker-config');
+    throw new KafkaProtocolError(`${commandName} create requires --worker-config`);
   }
   const properties = await loadKafkaCommandProperties(workerConfig);
   const topics = internalTopics(properties);

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { setTimeout as sleep } from 'node:timers/promises';
 import { createInterface } from 'node:readline';
-import { parseArgs } from 'node:util';
+import { parseArgs } from './cli-arguments.js';
 import { KafkaProtocolError } from '../errors.js';
 import { defaultKafkaGzipCompressionLevel, defaultKafkaLz4CompressionLevel, defaultKafkaZstdCompressionLevel, isKafkaGzipCompressionLevel, isKafkaLz4CompressionLevel, isKafkaZstdCompressionLevel } from '../protocol/compression.js';
 import { KafkaClient, parseBrokerAddress } from '../client/index.js';
@@ -272,7 +272,18 @@ function parseConsoleProducerArgs() {
   });
   const { values } = parsed;
   if (values.help) {
-    process.stdout.write('Usage: kafka-console-producer --bootstrap-server HOST:PORT --topic TOPIC [options]\n');
+    process.stdout.write([
+      'Usage: kafka-console-producer --bootstrap-server HOST:PORT --topic TOPIC [options]',
+      '',
+      'Common options:',
+      '  --sync                    Wait for each send to finish',
+      '  --compression-codec NAME  Select the compression codec',
+      '  --batch-size N            Set the producer batch size',
+      '  --command-config FILE     Read client properties from FILE',
+      '  -h, --help                Show this help',
+      '  --version                 Print the package version',
+      '',
+    ].join('\n'));
     return undefined;
   }
   if (!values['bootstrap-server']) {

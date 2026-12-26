@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { readFile } from 'node:fs/promises';
-import { parseArgs } from 'node:util';
+import { parseArgs } from './cli-arguments.js';
 import { KafkaBrokerError, KafkaProtocolError } from '../errors.js';
 import { KafkaClient, parseBrokerAddress } from '../client/index.js';
 import { kafkaErrorNames } from '../protocol/error-codes.js';
@@ -135,6 +135,7 @@ function showHelp(): void {
     '  --scram                             Select SCRAM credential management for a user\n' +
     '  --password-file <path>              Read an SCRAM password from a file\n' +
     '  --command-config <path>             Kafka client TLS and SASL properties\n' +
+    '  --version                           Print the package version\n' +
     '  -h, --help                          Show this help\n\n' +
     'Quota entity types include users, clients, and IPs. Describe SCRAM credentials\n' +
     'with --scram, --entity-type users, and optionally --entity-name <user>.\n',

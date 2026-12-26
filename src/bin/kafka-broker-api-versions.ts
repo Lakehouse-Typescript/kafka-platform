@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { parseArgs } from 'node:util';
+import { parseArgs } from './cli-arguments.js';
 import { parseBrokerAddress } from '../client/kafka-client.js';
 import { KafkaProtocolError } from '../errors.js';
 import { kafkaPlatformVersion } from '../version.js';

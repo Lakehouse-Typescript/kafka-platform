@@ -233,10 +233,15 @@ array. Save the batch's work before calling `commit()`. The commit saves the
 next position for each assigned partition. If the process restarts before the
 commit, Kafka can deliver those records again. Close the consumer before
 disconnecting its client to complete its group lifecycle cleanly.
-Use `consumer.records({ signal })` to iterate records one at a time. Aborting
-the signal cancels a pending broker request and stops the next poll. If a Fetch
-response has already arrived, the current records are still delivered. The
-consumer remains open, so close it when the worker stops.
+Use `consumer.records({ signal })` or `for await (const record of consumer)`
+to iterate one record at a time. Each yield advances that partition’s position.
+For example, after reading offset 0 from a batch containing offsets 0 through 2,
+`commit()` saves offset 1. Breaking out of the loop leaves offsets 1 and 2
+available to the next poll or iterator. Process each record before committing it.
+
+Aborting the signal cancels a pending broker request. An iterator with a batch
+already in hand finishes that batch before the next poll observes the abort.
+The consumer stays open, so close it when the worker stops.
 
 When the broker supports OffsetFetch v7 or later, the consumer requests stable
 offsets. Position loading and `committed()` retry while a transaction is
@@ -502,6 +507,11 @@ Call `acknowledge(record, type)` or pass the record's topic, partition, and
 Kafka replies. `commitAsync()` starts the same nonblocking operation and returns
 its completion promise. In implicit mode, either method accepts all records
 from the latest poll. Renewed records are returned by the next poll.
+
+With `consumer.records()` or `for await`, each yielded record becomes eligible
+for acknowledgement. You can commit after processing a single record. If you
+exit the loop early, the next poll or iterator picks up the remaining acquired
+records while the consumer holds their locks.
 
 `shareAcquireMode` accepts `batch_optimized` or `record_limit`.
 `record_limit` keeps each poll within `maxRecords`; `batch_optimized` can return

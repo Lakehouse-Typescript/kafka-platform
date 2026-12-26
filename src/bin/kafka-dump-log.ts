@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { constants as bufferConstants } from 'node:buffer';
 import { open } from 'node:fs/promises';
-import { parseArgs } from 'node:util';
+import { parseArgs } from './cli-arguments.js';
 import { KafkaProtocolError } from '../errors.js';
 import { decodeKafkaMetadataRecord } from '../protocol/metadata-record.js';
 import { decodeRecordSetWithPosition, type KafkaDecodedRecord } from '../protocol/record-batch.js';
@@ -47,6 +47,7 @@ function usage(): string {
     '  --cluster-metadata-decoder    Decode KRaft metadata log records',
     '  --skip-record-metadata        Print payload fields without record metadata',
     `  --max-message-size BYTES      Maximum batch size (default: ${defaultMaximumMessageSize})`,
+    '  --version                     Print the package version',
     '  -h, --help                    Show this help',
     '',
   ].join('\n');

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { setTimeout as sleep } from 'node:timers/promises';
-import { parseArgs } from 'node:util';
+import { parseArgs } from './cli-arguments.js';
 import { KafkaBrokerError, KafkaProtocolError } from '../errors.js';
 import { KafkaClient } from '../client/kafka-client.js';
 import type { KafkaConsumer, KafkaConsumerHeader, KafkaConsumerRecord } from '../client/kafka-consumer.js';

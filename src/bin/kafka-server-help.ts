@@ -143,6 +143,7 @@ export function printKafkaServerHelp(): void {
     '  --group-streams-num-standby-replicas <number> (default: 0)',
     '  --group-streams-max-standby-replicas <number> (default: 2)',
     '  --group-streams-rack-aware-assignment-tags <names> Comma-separated client tag keys',
+    '  --version                        Print the package version',
     '  -h, --help                       Show this help',
   ];
   process.stdout.write(`${lines.join('\n')}\n`);

@@ -129,8 +129,9 @@ export class KafkaShareConsumer {
   private readonly sessions = new Map<number, ShareSession>();
   private readonly pendingAcknowledgements = new Map<string, PendingShareAcknowledgement>();
   private readonly recordStates = new WeakMap<KafkaShareConsumerRecord, ShareRecordState>();
-  private lastPollRecords = new Map<string, KafkaShareConsumerRecord>();
+  private readonly lastPollRecords = new Map<string, KafkaShareConsumerRecord>();
   private bufferedRecords: KafkaShareConsumerRecord[] = [];
+  private iteratorBatch: { records: readonly KafkaShareConsumerRecord[]; next: number } | undefined;
   private fetchBrokerRotation = 0;
   private pollTail: Promise<void> = Promise.resolve();
   private activePoll: Promise<readonly KafkaShareConsumerRecord[]> | undefined;
@@ -261,6 +262,10 @@ export class KafkaShareConsumer {
   }
 
   poll(options: KafkaShareConsumerPollOptions = {}): Promise<readonly KafkaShareConsumerRecord[]> {
+    return this.pollBatch(options, false);
+  }
+
+  private pollBatch(options: KafkaShareConsumerPollOptions, iterating: boolean): Promise<readonly KafkaShareConsumerRecord[]> {
     this.assertOpen();
     if (this.membershipOperation) {
       throw new KafkaTransportError('A Kafka share consumer membership change is in progress');
@@ -279,7 +284,7 @@ export class KafkaShareConsumer {
       nonNegativeInt32(options.maxWaitMs, 'maxWaitMs');
     }
     this.lastPollAt = Date.now();
-    const operation = this.pollTail.then(() => this.pollOnce(options));
+    const operation = this.pollTail.then(() => this.pollOnce(options, iterating));
     this.pollTail = operation.then(() => undefined, () => undefined);
     this.activePoll = operation;
     void operation.then(
@@ -344,14 +349,25 @@ export class KafkaShareConsumer {
     while (!this.closed && !this.closing) {
       let polled: readonly KafkaShareConsumerRecord[];
       try {
-        polled = await this.poll(options);
+        polled = await this.pollBatch(options, true);
       } catch (cause) {
         if (this.closed || this.closing) {
           return;
         }
         throw cause;
       }
-      for (const record of polled) {
+      if (polled.length > 0) {
+        yield polled[0]!;
+      }
+      while (this.iteratorBatch?.records === polled && !this.closed && !this.closing) {
+        if (this.activePoll || this.membershipOperation || this.acknowledgementCommit) {
+          throw new KafkaTransportError('Wait for active Kafka share consumer work before continuing iteration');
+        }
+        const record = polled[this.iteratorBatch.next++]!;
+        if (this.iteratorBatch.next === polled.length) {
+          this.iteratorBatch = undefined;
+        }
+        this.trackDeliveredRecord(record);
         yield record;
       }
     }
@@ -428,6 +444,7 @@ export class KafkaShareConsumer {
       this.closed = true;
       this.closing = false;
       this.lastPollRecords.clear();
+      this.iteratorBatch = undefined;
       this.bufferedRecords = [];
       this.assignment.clear();
       this.topicNamesById.clear();
@@ -438,7 +455,7 @@ export class KafkaShareConsumer {
     }
   }
 
-  private async pollOnce(options: KafkaShareConsumerPollOptions): Promise<readonly KafkaShareConsumerRecord[]> {
+  private async pollOnce(options: KafkaShareConsumerPollOptions, iterating = false): Promise<readonly KafkaShareConsumerRecord[]> {
     this.assertOpen();
     if (this.subscribedTopics.length === 0) {
       throw new KafkaProtocolError('Subscribe to Kafka topics before polling a share group');
@@ -455,6 +472,12 @@ export class KafkaShareConsumer {
     }
     try {
       throwIfAborted(signal);
+      // A new poll takes over the unread part of a suspended iterator's acquisition.
+      if (this.iteratorBatch) {
+        const { records, next } = this.iteratorBatch;
+        this.bufferedRecords = records.slice(next).concat(this.bufferedRecords);
+        this.iteratorBatch = undefined;
+      }
       await this.client.connectWithRole('consumer');
       await this.ensureHeartbeat();
       throwIfAborted(signal);
@@ -476,7 +499,7 @@ export class KafkaShareConsumer {
         const bufferedLimit = this.shareAcquireMode === 'record_limit'
           ? this.maxRecords
           : this.bufferedRecords.length;
-        return this.deliver(this.bufferedRecords.splice(0, bufferedLimit));
+        return this.deliver(this.bufferedRecords.splice(0, bufferedLimit), iterating);
       }
       const requestWaitMs = options.maxWaitMs ?? this.maxWaitMs;
       const deadline = Date.now() + requestWaitMs;
@@ -519,7 +542,7 @@ export class KafkaShareConsumer {
       for (let index = delivered.length; index < fetched.length; index += 1) {
         this.bufferedRecords.push(fetched[index]!);
       }
-      return this.deliver(delivered);
+      return this.deliver(delivered, iterating);
     } finally {
       externalSignal?.removeEventListener('abort', abortFromExternalSignal);
       if (this.activePollController === controller) {
@@ -609,6 +632,7 @@ export class KafkaShareConsumer {
     this.heartbeatError = undefined;
     this.currentAcquisitionLockTimeoutMs = undefined;
     this.lastPollRecords.clear();
+    this.iteratorBatch = undefined;
     this.bufferedRecords = [];
     this.assignment.clear();
     this.topicNamesById.clear();
@@ -735,6 +759,7 @@ export class KafkaShareConsumer {
     this.sessions.clear();
     this.pendingAcknowledgements.clear();
     this.lastPollRecords.clear();
+    this.iteratorBatch = undefined;
     this.bufferedRecords = [];
     this.assignment.clear();
   }
@@ -1114,15 +1139,24 @@ export class KafkaShareConsumer {
     return { records, errors };
   }
 
-  private deliver(records: readonly KafkaShareConsumerRecord[]): readonly KafkaShareConsumerRecord[] {
-    this.lastPollRecords = new Map();
-    for (const record of records) {
-      const state = this.recordStates.get(record);
-      if (state) {
-        this.lastPollRecords.set(state.token, record);
+  private deliver(records: readonly KafkaShareConsumerRecord[], iterating = false): readonly KafkaShareConsumerRecord[] {
+    this.lastPollRecords.clear();
+    if (iterating && records.length > 1) {
+      this.iteratorBatch = { records, next: 1 };
+      this.trackDeliveredRecord(records[0]!);
+    } else {
+      for (const record of records) {
+        this.trackDeliveredRecord(record);
       }
     }
     return records;
+  }
+
+  private trackDeliveredRecord(record: KafkaShareConsumerRecord): void {
+    const state = this.recordStates.get(record);
+    if (state) {
+      this.lastPollRecords.set(state.token, record);
+    }
   }
 
   private pendingByBroker(): Map<number, PendingShareAcknowledgement[]> {
