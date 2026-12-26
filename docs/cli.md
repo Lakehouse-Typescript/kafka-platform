@@ -297,8 +297,8 @@ kafka-share-consumer-perf-test --bootstrap-server localhost:9092 \
 ```
 
 Use `--command-config` for client security and `--command-property` to override
-individual settings. `--timeout` sets the quiet period used to finish when the
-requested number of records is not available.
+individual settings. `--timeout` sets how long the client waits for more
+records before it finishes with the records already received.
 
 ## Inspect Kafka log files
 
