@@ -25,7 +25,15 @@ compatibility with Apache Kafka 4.0.2 and 4.4.0.
 Use Node.js 22.15 or later. Run `npm install kafka-platform`, save the
 following as `example.mjs`, and run `node example.mjs`. This example starts a
 broker on a temporary loopback port, prints `Order created`, and removes its
-temporary data when it finishes.
+temporary data when it finishes. Keep port 9093 free for the controller.
+To run a second copy, give `formatKafkaStorage` a different
+`controllerEndpoint`, such as
+`{ name: 'CONTROLLER', host: '127.0.0.1', port: 19093 }`.
+
+The producer sends the record before the consumer subscribes. With a fresh
+group, `autoOffsetReset: 'earliest'` lets the consumer read that first record.
+The example commits the offset after printing the message. The two internal
+topics use one partition each to keep disk work small for this local run.
 
 ```js
 import { randomBytes } from 'node:crypto';
@@ -36,7 +44,11 @@ import { KafkaBrokerServer, formatKafkaStorage } from 'kafka-platform';
 import { KafkaClient } from 'kafka-platform/client';
 
 const logDirectory = await mkdtemp(join(tmpdir(), 'kafka-'));
-const broker = new KafkaBrokerServer({ host: '127.0.0.1', port: 0, logDirectory });
+const broker = new KafkaBrokerServer({
+  host: '127.0.0.1', port: 0, logDirectory,
+  offsetsTopicPartitions: 1,
+  transactionStateTopicPartitions: 1,
+});
 try {
   await formatKafkaStorage({ logDirectory, clusterId: randomBytes(16).toString('base64url'), nodeId: 1 });
   const { host, port } = await broker.start();
