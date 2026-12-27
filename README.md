@@ -236,6 +236,12 @@ call `close()` on scope exit. Use `await using` with `KafkaClient` to call
 Declare the broker before its clients. Client cleanup waits for telemetry shutdown
 through `disconnectAsync()` before the broker drains.
 
+## Narrow caught errors
+
+Import `isKafkaBrokerError` from `kafka-platform` or `kafka-platform/errors`.
+`isKafkaBrokerError(error, 3)` narrows `error.errorCode` to `3`. Pass several
+values to match any of them, or just `error` to match the class.
+
 ## Development
 
 Run the standard checks and generate a local coverage report:

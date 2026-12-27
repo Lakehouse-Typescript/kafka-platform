@@ -17,3 +17,4 @@ export {
   RetryableMetadataSnapshotFetchError,
 } from './error-definitions.js';
 export type { KafkaBrokerErrorOptions } from './error-definitions.js';
+export { isKafkaBrokerError } from './error-definitions.js';

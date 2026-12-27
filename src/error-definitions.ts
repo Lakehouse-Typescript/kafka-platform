@@ -175,3 +175,19 @@ function errorResponseRecord(
   }
   return value as Record<string, unknown>;
 }
+
+/** Match KafkaBrokerError and optionally narrow its errorCode. */
+export function isKafkaBrokerError<
+  Value extends KafkaBrokerError['errorCode'],
+>(
+  error: unknown, code: Value, ...others: Value[]
+): error is KafkaBrokerError & { readonly errorCode: Value };
+export function isKafkaBrokerError(
+  error: unknown, ...codes: KafkaBrokerError['errorCode'][]
+): error is KafkaBrokerError;
+export function isKafkaBrokerError(
+  error: unknown, ...codes: KafkaBrokerError['errorCode'][]
+): error is KafkaBrokerError {
+  return error instanceof KafkaBrokerError &&
+    (codes.length === 0 || codes.includes(error.errorCode));
+}
