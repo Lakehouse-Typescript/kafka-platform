@@ -9,7 +9,7 @@ import { type KafkaProduceMessage } from '../protocol/produce.js';
 import { KafkaConnection, type KafkaResponse } from '../network/kafka-connection.js';
 import { emitKafkaLog } from '../observability.js';
 import { authenticateKafkaConnection } from './sasl.js';
-import { KafkaBrokerConnectionError, assertMetadataSuccess, canRefreshMetadataFromAnotherBroker, isRetryableBootstrapConnectionFailure, isRetryableMetadataRefreshFailure, kafkaClientDebug, mergeKafkaMetadata, metadataApiKey, metadataRequestBody, positiveInteger, positiveMurmur2, requestApiVersions, requestKafkaAdminOnController, topicMetadataRetryIntervalMs, waitForAbort } from './kafka-client-shared.js';
+import { KafkaBrokerConnectionError, assertMetadataSuccess, canRefreshMetadataFromAnotherBroker, isRetryableBootstrapConnectionFailure, isRetryableMetadataRefreshFailure, kafkaClientDebug, mergeKafkaMetadata, metadataApiKey, metadataRequestBody, positiveInteger, positiveMurmur2, requestApiVersions, requestKafkaAdminOnController, topicMetadataRetryIntervalMs, waitForAbort, waitForKafkaRetry } from './kafka-client-shared.js';
 import type { KafkaBrokerAddress, KafkaBrokerConnection, KafkaBrokerRequestOptions } from './kafka-client-shared.js';
 import { KafkaClientBase } from './kafka-client-base.js';
 
@@ -34,6 +34,25 @@ interface KafkaPartitionRouting {
 
 function isRebootstrapRequired(cause: unknown): cause is KafkaBrokerError {
   return cause instanceof KafkaBrokerError && cause.errorCode === rebootstrapRequired;
+}
+
+function requestTiming(options: KafkaBrokerRequestOptions) {
+  const { deliveryDeadlineMs, minimumTimeoutMs, signal } = options;
+  let { timeoutMs } = options;
+  if (deliveryDeadlineMs !== undefined) {
+    // Connection setup and encoding can consume the budget before timers run.
+    const remainingMs = deliveryDeadlineMs - Date.now();
+    if (remainingMs <= 0) {
+      throw new KafkaTransportError('Kafka Produce delivery deadline expired');
+    }
+    timeoutMs = Math.min(timeoutMs ?? remainingMs, remainingMs);
+  }
+  return {
+    ...(deliveryDeadlineMs === undefined ? {} : { deliveryDeadlineMs }),
+    ...(minimumTimeoutMs === undefined ? {} : { minimumTimeoutMs }),
+    ...(timeoutMs === undefined ? {} : { timeoutMs }),
+    ...(signal === undefined ? {} : { signal }),
+  };
 }
 
 function mergeApiVersionsResponses(
@@ -71,7 +90,7 @@ export abstract class KafkaClientConnection extends KafkaClientBase {
 
   private readonly connectionCreationObserved = new WeakSet<KafkaConnection>();
 
-  private readonly bootstrapResolutionAbortController = new AbortController();
+  protected readonly closeController = new AbortController();
 
   get connected(): boolean {
     return (this.state === 'connected' && this.connection?.connected === true) ||
@@ -103,6 +122,50 @@ export abstract class KafkaClientConnection extends KafkaClientBase {
 
   protected isClosed(): boolean {
     return this.state === 'closed';
+  }
+
+  protected waitForRetry(delayMs: number): Promise<void> {
+    return waitForKafkaRetry(delayMs, this.closeController.signal);
+  }
+
+  private async withRequestTimeout<T>(
+    timeoutMs: number,
+    message: string,
+    operation: (signal: AbortSignal) => Promise<T>,
+  ): Promise<T> {
+    this.closeController.signal.throwIfAborted();
+    if (timeoutMs <= 0) {
+      throw new KafkaTransportError(message);
+    }
+    // A broker connection can be shared by requests with different deadlines.
+    // Cancel this request's wait while allowing the connection to finish opening.
+    const controller = new AbortController();
+    const signal = AbortSignal.any([this.closeController.signal, controller.signal]);
+    const timer = setTimeout(() => controller.abort(new KafkaTransportError(message)), timeoutMs);
+    try {
+      return await waitForAbort(operation(signal), signal);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  protected withProducerDeadline<T>(
+    deliveryDeadlineMs: number,
+    operation: (options: KafkaBrokerRequestOptions) => Promise<T>,
+    previousFailure?: Error,
+  ): Promise<T> {
+    const remainingMs = deliveryDeadlineMs - Date.now();
+    // If a retry never started, the previous response is still the last failure.
+    if (remainingMs <= 0 && previousFailure && !this.closeController.signal.aborted) {
+      return Promise.reject(previousFailure);
+    }
+    return this.withRequestTimeout(remainingMs, 'Kafka Produce delivery deadline expired', (signal) => operation({
+      connectionRole: 'producer',
+      connectionTimeoutMs: Math.min(this.connectionTimeoutMs, remainingMs),
+      timeoutMs: Math.min(this.requestTimeoutMs, remainingMs),
+      deliveryDeadlineMs,
+      signal,
+    }));
   }
 
   protected startMetadataRefreshTimer(): void {
@@ -160,7 +223,7 @@ export abstract class KafkaClientConnection extends KafkaClientBase {
       return;
     }
     if (this.connectionTask) {
-      await this.connectionTask;
+      await waitForAbort(this.connectionTask, this.closeController.signal);
       this.observeConnectionCreation(this.connection, connectionRole);
       return;
     }
@@ -253,7 +316,7 @@ export abstract class KafkaClientConnection extends KafkaClientBase {
       const bootstrapApiVersionsResponse = await requestApiVersions(connection, undefined, Boolean(this.saslOptions));
       const apiVersions = bootstrapApiVersionsResponse.versions;
       negotiateApiVersion(apiVersions, apiVersionsKey, { minimum: 0, maximum: 0 });
-      await authenticateKafkaConnection(connection, apiVersions, this.saslOptions);
+      await waitForAbort(authenticateKafkaConnection(connection, apiVersions, this.saslOptions), this.closeController.signal);
       const metadataVersion = negotiateApiVersion(apiVersions, metadataApiKey, { minimum: 0, maximum: 13 });
       const metadataResponse = await connection.request({
         apiKey: metadataApiKey,
@@ -328,6 +391,7 @@ export abstract class KafkaClientConnection extends KafkaClientBase {
           }, remainingMs);
         });
         await Promise.race([this.connectInternal(deadlineMs, 'producer'), deadline]);
+        this.closeController.signal.throwIfAborted();
         if (Date.now() >= deadlineMs) {
           throw new KafkaTransportError('Kafka Produce delivery deadline expired');
         }
@@ -343,9 +407,7 @@ export abstract class KafkaClientConnection extends KafkaClientBase {
         if (retryRemainingMs <= 0) {
           break;
         }
-        await new Promise((resolve) => {
-          setTimeout(resolve, Math.min(25 * (attempt + 1), 250, retryRemainingMs));
-        });
+        await this.waitForRetry(Math.min(25 * (attempt + 1), 250, retryRemainingMs));
       } finally {
         if (deadlineTimer !== undefined) {
           clearTimeout(deadlineTimer);
@@ -459,7 +521,7 @@ export abstract class KafkaClientConnection extends KafkaClientBase {
           }
           return merged;
         } catch (cause) {
-          if (!canRefreshMetadataFromAnotherBroker(cause)) {
+          if (this.isClosed() || !canRefreshMetadataFromAnotherBroker(cause)) {
             throw cause;
           }
           failures.push(cause);
@@ -489,15 +551,8 @@ export abstract class KafkaClientConnection extends KafkaClientBase {
       throw new KafkaTransportError('Kafka Metadata request timed out');
     }
     const timeoutMs = Math.max(1, Math.floor(remainingMs / remainingAttempts));
-    const controller = new AbortController();
-    const timer = setTimeout(() => {
-      controller.abort(new KafkaTransportError('Kafka Metadata request timed out'));
-    }, timeoutMs);
-    try {
-      return await waitForAbort(operation(timeoutMs, controller.signal), controller.signal);
-    } finally {
-      clearTimeout(timer);
-    }
+    return this.withRequestTimeout(timeoutMs, 'Kafka Metadata request timed out', (signal) =>
+      operation(timeoutMs, signal));
   }
 
   /** @internal */
@@ -520,8 +575,7 @@ export abstract class KafkaClientConnection extends KafkaClientBase {
       body,
       requestHeaderVersion: requestHeaderVersion(apiKey, apiVersion),
       responseHeaderVersion: responseHeaderVersion(apiKey, apiVersion),
-      ...(requestOptions.timeoutMs === undefined ? {} : { timeoutMs: requestOptions.timeoutMs }),
-      ...(requestOptions.signal === undefined ? {} : { signal: requestOptions.signal }),
+      ...requestTiming(requestOptions),
     });
   }
 
@@ -566,11 +620,7 @@ export abstract class KafkaClientConnection extends KafkaClientBase {
         body,
         requestHeaderVersion: requestHeaderVersion(apiKey, apiVersion),
         responseHeaderVersion: responseHeaderVersion(apiKey, apiVersion),
-        ...(requestOptions.minimumTimeoutMs === undefined
-          ? {}
-          : { minimumTimeoutMs: requestOptions.minimumTimeoutMs }),
-        ...(requestOptions.timeoutMs === undefined ? {} : { timeoutMs: requestOptions.timeoutMs }),
-        ...(requestOptions.signal === undefined ? {} : { signal: requestOptions.signal }),
+        ...requestTiming(requestOptions),
       });
       return { response, apiVersion };
     } catch (cause) {
@@ -664,7 +714,7 @@ export abstract class KafkaClientConnection extends KafkaClientBase {
       if (retryWaitMs <= 0) {
         throw this.produceError(unknownTopicOrPartition, topic);
       }
-      await new Promise((resolve) => setTimeout(resolve, Math.min(topicMetadataRetryIntervalMs, retryWaitMs)));
+      await this.waitForRetry(Math.min(topicMetadataRetryIntervalMs, retryWaitMs));
     }
   }
 
@@ -685,7 +735,7 @@ export abstract class KafkaClientConnection extends KafkaClientBase {
       }
       const delayMs = Math.min(topicMetadataRetryIntervalMs, deadlineMs - Date.now());
       if (delayMs > 0) {
-        await new Promise((resolve) => setTimeout(resolve, delayMs));
+        await this.waitForRetry(delayMs);
       }
     }
     throw lastError ?? new KafkaTransportError('Kafka Metadata request timed out');
@@ -827,11 +877,7 @@ export abstract class KafkaClientConnection extends KafkaClientBase {
       body: await bodyForVersion(apiVersion),
       requestHeaderVersion: requestHeaderVersion(apiKey, apiVersion),
       responseHeaderVersion: responseHeaderVersion(apiKey, apiVersion),
-      ...(requestOptions.minimumTimeoutMs === undefined
-        ? {}
-        : { minimumTimeoutMs: requestOptions.minimumTimeoutMs }),
-      ...(requestOptions.timeoutMs === undefined ? {} : { timeoutMs: requestOptions.timeoutMs }),
-      ...(requestOptions.signal === undefined ? {} : { signal: requestOptions.signal }),
+      ...requestTiming(requestOptions),
     };
     try {
       if (!expectResponse) {
@@ -1018,12 +1064,6 @@ export abstract class KafkaClientConnection extends KafkaClientBase {
     this.pendingScopedNodeConnections.clear();
   }
 
-  protected abortBootstrapResolution(): void {
-    this.bootstrapResolutionAbortController.abort(
-      new KafkaTransportError('Kafka client closed during bootstrap address resolution'),
-    );
-  }
-
   private throwBootstrapResolutionError(): void {
     if (this.bootstrapResolutionError) {
       throw this.bootstrapResolutionError;
@@ -1116,7 +1156,7 @@ export abstract class KafkaClientConnection extends KafkaClientBase {
         new Promise<{ readonly timedOut: true }>((resolve) => {
           timeout = setTimeout(() => resolve({ timedOut: true }), Math.min(remainingMs, 0x7fff_ffff));
         }),
-      ]), this.bootstrapResolutionAbortController.signal).finally(() => {
+      ]), this.closeController.signal).finally(() => {
         if (timeout !== undefined) {
           clearTimeout(timeout);
         }
@@ -1164,14 +1204,7 @@ export abstract class KafkaClientConnection extends KafkaClientBase {
       );
       const retryDelayMs = Math.min(100, deadlineMs - Date.now());
       if (retryDelayMs > 0) {
-        let retryTimer: ReturnType<typeof setTimeout> | undefined;
-        await waitForAbort(new Promise<void>((resolve) => {
-          retryTimer = setTimeout(resolve, retryDelayMs);
-        }), this.bootstrapResolutionAbortController.signal).finally(() => {
-          if (retryTimer !== undefined) {
-            clearTimeout(retryTimer);
-          }
-        });
+        await this.waitForRetry(retryDelayMs);
       }
     }
 

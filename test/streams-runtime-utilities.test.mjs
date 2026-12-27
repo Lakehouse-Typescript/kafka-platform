@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { setImmediate as nextTurn } from 'node:timers/promises';
+import { KafkaBrokerError, KafkaTransportError } from '../dist/errors.js';
+import { leaderNotAvailable, topicAlreadyExists, topicAuthorizationFailed } from '../dist/protocol/error-codes.js';
 import {
   kafkaStreamsBytesSerde, kafkaStreamsJsonSerde, kafkaStreamsLongSerde, kafkaStreamsStringSerde,
 } from '../dist/streams/serde.js';
@@ -116,7 +119,8 @@ test('changelog setup creates, verifies and reports topic configuration', async 
   } };
   const consumer = { partitionsFor: async (topic, options) => {
     assert.equal(topic, 'app-store');
-    assert.deepEqual(options, { signal, allowAutoTopicCreation: false });
+    assert.equal(options.signal, signal);
+    assert.equal(options.allowAutoTopicCreation, false);
     return partitions;
   } };
   const options = { client, consumer, changelogTopic: 'app-store', partitionCount: 2, replicationFactor: 1, signal,
@@ -139,4 +143,69 @@ test('changelog setup creates, verifies and reports topic configuration', async 
   await assert.rejects(assertKafkaStreamsChangelogTopicCompacted(client, 'app-store'), /could not inspect/u);
   config = { results: [{ resourceName: 'app-store', errorCode: 0, configs: [{ name: 'cleanup.policy', value: 'delete' }] }] };
   await assert.rejects(assertKafkaStreamsChangelogTopicCompacted(client, 'app-store'), /must include compact/u);
+});
+
+function delayedChangelog(t, createCode = 0) {
+  const controller = new AbortController();
+  const createTopics = t.mock.fn(async () => ({ topics: [{ name: 'app-store', errorCode: createCode }] }));
+  const partitionsFor = t.mock.fn(async () => []);
+  const prepare = () => ensureKafkaStreamsChangelogTopic({
+    client: { admin: { topics: { createTopics } } },
+    consumer: { partitionsFor },
+    changelogTopic: 'app-store',
+    partitionCount: 2,
+    replicationFactor: 1,
+    signal: controller.signal,
+    requestTimeoutMs: 125,
+  });
+  return { prepare, createTopics, partitionsFor, controller };
+}
+
+for (const createCode of [0, topicAlreadyExists]) {
+  test(`changelog setup waits for visible partitions after CreateTopics code ${createCode}`, async (t) => {
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
+    const { prepare, createTopics, partitionsFor } = delayedChangelog(t, createCode);
+    const ready = prepare();
+    await nextTurn();
+    assert.equal(partitionsFor.mock.callCount(), 2);
+    partitionsFor.mock.mockImplementationOnce(async () => { throw new KafkaBrokerError(leaderNotAvailable, 'electing'); });
+    t.mock.timers.tick(50);
+    await nextTurn();
+    partitionsFor.mock.mockImplementation(async () => [0, 1]);
+    t.mock.timers.tick(50);
+    await ready;
+    assert.equal(createTopics.mock.callCount(), 1);
+    const lookups = partitionsFor.mock.calls.map(({ arguments: args }) => args[1]);
+    assert.ok(lookups.every(({ allowAutoTopicCreation }) => allowAutoTopicCreation === false));
+    assert.deepEqual(lookups.slice(1).map(({ requestTimeoutMs }) => requestTimeoutMs), [125, 75, 25]);
+  });
+}
+
+test('changelog metadata timeout reports the topic and leaves its layout intact', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
+  const { prepare, createTopics, partitionsFor } = delayedChangelog(t);
+  const timeout = assert.rejects(prepare(), (error) => error instanceof KafkaTransportError &&
+    /app-store/u.test(error.message) && !/application-reset/u.test(error.message));
+  await nextTurn();
+  t.mock.timers.tick(125);
+  await timeout;
+  assert.equal(createTopics.mock.callCount(), 1);
+  assert.equal(partitionsFor.mock.callCount(), 2);
+});
+
+test('changelog setup stops on cancellation or a terminal metadata error', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
+  const { prepare, controller, partitionsFor } = delayedChangelog(t);
+  const reason = new Error('shutdown');
+  const aborted = assert.rejects(prepare(), (error) => error === reason);
+  await nextTurn();
+  controller.abort(reason);
+  await aborted;
+  assert.equal(partitionsFor.mock.callCount(), 2);
+
+  const other = delayedChangelog(t);
+  const denied = new KafkaBrokerError(topicAuthorizationFailed, 'denied');
+  other.partitionsFor.mock.mockImplementationOnce(async () => { throw denied; }, 1);
+  await assert.rejects(other.prepare(), (error) => error === denied);
+  assert.equal(other.partitionsFor.mock.callCount(), 2);
 });

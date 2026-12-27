@@ -13,6 +13,7 @@ const MAX_ALTER_PARTITION_COMMIT_BATCH_SIZE = 64;
 
 interface PendingAlterPartitionCommit {
   readonly key: string;
+  readonly controllerEpoch: number;
   readonly logManager: KafkaLogManager;
   readonly request: KafkaPartitionChangeRequest;
   readonly partitionIndex: number;
@@ -46,6 +47,7 @@ export class KafkaRaftControllerPartitionApi extends KafkaRaftControllerQuorumAp
       return encodeAlterPartitionResponseV2({ errorCode: staleBrokerEpoch, topics: [] });
     }
     const responseTopics: KafkaAlterPartitionResponse['topics'][number][] = [];
+    const epoch = this.epoch;
     const seen = new Set<string>();
     for (const topic of request.topics) {
       const partitions: KafkaAlterPartitionResponse['topics'][number]['partitions'][number][] = [];
@@ -58,6 +60,9 @@ export class KafkaRaftControllerPartitionApi extends KafkaRaftControllerQuorumAp
           seen,
           logManager,
         ));
+        if (!this.isLeader || this.epoch !== epoch) {
+          return encodeAlterPartitionResponseV2({ errorCode: notController, topics: [] });
+        }
       }
       responseTopics.push({ topicId: topic.topicId, partitions });
     }
@@ -150,6 +155,7 @@ export class KafkaRaftControllerPartitionApi extends KafkaRaftControllerQuorumAp
     const leaderChanged = nextLeader !== current.leader;
     return this.queueAlterPartitionCommit({
       key: `${topicId}:${partition.partitionIndex}`,
+      controllerEpoch: this.epoch,
       logManager,
       request: {
         topicId,
@@ -201,7 +207,9 @@ export class KafkaRaftControllerPartitionApi extends KafkaRaftControllerQuorumAp
         const batch: PendingAlterPartitionCommit[] = [];
         const deferred: PendingAlterPartitionCommit[] = [];
         for (const item of remaining) {
-          if (seen.has(item.key) || batch.length >= MAX_ALTER_PARTITION_COMMIT_BATCH_SIZE) {
+          if (!this.isLeader || this.epoch !== item.controllerEpoch) {
+            item.resolve(alterPartitionResult(item.partitionIndex, notController));
+          } else if (seen.has(item.key) || batch.length >= MAX_ALTER_PARTITION_COMMIT_BATCH_SIZE) {
             deferred.push(item);
           } else {
             seen.add(item.key);
@@ -209,6 +217,9 @@ export class KafkaRaftControllerPartitionApi extends KafkaRaftControllerQuorumAp
           }
         }
 
+        if (batch.length === 0) {
+          return;
+        }
         let results: readonly KafkaPartitionChangeResult[];
         try {
           results = batch.length === 1

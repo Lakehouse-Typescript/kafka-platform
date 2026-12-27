@@ -484,6 +484,39 @@ test('log manager replays follower metadata batches and truncates uncommitted en
   assert.deepEqual(follower.listTopics(), []);
 });
 
+test('queued partition and broker changes spend only their remaining time waiting for quorum', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'kafka-metadata-queue-'));
+  const manager = await openManager(root);
+  t.after(async () => {
+    await manager.close();
+    await rm(root, { recursive: true, force: true });
+  });
+  await manager.createTopicIfAbsent('orders', 1, 100);
+  const topicId = manager.getTopicId('orders');
+  const current = manager.getPartitionRecord(topicId, 0);
+  const { brokerEpoch } = await manager.appendBrokerRegistrationRecord({
+    type: 'broker-registration', brokerId: 1, brokerEpoch: 0n, incarnationId: 'AgICAgICAgICAgICAgICAg',
+    endpoints: [{ name: 'PLAINTEXT', host: 'localhost', port: 9092, securityProtocol: 0 }],
+    features: [], rack: null, fenced: false, inControlledShutdown: false,
+    isMigratingZkBroker: false, logDirs: [], cordonedLogDirs: null,
+  }, 1_000, true);
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const wait = t.mock.method(manager, 'waitForMetadataHighWatermark');
+  const change = manager.commitPartitionChange({
+    topicId, partitionId: 0, expectedLeaderEpoch: current.leaderEpoch,
+    expectedPartitionEpoch: current.partitionEpoch, leaderRecoveryState: 1, timeoutMs: 1_000,
+  });
+  const fence = manager.appendBrokerRegistrationChangeRecord({
+    type: 'broker-registration-change', brokerId: 1, brokerEpoch, fenced: 1,
+  }, 500);
+  now += 750;
+  const [result] = await Promise.all([change, fence]);
+  assert.equal(result.status, 'updated');
+  assert.equal(manager.getBrokerRegistration(1).fenced, true);
+  assert.deepEqual(wait.mock.calls.map(({ arguments: args }) => args[1]), [250, 0]);
+});
+
 test('log manager validates partition changes and reports missing, stale, updated, and timed out commits', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'kafka-log-manager-partition-changes-'));
   const manager = await openManager(root);

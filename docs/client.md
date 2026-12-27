@@ -166,9 +166,10 @@ automatically uses the non-idempotent path; explicitly setting
 The client connects through its bootstrap brokers, refreshes metadata, and
 retries eligible transient transport and Produce errors until the
 `deliveryTimeoutMs` deadline, which defaults to 120 seconds and can be set on
-`KafkaClient`. Each broker request remains bounded by `requestTimeoutMs` and
-the remaining delivery time. Idempotent Produce also reuses the same producer
-sequence when retrying a batch.
+`KafkaClient`. The budget starts at `send()` and covers bootstrap, metadata
+lookup, batching, broker connections, and retries. Each broker request uses
+the smaller of `requestTimeoutMs` and the remaining delivery time.
+Idempotent Produce reuses the same producer sequence when retrying a batch.
 
 Set `compression` on `KafkaClient` to `gzip`, `snappy`, `lz4`, or `zstd` to
 compress produced record batches. The default `none` sends uncompressed
@@ -183,7 +184,10 @@ default `5 ms` matches Apache Kafka 4.0. Set `lingerMs: 0` to send each call
 immediately. With linger enabled, `send()` resolves when its buffered records
 are acknowledged; call `flush()` to send queued records immediately.
 Calls with different topics, acknowledgement settings, or timeouts are sent
-in separate requests.
+in separate requests. A batch uses the earliest delivery deadline of its
+records. Choose a `lingerMs` that leaves time for the broker to acknowledge
+the batch. If the deadline expires during linger, the queued sends reject
+with `KafkaTransportError`.
 The producer reserves an estimated amount of buffer space when `send()` is
 called and releases it when delivery settles. `bufferMemoryBytes` defaults to
 32 MiB and can be increased for larger concurrent sends. A send that exceeds
@@ -191,7 +195,11 @@ the available space rejects with `KafkaProducerBufferFullError`, which exposes
 `requestedBytes` and `availableBytes` for retry decisions. The estimate covers
 record payloads and overhead. Encoding and compression can use additional memory.
 `flush()` waits for sends submitted before the call to settle. Each send
-provides its own delivery result.
+provides its own delivery result. For a graceful shutdown, await the sends
+and then call `await kafka.disconnectAsync()`. For immediate shutdown,
+`kafka.disconnect()` cancels queued sends and interrupts connection waits
+and retry delays. A request already sent to a broker may still succeed.
+Use stable event IDs to reconcile deliveries when the outcome is uncertain.
 `send()` captures record keys, values, and headers at submission, so callers
 can reuse their buffers after calling it. Headers are an array of
 `{ key: string, value: string | Uint8Array | null }` entries. The client
@@ -673,5 +681,5 @@ See the [Kafka command line guide](cli.md#manage-consumer-groups).
 `-1n` to advance it to the current high watermark. Each result includes the
 partition's low watermark. [Offset behavior](protocol.md#offsets-and-deletion)
 
-After the final client operation, call `kafka.disconnect()`. Close consumers
-first so they can finish their group lifecycle.
+After the final client operation, close consumers so they can finish their
+group lifecycle, then call `await kafka.disconnectAsync()`.

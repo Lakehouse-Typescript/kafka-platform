@@ -53,29 +53,10 @@ export const estimatedProduceRequestOverheadBytes = 128;
 
 export const estimatedProduceRecordOverheadBytes = 16;
 
-export const initialCoordinatorRetryBackoffMs = 25;
-
-export const maxCoordinatorRetryBackoffMs = 1_000;
-
 export function isKafkaCoordinatorError(errorCode: number): boolean {
   return errorCode === coordinatorLoadInProgress ||
     errorCode === coordinatorNotAvailable ||
     errorCode === notCoordinator;
-}
-
-export async function waitForKafkaCoordinatorRetry(
-  attempt: number,
-  deliveryDeadlineMs: number,
-): Promise<void> {
-  const remainingMs = deliveryDeadlineMs - Date.now();
-  if (remainingMs <= 0) {
-    return;
-  }
-  const backoffMs = Math.min(
-    maxCoordinatorRetryBackoffMs,
-    initialCoordinatorRetryBackoffMs * 2 ** Math.min(attempt, 6),
-  );
-  await new Promise((resolve) => setTimeout(resolve, Math.min(backoffMs, remainingMs)));
 }
 
 export const topicMetadataRetryIntervalMs = 50;
@@ -128,6 +109,17 @@ export function waitForAbort<T>(operation: Promise<T>, signal?: AbortSignal): Pr
   });
 }
 
+export async function waitForKafkaRetry(delayMs: number, signal: AbortSignal): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await waitForAbort(new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, delayMs);
+    }), signal);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export function isRetryableBootstrapConnectionFailure(cause: unknown): boolean {
   if (cause instanceof KafkaTransportError) {
     return true;
@@ -178,6 +170,7 @@ export interface KafkaBrokerRequestOptions {
   readonly connectionRole?: KafkaClientConnectionRole;
   readonly connectionScope?: object;
   readonly connectionTimeoutMs?: number;
+  readonly deliveryDeadlineMs?: number;
   readonly minimumTimeoutMs?: number;
   readonly timeoutMs?: number;
   readonly signal?: AbortSignal;

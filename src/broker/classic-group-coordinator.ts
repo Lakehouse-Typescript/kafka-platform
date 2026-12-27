@@ -376,24 +376,26 @@ async joinGroup(request: ClassicJoinRequest, signal?: AbortSignal): Promise<Join
     context: ClassicJoinMemberContext,
   ): Promise<JoinGroupMutationResult> {
     const { request } = context;
-    const reservedMemberId = this.reserveMemberId(request.groupId, request.sessionTimeoutMs);
     if (!context.group) {
       const group = this.createEmptyClassicGroup(request.groupId);
       context.group = group;
       this.groups.set(request.groupId, group);
       if (!await this.appendClassicGroupMetadata(group, new Map())) {
-        this.forgetMemberIdReservation(request.groupId, reservedMemberId);
-        this.removeGroup(group, false);
+        if (this.groups.get(request.groupId) === group) {
+          this.removeGroup(group, false);
+        }
         return this.joinMutationError(coordinatorNotAvailable, request.memberId);
       }
     }
     const group = context.group;
-    if (this.pendingClassicMemberIds.has(
-      this.classicMemberReservationKey(request.groupId, reservedMemberId),
-    )) {
-      group.pendingJoinMemberIds ??= new Set();
-      group.pendingJoinMemberIds.add(reservedMemberId);
+    if (this.closed || context.signal?.aborted || !this.isCoordinatorAvailable(request.groupId) ||
+      this.groups.get(request.groupId) !== group) {
+      return this.joinMutationError(coordinatorNotAvailable, request.memberId);
     }
+    // The client needs its full session timeout to return with the assigned ID.
+    const reservedMemberId = this.reserveMemberId(request.groupId, request.sessionTimeoutMs);
+    group.pendingJoinMemberIds ??= new Set();
+    group.pendingJoinMemberIds.add(reservedMemberId);
     return this.joinMutationError(memberIdRequired, reservedMemberId);
   }
 

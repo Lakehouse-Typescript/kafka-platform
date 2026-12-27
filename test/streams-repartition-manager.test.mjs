@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { setImmediate as nextTurn } from 'node:timers/promises';
 import { KafkaProtocolError } from '../dist/errors.js';
 import { KafkaStreamsRepartitionManager } from '../dist/streams/streams-repartition-manager.js';
 
@@ -44,8 +45,20 @@ function fixture(counts = {}, options = {}) {
   const prepare = (topics, groups = [], internal = []) =>
     new KafkaStreamsRepartitionManager(client, consumer, 'app', 2, topics, new Set(internal), groups)
       .prepare(signal, (name) => name);
-  return { prepare, created };
+  return { prepare, created, partitions };
 }
+
+test('repartition setup waits for metadata when another instance created the topic', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
+  const { prepare, created, partitions } = fixture({}, { createResult: [{ name: 'r', errorCode: 36 }] });
+  const ready = prepare([{ name: 'r', sourceTopics: [], numberOfPartitions: 2 }]);
+  await nextTurn();
+  assert.equal(created.length, 1);
+  partitions.set('r', 2);
+  t.mock.timers.tick(50);
+  assert.deepEqual([...await ready], [['r', 2]]);
+  assert.equal(created.length, 1);
+});
 
 test('repartition topics share transitive partition counts and ignore internal pattern matches', async () => {
   const { prepare, created } = fixture({

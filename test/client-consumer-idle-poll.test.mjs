@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { setImmediate as nextTurn } from 'node:timers/promises';
+import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
 import { KafkaConsumer } from '../dist/client/kafka-consumer.js';
 import { partitionKey } from '../dist/client/kafka-consumer-shared.js';
@@ -25,10 +25,9 @@ test('unassigned and paused polls yield to timers', async () => {
       member.positions.set(key, 0n);
       member.pausedPartitions.add(key);
     }
-    let settled = false;
-    const polled = member.poll().then((records) => {settled = true; return records;});
-    await nextTurn();
-    assert.equal(settled, false);
+    const timer = delay(0, 'timer');
+    const polled = member.poll();
+    assert.equal(await Promise.race([timer, polled]), 'timer');
     assert.deepEqual(await polled, []);
     await member.close();
   }

@@ -157,7 +157,7 @@ export class KafkaRaftControllerState {
       }
       this.started = true;
       this.logManager = logManager;
-      logManager.setLeaderEpoch(this.epoch);
+      logManager.setLeaderEpoch(this.epoch, this.isLeader);
       const voters = this.currentVoters;
       const localVoter = voters.find((voter) => voter.nodeId === this.identity.nodeId &&
         (this.identity.kraftVersion === 0 || voter.directoryId === this.identity.directoryId));
@@ -391,7 +391,7 @@ export class KafkaRaftControllerState {
         if (next !== this.quorumState) {
           await writeQuorumState(this.quorumStatePath, next);
           this.quorumState = next;
-          this.logManager?.setLeaderEpoch(next.leaderEpoch);
+          this.logManager?.setLeaderEpoch(next.leaderEpoch, this.isLeader);
         }
         return this.quorumState;
       });
@@ -627,7 +627,6 @@ export class KafkaRaftControllerState {
         if (this.epoch !== candidateEpoch || this.quorumState.votedId !== localId) {
           return;
         }
-        this.logManager.setLeaderEpoch(candidateEpoch);
         const grantingVoters = await this.requestVotes(candidateEpoch, false);
         if (this.closing || this.stopped || this.epoch !== candidateEpoch ||
           grantingVoters.length < this.quorumSize()) {
@@ -876,8 +875,9 @@ export class KafkaRaftControllerState {
     if (!logManager || !leader || !endpoint || this.isLocalController(leader)) {
       return;
     }
+    const epoch = this.epoch;
     const response = await this.requestLeaderMetadata(logManager, leaderId, endpoint);
-    if (!response || !this.isCurrentFollowerLeader(leaderId, this.epoch)) {
+    if (!response || !this.isCurrentFollowerLeader(leaderId, epoch)) {
       return;
     }
     const partition = response.topics[0]?.partitions[0];
@@ -965,24 +965,29 @@ export class KafkaRaftControllerState {
     leaderId: number,
     endpoint: KafkaControllerEndpoint,
   ): Promise<void> {
+    // A new election may finish while a follower waits for queued metadata writes.
+    const isCurrent = () => this.isCurrentFollowerLeader(leaderId, partition.currentLeaderEpoch);
     if (partition.snapshotId !== undefined) {
       await this.installLeaderMetadataSnapshot(partition, logManager, leaderId, endpoint);
     } else if (partition.divergingEpoch !== undefined) {
-      const truncationOffset = partition.divergingEpoch.endOffset < logManager.metadataLogEndOffset
-        ? partition.divergingEpoch.endOffset
-        : logManager.metadataLogEndOffset;
-      if (truncationOffset < logManager.metadataLogHighWatermark) {
+      // Equal log lengths can hide different records from competing elections.
+      const { epoch, endOffset } = partition.divergingEpoch;
+      const localEpochEnd = epoch === 0 ? undefined : logManager.validateMetadataFetchOffsetAndEpoch(endOffset, epoch);
+      const end = localEpochEnd?.endOffset ?? endOffset;
+      const truncationOffset = end < logManager.metadataLogEndOffset ? end : logManager.metadataLogEndOffset;
+      if (endOffset < logManager.metadataLogHighWatermark || truncationOffset < logManager.metadataLogHighWatermark) {
         throw new KafkaProtocolError('Kafka metadata leader requested truncation below the follower high watermark');
       }
-      await logManager.truncateMetadataLog(truncationOffset);
+      await logManager.truncateMetadataLog(truncationOffset, isCurrent);
     } else if (partition.records && partition.records.byteLength > 0) {
-      await logManager.appendMetadataLogAsFollower(partition.records, this.epoch);
+      await logManager.appendMetadataLogAsFollower(partition.records, partition.currentLeaderEpoch, isCurrent);
     }
-    if (!this.isCurrentFollowerLeader(leaderId, partition.currentLeaderEpoch)) {
+    if (!isCurrent()) {
       return;
     }
     const previousHighWatermark = logManager.metadataLogHighWatermark;
-    if (partition.highWatermark >= previousHighWatermark) {
+    // A subsequent fetch verifies the retained prefix against the leader.
+    if (partition.divergingEpoch === undefined && partition.highWatermark >= previousHighWatermark) {
       logManager.setMetadataLogHighWatermark(
         partition.highWatermark > logManager.metadataLogEndOffset
           ? logManager.metadataLogEndOffset
@@ -1327,11 +1332,15 @@ export class KafkaRaftControllerState {
     changes: readonly KafkaPartitionChangeRequest[],
     logManager: KafkaLogManager,
   ): Promise<void> {
+    const epoch = this.epoch;
     const batchSize = Math.max(1, Math.min(
       maxPartitionLeadershipBatchSize,
       Math.floor(logManager.maxBatchBytes / estimatedPartitionChangeRecordBytes),
     ));
     for (let index = 0; index < changes.length; index += batchSize) {
+      if (!this.isLeader || this.epoch !== epoch) {
+        return;
+      }
       const results = await logManager.commitPartitionChanges(changes.slice(index, index + batchSize), {
         timeoutMs: 4_000,
       });

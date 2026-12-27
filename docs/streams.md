@@ -74,6 +74,9 @@ derived branches retain their shared source identity.
 Stateful operators size their internal topics from matching source topics. Start
 a topology that uses automatic repartition sizing after at least one matching
 topic exists, or set `numberOfPartitions` to choose the target explicitly.
+After creating a changelog or repartition topic, Streams waits up to
+`requestTimeoutMs` for its partitions to appear in broker
+metadata. The default is 30 seconds. Closing the application cancels the wait.
 When a new match raises the required internal partition count, run
 `kafka-streams-application-reset` and restart to rebuild the internal topic
 layout for the expanded source set.

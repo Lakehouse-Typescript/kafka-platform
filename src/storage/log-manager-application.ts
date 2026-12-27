@@ -248,6 +248,7 @@ export abstract class KafkaLogManagerApplication extends KafkaLogManagerRemote {
 
     /** @internal */
   protected override async appendMetadataRecords(records: readonly KafkaMetadataRecord[]): Promise<bigint> {
+    this.assertMetadataLeader();
     const metadataLog = this.metadataLog;
     if (!metadataLog) {
       throw new KafkaProtocolError('Kafka metadata log is not open');

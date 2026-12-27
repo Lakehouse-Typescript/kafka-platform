@@ -477,8 +477,11 @@ export abstract class KafkaLogManagerMetadata extends KafkaLogManagerDirectory {
     if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 0 || timeoutMs > 0x7fff_ffff) {
       throw new KafkaProtocolError('Kafka broker registration commit timeout must be a non-negative INT32');
     }
+    const deadlineMs = Date.now() + timeoutMs;
+    const epoch = this.leaderEpochValue;
     const preparation = this.topicCreationTail.then(async () => {
       this.assertOpen();
+      this.assertMetadataLeader(epoch);
       if (record.type === 'broker-registration-change' &&
         this.getAppliedBrokerRegistration(record.brokerId)?.brokerEpoch !== record.brokerEpoch) {
         throw new KafkaProtocolError('Kafka metadata log cannot change a missing or stale broker registration');
@@ -497,7 +500,7 @@ export abstract class KafkaLogManagerMetadata extends KafkaLogManagerDirectory {
     });
     this.topicCreationTail = preparation.then(() => undefined, () => undefined);
     return preparation.then(async (result) => {
-      if (!await this.waitForMetadataHighWatermark(result.endOffset, timeoutMs)) {
+      if (!await this.waitForMetadataHighWatermark(result.endOffset, Math.max(0, deadlineMs - Date.now()))) {
         throw new KafkaMetadataCommitTimeoutError('__cluster_metadata');
       }
       return result;

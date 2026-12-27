@@ -83,6 +83,25 @@ test('cancelling requests waiting for re-authentication preserves the shared ses
   assert.equal(connection.connected, true);
 });
 
+test('delivery deadlines that expire during re-authentication prevent both kinds of socket write', async (t) => {
+  const { connection, received } = await connect(t);
+  let now = 1_000;
+  t.mock.method(Date, 'now', () => now);
+  connection.setSaslReauthenticationHandler(async () => {
+    now += 110;
+    return 0;
+  }, 1);
+  connection.saslReauthenticationDeadlineMs = 0;
+
+  const expiring = { ...options, apiKey: 0, deliveryDeadlineMs: now + 100 };
+  await Promise.all([
+    assert.rejects(connection.request(expiring), /delivery deadline expired/u),
+    assert.rejects(connection.send(expiring), /delivery deadline expired/u),
+  ]);
+  await connection.request(options);
+  assert.deepEqual(received, [3]);
+});
+
 test('failed re-authentication rejects waiting requests and closes the session', async (t) => {
   for (const [result, expectedError] of [
     [() => Promise.reject('authentication failed'), KafkaTransportError],

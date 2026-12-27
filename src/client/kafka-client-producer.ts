@@ -5,7 +5,7 @@ import { type KafkaBroker, type KafkaMetadata, type KafkaPartitionMetadata } fro
 import type { KafkaResponse } from '../network/kafka-connection.js';
 import { decodeProduceResponse, encodeProduceRequest, encodeRecordBatch, produceApiKey, produceApiMaxVersion, produceApiMaxVersionBeforeTransactionV2, produceApiVersion, type KafkaProduceMessage, type KafkaProducePartitionResponse } from '../protocol/produce.js';
 import { decodeInitProducerIdResponse, encodeInitProducerIdRequest, initProducerIdApiKey, initProducerIdApiMaxVersion, initProducerIdApiMinVersion } from '../protocol/producer-id.js';
-import { KafkaBrokerConnectionError, estimateProduceMessagePayloadBytes, estimatedProduceBatchHeaderBytes, estimatedProduceRecordOverheadBytes, estimatedProduceRequestOverheadBytes, isKafkaCoordinatorError, isRetriableIdempotentError, retryableProduceErrors, snapshotProduceMessages, topicMetadataRetryIntervalMs, waitForKafkaCoordinatorRetry } from './kafka-client-shared.js';
+import { KafkaBrokerConnectionError, estimateProduceMessagePayloadBytes, estimatedProduceBatchHeaderBytes, estimatedProduceRecordOverheadBytes, estimatedProduceRequestOverheadBytes, isKafkaCoordinatorError, isRetriableIdempotentError, retryableProduceErrors, snapshotProduceMessages, topicMetadataRetryIntervalMs } from './kafka-client-shared.js';
 import type { BufferedProduceCall, KafkaRecordMetadata, KafkaSendOptions, PendingIdempotentBatch } from './kafka-client-shared.js';
 import { KafkaClientConnection } from './kafka-client-connection.js';
 import { performance } from 'node:perf_hooks';
@@ -61,6 +61,7 @@ export abstract class KafkaClientProducer extends KafkaClientConnection {
   private producerBufferedBytes = 0;
 
   async send(options: KafkaSendOptions): Promise<readonly KafkaRecordMetadata[]> {
+    this.closeController.signal.throwIfAborted();
     const deliveryDeadlineMs = Date.now() + this.deliveryTimeoutMs;
     const timeoutMs = this.validateSendOptions(options);
     const { bufferedBytes, binaryBytes } = this.reserveProducerBuffer(options.messages);
@@ -290,7 +291,7 @@ export abstract class KafkaClientProducer extends KafkaClientConnection {
       if (remainingMs <= 0) {
         throw this.produceError(leaderNotAvailable, options.topic);
       }
-      await new Promise((resolve) => setTimeout(resolve, Math.min(topicMetadataRetryIntervalMs, remainingMs)));
+      await this.waitForRetry(Math.min(topicMetadataRetryIntervalMs, remainingMs));
       const refreshTimeoutMs = deadline - Date.now();
       if (refreshTimeoutMs <= 0) {
         throw this.produceError(leaderNotAvailable, options.topic);
@@ -349,6 +350,7 @@ export abstract class KafkaClientProducer extends KafkaClientConnection {
     deliveryDeadlineMs = Date.now() + this.deliveryTimeoutMs,
     allowTransactionPreparing = false,
   ): Promise<readonly KafkaRecordMetadata[]> {
+    this.closeController.signal.throwIfAborted();
     if (this.transactionPreparing && !allowTransactionPreparing) {
       throw new KafkaProtocolError('A Kafka transaction is being prepared');
     }
@@ -449,7 +451,7 @@ export abstract class KafkaClientProducer extends KafkaClientConnection {
     if (remainingMs <= 0) {
       return false;
     }
-    await new Promise((resolve) => setTimeout(resolve, Math.min(25 * (attempt + 1), 250, remainingMs)));
+    await this.waitForRetry(Math.min(25 * (attempt + 1), 250, remainingMs));
     return true;
   }
 
@@ -493,6 +495,23 @@ export abstract class KafkaClientProducer extends KafkaClientConnection {
     return { requestsByBroker, retryPartitions, lastRetriableError };
   }
 
+  private requestProduce(
+    broker: KafkaBroker,
+    maximumVersion: number,
+    bodyForVersion: (version: number) => Uint8Array,
+    expectResponse: boolean,
+    deliveryDeadlineMs: number,
+  ) {
+    return this.withProducerDeadline(deliveryDeadlineMs, (options) => this.requestToBrokerWithVersion(
+      broker,
+      produceApiKey,
+      { minimum: produceApiVersion, maximum: maximumVersion },
+      bodyForVersion,
+      expectResponse,
+      options,
+    ));
+  }
+
   private async sendProduceBrokerBatch(
     options: KafkaSendOptions,
     topic: ProduceTopicMetadata,
@@ -511,10 +530,9 @@ export abstract class KafkaClientProducer extends KafkaClientConnection {
       };
     }
     try {
-      const { response, apiVersion } = await this.requestToBrokerWithVersion(
+      const { response, apiVersion } = await this.requestProduce(
         broker,
-        produceApiKey,
-        { minimum: produceApiVersion, maximum: produceApiMaxVersion },
+        produceApiMaxVersion,
         (version) => encodeProduceRequest(version, {
           acks,
           timeoutMs,
@@ -534,11 +552,7 @@ export abstract class KafkaClientProducer extends KafkaClientConnection {
           }],
         }, this.maxFrameBytes),
         acks !== 0,
-        {
-          connectionRole: 'producer',
-          connectionTimeoutMs: Math.min(this.connectionTimeoutMs, remainingMs),
-          timeoutMs: Math.min(this.requestTimeoutMs, remainingMs),
-        },
+        deliveryDeadlineMs,
       );
       if (acks === 0) {
         return {
@@ -646,6 +660,7 @@ export abstract class KafkaClientProducer extends KafkaClientConnection {
     onEnqueued: () => void,
   ): Promise<readonly KafkaRecordMetadata[]> {
     const metadata = await this.topicMetadataForProduce(options, deliveryDeadlineMs);
+    this.closeController.signal.throwIfAborted();
     const partitions = this.orderedPartitions(metadata.partitions);
     if (partitions.length === 0) {
       throw new KafkaBrokerError(3, `Kafka topic ${options.topic} has no partitions`, {
@@ -673,9 +688,13 @@ export abstract class KafkaClientProducer extends KafkaClientConnection {
         (estimatedBytesByPartition.get(partition) ?? 0) + estimatedProduceRecordOverheadBytes + payloadBytes,
       );
     }
+    const now = Date.now();
+    if (now >= deliveryDeadlineMs) {
+      throw new KafkaTransportError('Kafka Produce delivery deadline expired');
+    }
     const acks = options.acks ?? -1;
     let batch = this.pendingBufferedProduceBatches.get(options.topic);
-    if (batch && (batch.acks !== acks || batch.timeoutMs !== timeoutMs ||
+    if (batch && (batch.deliveryDeadlineMs <= now || batch.acks !== acks || batch.timeoutMs !== timeoutMs ||
       batch.estimatedBytes + estimatedBytes > this.maxFrameBytes)) {
       void this.flushPendingBufferedProduceBatch(options.topic).catch(() => undefined);
       batch = undefined;
@@ -777,7 +796,7 @@ export abstract class KafkaClientProducer extends KafkaClientConnection {
       this.idempotentSendTail = operation.then(() => undefined, () => undefined);
       scheduledBatch.timer = setTimeout(() => {
         void this.flushPendingBufferedProduceBatch(scheduledBatch.topic).catch(() => undefined);
-      }, this.lingerMs);
+      }, Math.min(this.lingerMs, deliveryDeadlineMs - now));
       this.pendingBufferedProduceBatches.set(scheduledBatch.topic, scheduledBatch);
       batch = scheduledBatch;
     }
@@ -1003,6 +1022,13 @@ export abstract class KafkaClientProducer extends KafkaClientConnection {
     await this.prepareTransactionProtocol(deliveryDeadlineMs);
   }
 
+  protected async waitForCoordinatorRetry(attempt: number, deliveryDeadlineMs: number): Promise<void> {
+    const remainingMs = deliveryDeadlineMs - Date.now();
+    if (remainingMs > 0) {
+      await this.waitForRetry(Math.min(25 * 2 ** Math.min(attempt, 6), 1_000, remainingMs));
+    }
+  }
+
   private async requestIdempotentProducerIdentity(
     apiVersion: number,
     requestBody: Uint8Array,
@@ -1010,24 +1036,20 @@ export abstract class KafkaClientProducer extends KafkaClientConnection {
   ): Promise<KafkaResponse> {
     let lastRetryableError: Error | undefined;
     for (let attempt = 0; Date.now() < deliveryDeadlineMs; attempt += 1) {
-      const remainingTimeoutMs = Math.max(1, Math.floor(deliveryDeadlineMs - Date.now()));
       let response: KafkaResponse;
       try {
-        response = await this.requestBootstrapBroker(
+        response = await this.withProducerDeadline(deliveryDeadlineMs, (options) => this.requestBootstrapBroker(
           initProducerIdApiKey,
           { minimum: apiVersion, maximum: apiVersion },
           requestBody,
-          {
-            connectionRole: 'producer',
-            timeoutMs: Math.min(this.requestTimeoutMs, remainingTimeoutMs),
-          },
-        );
+          options,
+        ));
       } catch (cause) {
         if (!(cause instanceof KafkaTransportError)) {
           throw cause;
         }
         lastRetryableError = cause;
-        await waitForKafkaCoordinatorRetry(attempt, deliveryDeadlineMs);
+        await this.waitForCoordinatorRetry(attempt, deliveryDeadlineMs);
         continue;
       }
       const errorCode = decodeInitProducerIdResponse(apiVersion, response.body).errorCode;
@@ -1040,7 +1062,7 @@ export abstract class KafkaClientProducer extends KafkaClientConnection {
         errorCode,
         `Kafka broker could not initialize an idempotent producer: ${errorName}`,
       );
-      await waitForKafkaCoordinatorRetry(attempt, deliveryDeadlineMs);
+      await this.waitForCoordinatorRetry(attempt, deliveryDeadlineMs);
     }
     throw lastRetryableError ?? new KafkaTransportError(
       'Kafka idempotent producer identity delivery deadline expired',
@@ -1176,6 +1198,18 @@ export abstract class KafkaClientProducer extends KafkaClientConnection {
     pending: PendingIdempotentBatch,
     deferProducerReset = false,
   ): Promise<KafkaRecordMetadata> {
+    try {
+      return await this.deliverIdempotentBatch(pending);
+    } catch (cause) {
+      this.pendingIdempotentBatches.delete(pending.key);
+      if (!deferProducerReset) {
+        this.resetIdempotentProducer();
+      }
+      throw cause;
+    }
+  }
+
+  private async deliverIdempotentBatch(pending: PendingIdempotentBatch): Promise<KafkaRecordMetadata> {
     let lastError: Error | undefined;
     const deliveryDeadlineMs = Number.isSafeInteger(pending.deliveryDeadlineMs)
       ? pending.deliveryDeadlineMs
@@ -1206,10 +1240,9 @@ export abstract class KafkaClientProducer extends KafkaClientConnection {
         if (remainingMs <= 0) {
           break;
         }
-        const { response, apiVersion } = await this.requestToBrokerWithVersion(
+        const { response, apiVersion } = await this.requestProduce(
           broker,
-          produceApiKey,
-          { minimum: produceApiVersion, maximum: maxProduceVersion },
+          maxProduceVersion,
           (version) => encodeProduceRequest(version, {
             acks: -1,
             timeoutMs: pending.timeoutMs,
@@ -1225,11 +1258,7 @@ export abstract class KafkaClientProducer extends KafkaClientConnection {
             }],
           }, this.maxFrameBytes),
           true,
-          {
-            connectionRole: 'producer',
-            connectionTimeoutMs: Math.min(this.connectionTimeoutMs, remainingMs),
-            timeoutMs: Math.min(this.requestTimeoutMs, remainingMs),
-          },
+          deliveryDeadlineMs,
         );
         if (!response) {
           throw new KafkaProtocolError('Kafka broker returned no Produce response');
@@ -1268,11 +1297,11 @@ export abstract class KafkaClientProducer extends KafkaClientConnection {
       } catch (cause) {
         const error = cause instanceof Error ? cause : new Error(String(cause));
         if (!isRetriableIdempotentError(error)) {
-          this.discardIdempotentBatch(pending, deferProducerReset);
           throw error;
         }
         lastError = error;
       }
+      this.closeController.signal.throwIfAborted();
       const remainingMs = deliveryDeadlineMs - Date.now();
       if (remainingMs > 0) {
         try {
@@ -1282,20 +1311,11 @@ export abstract class KafkaClientProducer extends KafkaClientConnection {
         }
         const retryDelayMs = Math.min(25 * (2 ** Math.min(attempt, 5)), 800, deliveryDeadlineMs - Date.now());
         if (retryDelayMs > 0) {
-          await new Promise<void>((resolve) => setTimeout(resolve, retryDelayMs));
+          await this.waitForRetry(retryDelayMs);
         }
       }
     }
-    const error = lastError ?? new KafkaTransportError('Idempotent Kafka produce delivery deadline expired');
-    this.discardIdempotentBatch(pending, deferProducerReset);
-    throw error;
-  }
-
-  private discardIdempotentBatch(pending: PendingIdempotentBatch, deferProducerReset: boolean): void {
-    this.pendingIdempotentBatches.delete(pending.key);
-    if (!deferProducerReset) {
-      this.resetIdempotentProducer();
-    }
+    throw lastError ?? new KafkaTransportError('Idempotent Kafka produce delivery deadline expired');
   }
 
   protected resetIdempotentProducer(): void {
@@ -1311,8 +1331,8 @@ export abstract class KafkaClientProducer extends KafkaClientConnection {
     if (this.state === 'closed') {
       return;
     }
-    this.abortBootstrapResolution();
     this.state = 'closed';
+    this.closeController.abort(new KafkaTransportError('Kafka client is closed'));
     if (this.metadataRefreshTimer !== undefined) {
       clearInterval(this.metadataRefreshTimer);
       this.metadataRefreshTimer = undefined;

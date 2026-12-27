@@ -95,6 +95,8 @@ export const partitionLeadershipCheckIntervalMs = 1_000;
 
 export const brokerContactTimeoutMs = 3_000;
 
+export const brokerHeartbeatRequestTimeoutMs = 1_000;
+
 export const maxPartitionLeadershipBatchSize = 100;
 
 export const estimatedPartitionChangeRecordBytes = 8 * 1024;

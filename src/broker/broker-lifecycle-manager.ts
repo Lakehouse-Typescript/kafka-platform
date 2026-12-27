@@ -21,6 +21,7 @@ import type { KafkaTLSOptions } from '../network/kafka-connection.js';
 import type { KafkaSASLOptions } from '../client/sasl.js';
 import type { KafkaBrokerListenerEndpoint } from './server.js';
 import type { KafkaRaftController } from '../raft/controller.js';
+import { brokerHeartbeatRequestTimeoutMs, brokerSessionTimeoutMs } from '../raft/controller-helpers.js';
 import { KafkaRaftPeerClient } from '../raft/peer-client.js';
 import type { KafkaLogManager } from '../storage/log-manager.js';
 import { generateKafkaUuid } from '../storage/storage-format.js';
@@ -28,7 +29,6 @@ import { generateKafkaUuid } from '../storage/storage-format.js';
 const brokerHeartbeatIntervalMs = 2_000;
 const brokerLifecycleTimeoutMs = 30_000;
 const brokerControlledShutdownTimeoutMs = 10_000;
-const brokerSessionTimeoutMs = 9_000;
 const brokerStartupDebug = debuglog('kafka:broker-startup');
 
 function isRetriableBrokerRegistrationError(errorCode: number): boolean {
@@ -260,7 +260,8 @@ export class KafkaBrokerLifecycleManager {
         const response = await new KafkaRaftPeerClient({
           endpoint,
           // Unfencing can require a metadata commit before the controller replies.
-          requestTimeoutMs: this.readyToUnfence && this.fenced && !wantFence && !wantShutDown ? 35_000 : 1_000,
+          requestTimeoutMs: this.readyToUnfence && this.fenced && !wantFence && !wantShutDown
+            ? 35_000 : brokerHeartbeatRequestTimeoutMs,
           ...(tls === undefined ? {} : { tls }),
           ...(sasl === undefined ? {} : { sasl }),
         }).brokerHeartbeat(brokerHeartbeatMaxVersion, request);

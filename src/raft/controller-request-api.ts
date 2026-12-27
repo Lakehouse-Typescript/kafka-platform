@@ -47,6 +47,10 @@ export class KafkaRaftControllerRequestApi extends KafkaRaftControllerPartitionA
           errorCode = fencedLeaderEpoch;
           return state;
         }
+        // Repeat heartbeats refresh liveness without rewriting the durable vote.
+        if (partition.leaderEpoch === state.leaderEpoch && partition.leaderId === state.leaderId) {
+          return state;
+        }
         return {
           ...state,
           leaderId: partition.leaderId,

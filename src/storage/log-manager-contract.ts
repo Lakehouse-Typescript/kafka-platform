@@ -180,7 +180,9 @@ export abstract class KafkaLogManagerContract {
   /** @internal */
   public abstract fetchMetadataLog(offset: bigint, maxBytes: number, maxFirstBatchBytes?: any): Promise<KafkaFetchedBatches>;
   /** @internal */
-  public abstract appendMetadataLogAsFollower(recordSet: Uint8Array, leaderEpoch: number): Promise<bigint>;
+  public abstract appendMetadataLogAsFollower(
+    recordSet: Uint8Array, leaderEpoch: number, isCurrent?: () => boolean,
+  ): Promise<bigint>;
   /** @internal */
   public abstract appendControllerVoterSet(voters: readonly KafkaBootstrapVoter[]): Promise<bigint>;
   /** @internal */
@@ -195,11 +197,11 @@ export abstract class KafkaLogManagerContract {
     readonly epoch: number;
   }): Promise<bigint>;
   /** @internal */
-  public abstract truncateMetadataLog(offset: bigint): Promise<void>;
+  public abstract truncateMetadataLog(offset: bigint, isCurrent?: () => boolean): Promise<void>;
   /** @internal */
   public abstract validateMetadataFetchOffsetAndEpoch(offset: bigint, epoch: number): { readonly epoch: number; readonly endOffset: bigint } | undefined;
   /** @internal */
-  public abstract setLeaderEpoch(epoch: number): void;
+  public abstract setLeaderEpoch(epoch: number, isLeader?: boolean): void;
   /** @internal */
   public abstract resetMetadataLogHighWatermark(offset: bigint): void;
   /** @internal */

@@ -97,8 +97,13 @@ export abstract class KafkaLogManagerMetadataLog extends KafkaLogManagerMetadata
     return metadataLog.fetch(offset, maxBytes, true, 0, undefined, maxFirstBatchBytes);
   }
 
-  override async appendMetadataLogAsFollower(recordSet: Uint8Array, leaderEpoch: number): Promise<bigint> {
+  override async appendMetadataLogAsFollower(
+    recordSet: Uint8Array, leaderEpoch: number, isCurrent?: () => boolean,
+  ): Promise<bigint> {
     await this.topicCreationTail;
+    if (isCurrent && !isCurrent()) {
+      return this.metadataLogEndOffset;
+    }
     const metadataLog = this.metadataLog;
     if (!metadataLog) {
       throw new KafkaProtocolError('Kafka metadata log is not open');
@@ -121,8 +126,10 @@ export abstract class KafkaLogManagerMetadataLog extends KafkaLogManagerMetadata
     }));
     validateKafkaBootstrapVoters(nextVoters);
     this.validateControllerVoterDirectories(nextVoters);
+    const epoch = this.leaderEpochValue;
     const preparation = this.topicCreationTail.then(async () => {
       this.assertOpen();
+      this.assertMetadataLeader(epoch);
       const metadataLog = this.metadataLog;
       if (!metadataLog) {
         throw new KafkaProtocolError('Kafka metadata log is not open');
@@ -168,9 +175,18 @@ export abstract class KafkaLogManagerMetadataLog extends KafkaLogManagerMetadata
     if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 0 || timeoutMs > 0x7fff_ffff) {
       throw new KafkaProtocolError('Kafka partition change timeout must be a non-negative INT32');
     }
+    // Pending ISR updates share the metadata queue during a quorum outage.
+    const deadlineMs = Date.now() + timeoutMs;
+    const epoch = this.leaderEpochValue;
     const operation = this.topicCreationTail.then(async () => {
       this.assertOpen();
-      return this.commitPartitionChangesInOrder(requests, timeoutMs);
+      if (!this.metadataLeader || this.leaderEpochValue !== epoch) {
+        return requests.map(({ topicId, partitionId }): KafkaPartitionChangeResult => {
+          const record = this.getPartitionRecord(topicId, partitionId);
+          return record ? { status: 'stale', record } : { status: 'missing' };
+        });
+      }
+      return this.commitPartitionChangesInOrder(requests, deadlineMs);
     });
     this.topicCreationTail = operation.then(() => undefined, () => undefined);
     return operation;
@@ -179,7 +195,7 @@ export abstract class KafkaLogManagerMetadataLog extends KafkaLogManagerMetadata
   /** @internal */
   private async commitPartitionChangesInOrder(
     requests: readonly KafkaPartitionChangeRequest[],
-    timeoutMs: number,
+    deadlineMs: number,
   ): Promise<readonly KafkaPartitionChangeResult[]> {
     const { results, changes } = this.preparePartitionChanges(requests);
     if (changes.length === 0) {
@@ -198,7 +214,7 @@ export abstract class KafkaLogManagerMetadataLog extends KafkaLogManagerMetadata
       this.topicMetadataEndOffsets.set(topicName, changeEndOffset);
     }
     this.notifyRecordsAppended();
-    if (!await this.waitForMetadataHighWatermark(changeEndOffset, timeoutMs)) {
+    if (!await this.waitForMetadataHighWatermark(changeEndOffset, Math.max(0, deadlineMs - Date.now()))) {
       if (reconcileLocalPartitions) {
         this.scheduleTopicReconciliationAtCommit(changeEndOffset);
       }
@@ -303,8 +319,11 @@ export abstract class KafkaLogManagerMetadataLog extends KafkaLogManagerMetadata
     return metadataLog.logEndOffset;
   }
 
-  override async truncateMetadataLog(offset: bigint): Promise<void> {
+  override async truncateMetadataLog(offset: bigint, isCurrent?: () => boolean): Promise<void> {
     await this.topicCreationTail;
+    if (isCurrent && !isCurrent()) {
+      return;
+    }
     const metadataLog = this.metadataLog;
     if (!metadataLog) {
       throw new KafkaProtocolError('Kafka metadata log is not open');
@@ -339,11 +358,12 @@ export abstract class KafkaLogManagerMetadataLog extends KafkaLogManagerMetadata
     return metadataLog.validateOffsetAndEpoch(offset, epoch);
   }
 
-  override setLeaderEpoch(epoch: number): void {
+  override setLeaderEpoch(epoch: number, isLeader = true): void {
     if (!Number.isSafeInteger(epoch) || epoch < 0 || epoch > 0x7fff_ffff) {
       throw new KafkaProtocolError('Kafka controller leader epoch must be a non-negative INT32');
     }
     this.leaderEpochValue = epoch;
+    this.metadataLeader = isLeader;
   }
 
   override resetMetadataLogHighWatermark(offset: bigint): void {

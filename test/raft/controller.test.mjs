@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { KafkaRaftController } from '../../dist/raft/controller.js';
@@ -153,6 +153,13 @@ test('a voter accepts the elected leader in its epoch without losing its earlier
     assert.equal(controller.leaderId, remote.nodeId);
     assert.equal(controller.quorumState.votedId, identity.nodeId);
     assert.equal(controller.quorumState.votedDirectoryId, identity.directoryId);
+    const persisted = await stat(controller.quorumStatePath, { bigint: true });
+    assert.deepEqual(JSON.parse(await readFile(controller.quorumStatePath, 'utf8')), controller.quorumState);
+    controller.lastLeaderContactAt = 0;
+    const repeated = decodeBeginQuorumEpochResponse(await controller.handleBeginQuorumEpochRequest(request));
+    assert.equal(repeated.topics[0]?.partitions[0]?.errorCode, 0);
+    assert.ok(controller.lastLeaderContactAt > 0);
+    assert.equal((await stat(controller.quorumStatePath, { bigint: true })).ino, persisted.ino);
     const conflict = decodeBeginQuorumEpochResponse(await controller.handleBeginQuorumEpochRequest({
       ...request,
       topics: [{
@@ -350,6 +357,31 @@ test('a heartbeat response received after leadership changes cannot refresh vote
     if (voters) {Object.defineProperty(controller, 'currentVoters', voters);}
     else {delete controller.currentVoters;}
   }
+});
+
+test('final fencing heartbeats share their commit budget with time in the controller queue', async (t) => {
+  const { logManager, controller } = await createFixture(t);
+  const registration = { brokerId: 1, brokerEpoch: 7n, fenced: false, inControlledShutdown: false };
+  t.mock.method(logManager, 'getBrokerRegistration', () => registration);
+  t.mock.method(logManager, 'getBrokerRegistrationRecordOffset', () => 0n);
+  const append = t.mock.method(logManager, 'appendBrokerRegistrationChangeRecord', async () => {
+    throw new Error('quorum unavailable');
+  });
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const heartbeat = (wantShutDown) => controller.handleBrokerHeartbeatRequest(2,
+    encodeBrokerHeartbeatRequest(2, {
+      brokerId: 1, brokerEpoch: 7n, currentMetadataOffset: 0n, wantFence: true, wantShutDown,
+      offlineLogDirs: [], cordonedLogDirs: null,
+    }), true);
+  const first = heartbeat(true);
+  now += 750;
+  const failure = decodeBrokerHeartbeatResponse(await first);
+  assert.equal(failure.errorCode, 7);
+  assert.equal(failure.shouldShutDown, false);
+  assert.equal(append.mock.calls[0].arguments[1], 250);
+  await heartbeat(false);
+  assert.equal(append.mock.calls[1].arguments[1], 30_000);
 });
 
 test('controlled shutdown waits for active brokers to apply the metadata offset', async (t) => {
@@ -1536,6 +1568,81 @@ test('Raft controller election returns cleanly when preconditions or quorum vote
   }
 });
 
+test('queued partition changes cannot write under a later controller epoch', async (t) => {
+  const { controller, logManager } = await createFixture(t);
+  const topicId = logManager.getTopicId('orders');
+  const current = logManager.getPartitionRecord(topicId, 0);
+  const before = logManager.metadataLogEndOffset;
+  const queue = Promise.withResolvers();
+  logManager.topicCreationTail = queue.promise;
+  const request = {
+    topicId, partitionId: 0, expectedLeaderEpoch: current.leaderEpoch,
+    expectedPartitionEpoch: current.partitionEpoch, leaderRecoveryState: 1,
+  };
+  const waiting = logManager.commitPartitionChange(request);
+  try {
+    await controller.updateQuorumState((state) => ({ ...state, leaderId: 2, leaderEpoch: state.leaderEpoch + 1 }));
+  } finally {
+    queue.resolve();
+  }
+  assert.equal((await waiting).status, 'stale');
+  assert.equal((await logManager.commitPartitionChange(request)).status, 'stale');
+  assert.equal(logManager.metadataLogEndOffset, before);
+  assert.deepEqual(logManager.getPartitionRecord(topicId, 0), current);
+});
+
+test('a newly elected leader discards pending follower appends and truncation', async (t) => {
+  const { identity, controller, logManager } = await createFixture(t);
+  const before = logManager.metadataLogEndOffset;
+  const { records } = await logManager.fetchMetadataLog(0n, 1_000_000);
+  t.mock.method(logManager, 'isLocalSingleVoter', () => false);
+  await controller.updateQuorumState((state) => ({ ...state, leaderId: 2, leaderEpoch: state.leaderEpoch + 1 }));
+  const leader = { currentLeaderId: 2, currentLeaderEpoch: controller.epoch, highWatermark: before };
+  const queue = Promise.withResolvers();
+  logManager.topicCreationTail = queue.promise;
+  const fetch = (fields) => controller.applyLeaderMetadataFetch(
+    { ...leader, ...fields }, logManager, 2, identity.controllerEndpoint,
+  );
+  const pending = Promise.all([fetch({ records }), fetch({
+    divergingEpoch: { epoch: logManager.metadataLogLastFetchedEpoch, endOffset: before },
+  })]);
+  try {
+    await controller.updateQuorumState((state) => ({ ...state, leaderId: 1, leaderEpoch: state.leaderEpoch + 1 }));
+    await logManager.appendLeaderChangeRecord({
+      leaderId: 1, voters: [{ nodeId: 1 }], grantingVoters: [1], epoch: controller.epoch,
+    });
+  } finally {
+    queue.resolve();
+  }
+  await pending;
+  assert.equal(logManager.metadataLogEndOffset, before + 1n);
+  assert.equal(logManager.metadataLogLastFetchedEpoch, controller.epoch);
+  assert.equal(logManager.metadataLogHighWatermark, before);
+});
+
+test('a divergent metadata fetch truncates the local epoch before advancing the high watermark', async (t) => {
+  const { identity, controller, logManager } = await createFixture(t);
+  const committed = logManager.metadataLogHighWatermark;
+  t.mock.method(logManager, 'isLocalSingleVoter', () => false);
+  const append = (epoch) => logManager.appendLeaderChangeRecord({
+    leaderId: 1, voters: [{ nodeId: 1 }], grantingVoters: [1], epoch,
+  });
+  const sharedEpoch = controller.epoch + 1;
+  const sharedEnd = await append(sharedEpoch);
+  const divergentEnd = await append(sharedEpoch + 1);
+  assert.ok(committed < sharedEnd && sharedEnd < divergentEnd);
+  const leader = { currentLeaderId: 2, currentLeaderEpoch: sharedEpoch + 2, highWatermark: divergentEnd };
+  controller.quorumState = { ...controller.quorumState, leaderId: 2, leaderEpoch: leader.currentLeaderEpoch };
+  await controller.applyLeaderMetadataFetch({
+    ...leader, divergingEpoch: { epoch: sharedEpoch, endOffset: divergentEnd },
+  }, logManager, 2, identity.controllerEndpoint);
+  assert.equal(logManager.metadataLogEndOffset, sharedEnd);
+  assert.equal(logManager.metadataLogLastFetchedEpoch, sharedEpoch);
+  assert.equal(logManager.metadataLogHighWatermark, committed);
+  await controller.applyLeaderMetadataFetch(leader, logManager, 2, identity.controllerEndpoint);
+  assert.equal(logManager.metadataLogHighWatermark, sharedEnd);
+});
+
 test('Raft preserves committed metadata and bounds election epochs', async (t) => {
   const { identity, controller, logManager } = await createFixture(t);
   const highWatermark = logManager.metadataLogHighWatermark;
@@ -1886,6 +1993,28 @@ test('Raft controller maps AlterPartition commit outcomes to partition responses
     logManager.commitPartitionChange = originalCommitPartitionChange;
     controller.isReplicaMetadataActive = originalIsReplicaMetadataActive;
   }
+});
+
+test('AlterPartition rejects a batch queued before the controller was re-elected', async (t) => {
+  const { logManager, controller } = await createFixture(t);
+  const topicId = logManager.getTopicId('orders');
+  const current = logManager.getPartitionRecord(topicId, 0);
+  t.mock.method(logManager, 'getBrokerRegistration', () => ({ brokerEpoch: 5n }));
+  t.mock.method(logManager, 'getPartitionRecord', () => ({ ...current, replicas: [1, 2], isr: [1], leader: 1 }));
+  const commit = t.mock.method(logManager, 'commitPartitionChange', async () => ({ status: 'updated', record: current }));
+  const pending = controller.handleAlterPartitionRequestV2({
+    brokerId: 1, brokerEpoch: 5n,
+    topics: [{
+      topicId, partitions: [{
+        partitionIndex: 0, leaderEpoch: current.leaderEpoch, partitionEpoch: current.partitionEpoch,
+        leaderRecoveryState: 0, newIsr: [1, 2],
+      }],
+    }],
+  });
+  assert.equal(controller.pendingAlterPartitionCommits.length, 1);
+  controller.quorumState = { ...controller.quorumState, leaderEpoch: controller.epoch + 1 };
+  assert.equal(decodeAlterPartitionResponseV2(await pending).errorCode, 41);
+  assert.equal(commit.mock.callCount(), 0);
 });
 
 test('Raft controller batches concurrent AlterPartition commits', async (t) => {
@@ -3110,6 +3239,34 @@ test('Raft controller rejects stale, unauthorized, and unavailable lifecycle req
     0, wrongClusterController, false)).errorCode, 31);
   assert.equal(decodeControllerLifecycleResponse(await controller.handleControllerRegistrationRequest(
     0, new Uint8Array(), true)).errorCode, 42);
+});
+
+test('broker registration retries after a controller change or a replaced metadata record', async (t) => {
+  const { identity, logManager, controller } = await createFixture(t);
+  const request = encodeBrokerRegistrationRequest(4, {
+    brokerId: 1, clusterId, incarnationId, previousBrokerEpoch: -1n,
+    listeners: [{ name: 'PLAINTEXT', host: 'localhost', port: 9092, securityProtocol: 0 }],
+    features: kafka44FeatureCapabilities, rack: null, isMigratingZkBroker: false, logDirs: [identity.directoryId],
+  });
+  const register = async () => decodeBrokerRegistrationResponse(
+    await controller.handleBrokerRegistrationRequest(4, request, true));
+  const state = controller.quorumState;
+  const append = t.mock.method(logManager, 'appendBrokerRegistrationRecord', async () => {
+    controller.quorumState = { ...state, leaderId: 2, leaderEpoch: state.leaderEpoch + 1 };
+    return { brokerEpoch: 165n, endOffset: 166n };
+  });
+  const stale = await register();
+  assert.equal(stale.errorCode, 41);
+  assert.equal(stale.brokerEpoch, -1n);
+  assert.equal(controller.brokerLastContactAt.has(1), false);
+  controller.quorumState = state;
+  append.mock.mockImplementation(async () => ({ brokerEpoch: 165n, endOffset: 166n }));
+  assert.equal((await register()).errorCode, 7);
+  assert.equal(controller.brokerLastContactAt.has(1), false);
+  append.mock.restore();
+  const accepted = await register();
+  assert.equal(accepted.errorCode, 0);
+  assert.equal(accepted.brokerEpoch, logManager.getBrokerRegistration(1).brokerEpoch);
 });
 
 test('Raft controller validates broker registration capabilities and heartbeat state transitions', async (t) => {

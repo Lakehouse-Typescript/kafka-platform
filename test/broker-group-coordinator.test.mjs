@@ -1753,6 +1753,35 @@ test('a classic leave follows a group migrated while the request waits', async (
   assert.equal(coordinator.consumerGroups.get(groupId).members.has('modern'), true);
 });
 
+test('classic member reservations start after the first group write succeeds', async (t) => {
+  const { coordinator } = await createFixture(t);
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const request = {
+    groupId: 'slow-first-join', apiVersion: 4, memberId: '', sessionTimeoutMs: 100,
+    rebalanceTimeoutMs: 1_000, protocolType: 'consumer',
+    protocols: [{ name: 'range', metadata: encodeConsumerSubscriptionV0(['orders']) }],
+  };
+  const append = coordinator.appendClassicGroupMetadata.bind(coordinator);
+  t.mock.method(coordinator, 'appendClassicGroupMetadata', async (group, assignments) => {
+    const persisted = await append(group, assignments);
+    now += 150;
+    if (group.groupId === 'removed-during-join') {
+      coordinator.removeGroup(group, false);
+    }
+    return persisted;
+  });
+  const first = await coordinator.joinGroup(request);
+  assert.equal(first.errorCode, 79);
+  const key = JSON.stringify([request.groupId, first.memberId]);
+  assert.equal(coordinator.pendingClassicMemberIds.get(key), now + request.sessionTimeoutMs);
+  const removed = await coordinator.joinGroup({ ...request, groupId: 'removed-during-join' });
+  assert.equal(removed.errorCode, 15);
+  assert.equal(removed.memberId, '');
+  coordinator.classicGroupCoordinator.prunePendingClassicMemberIds();
+  assert.equal(coordinator.pendingClassicMemberIds.size, 0);
+});
+
 test('closing the coordinator clears pending classic member reservations', async (t) => {
   const { coordinator } = await createFixture(t);
   const request = {

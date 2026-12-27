@@ -1,5 +1,5 @@
 import { KafkaProtocolError } from '../errors.js';
-import type { KafkaClientOptions, KafkaTransactionalOffset } from '../client/kafka-client-shared.js';
+import { defaultRequestTimeoutMs, type KafkaClientOptions, type KafkaTransactionalOffset } from '../client/kafka-client-shared.js';
 import { KafkaClient } from '../client/kafka-client.js';
 import type {
   KafkaConsumerGroupMembershipOperation,
@@ -443,15 +443,7 @@ export class KafkaStreams {
       applicationServer: this.applicationServer,
       physicalTopicName: (topicName) => this.physicalTopicName(topicName),
     });
-    this.repartitionManager = new KafkaStreamsRepartitionManager(
-      this.client,
-      this.consumer,
-      this.applicationId,
-      this.repartitionTopicReplicationFactor,
-      this.repartitionTopics,
-      this.internalPhysicalTopicNames,
-      this.topology.coPartitionGroups ?? [],
-    );
+    this.repartitionManager = this.createRepartitionManager();
     this.stateRestoreConsumer = createKafkaStreamsStateRestoreConsumer(
       this.stateRestoreClient ?? this.client,
       this.stateStores.length,
@@ -488,6 +480,19 @@ export class KafkaStreams {
       },
     });
     this.clientMetrics.recordAll();
+  }
+
+  private createRepartitionManager(): KafkaStreamsRepartitionManager {
+    return new KafkaStreamsRepartitionManager(
+      this.client,
+      this.consumer,
+      this.applicationId,
+      this.repartitionTopicReplicationFactor,
+      this.repartitionTopics,
+      this.internalPhysicalTopicNames,
+      this.topology.coPartitionGroups ?? [],
+      this.clientOptions.requestTimeoutMs,
+    );
   }
 
   private createThreadRuntime(): KafkaStreamsThreadRuntime {
@@ -693,7 +698,7 @@ export class KafkaStreams {
   }
 
   async clientInstanceIds(
-    timeoutMs = this.clientOptions.requestTimeoutMs ?? 30_000,
+    timeoutMs = this.clientOptions.requestTimeoutMs ?? defaultRequestTimeoutMs,
   ): Promise<KafkaStreamsClientInstanceIds> {
     return readKafkaStreamsClientInstanceIds({
       state: this.stateValue,
@@ -1193,6 +1198,7 @@ export class KafkaStreams {
         changelogTopic,
         partitionCount: sourcePartitions.length,
         replicationFactor: this.stateChangelogReplicationFactor,
+        requestTimeoutMs: this.clientOptions.requestTimeoutMs ?? defaultRequestTimeoutMs,
         signal,
         ...(stateStore.logConfig === undefined ? {} : { logConfig: stateStore.logConfig }),
       });

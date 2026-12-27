@@ -9,7 +9,7 @@ import { controllerRegistrationMaxVersion, decodeControllerRegistrationRequest, 
 import { brokerHeartbeatMaxVersion, brokerRegistrationMaxVersion, decodeBrokerHeartbeatRequest, decodeBrokerRegistrationRequest, decodeUnregisterBrokerRequest, encodeBrokerHeartbeatResponse, encodeBrokerRegistrationResponse, encodeUnregisterBrokerResponse, type KafkaBrokerHeartbeatRequest, unregisterBrokerMaxVersion } from '../protocol/broker-lifecycle.js';
 import { decodeAllocateProducerIdsRequest, encodeAllocateProducerIdsResponse } from '../protocol/producer-id.js';
 import { assignReplicasToDirsMaxVersion, decodeAssignReplicasToDirsRequest, encodeAssignReplicasToDirsResponse, type KafkaAssignReplicasToDirsResponse } from '../protocol/assign-replicas-to-dirs.js';
-import { noDirectoryId, directoryAssignmentMetadataVersion, brokerSessionTimeoutMs, supportedRegistrationFeatureLevels, metadataCommitResultErrorCode, brokerHeartbeatChangeFields } from './controller-helpers.js';
+import { noDirectoryId, directoryAssignmentMetadataVersion, brokerHeartbeatRequestTimeoutMs, brokerSessionTimeoutMs, supportedRegistrationFeatureLevels, metadataCommitResultErrorCode, brokerHeartbeatChangeFields } from './controller-helpers.js';
 import { KafkaRaftControllerState } from './controller-state.js';
 import { decodeRemoteLogMetadataRequest, encodeRemoteLogMetadataResponse } from '../protocol/remote-log-metadata.js';
 
@@ -263,21 +263,35 @@ export class KafkaRaftControllerBrokerApi extends KafkaRaftControllerState {
           logDirs: request.logDirs,
           cordonedLogDirs: null,
         };
-        try {
-          const appended = await logManager.appendBrokerRegistrationRecord(record, 30_000, !sameIncarnation);
-          this.brokerLastContactAt.set(request.brokerId, Date.now());
-          this.brokerMetadataOffsets.set(request.brokerId, 0n);
-          this.brokerControlledShutdownOffsets.delete(request.brokerId);
-          return encodeBrokerRegistrationResponse({
-            throttleTimeMs: 0,
-            errorCode: 0,
-            brokerEpoch: appended.brokerEpoch,
-          });
-        } catch {
-          return failure(requestTimedOut);
-        }
+        return this.commitBrokerRegistration(logManager, record, !sameIncarnation, failure);
       });
     }
+
+  private async commitBrokerRegistration(
+    logManager: KafkaLogManager,
+    record: KafkaBrokerRegistrationRecord,
+    assignBrokerEpoch: boolean,
+    failure: (errorCode: number) => Uint8Array,
+  ): Promise<Uint8Array> {
+    const leaderEpoch = this.epoch;
+    let brokerEpoch: bigint;
+    try {
+      ({ brokerEpoch } = await logManager.appendBrokerRegistrationRecord(record, 30_000, assignBrokerEpoch));
+    } catch {
+      return failure(requestTimedOut);
+    }
+    if (!this.isLeader || this.epoch !== leaderEpoch) {
+      return failure(notController);
+    }
+    const committed = logManager.getBrokerRegistration(record.brokerId);
+    if (committed?.brokerEpoch !== brokerEpoch || committed.incarnationId !== record.incarnationId) {
+      return failure(requestTimedOut);
+    }
+    this.brokerLastContactAt.set(record.brokerId, Date.now());
+    this.brokerMetadataOffsets.set(record.brokerId, 0n);
+    this.brokerControlledShutdownOffsets.delete(record.brokerId);
+    return encodeBrokerRegistrationResponse({ throttleTimeMs: 0, errorCode: 0, brokerEpoch });
+  }
 
   async handleAssignReplicasToDirsRequest(
       apiVersion: number,
@@ -549,6 +563,9 @@ export class KafkaRaftControllerBrokerApi extends KafkaRaftControllerState {
         throw new KafkaProtocolError(`BrokerHeartbeat API version ${apiVersion} is not supported`);
       }
       const request = decodeBrokerHeartbeatRequest(apiVersion, body);
+      // Final heartbeats can queue behind one another as the quorum shuts down.
+      const fenceDeadlineMs = request.wantShutDown && request.wantFence
+        ? Date.now() + brokerHeartbeatRequestTimeoutMs : undefined;
       const failure = (errorCode: number): Uint8Array => encodeBrokerHeartbeatResponse({
         throttleTimeMs: 0,
         errorCode,
@@ -575,7 +592,8 @@ export class KafkaRaftControllerBrokerApi extends KafkaRaftControllerState {
         if (registrationOffset === undefined) {
           return failure(staleBrokerEpoch);
         }
-        return this.applyBrokerHeartbeatRequest(request, registration, registrationOffset, logManager, failure);
+        const commitTimeoutMs = fenceDeadlineMs === undefined ? 30_000 : Math.max(0, fenceDeadlineMs - Date.now());
+        return this.applyBrokerHeartbeatRequest(request, registration, registrationOffset, logManager, failure, commitTimeoutMs);
       });
     }
 
@@ -585,6 +603,7 @@ export class KafkaRaftControllerBrokerApi extends KafkaRaftControllerState {
     registrationOffset: bigint,
     logManager: KafkaLogManager,
     failure: (errorCode: number) => Uint8Array,
+    commitTimeoutMs: number,
   ): Promise<Uint8Array> {
     this.brokerLastContactAt.set(request.brokerId, Date.now());
     this.brokerMetadataOffsets.set(request.brokerId, request.currentMetadataOffset);
@@ -592,9 +611,13 @@ export class KafkaRaftControllerBrokerApi extends KafkaRaftControllerState {
     const hasLeaderships = request.wantShutDown && logManager.getCommittedPartitionRecords().some((partition) =>
       partition.leader === request.brokerId);
     const change = this.brokerHeartbeatRegistrationChange(request, registration, isCaughtUp, hasLeaderships);
-    const changeEndOffset = await this.appendBrokerHeartbeatRegistrationChange(change, logManager);
-    if (changeEndOffset === null) {
-      return failure(requestTimedOut);
+    let changeEndOffset: bigint | undefined;
+    if (change.fenced !== undefined || change.inControlledShutdown !== undefined) {
+      try {
+        changeEndOffset = await logManager.appendBrokerRegistrationChangeRecord(change, commitTimeoutMs);
+      } catch {
+        return failure(requestTimedOut);
+      }
     }
     if (change.inControlledShutdown === 1 && changeEndOffset !== undefined) {
       this.brokerControlledShutdownOffsets.set(request.brokerId, changeEndOffset);
@@ -641,20 +664,6 @@ export class KafkaRaftControllerBrokerApi extends KafkaRaftControllerState {
         request.wantFence || immediateShutdown,
       ),
     };
-  }
-
-  private async appendBrokerHeartbeatRegistrationChange(
-    change: KafkaBrokerRegistrationChangeRecord,
-    logManager: KafkaLogManager,
-  ): Promise<bigint | null | undefined> {
-    if (change.fenced === undefined && change.inControlledShutdown === undefined) {
-      return undefined;
-    }
-    try {
-      return await logManager.appendBrokerRegistrationChangeRecord(change, 30_000);
-    } catch {
-      return null;
-    }
   }
 
   private updateControlledShutdownOffset(brokerId: number, metadataOffset: bigint): void {

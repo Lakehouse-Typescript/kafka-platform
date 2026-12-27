@@ -1,7 +1,8 @@
 import { KafkaProtocolError } from '../errors.js';
 import type { KafkaClient } from '../client/kafka-client.js';
 import { kafkaConfigResourceTypes } from '../protocol/config-resources.js';
-import { topicAlreadyExists } from '../protocol/error-codes.js';
+import { defaultRequestTimeoutMs } from '../client/kafka-client-shared.js';
+import { ensureKafkaStreamsInternalTopic } from './streams-internal-topic.js';
 import type { KafkaStreamsRepartitionTopic } from './streams-types.js';
 import { compileKafkaStreamsTopicPattern } from './streams-pattern.js';
 
@@ -53,6 +54,7 @@ export class KafkaStreamsRepartitionManager {
     private readonly topics: readonly KafkaStreamsRepartitionTopic[],
     private readonly internalSourceTopics: ReadonlySet<string>,
     private readonly coPartitionGroups: readonly (readonly string[])[],
+    private readonly requestTimeoutMs = defaultRequestTimeoutMs,
   ) {}
 
   async prepare(
@@ -195,42 +197,23 @@ export class KafkaStreamsRepartitionManager {
     return repartitionTopic.numberOfPartitions ?? alignedPartitionCount ?? Math.max(1, ...sourcePartitionCounts);
   }
 
-  private async ensureTopic(
-    topicName: string,
-    requiredPartitions: number,
-    signal: AbortSignal,
-  ): Promise<number> {
-    const lookupOptions = { signal, allowAutoTopicCreation: false };
-    let partitions = await this.consumer.partitionsFor(topicName, lookupOptions);
-    if (partitions.length === 0) {
-      const created = await this.client.admin.topics.createTopics({
-        topics: [{
-          name: topicName,
-          numPartitions: requiredPartitions,
-          replicationFactor: this.replicationFactor,
-          configs: [
-            { name: 'cleanup.policy', value: 'delete' },
-            { name: 'retention.ms', value: '-1' },
-          ],
-        }],
-      });
-      const result = created.topics.find((topic) => topic.name === topicName);
-      if (result === undefined || (result.errorCode !== 0 && result.errorCode !== topicAlreadyExists)) {
-        throw new KafkaProtocolError(
-          `Kafka Streams could not create repartition topic ${topicName}: ${result?.errorMessage ??
-            `Kafka error ${result?.errorCode ?? 'unknown'}`}`,
-        );
-      }
-      partitions = await this.consumer.partitionsFor(topicName, lookupOptions);
-    }
-    if (partitions.length !== requiredPartitions) {
-      throw new KafkaProtocolError(
-        `Kafka Streams internal topic ${topicName} has invalid partitions: expected ${requiredPartitions}; ` +
-          `actual ${partitions.length}. Run kafka-streams-application-reset and restart the application ` +
-          'to rebuild its internal topics.',
-      );
-    }
-    return partitions.length;
+  private ensureTopic(topicName: string, requiredPartitions: number, signal: AbortSignal): Promise<number> {
+    return ensureKafkaStreamsInternalTopic({
+      client: this.client,
+      consumer: this.consumer,
+      signal,
+      kind: 'repartition',
+      requestTimeoutMs: this.requestTimeoutMs,
+      topic: {
+        name: topicName,
+        numPartitions: requiredPartitions,
+        replicationFactor: this.replicationFactor,
+        configs: [
+          { name: 'cleanup.policy', value: 'delete' },
+          { name: 'retention.ms', value: '-1' },
+        ],
+      },
+    });
   }
 
   private async assertTopicConfig(topicName: string): Promise<void> {

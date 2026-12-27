@@ -206,6 +206,17 @@ metadata. Configure controlled shutdown in the properties file,
 with `KAFKA_CONTROLLED_SHUTDOWN_ENABLE`, or with
 `--controlled-shutdown-enable`; `--no-controlled-shutdown-enable` disables
 controlled leadership transfer.
+
+The broker finishes shutdown by asking the controller to fence it. The
+controller gives this final heartbeat a one-second budget for quorum
+confirmation. Broker registration and partition changes count time spent
+in the metadata queue toward their commit timeouts.
+
+After an election, brokers retry registration with the active controller.
+The controller confirms the committed broker epoch and incarnation before
+returning success. Followers use the last shared leader epoch to reconcile
+their metadata logs and verify the retained records on the next fetch.
+
 Follower replication uses Kafka's Fetch limits and timing defaults:
 `replica.fetch.max.bytes` is 1 MiB per partition,
 `replica.fetch.response.max.bytes` is 10 MiB per response,
@@ -574,6 +585,10 @@ cluster.
 
 Classic consumer groups default to 2,147,483,647 members. Tune that limit with
 `--group-classic-max-size` or `KAFKA_GROUP_CLASSIC_MAX_SIZE`.
+
+For a new classic group, the coordinator saves the group before reserving
+the first dynamic member ID. The joining consumer then has its full session
+timeout to return with that ID.
 
 The classic consumer group initial rebalance delay lets more members join before
 the first assignment. It defaults to 3 seconds; set

@@ -1,6 +1,8 @@
 import { type KafkaAclHistoryEntry, KafkaAppendSyncCoordinator, type KafkaBootstrapVoter, type KafkaBrokerRegistrationHistoryEntry, type KafkaBrokerRegistrationRecord, type KafkaClientMetricsConfigHistoryEntry, type KafkaClientQuotaHistoryEntry, type KafkaClientQuotaRecord, type KafkaControllerRegistrationHistoryEntry, type KafkaDelegationTokenHistoryEntry, type KafkaDirectoryMoveWorker, type KafkaDynamicConfigHistoryEntry, type KafkaFeatureLevelHistoryEntry, type KafkaLocalDirectoryAssignment, type KafkaPartitionLog, type KafkaPartitionRecord, type KafkaPendingDirectoryMove, type KafkaScramCredentialHistoryEntry, KafkaTopicPartitionMetadataHistory, kafka44SnapshotFeatureLevels, type KafkaLogManagerOptions, type KafkaStorageIdentity, type KafkaStorageDirectoryIdentity } from './log-manager-internal.js';
 import { KafkaLogManagerContract } from './log-manager-contract.js';
 import type { KafkaRemoteLogSegmentMetadata } from './remote-log-metadata.js';
+import { KafkaBrokerError } from '../errors.js';
+import { notController } from '../protocol/error-codes.js';
 
 export abstract class KafkaLogManagerState extends KafkaLogManagerContract {
   /** @internal */
@@ -107,6 +109,14 @@ export abstract class KafkaLogManagerState extends KafkaLogManagerContract {
   protected topicMetadataRevisionValue = 0n;
   /** @internal */
   protected leaderEpochValue = 0;
+  /** @internal */
+  protected metadataLeader = true;
+  /** @internal */
+  protected assertMetadataLeader(epoch = this.leaderEpochValue): void {
+    if (!this.metadataLeader || epoch !== this.leaderEpochValue) {
+      throw new KafkaBrokerError(notController, 'Kafka metadata leadership changed before the append');
+    }
+  }
   /** @internal */
   protected metadataLogHighWatermarkValue = 0n;
   /** @internal */

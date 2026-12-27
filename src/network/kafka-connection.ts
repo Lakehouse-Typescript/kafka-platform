@@ -33,6 +33,7 @@ export interface KafkaRequestOptions {
   readonly responseHeaderVersion: ResponseHeaderVersion;
   readonly minimumTimeoutMs?: number;
   readonly timeoutMs?: number;
+  readonly deliveryDeadlineMs?: number;
   readonly signal?: AbortSignal;
 }
 
@@ -435,13 +436,18 @@ export class KafkaConnection {
   }
 
   private encodeRequestFrame(options: KafkaRequestOptions, correlationId: number): Uint8Array {
-    return encodeRequestFrame({
+    const frame = encodeRequestFrame({
       apiKey: options.apiKey,
       apiVersion: options.apiVersion,
       correlationId,
       clientId: this.options.clientId,
       headerVersion: options.requestHeaderVersion,
     }, options.body, this.options.maxFrameBytes);
+    // Re-authentication and frame encoding can finish before a due timer runs.
+    if (options.deliveryDeadlineMs !== undefined && Date.now() >= options.deliveryDeadlineMs) {
+      throw new KafkaTransportError('Kafka request delivery deadline expired');
+    }
+    return frame;
   }
 
   private clearConnectTimer(): void {

@@ -5,7 +5,7 @@ import { decodeAddOffsetsToTxnResponse, decodeAddPartitionsToTxnResponse, decode
 import { decodeInitProducerIdResponse, encodeInitProducerIdRequest, initProducerIdApiKey, initProducerIdApiMaxVersion, initProducerIdApiMinVersion } from '../protocol/producer-id.js';
 import { decodeFindCoordinatorResponseV1, encodeFindCoordinatorRequestV1, findCoordinatorApiKey, type KafkaCoordinator } from '../protocol/consumer.js';
 import { type KafkaResponse } from '../network/kafka-connection.js';
-import { emptyTransactionDescription, groupTransactionalOffsetTopics, isKafkaCoordinatorError, minimumTxnOffsetCommitVersion, throwOnTransactionalOffsetError, validateTransactionalGroupMetadata, waitForKafkaCoordinatorRetry } from './kafka-client-shared.js';
+import { emptyTransactionDescription, groupTransactionalOffsetTopics, isKafkaCoordinatorError, minimumTxnOffsetCommitVersion, throwOnTransactionalOffsetError, validateTransactionalGroupMetadata } from './kafka-client-shared.js';
 import type { KafkaDescribeTransactionsOptions, KafkaTransactionalGroupMetadata, KafkaTransactionalOffset } from './kafka-client-shared.js';
 import type { KafkaAbortAdminTransactionOptions } from './kafka-client-public-types.js';
 import { KafkaClientAdmin } from './kafka-client-admin.js';
@@ -419,14 +419,15 @@ export abstract class KafkaClientTransactions extends KafkaClientAdmin {
 
   protected async findBootstrapGroupCoordinator(
     groupId: string,
-    timeoutMs = this.requestTimeoutMs,
+    deliveryDeadlineMs = Date.now() + this.requestTimeoutMs,
+    previousFailure?: Error,
   ): Promise<KafkaCoordinator> {
-    const response = await this.requestBootstrapBroker(
+    const response = await this.withProducerDeadline(deliveryDeadlineMs, (options) => this.requestBootstrapBroker(
       findCoordinatorApiKey,
       { minimum: 1, maximum: 1 },
       encodeFindCoordinatorRequestV1(groupId, 0),
-      { connectionRole: 'producer', timeoutMs },
-    );
+      options,
+    ), previousFailure);
     const result = decodeFindCoordinatorResponseV1(response.body);
     throwOnTransactionalOffsetError(result.errorCode, 'Kafka group coordinator lookup failed');
     return result.coordinator;
@@ -486,21 +487,9 @@ export abstract class KafkaClientTransactions extends KafkaClientAdmin {
   ): Promise<void> {
     let lastRetryableError: Error | undefined;
     for (let attempt = 0; Date.now() < deliveryDeadlineMs; attempt += 1) {
-      const remainingTimeoutMs = Math.max(1, Math.floor(deliveryDeadlineMs - Date.now()));
       try {
-        const coordinator = await this.findBootstrapGroupCoordinator(
-          groupId,
-          Math.min(this.requestTimeoutMs, remainingTimeoutMs),
-        );
+        const coordinator = await this.findBootstrapGroupCoordinator(groupId, deliveryDeadlineMs, lastRetryableError);
         const topicNamesById = new Map<string, string>();
-        const client = this;
-        const requestOptions = {
-          connectionRole: 'producer' as const,
-          connectionTimeoutMs: Math.min(this.connectionTimeoutMs, remainingTimeoutMs),
-          get timeoutMs() {
-            return Math.max(1, Math.min(client.requestTimeoutMs, deliveryDeadlineMs - Date.now()));
-          },
-        };
         const encodeRequestForVersion = async (requestApiVersion: number): Promise<Uint8Array> => {
           const convertedTopics = await this.transactionOffsetCommitTopics(
             topics,
@@ -527,35 +516,22 @@ export abstract class KafkaClientTransactions extends KafkaClientAdmin {
             topics: convertedTopics.topics,
           });
         };
-        let response: KafkaResponse;
-        let apiVersion: number;
+        const commit = (maximum: number) => this.withProducerDeadline(deliveryDeadlineMs, (options) =>
+          this.requestBrokerWithVersion(
+            coordinator, txnOffsetCommitApiKey, { minimum: minimumVersion, maximum }, encodeRequestForVersion, options,
+          ));
+        let result;
         try {
-          const result = await this.requestBrokerWithVersion(
-            coordinator,
-            txnOffsetCommitApiKey,
-            { minimum: minimumVersion, maximum: maximumVersion },
-            encodeRequestForVersion,
-            requestOptions,
-          );
-          response = result.response;
-          apiVersion = result.apiVersion;
+          result = await commit(maximumVersion);
         } catch (cause) {
           if (!(cause instanceof KafkaTxnOffsetCommitTopicIdUnavailableError) ||
             maximumVersion < 6 || minimumVersion > 5) {
             throw cause;
           }
           topicNamesById.clear();
-          const result = await this.requestBrokerWithVersion(
-            coordinator,
-            txnOffsetCommitApiKey,
-            { minimum: minimumVersion, maximum: Math.min(maximumVersion, 5) },
-            encodeRequestForVersion,
-            requestOptions,
-          );
-          response = result.response;
-          apiVersion = result.apiVersion;
+          result = await commit(5);
         }
-        this.throwOnTransactionalOffsetCommitErrors(apiVersion, response.body, topics, topicNamesById);
+        this.throwOnTransactionalOffsetCommitErrors(result.apiVersion, result.response.body, topics, topicNamesById);
         return;
       } catch (cause) {
         if (!this.isRetryableCoordinatorFailure(cause)) {
@@ -777,7 +753,7 @@ export abstract class KafkaClientTransactions extends KafkaClientAdmin {
   protected async lookupTransactionCoordinator(
     transactionalId: string | undefined,
     forceRefresh = false,
-    timeoutMs = this.requestTimeoutMs,
+    deliveryDeadlineMs = Date.now() + this.requestTimeoutMs,
   ): Promise<KafkaCoordinator> {
     const canUseCache = transactionalId !== undefined && transactionalId === this.transactionalId;
     if (forceRefresh && canUseCache) {
@@ -789,12 +765,12 @@ export abstract class KafkaClientTransactions extends KafkaClientAdmin {
     if (transactionalId === undefined) {
       throw new KafkaProtocolError('Configure transactionalId to use Kafka transactions');
     }
-    const response = await this.requestBootstrapBroker(
+    const response = await this.withProducerDeadline(deliveryDeadlineMs, (options) => this.requestBootstrapBroker(
       findCoordinatorApiKey,
       { minimum: 1, maximum: 1 },
       encodeFindCoordinatorRequestV1(transactionalId, 1),
-      { connectionRole: 'producer', timeoutMs },
-    );
+      options,
+    ));
     const result = decodeFindCoordinatorResponseV1(response.body);
     if (result.errorCode !== 0) {
       const errorName = brokerErrorNames.get(result.errorCode) ?? `Kafka error ${result.errorCode}`;
@@ -817,14 +793,9 @@ export abstract class KafkaClientTransactions extends KafkaClientAdmin {
   ): Promise<{ readonly response: KafkaResponse; readonly apiVersion: number }> {
     let lastRetryableError: Error | undefined;
     for (let attempt = 0; Date.now() < deliveryDeadlineMs; attempt += 1) {
-      const remainingTimeoutMs = Math.max(1, Math.floor(deliveryDeadlineMs - Date.now()));
       let coordinator: KafkaCoordinator;
       try {
-        coordinator = await this.lookupTransactionCoordinator(
-          transactionalId,
-          false,
-          Math.min(this.requestTimeoutMs, remainingTimeoutMs),
-        );
+        coordinator = await this.lookupTransactionCoordinator(transactionalId, false, deliveryDeadlineMs);
       } catch (cause) {
         if (!this.isRetryableCoordinatorFailure(cause)) {
           throw cause;
@@ -836,16 +807,8 @@ export abstract class KafkaClientTransactions extends KafkaClientAdmin {
       let response: KafkaResponse;
       let apiVersion: number;
       try {
-        const result = await this.requestBrokerWithVersion(
-          coordinator,
-          apiKey,
-          supportedVersions,
-          bodyForVersion,
-          {
-            connectionRole: 'producer',
-            timeoutMs: Math.min(this.requestTimeoutMs, remainingTimeoutMs),
-          },
-        );
+        const result = await this.withProducerDeadline(deliveryDeadlineMs, (options) =>
+          this.requestBrokerWithVersion(coordinator, apiKey, supportedVersions, bodyForVersion, options));
         response = result.response;
         apiVersion = result.apiVersion;
       } catch (cause) {
@@ -870,10 +833,6 @@ export abstract class KafkaClientTransactions extends KafkaClientAdmin {
       await this.waitForCoordinatorRetry(attempt, deliveryDeadlineMs);
     }
     throw lastRetryableError ?? new KafkaTransportError('Kafka transaction coordinator delivery deadline expired');
-  }
-
-  protected async waitForCoordinatorRetry(attempt: number, deliveryDeadlineMs: number): Promise<void> {
-    await waitForKafkaCoordinatorRetry(attempt, deliveryDeadlineMs);
   }
 
   protected isCoordinatorError(errorCode: number): boolean {
