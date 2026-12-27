@@ -102,7 +102,7 @@ interface RetainedCompactionRecord {
 
 const maximumRecordsPerBatch = 1_000_000;
 const maximumDecompressedRecordBatchBytes = maxKafkaDecompressedMessageBytes;
-const textDecoder = new TextDecoder('utf-8', { fatal: true });
+const textDecoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
 type PayloadMode = 'copy' | 'borrow' | 'skip';
 

@@ -7,7 +7,9 @@ export interface KafkaStreamsSerde<Value> {
 }
 
 const textEncoder = new TextEncoder();
-const textDecoder = new TextDecoder('utf-8', { fatal: true });
+const stringDecoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+
+const jsonDecoder = new TextDecoder('utf-8', { fatal: true });
 
 export const kafkaStreamsBytesSerde: KafkaStreamsSerde<Uint8Array> = Object.freeze({
   serialize(value: Uint8Array | null) {
@@ -35,7 +37,7 @@ export const kafkaStreamsStringSerde: KafkaStreamsSerde<string> = Object.freeze(
     return textEncoder.encode(value);
   },
   deserialize(value: Uint8Array | null) {
-    return value === null ? null : textDecoder.decode(value);
+    return value === null ? null : stringDecoder.decode(value);
   },
 });
 
@@ -78,7 +80,7 @@ export function kafkaStreamsJsonSerde<Value>(): KafkaStreamsSerde<Value> {
       return textEncoder.encode(encoded);
     },
     deserialize(value) {
-      return value === null ? null : JSON.parse(textDecoder.decode(value)) as Value;
+      return value === null ? null : JSON.parse(jsonDecoder.decode(value)) as Value;
     },
   };
 }

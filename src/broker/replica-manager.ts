@@ -445,11 +445,13 @@ export class KafkaReplicaManager {
   }
 
   private replicaIdleWaitMs(retryAfter: ReadonlyMap<string, number>, now: number): number {
-    const retryDeadlines = [...retryAfter.values()].filter((deadline) => deadline > now);
-    if (retryDeadlines.length === 0) {
-      return reconcileIntervalMs;
+    let waitMs = reconcileIntervalMs;
+    for (const deadline of retryAfter.values()) {
+      if (deadline > now) {
+        waitMs = Math.min(waitMs, deadline - now);
+      }
     }
-    return Math.max(1, Math.min(reconcileIntervalMs, Math.min(...retryDeadlines) - now));
+    return Math.max(1, waitMs);
   }
 
   private selectReplicaTargets(

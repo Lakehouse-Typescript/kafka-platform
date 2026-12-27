@@ -61,12 +61,13 @@ try {
     });
     await consumer.subscribe(['orders']);
     for (;;) {
-      const [record] = await consumer.poll();
-      if (record) {
-        console.log(Buffer.from(record.value ?? []).toString('utf8'));
-        await consumer.commit();
-        break;
+      const records = await consumer.poll();
+      if (records.length === 0) continue;
+      for (const record of records) {
+        console.log(record.value === null ? null : Buffer.from(record.value).toString('utf8'));
       }
+      await consumer.commit();
+      break;
     }
   } finally {
     await consumer.close().finally(() => kafka.disconnectAsync());
@@ -147,6 +148,11 @@ try {
 
 To stop the broker, press Ctrl+C. Run `docker compose down` to stop it and keep
 its data. Add `--volumes` to remove the data too.
+
+A poll may return several records. The example processes the entire first
+nonempty batch before committing, so the saved offsets cover exactly the
+records it handled. A null value represents a tombstone and an empty byte
+array prints as an empty string.
 
 ## Package imports
 

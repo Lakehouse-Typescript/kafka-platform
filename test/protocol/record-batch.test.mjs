@@ -606,3 +606,10 @@ test('Record batch framing, checksums, metadata, and record encodings reject mal
 
   assert.throws(() => decodeRecordSetWithPosition(Uint8Array.of(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 50)), /invalid length/);
 });
+
+test('distinguishes header names that differ by a leading U+FEFF', () => {
+  const keys = ['id', '\uFEFFid'];
+  const headers = keys.map(key => ({ key, value: null }));
+  const batch = encodeRecordBatch([{ value: 'hello', headers }], 1024, { baseTimestamp: 1 });
+  assert.deepEqual(decodeRecordSet(batch)[0].headers.map(header => header.key), keys);
+});

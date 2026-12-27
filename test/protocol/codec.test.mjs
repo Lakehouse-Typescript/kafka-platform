@@ -252,3 +252,12 @@ test('decoder rejects malformed variable fields and respects collection limits',
   assert.throws(() => new KafkaDecoder(unsortedFields).readTaggedFields(), /strictly increasing tags/u);
   assert.throws(() => new KafkaDecoder(Uint8Array.of(1)).expectEnd(), /unread bytes/u);
 });
+
+test('keeps a leading U+FEFF in ordinary and compact strings', () => {
+  const value = '\uFEFForders';
+  const input = new KafkaDecoder(new KafkaEncoder()
+    .writeString(value).writeCompactString(value).toUint8Array());
+  assert.equal(input.readString(), value);
+  assert.equal(input.readCompactString(), value);
+  input.expectEnd();
+});

@@ -30,7 +30,7 @@ export const kafkaStreamsClassicAssignorName =
 const classicAssignmentProtocolVersion = 11;
 const latestOffset = -1n;
 const unknownOffsetSum = -3n;
-const decoder = new TextDecoder();
+const decoder = new TextDecoder('utf-8', { ignoreBOM: true });
 const utf8Encoder = new TextEncoder();
 
 interface KafkaStreamsClassicSubscription {

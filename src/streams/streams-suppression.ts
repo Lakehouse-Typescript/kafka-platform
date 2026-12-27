@@ -10,7 +10,7 @@ import type {
 import type { KafkaStreamsSerde } from './serde.js';
 
 const encoder = new TextEncoder();
-const decoder = new TextDecoder('utf-8', { fatal: true });
+const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 const maximumInt32 = 0x7fff_ffff;
 const minimumInt64 = -(1n << 63n);
 const maximumInt64 = (1n << 63n) - 1n;

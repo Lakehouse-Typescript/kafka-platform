@@ -34,7 +34,7 @@ test('windowed key serde round trips all window types and rejects malformed byte
   assert.equal(serde.serialize(null), null);
   assert.equal(serde.deserialize(null), null);
   for (const type of ['time', 'session', 'sliding']) {
-    const key = { key: 'order', window: { type, start: -2n, end: 15n } };
+    const key = { key: '\uFEFForder', window: { type, start: -2n, end: 15n } };
     const bytes = serde.serialize(key);
     const padded = new Uint8Array(bytes.length + 4);
     padded.set(bytes, 2);

@@ -15,7 +15,7 @@ const maxDefaultCollectionLength = 1_000_000;
 const maxTaggedFieldCount = 10_000;
 
 const encoder = new TextEncoder();
-const decoder = new TextDecoder('utf-8', { fatal: true });
+const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
 function assertInteger(value: number, minimum: number, maximum: number, label: string): void {
   if (!Number.isInteger(value) || value < minimum || value > maximum) {
