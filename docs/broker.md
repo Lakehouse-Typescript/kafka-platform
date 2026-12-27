@@ -164,7 +164,7 @@ Set `message.max.bytes` dynamically with the broker config resource. An empty
 resource name sets the cluster default; a broker ID sets that broker's value.
 Topics without a `max.message.bytes` override inherit the effective broker
 value. `log.segment.bytes` and `log.roll.ms` support the same dynamic scope and
-update existing topics that do not set `segment.bytes` or `segment.ms`. Log
+update existing topics that inherit `segment.bytes` or `segment.ms`. Log
 retention, local retention, and remote-copy lag defaults are dynamic as well;
 committed updates refresh topics without matching topic-level overrides.
 `log.roll.jitter.ms` also supplies a dynamic broker default for topics without
@@ -454,7 +454,7 @@ to display the metadata version required by that feature level.
 | Simultaneous connections | 10,000 total and 1,000 per IP | `--max-connections`, `--max-connections-per-ip` |
 | Idle connection timeout | 10 minutes | `--connections-max-idle-ms` (0 disables) |
 | Maximum SASL session lifetime | Disabled | `--connections-max-reauth-ms` (`KAFKA_CONNECTIONS_MAX_REAUTH_MS`; 0 disables) |
-| Incomplete request frame deadline | 5 minutes | `--request-receive-timeout-ms` (`KAFKA_REQUEST_RECEIVE_TIMEOUT_MS`; 0 disables) |
+| Deadline to receive a complete request frame | 5 minutes | `--request-receive-timeout-ms` (`KAFKA_REQUEST_RECEIVE_TIMEOUT_MS`; 0 disables) |
 | Response write deadline | 30 seconds | `--response-write-timeout-ms` (`KAFKA_RESPONSE_WRITE_TIMEOUT_MS`; 0 disables) |
 | Idle producer ID expiration | 1 day | `--producer-id-expiration-ms` |
 | Maximum client transaction timeout | 15 minutes | `transaction.max.timeout.ms`, `--max-transaction-timeout-ms` (`KAFKA_MAX_TRANSACTION_TIMEOUT_MS`) |

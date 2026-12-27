@@ -1,12 +1,12 @@
 # Kafka Platform — Apache Kafka broker and TypeScript client
 
-Run a Kafka broker in TypeScript or connect to an Apache Kafka cluster to produce and consume records. Start one broker or a cluster, manage metadata with KRaft, and build streaming applications with joins and windows.
+Start a local Kafka broker, connect to an existing cluster, or build a streaming application with joins and windows. Use `kafka-platform` for the broker and `kafka-platform/client` for producers, consumers, and administration.
 
 [![CI](https://github.com/Lakehouse-Typescript/kafka-platform/actions/workflows/ci.yml/badge.svg)](https://github.com/Lakehouse-Typescript/kafka-platform/actions/workflows/ci.yml)
 
 Node.js 22.15.0+ · [`kafka-platform` on npm][lh-pkg] · [Ecosystem][lh-hub]
 
-[Quick start](#quickstart) · [Features](https://github.com/Lakehouse-Typescript/kafka-platform/blob/main/FEATURES.md) · [Guides](#guides) · [Development](#development) · [License](#license)
+[Quick start](#quickstart) · [Imports](#package-imports) · [Features](https://github.com/Lakehouse-Typescript/kafka-platform/blob/main/FEATURES.md) · [Guides](#guides) · [Development](#development) · [License](#license)
 
 ## Features
 
@@ -22,10 +22,16 @@ compatibility with Apache Kafka 4.0.2 and 4.4.0.
 
 ## Quickstart
 
-Use Node.js 22.15 or later. Run `npm install kafka-platform`, save the
-following as `example.mjs`, and run `node example.mjs`. This example starts a
-broker on a temporary loopback port, prints `Order created`, and removes its
-temporary data when it finishes. Keep port 9093 free for the controller.
+Send one order through a local broker and read it back. With Node.js 22.15
+or later, install the package in a new directory.
+
+```sh
+npm install kafka-platform
+```
+
+Save the example as `example.mjs` and run `node example.mjs`. It prints
+`Order created` and removes its temporary data on exit. The broker chooses a
+free loopback port. Keep port 9093 free for the controller.
 To run a second copy, give `formatKafkaStorage` a different
 `controllerEndpoint`, such as
 `{ name: 'CONTROLLER', host: '127.0.0.1', port: 19093 }`.

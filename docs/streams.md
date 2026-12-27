@@ -116,8 +116,8 @@ builder.stream<string, Order>('orders', {
 
 Use `split()` to route each record to the first matching branch. Branch streams
 remain regular `KafkaKStream` values, so each branch can continue through the
-same operators and sinks. `defaultBranch()` adds a destination for records that
-match no predicate; `noDefaultBranch()` returns only the predicate branches.
+same operators and sinks. `defaultBranch()` adds a destination for unmatched
+records. `noDefaultBranch()` returns only the predicate branches.
 Branch names default to their one-based position, and the default branch name
 defaults to `0`. Set `prefix` on `split()` and `name` on a branch to choose the
 keys returned by the resulting map. A branch can use `consumer` to add a sink
@@ -318,7 +318,7 @@ record timestamps and resumes from its changelog after a restart or assignment
 change. Pass `startTimeMs` before the interval to align the first callback to an
 absolute timestamp. Wall-clock callbacks run between consumer polls. During a
 punctuation, `recordMetadata()` returns `null`, and downstream callback contexts
-are nullable because the generated record has no source offset. Use
+are nullable because punctuation generates records independently of source offsets. Use
 `getGlobalStore()` for read-only access to a registered global table.
 Set `applicationConfig` on `KafkaStreams` to make application properties
 available through `appConfigs()` and `appConfigsWithPrefix()`. Processor
@@ -524,10 +524,10 @@ for (const thread of streams.metadataForLocalThreads()) {
 ~~~
 
 Add or remove threads while the instance is running. Both methods resolve to
-the Kafka thread name, or `undefined` when the instance cannot make the change.
+the Kafka thread name, or `undefined` when the thread count stays unchanged.
 Removing the last thread is supported; add another thread to resume local
-processing. `removeStreamThread(timeoutMs)` rejects if the selected thread does
-not finish within the requested time. Calls made from a processor callback
+processing. `removeStreamThread(timeoutMs)` rejects when the selected thread
+exceeds the requested timeout. Calls made from a processor callback
 return the thread name while the scale change completes after that batch.
 
 ~~~ts
@@ -651,8 +651,8 @@ with the Streams protocol, dynamic members leave and static members remain.
 Set `groupMembershipOperation: 'LEAVE_GROUP'` to explicitly leave with either
 protocol, or `'REMAIN_IN_GROUP'` to retain membership until the session timeout.
 `close(options)` returns `true` when shutdown completes; when `timeoutMs` is set,
-it returns `false` if that wait expires. Without options, `close()` waits until
-shutdown completes and returns no value. The numeric `close(timeoutMs)` overload
+it returns `false` if that wait expires. The default `close()` resolves to
+`undefined` once shutdown completes. The numeric `close(timeoutMs)` overload
 also returns whether shutdown completed within that wait.
 
 ~~~ts
@@ -859,8 +859,8 @@ const customers = builder.table<string, Customer>('customers', {
 });
 ~~~
 
-Use `filter()` and `filterNot()` to keep table rows by key and value. Updates
-that do not match produce tombstones, and source tombstones flow through when
+Use `filter()` and `filterNot()` to keep table rows by key and value. Filtered-out updates
+produce tombstones, and source tombstones flow through when
 they remove a row from the result table. `mapValues()` transforms each live
 value while retaining its key; `mapValuesWithKey()` also passes the key to its
 mapper, and table deletes remain tombstones. Each operator can set a
@@ -1202,7 +1202,7 @@ dedicated consumer. Null keys are skipped and null values delete the matching
 row. Each stream event joins against the local table value available when that
 event is processed.
 
-Global table lookups do not repartition the stream. `join()` emits matching
+Global table lookups preserve stream partitioning. `join()` emits matching
 records; `leftJoin()` also emits unmatched stream records and passes `null` for
 the table value. The joiner receives the original stream key, the selected
 global key, the stream value, and the table value, followed by the record
@@ -1321,7 +1321,7 @@ across restarts and task reassignment.
 
 Join two tables by primary key with `join()`, `leftJoin()`, or `outerJoin()`.
 Updates from either table recalculate the matching result. `leftJoin()` passes
-`null` when a left row has no right row; `outerJoin()` passes `null` for either
+`null` for an unmatched left row. `outerJoin()` passes `null` for either
 missing row. Table tombstones update or remove the matching result row, and
 the result table has a recoverable changelog store. Set `storeName` to choose
 that store and `valueSerde` when the result value uses a different serde.

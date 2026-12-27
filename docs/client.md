@@ -101,7 +101,7 @@ close.
 `KafkaConsumer.clientInstanceId(timeoutMs)` returns the consumer's broker
 assigned telemetry ID. The timeout defaults to the Kafka client's configured
 `requestTimeoutMs`; it must be a non-negative INT32 when supplied. The result is
-`null` when telemetry is disabled or the broker does not provide a client ID.
+`null` when telemetry is disabled or the broker omits the client ID.
 `KafkaShareConsumer.clientInstanceId(timeoutMs)` uses the same timeout and
 result behavior for share consumers.
 
@@ -158,7 +158,7 @@ milliseconds. Bigint preserves the complete Kafka timestamp range.
 
 By default, `send()` uses `acks: -1`, which waits for the broker's
 replication acknowledgement, and producer idempotence is enabled. The broker
-recognizes retries of the same batch, so a retry does not create a duplicate.
+recognizes retries and stores the same batch once.
 Set `idempotent: false` on `KafkaClient` to disable idempotence. When
 idempotence was enabled by default, a send using `acks: 0` or `acks: 1`
 automatically uses the non-idempotent path; explicitly setting
@@ -264,7 +264,7 @@ poll's records before polling again; with `records()`, consume the returned
 records before requesting the next item. `close()` makes a final commit attempt
 and applies the selected group membership operation within a 30 second timeout
 by default. Set `timeoutMs` to choose another non-negative INT32 timeout;
-rebalance callback time does not count toward it. `DEFAULT` leaves dynamic
+the budget excludes rebalance callback time. `DEFAULT` leaves dynamic
 members and retains static members; `REMAIN_IN_GROUP` keeps any member
 registered until its session timeout, and `LEAVE_GROUP` explicitly removes any
 member. If the timeout expires, the consumer closes its broker connections and
@@ -302,7 +302,7 @@ Use `position(partition)` to read the next offset for an assigned partition.
 or `null` while either value is unknown; it starts a boundary lookup when needed.
 Use `consumer.metrics()` for a synchronous local snapshot of completed rebalances,
 records fetched and returned by polls, commit latency, assigned partitions, and
-per-partition fetch lag. The snapshot does not send broker requests. Lag uses the
+per-partition fetch lag. The snapshot uses local state. Lag uses the
 last end offset observed during Fetch and the consumer's current position, and
 is `null` until both offsets are available.
 Counters are cumulative for the consumer instance. `commitLatency` reports
@@ -339,9 +339,9 @@ the first retained record when a partition has no usable committed offset, or
 `'none'` to require a usable committed offset for every assigned partition.
 Use Kafka's `by_duration` policy, such as `'by_duration:PT15M'`, to start at the
 first retained record whose timestamp is at or after the 15-minute lookback.
-This policy applies when a committed offset is missing or out of range, and its
-duration uses non-negative ISO-8601 syntax. When no record meets the lookback,
-the consumer starts at the current end offset. The `kafka-console-consumer`
+This policy applies when a partition lacks a committed offset or its offset
+falls outside the retained range. Specify a non-negative ISO-8601 duration.
+An empty lookback window starts the consumer at the current end offset. The `kafka-console-consumer`
 command accepts the same policy through `auto.offset.reset` in its consumer
 properties.
 Set `isolationLevel: 'read_committed'` to hide records from uncommitted and
@@ -353,7 +353,7 @@ Use `assign()` when your application owns partition placement. Omit `groupId`
 for a standalone consumer; its initial positions follow `autoOffsetReset`, and
 offsets stay with the application. Add `groupId` when you want Kafka to load
 and store committed offsets while keeping assignment under application control.
-Manual assignment does not join a consumer group or trigger rebalances.
+Manual assignment operates independently of group membership and rebalances.
 
 ```js
 const consumer = kafka.consumer({ autoOffsetReset: 'earliest' });

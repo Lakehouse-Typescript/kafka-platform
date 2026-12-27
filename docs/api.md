@@ -312,8 +312,8 @@ Create a consumer with `kafka.consumer(options)`. The consumer API includes
 the matches currently resolved from metadata. Read `assignment` and `paused`
 to inspect partition state. These accessors return snapshots that remain stable
 after later subscription and assignment changes. Read `assignmentUserData` to
-access classic assignor metadata as a defensive copy; it returns `null` for an
-assignment with no user data.
+access classic assignor metadata as a defensive copy; it returns `null` when
+the assignment omits user data.
 
 `KafkaConsumerOptions` optionally selects a group ID and protocol, offset reset
 policy, fetch behavior, isolation level, static membership, rebalance callbacks,
@@ -339,9 +339,9 @@ from `kafka-platform/protocol`.
 `KafkaConsumerRecord` describes returned records. `KafkaConsumerOffsetCommit`
 describes an explicit next offset, optional leader epoch, and metadata for one
 assigned partition. Offset queries return structured arrays in input order.
-`KafkaConsumerCommittedOffset` uses `offset: null` when Kafka has no stored
-offset, and `KafkaConsumerOffsetTimestamp` includes both the requested and
-matched timestamp with a nullable offset when no record matches.
+`KafkaConsumerCommittedOffset` uses `offset: null` for a partition whose stored
+offset is absent. `KafkaConsumerOffsetTimestamp` includes the requested and
+matched timestamps and uses a null offset for an unmatched request.
 `KafkaConsumerGroupMetadata` carries the current generation or member epoch for
 transactional offset commits.
 `close()` accepts `KafkaConsumerCloseOptions`; `timeoutMs` defaults to 30 seconds,

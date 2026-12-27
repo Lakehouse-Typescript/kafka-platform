@@ -36,6 +36,8 @@
     "SECURITY.md",
     "LICENSE"
   ],
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
   "exports": {
     "./errors": {
       "types": "./dist/error-catalog.d.ts",
@@ -76,7 +78,8 @@
     "./protocol/*": {
       "types": "./dist/protocol/*.d.ts",
       "default": "./dist/protocol/*.js"
-    }
+    },
+    "./package.json": "./package.json"
   },
   "bin": {
     "kafka-server": "dist/bin/kafka-server.js",

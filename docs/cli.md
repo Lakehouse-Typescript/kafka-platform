@@ -172,8 +172,8 @@ count. The share consumer also accepts formatter and command property files.
 ## Measure end-to-end latency
 
 Measure the round trip from a synchronous produce acknowledgement to consuming
-the same record. The command creates the topic with one partition and one
-replica when it does not exist, and checks each value, key, and header:
+the same record. The command creates new topics with one partition and one
+replica, then checks each value, key, and header.
 
 ```sh
 kafka-e2e-latency --bootstrap-server localhost:9092 --topic latency \
@@ -231,8 +231,8 @@ partitions through rebalances. The same list can be set with
 `partition.assignment.strategy` in `--command-config`. Set
 `--enable-autocommit` to use background commits;
 otherwise the tool reports the result of each synchronous commit. Use
-`--reset-policy by_duration:PT15M` to start at a timestamp lookback when a
-committed offset is missing or out of range. Use `--command-config` for TLS,
+`--reset-policy by_duration:PT15M` to look back 15 minutes when a partition
+lacks a committed offset or its offset falls outside the retained range. Use `--command-config` for TLS,
 SASL, and client properties.
 
 Run the verifiable share consumer to emit JSON events for share group startup,
