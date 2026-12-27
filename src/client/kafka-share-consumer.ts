@@ -377,6 +377,11 @@ export class KafkaShareConsumer {
     return this.records();
   }
 
+  /** Calls `close()` at the end of an `await using` scope. */
+  [Symbol.asyncDispose](): Promise<void> {
+    return this.close();
+  }
+
   async close(): Promise<void> {
     if (this.closeOperation) {
       return this.closeOperation;

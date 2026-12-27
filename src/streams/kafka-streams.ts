@@ -945,6 +945,11 @@ export class KafkaStreams {
     return task;
   }
 
+  /** Calls `close()` at the end of an `await using` scope. */
+  [Symbol.asyncDispose](): Promise<void> {
+    return this.close();
+  }
+
   close(): Promise<void>;
   close(timeoutMs: number): Promise<boolean>;
   close(options: KafkaStreamsCloseOptions): Promise<boolean>;

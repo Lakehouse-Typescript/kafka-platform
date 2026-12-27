@@ -227,6 +227,15 @@ telemetry termination before disconnecting the client. The synchronous
 `kafka.disconnect()` requests immediate shutdown. The owner of an embedded
 broker closes that broker after its clients finish.
 
+## Resource cleanup
+
+Use `await using` with `KafkaBrokerServer`, `KafkaShareConsumer` and `KafkaStreams` to
+call `close()` on scope exit. Use `await using` with `KafkaClient` to call
+`disconnectAsync()` on scope exit.
+
+Declare the broker before its clients. Client cleanup waits for telemetry shutdown
+through `disconnectAsync()` before the broker drains.
+
 ## Development
 
 Run the standard checks and generate a local coverage report:

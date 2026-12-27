@@ -1541,21 +1541,22 @@ export class KafkaBrokerServer {
     this.runtime.startReplicaIsrRefresh(logManager);
   }
 
+  /** Calls `close()` at the end of an `await using` scope. */
+  [Symbol.asyncDispose](): Promise<void> {
+    return this.close();
+  }
+
   close(): Promise<void> {
     if (this.closeTask) {return this.closeTask;}
     this.closing = true;
     // Keep quorum traffic flowing while the broker drains.
     this.drainingController = true;
-    const closeTask = this.closeServer();
-    this.closeTask = closeTask;
-    return closeTask;
+    this.closeTask = this.closeServer();
+    return this.closeTask;
   }
 
   private async closeServer(): Promise<void> {
-    const startTask = this.startTask;
-    if (startTask) {
-      await startTask;
-    }
+    if (this.startTask) {await this.startTask;}
     await closeResourcesInOrder([
       () => {
         try {

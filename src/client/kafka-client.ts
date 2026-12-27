@@ -357,6 +357,11 @@ export class KafkaClient extends KafkaClientTransactions {
     }
   }
 
+  /** Calls `disconnectAsync()` at the end of an `await using` scope. */
+  [Symbol.asyncDispose](): Promise<void> {
+    return this.disconnectAsync();
+  }
+
   override disconnect(): void {
     this.telemetryReporter.stop();
     super.disconnect();
