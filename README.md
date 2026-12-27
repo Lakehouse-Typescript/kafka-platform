@@ -276,6 +276,17 @@ npm run benchmark:producer-routing -- --partitions=10000
 npm run benchmark:producer-batching -- --partitions=10000
 ```
 
+### Check a state store query
+
+Compare point, range and window reads against the same store. The fixtures
+verify key order, isolate returned records and check the lifetime of window
+iterators.
+
+```sh
+npm run build
+node --test test/streams-query.test.mjs
+```
+
 ## License
 
 [Apache License 2.0](LICENSE)
