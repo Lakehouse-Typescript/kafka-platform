@@ -33,6 +33,8 @@
     "dist/",
     "docs/",
     "README.md",
+    "FEATURES.md",
+    "GUIDE.md",
     "SECURITY.md",
     "LICENSE"
   ],

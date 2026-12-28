@@ -2,9 +2,11 @@
 
 Run a Kafka broker in Node.js, publish messages and consume them with a TypeScript client. Use Kafka Streams for joins and windows, or connect to an existing cluster.
 
-Node.js 22.15+ · [`kafka-platform` on npm](https://www.npmjs.com/package/kafka-platform) · [Features](https://github.com/Lakehouse-Typescript/kafka-platform/blob/main/FEATURES.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
+Node.js 22.15+ · [`kafka-platform` on npm](https://www.npmjs.com/package/kafka-platform) · [Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/kafka-platform/blob/main/FEATURES.md) · [Guide](https://github.com/Lakehouse-Typescript/kafka-platform/blob/main/GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
 
-## Quickstart
+<a id="quickstart"></a>
+
+## Quick start
 
 ```sh
 npm install kafka-platform
