@@ -17,6 +17,11 @@ const maxTaggedFieldCount = 10_000;
 const encoder = new TextEncoder();
 const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
+// Match TextEncoder.encode for JavaScript callers, including omitted fields.
+function encoderString(value: unknown = ''): string {
+  return typeof value === 'string' ? value : `${value}`;
+}
+
 function assertInteger(value: number, minimum: number, maximum: number, label: string): void {
   if (!Number.isInteger(value) || value < minimum || value > maximum) {
     throw new KafkaProtocolError(`${label} is outside its valid range`);
@@ -155,7 +160,7 @@ export class KafkaEncoder {
     return this;
   }
 
-  /** @internal Write a string whose UTF-8 size was computed for the record length. */
+  /** @internal Write a string whose UTF-8 size was computed for a length prefix. */
   writeRawUtf8(value: string, byteLength: number): this {
     this.ensureCapacity(byteLength);
     const { read, written } = encoder.encodeInto(value, this.bytes.subarray(this.position, this.position + byteLength));
@@ -178,13 +183,14 @@ export class KafkaEncoder {
     return this.writeBytes(value);
   }
 
-  writeString(value: string): this {
-    const bytes = encoder.encode(value);
-    if (bytes.byteLength > int16Max) {
+  writeString(input: string): this {
+    const value = encoderString(input);
+    const length = Buffer.byteLength(value);
+    if (length > int16Max) {
       throw new KafkaProtocolError('STRING exceeds the INT16 byte length limit');
     }
-    this.writeInt16(bytes.byteLength);
-    return this.writeRawBytes(bytes);
+    this.writeInt16(length);
+    return this.writeRawUtf8(value, length);
   }
 
   writeNullableString(value: string | null): this {
@@ -194,13 +200,14 @@ export class KafkaEncoder {
     return this.writeString(value);
   }
 
-  writeCompactString(value: string): this {
-    const bytes = encoder.encode(value);
-    if (bytes.byteLength >= uint32Max) {
+  writeCompactString(input: string): this {
+    const value = encoderString(input);
+    const length = Buffer.byteLength(value);
+    if (length >= uint32Max) {
       throw new KafkaProtocolError('COMPACT_STRING exceeds the unsigned varint length limit');
     }
-    this.writeUnsignedVarInt(bytes.byteLength + 1);
-    return this.writeRawBytes(bytes);
+    this.writeUnsignedVarInt(length + 1);
+    return this.writeRawUtf8(value, length);
   }
 
   writeCompactNullableString(value: string | null): this {
@@ -266,7 +273,10 @@ export class KafkaEncoder {
     return this.writeCompactArray(values, writeValue);
   }
 
-  writeTaggedFields(fields: ReadonlyMap<number, Uint8Array> = new Map()): this {
+  writeTaggedFields(fields?: ReadonlyMap<number, Uint8Array>): this {
+    if (fields === undefined || fields.size === 0) {
+      return this.writeUnsignedVarInt(0);
+    }
     const ordered = [...fields].sort(([left], [right]) => left - right);
     this.writeUnsignedVarInt(ordered.length);
     for (const [tag, data] of ordered) {

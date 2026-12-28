@@ -136,6 +136,18 @@ test('Metadata request encoder emits every schema boundary and validates topic i
   assert.throws(() => encodeMetadataRequest(12, [{ name: 'orders', topicId: 'bad' }]), /16-byte base64url UUID/);
 });
 
+test('Metadata v13 writes zero IDs for names and preserves explicit topic IDs', () => {
+  const topics = ['a', { name: null, topicId }, { name: 'b', topicId: zeroTopicId }];
+  const expected = Uint8Array.from([
+    4,
+    ...new Uint8Array(16), 2, 0x61, 0,
+    ...new Uint8Array(16).fill(1), 0, 0,
+    ...new Uint8Array(16), 2, 0x62, 0,
+    1, 0, 0,
+  ]);
+  assert.deepEqual(encodeMetadataRequest(13, topics), expected);
+});
+
 test('Metadata response decoders preserve versioned broker, cluster, topic, and partition fields', () => {
   for (const version of [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]) {
     assert.deepEqual(decodeMetadataResponse(version, metadataResponse(version)), expectedMetadata(version));

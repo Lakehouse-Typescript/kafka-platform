@@ -168,6 +168,36 @@ test('compact strings and tagged fields match Kafka wire reference bytes', () =>
   decoder.expectEnd();
 });
 
+test('string writers preserve TextEncoder coercion for JavaScript callers', () => {
+  for (const value of [undefined, null, 123, { toString: () => 'é' }]) {
+    const bytes = new TextEncoder().encode(value);
+    const expected = new KafkaEncoder()
+      .writeInt16(bytes.length).writeRawBytes(bytes)
+      .writeUnsignedVarInt(bytes.length + 1).writeRawBytes(bytes)
+      .toUint8Array();
+    assert.deepEqual(new KafkaEncoder().writeString(value).writeCompactString(value).toUint8Array(), expected);
+  }
+});
+
+test('string prefixes count UTF-8 bytes across compact boundaries and encoder growth', () => {
+  for (const value of ['', '😀\ud800', '漢'.repeat(42), '漢'.repeat(42) + 'a', 'é'.repeat(16_383) + 'a']) {
+    const utf8 = new TextEncoder().encode(value);
+    const expected = new KafkaEncoder()
+      .writeInt16(utf8.length).writeRawBytes(utf8)
+      .writeUnsignedVarInt(utf8.length + 1).writeRawBytes(utf8)
+      .writeUInt8(0).writeUInt8(0)
+      .toUint8Array();
+    const encoded = new KafkaEncoder(expected.length)
+      .writeString(value).writeCompactString(value)
+      .writeTaggedFields().writeTaggedFields(new Map())
+      .toUint8Array();
+    assert.deepEqual(encoded, expected);
+  }
+  assert.throws(() => new KafkaEncoder().writeString('é'.repeat(16_384)), /INT16 byte length/u);
+  assert.throws(() => new KafkaEncoder(4).writeCompactString('😀'), /configured size limit/u);
+  assert.throws(() => new KafkaEncoder(5).writeString('😀'), /configured size limit/u);
+});
+
 test('raw byte reads preserve copies and expose an explicit input-backed view', () => {
   const bytes = Uint8Array.of(1, 2, 3, 4);
   const copied = new KafkaDecoder(bytes).readRawBytes(2);

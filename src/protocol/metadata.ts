@@ -80,7 +80,7 @@ export function encodeMetadataRequest(
       if (apiVersion < 12 && (topicId !== ZERO_TOPIC_ID || name === null)) {
         throw new KafkaProtocolError(`Metadata request v${apiVersion} does not support topic ID lookups`);
       }
-      output.writeRawBytes(kafkaUuidBytes(topicId));
+      output.writeRawBytes(topicId === ZERO_TOPIC_ID ? ZERO_TOPIC_ID_BYTES : kafkaUuidBytes(topicId));
     }
     if (name === null) {
       output.writeCompactNullableString(null);
@@ -309,7 +309,8 @@ function validateMetadataController(controllerId: number | undefined, brokerIds:
   }
 }
 
-const ZERO_TOPIC_ID = Buffer.alloc(16).toString('base64url');
+const ZERO_TOPIC_ID_BYTES = Buffer.alloc(16);
+const ZERO_TOPIC_ID = ZERO_TOPIC_ID_BYTES.toString('base64url');
 
 function kafkaUuidBytes(value: string): Uint8Array {
   const bytes = Buffer.from(value, 'base64url');
