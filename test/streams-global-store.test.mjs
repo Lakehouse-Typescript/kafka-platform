@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { kafkaStreamsStringSerde as serde } from '../dist/streams/serde.js';
+import { kafkaStreamsJsonSerde, kafkaStreamsStringSerde as serde } from '../dist/streams/serde.js';
 import { KafkaStreamsGlobalStoreRuntime } from '../dist/streams/streams-global-store-runtime.js';
 import { KafkaStreamsRestoreListenerRuntime } from '../dist/streams/streams-restore-listener-runtime.js';
 import { offsetKey } from '../dist/streams/streams-runtime-utils.js';
@@ -10,6 +10,24 @@ const partition = { topic: 'products', partition: 0 };
 const record = (offset, key, value) => ({ ...partition, offset, timestamp: offset + 100n,
   key: key === null ? null : Buffer.from(key), value: value === null ? null : Buffer.from(value), headers: [] });
 const stores = ['catalog', 'search'].map((name) => ({ name, sourceTopic: 'products', keySerde: serde, valueSerde: serde }));
+
+test('global tables keep adjacent 64-bit JSON keys separate through updates and tombstones', () => {
+  const json = kafkaStreamsJsonSerde({ integers: 'bigint' });
+  const store = { name: 'catalog', sourceTopic: 'products', keySerde: json, valueSerde: json };
+  const runtime = new KafkaStreamsGlobalStoreRuntime(new Map(), [store], {}, 'read_uncommitted', {});
+  runtime.apply([store], [
+    record(0n, '{"id":9007199254740992}', '{"stock":11}'),
+    record(1n, '{"id":9007199254740993}', '{"stock":12}'),
+    record(2n, '{"id":9007199254740992}', '{"stock":13}'),
+  ]);
+  runtime.markReady();
+  const catalog = runtime.store('catalog', () => true);
+  assert.equal(catalog.approximateNumEntries(), 2n);
+  assert.deepEqual(catalog.get({ id: 9007199254740992n }).value, { stock: 13n });
+  runtime.apply([store], [record(3n, '{"id":9007199254740992}', null)]);
+  assert.equal(catalog.get({ id: 9007199254740992n }), null);
+  assert.deepEqual(catalog.get({ id: 9007199254740993n }).value, { stock: 12n });
+});
 
 test('global stores restore to a snapshot, apply buffered updates and expose ordered reads', async () => {
   const events = [];

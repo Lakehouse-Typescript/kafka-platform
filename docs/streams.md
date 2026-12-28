@@ -49,6 +49,25 @@ Source and sink serdes receive record headers as the optional second argument to
 `deserialize` and `serialize`. State-store operations can call serdes without
 headers.
 
+## Keep 64-bit JSON IDs exact
+
+Use the same JSON serde for keys, records and state that carry integer IDs.
+The default serde uses JavaScript's standard JSON number handling.
+
+~~~ts
+const orders = kafkaStreamsJsonSerde<{ id: bigint; price: number }>({ integers: 'bigint' });
+const order = orders.deserialize(Buffer.from('{"id":9007199254740993,"price":8.50}'));
+// { id: 9007199254740993n, price: 8.5 }
+~~~
+
+In this mode every plain integer token becomes a `bigint`, and quoted IDs stay
+strings. A `bigint` goes back on the wire as an unquoted integer. Decimal and
+exponent tokens use JavaScript `number` precision. A whole-valued `number` is
+written with a decimal point so it keeps its type when read back.
+Supply large integers as `bigint` in code and plain integer tokens in JSON.
+The serde reports unsafe integer numbers, nonfinite numbers and decimal
+underflow to zero as errors.
+
 ## Handle deserialization errors
 
 Streams fails on a deserialization error by default. Set a handler before

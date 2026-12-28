@@ -67,20 +67,78 @@ export const kafkaStreamsLongSerde: KafkaStreamsSerde<bigint> = Object.freeze({
   },
 });
 
-export function kafkaStreamsJsonSerde<Value>(): KafkaStreamsSerde<Value> {
+export interface KafkaStreamsJsonSerdeOptions {
+  /** Decode plain JSON integers as bigint for exact IDs. Defaults to number. */
+  readonly integers?: 'number' | 'bigint';
+}
+
+// Node 22 supplies rawJSON and the original token in the JSON.parse reviver.
+const rawJson = (JSON as typeof JSON & { rawJSON(text: string): unknown }).rawJSON;
+
+function checkJsonNumber(value: number): void {
+  if (!Number.isFinite(value)) {
+    throw new KafkaProtocolError('Kafka Streams bigint JSON requires finite numbers');
+  }
+  if (Number.isInteger(value) && !Number.isSafeInteger(value)) {
+    throw new KafkaProtocolError('Kafka Streams bigint JSON requires a plain integer token or bigint for large integers');
+  }
+}
+
+function readJsonNumber(_key: string, value: unknown, context?: { readonly source?: string }): unknown {
+  if (typeof value !== 'number') {
+    return value;
+  }
+  const token = context?.source;
+  if (token === undefined) {
+    throw new KafkaProtocolError('Kafka Streams bigint JSON requires JSON.parse source tokens');
+  }
+  if (!/[.eE]/u.test(token)) {
+    return BigInt(token);
+  }
+  checkJsonNumber(value);
+  if (value === 0 && /^-?[0.]*[1-9]/u.test(token)) {
+    throw new KafkaProtocolError('Kafka Streams bigint JSON number underflows to zero');
+  }
+  return value;
+}
+
+function writeJsonNumber(_key: string, value: unknown): unknown {
+  if (typeof value === 'bigint') {
+    return rawJson(value.toString());
+  }
+  if (typeof value !== 'number') {
+    return value;
+  }
+  checkJsonNumber(value);
+  // Keep the number type when a decimal or exponent evaluates to an integer.
+  if (Number.isInteger(value)) {
+    return rawJson(Object.is(value, -0) ? '-0.0' : `${value}.0`);
+  }
+  return value;
+}
+
+export function kafkaStreamsJsonSerde<Value>(options: KafkaStreamsJsonSerdeOptions = {}): KafkaStreamsSerde<Value> {
+  if (options.integers !== undefined && options.integers !== 'number' && options.integers !== 'bigint') {
+    throw new KafkaProtocolError('Kafka Streams JSON integers must be number or bigint');
+  }
+  const exact = options.integers === 'bigint';
   return {
     serialize(value) {
       if (value === null) {
         return null;
       }
-      const encoded = JSON.stringify(value);
+      const encoded = exact ? JSON.stringify(value, writeJsonNumber) : JSON.stringify(value);
       if (encoded === undefined) {
         throw new KafkaProtocolError('Kafka Streams JSON serde cannot encode an undefined value');
       }
       return textEncoder.encode(encoded);
     },
     deserialize(value) {
-      return value === null ? null : JSON.parse(jsonDecoder.decode(value)) as Value;
+      if (value === null) {
+        return null;
+      }
+      const text = jsonDecoder.decode(value);
+      return (exact ? JSON.parse(text, readJsonNumber) : JSON.parse(text)) as Value;
     },
   };
 }

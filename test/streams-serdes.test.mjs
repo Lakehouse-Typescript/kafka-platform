@@ -1,8 +1,48 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { KafkaProtocolError } from '../dist/errors.js';
+import { kafkaStreamsJsonSerde } from 'kafka-platform/streams';
 import { KafkaStreamsGlobalStoreRuntime } from '../dist/streams/streams-global-store-runtime.js';
 import { serializeKafkaStreamsBranchSink } from '../dist/streams/streams-sink-runtime.js';
 import { KafkaStreamsTopologyExecutor } from '../dist/streams/streams-topology-executor.js';
+
+test('bigint JSON serde preserves integer tokens and numeric types on the wire', () => {
+  const json = kafkaStreamsJsonSerde({ integers: 'bigint' });
+  const bytes = Buffer.from('!{"id":9223372036854775807,"items":[-9223372036854775808,1,"1",2.5,3e2,-0.0]}!');
+  const row = json.deserialize(bytes.subarray(1, -1));
+  assert.deepEqual(row, { id: 9223372036854775807n, items: [-9223372036854775808n, 1n, '1', 2.5, 300, -0] });
+  const encoded = json.serialize(row);
+  assert.equal(Buffer.from(encoded).toString(),
+    '{"id":9223372036854775807,"items":[-9223372036854775808,1,"1",2.5,300.0,-0.0]}');
+  assert.deepEqual(json.deserialize(encoded), row);
+  for (const value of [null, 0n, 123n, 10n ** 330n, 1, 1.25, Number.MIN_VALUE, '12', '𐍈']) {
+    assert.equal(json.deserialize(json.serialize(value)), value);
+  }
+  assert.equal(json.serialize(null), null);
+  assert.equal(json.deserialize(null), null);
+});
+
+test('bigint JSON serde fails before unsafe numbers can be written or read as IDs', () => {
+  const json = kafkaStreamsJsonSerde({ integers: 'bigint' });
+  for (const value of [NaN, Infinity, -Infinity, Number.MAX_SAFE_INTEGER + 1, Number.MIN_SAFE_INTEGER - 1]) {
+    assert.throws(() => json.serialize({ nested: [value] }), KafkaProtocolError);
+  }
+  for (const token of ['1e400', '-1e-400', '9.007199254740993e15', '9007199254740993.0']) {
+    assert.throws(() => json.deserialize(Buffer.from(`{"id":${token}}`)), KafkaProtocolError);
+  }
+  assert.throws(() => json.deserialize(Buffer.from('{"id":}')), SyntaxError);
+  assert.throws(() => json.deserialize(Uint8Array.of(255)), TypeError);
+  assert.throws(() => json.serialize(undefined), KafkaProtocolError);
+  assert.throws(() => kafkaStreamsJsonSerde({ integers: 'unexpected' }), KafkaProtocolError);
+});
+
+test('default and explicit number JSON serdes retain standard JSON behavior', () => {
+  for (const json of [kafkaStreamsJsonSerde(), kafkaStreamsJsonSerde({ integers: 'number' })]) {
+    assert.equal(json.deserialize(Buffer.from('42')), 42);
+    assert.equal(Buffer.from(json.serialize([1, 2.5])).toString(), '[1,2.5]');
+    assert.throws(() => json.serialize(42n), TypeError);
+  }
+});
 
 function runtime(overrides = {}) {
   return {

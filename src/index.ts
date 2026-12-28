@@ -138,6 +138,7 @@ export {
   type KafkaStreamsBranchOptions,
   type KafkaStreamsBranchPredicate,
   type KafkaStreamsGroupedOptions,
+  type KafkaStreamsJsonSerdeOptions,
   type KafkaStreamsKeyValue,
   type KafkaStreamsOptions,
   type KafkaStreamsClientInstanceIds,

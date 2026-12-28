@@ -179,5 +179,6 @@ export {
   kafkaStreamsJsonSerde,
   kafkaStreamsLongSerde,
   kafkaStreamsStringSerde,
+  type KafkaStreamsJsonSerdeOptions,
   type KafkaStreamsSerde,
 } from './serde.js';
