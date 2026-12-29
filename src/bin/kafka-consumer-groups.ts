@@ -914,6 +914,8 @@ async function mapConcurrent<Input, Output>(
 function showHelp(): void {
   process.stdout.write(
     'Usage: kafka-consumer-groups --bootstrap-server <host:port> [command] [options]\n\n' +
+    'Example:\n' +
+    '  kafka-consumer-groups --bootstrap-server localhost:9092 --describe --group orders\n\n' +
     'Commands:\n' +
     '  --list                         List consumer groups\n' +
     '  --describe                     Describe group offsets, members, or state\n' +

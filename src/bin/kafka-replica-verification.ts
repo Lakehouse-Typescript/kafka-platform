@@ -65,6 +65,9 @@ function usage(): string {
   return [
     'Usage: kafka-replica-verification --broker-list HOST:PORT[,HOST:PORT...] [options]',
     '',
+    'Example:',
+    '  kafka-replica-verification --broker-list localhost:9092 --topics-include orders',
+    '',
     'Verify replica record batches and report the maximum high-watermark lag.',
     '',
     'Options:',
@@ -76,7 +79,7 @@ function usage(): string {
     '  --time MS                           Initial offset; -1/latest or -2/earliest (default -1)',
     '  --report-interval-ms MS             Lag report interval (default 30000)',
     '  --command-config FILE               Kafka TLS and SASL properties',
-    '  --help                              Show this help',
+    '  -h, --help                          Show this help',
     '  --version                           Show the package version',
     '',
   ].join('\n');

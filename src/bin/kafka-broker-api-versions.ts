@@ -9,12 +9,15 @@ function usage(): string {
   return [
     'Usage: kafka-broker-api-versions --bootstrap-server HOST:PORT[,HOST:PORT...] [options]',
     '',
+    'Example:',
+    '  kafka-broker-api-versions --bootstrap-server localhost:9092',
+    '',
     'Display supported Kafka API versions on each broker.',
     '',
     'Options:',
     '  --bootstrap-server ADDRESS[,ADDRESS...]  Broker address (repeat or comma-separate)',
     '  --command-config FILE                    Kafka client connection properties',
-    '  --help                                   Show this help',
+    '  -h, --help                               Show this help',
     '  --version                                Show the package version',
     '',
   ].join('\n');

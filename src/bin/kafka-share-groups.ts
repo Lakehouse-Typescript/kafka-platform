@@ -973,6 +973,8 @@ function reportError(operation: string, error: unknown): void {
 function showHelp(): void {
   process.stdout.write(
     'Usage: kafka-share-groups --bootstrap-server <host:port> <action> [options]\n\n' +
+    'Example:\n' +
+    '  kafka-share-groups --bootstrap-server localhost:9092 --list\n\n' +
     'List, inspect, reset, and delete Kafka share groups and their offsets.\n\n' +
     'Actions:\n' +
     '  --list                            List share groups\n' +

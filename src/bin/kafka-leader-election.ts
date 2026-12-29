@@ -75,6 +75,8 @@ async function main(): Promise<void> {
 function showHelp(): void {
   process.stdout.write(
     'Usage: kafka-leader-election --bootstrap-server <host:port> --election-type <preferred|unclean> [selection] [options]\n\n' +
+    'Example:\n' +
+    '  kafka-leader-election --bootstrap-server localhost:9092 --election-type preferred --topic orders --partition 0\n\n' +
     'Run a preferred or unclean leader election for selected topic partitions.\n\n' +
     'Select exactly one of:\n' +
     '  --all-topic-partitions              Elect eligible partitions across the cluster\n' +

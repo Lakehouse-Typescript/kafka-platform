@@ -47,6 +47,9 @@ function usage(): string {
   return [
     'Usage: kafka-verifiable-consumer --bootstrap-server HOST:PORT[,HOST:PORT] --topic TOPIC --group-id GROUP [options]',
     '',
+    'Example:',
+    '  kafka-verifiable-consumer --bootstrap-server localhost:9092 --topic orders --group-id audit --max-messages 10',
+    '',
     'Consume records and emit group, record, and offset events as JSON lines.',
     '',
     'Options:',
@@ -63,7 +66,7 @@ function usage(): string {
     '  --assignment-strategies LIST        Ordered classic assignors, comma separated (default: RangeAssignor,CooperativeStickyAssignor)',
     '  --command-config FILE               Kafka consumer properties',
     '  --consumer.config FILE              Compatibility alias for --command-config',
-    '  --help                              Show this help',
+    '  -h, --help                          Show this help',
     '  --version                           Show the package version',
     '',
   ].join('\n');

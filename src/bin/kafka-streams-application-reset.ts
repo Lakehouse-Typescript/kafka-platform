@@ -65,6 +65,9 @@ function usage(): string {
   return [
     'Usage: kafka-streams-application-reset --application-id ID [options]',
     '',
+    'Example:',
+    '  kafka-streams-application-reset --application-id orders-app --input-topics orders --dry-run',
+    '',
     'Reset classic-protocol Kafka Streams offsets and internal topics.',
     '',
     'Scope:',

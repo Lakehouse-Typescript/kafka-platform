@@ -31,6 +31,9 @@ function usage(): string {
   return [
     'Usage: kafka-consumer-perf-test --bootstrap-server HOST:PORT (--topic TOPIC | --include REGEX) (--num-records COUNT | --messages COUNT) [options]',
     '',
+    'Example:',
+    '  kafka-consumer-perf-test --bootstrap-server localhost:9092 --topic bench --num-records 1000',
+    '',
     'Options:',
     '  --group ID                       Consumer group ID',
     '  --from-latest                    Start at the latest offset when no offset exists',

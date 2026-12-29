@@ -149,6 +149,8 @@ function reportError(cause: unknown): void {
 function showHelp(): void {
   process.stdout.write(
     'Usage: kafka-groups --bootstrap-server <host:port> --list [options]\n\n' +
+    'Example:\n' +
+    '  kafka-groups --bootstrap-server localhost:9092 --list\n\n' +
     'List consumer, share, and Streams groups from a Kafka cluster.\n\n' +
     'Options:\n' +
     '  --bootstrap-server <host:port>  Broker address (repeat or comma-separate)\n' +

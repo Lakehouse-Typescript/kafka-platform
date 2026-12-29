@@ -75,6 +75,8 @@ async function main(): Promise<void> {
 function showHelp(): void {
   process.stdout.write(
     'Usage: kafka-transactions --bootstrap-server <host:port> [--command-config <path>] <command> [options]\n\n' +
+    'Example:\n' +
+    '  kafka-transactions --bootstrap-server localhost:9092 list\n\n' +
     'Inspect Kafka transaction state, find hanging transactions, or terminate a\n' +
     'transaction explicitly.\n\n' +
     'Commands:\n' +

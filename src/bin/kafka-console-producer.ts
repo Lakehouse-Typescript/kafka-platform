@@ -275,6 +275,9 @@ function parseConsoleProducerArgs() {
     process.stdout.write([
       'Usage: kafka-console-producer --bootstrap-server HOST:PORT --topic TOPIC [options]',
       '',
+      'Example:',
+      '  kafka-console-producer --bootstrap-server localhost:9092 --topic orders',
+      '',
       'Common options:',
       '  --sync                    Wait for each send to finish',
       '  --compression-codec NAME  Select the compression codec',

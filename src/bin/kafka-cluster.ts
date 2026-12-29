@@ -53,6 +53,8 @@ async function main(): Promise<void> {
 function showHelp(): void {
   process.stdout.write(
     'Usage: kafka-cluster <command> [options]\n\n' +
+    'Example:\n' +
+    '  kafka-cluster cluster-id --bootstrap-server localhost:9092\n\n' +
     'Commands:\n' +
     '  api-versions         Display supported Kafka API versions on each node\n' +
     '  cluster-id           Display the cluster ID\n' +

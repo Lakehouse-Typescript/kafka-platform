@@ -61,6 +61,8 @@ async function main(): Promise<void> {
 function showHelp(): void {
   process.stdout.write(
     'Usage: kafka-delegation-tokens --bootstrap-server <host:port> --command-config <path> [options]\n\n' +
+    'Example:\n' +
+    '  kafka-delegation-tokens --bootstrap-server localhost:9092 --command-config ./client.properties --describe\n\n' +
     'Create, renew, expire, or describe Kafka delegation tokens. Token operations\n' +
     'use an authenticated SASL or TLS connection from the command config file.\n\n' +
     'Actions (choose one):\n' +

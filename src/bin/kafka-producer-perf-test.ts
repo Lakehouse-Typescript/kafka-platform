@@ -35,6 +35,9 @@ function usage(): string {
   return [
     'Usage: kafka-producer-perf-test --topic TOPIC --num-records COUNT --throughput RATE (--record-size BYTES | --payload-file FILE | --payload-monotonic) [options]',
     '',
+    'Example:',
+    '  kafka-producer-perf-test --bootstrap-server localhost:9092 --topic bench --num-records 1000 --throughput 100 --record-size 256',
+    '',
     'Options:',
     '  --bootstrap-server HOST:PORT     Kafka bootstrap broker list',
     '  --record-size BYTES              Random record value size',

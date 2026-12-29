@@ -82,6 +82,9 @@ function usage(): string {
   return [
     'Usage: kafka-streams-groups --bootstrap-server HOST:PORT [command] [options]',
     '',
+    'Example:',
+    '  kafka-streams-groups --bootstrap-server localhost:9092 --list',
+    '',
     'Commands:',
     '  --list                         List Streams groups',
     '  --describe                     Describe Streams group state, members, offsets, or topology',

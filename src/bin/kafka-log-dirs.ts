@@ -85,6 +85,8 @@ async function main(): Promise<void> {
 function showHelp(): void {
   process.stdout.write(
     'Usage: kafka-log-dirs --bootstrap-server <host:port> --describe [options]\n\n' +
+    'Example:\n' +
+    '  kafka-log-dirs --bootstrap-server localhost:9092 --describe\n\n' +
     'Describe Kafka log directories on the selected brokers.\n\n' +
     'Options:\n' +
     '  --bootstrap-server <host:port>   Broker address (repeat or comma-separated)\n' +

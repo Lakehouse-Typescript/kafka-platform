@@ -138,6 +138,9 @@ function parseConsoleConsumerArgs() {
     process.stdout.write([
       'Usage: kafka-console-consumer --bootstrap-server HOST:PORT (--topic TOPIC | --include REGEX) [options]',
       '',
+      'Example:',
+      '  kafka-console-consumer --bootstrap-server localhost:9092 --topic orders --from-beginning --max-messages 10',
+      '',
       'Common options:',
       '  --group ID                Join a consumer group',
       '  --from-beginning          Start at the earliest available offset when no offset is stored',

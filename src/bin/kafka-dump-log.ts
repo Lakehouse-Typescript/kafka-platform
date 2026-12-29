@@ -38,6 +38,9 @@ function usage(): string {
   return [
     'Usage: kafka-dump-log --files FILE[,FILE...] [options]',
     '',
+    'Example:',
+    '  kafka-dump-log --files ./orders-0/00000000000000000000.log',
+    '',
     'Inspect Kafka log segments and KRaft metadata snapshots offline.',
     '',
     'Options:',

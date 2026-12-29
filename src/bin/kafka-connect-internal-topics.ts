@@ -54,6 +54,8 @@ const workerTopicSettings: readonly WorkerTopicSettings[] = [
 function showHelp(): void {
   process.stdout.write(
     `Usage: ${commandName} create --worker-config <path>\n\n` +
+    'Example:\n' +
+    `  ${commandName} create --worker-config ./connect-distributed.properties\n\n` +
     'Create the compacted internal topics for a Kafka Connect distributed worker.\n\n' +
     'Options:\n' +
     '  --worker-config <path>  Kafka Connect worker properties file (required)\n' +

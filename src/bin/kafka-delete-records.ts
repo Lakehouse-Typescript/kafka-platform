@@ -59,6 +59,8 @@ async function main(): Promise<void> {
 function showHelp(): void {
   process.stdout.write(
     'Usage: kafka-delete-records --bootstrap-server <host:port> --offset-json-file <path> [options]\n\n' +
+    'Example:\n' +
+    '  kafka-delete-records --bootstrap-server localhost:9092 --offset-json-file ./offsets.json\n\n' +
     'Delete records before the selected offset for each topic partition.\n\n' +
     'The JSON file uses version 1 and a partitions array:\n' +
     '  {"version":1,"partitions":[{"topic":"orders","partition":0,"offset":100}]}\n\n' +

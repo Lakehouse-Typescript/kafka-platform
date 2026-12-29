@@ -100,6 +100,8 @@ async function main(): Promise<void> {
 function showHelp(): void {
   process.stdout.write(
     'Usage: kafka-reassign-partitions --bootstrap-server <host:port> [action] [options]\n\n' +
+    'Example:\n' +
+    '  kafka-reassign-partitions --bootstrap-server localhost:9092 --list\n\n' +
     'Generate, execute, inspect, verify, or cancel partition reassignment plans.\n\n' +
     'Actions:\n' +
     '  --list                            Show active partition reassignments\n' +

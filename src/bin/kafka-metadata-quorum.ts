@@ -80,6 +80,8 @@ async function main(): Promise<void> {
 function showHelp(): void {
   process.stdout.write(
     'Usage: kafka-metadata-quorum [connection options] <describe|add-controller|remove-controller> [options]\n\n' +
+    'Example:\n' +
+    '  kafka-metadata-quorum --bootstrap-server localhost:9092 describe --status\n\n' +
     'Inspect metadata quorum state or change dynamic KRaft controller membership.\n\n' +
     'Connection options (choose one):\n' +
     '  --bootstrap-server <host:port>       Broker address (repeat or comma-separate)\n' +

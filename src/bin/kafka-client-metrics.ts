@@ -30,6 +30,9 @@ function usage(): string {
   return [
     'Usage: kafka-client-metrics --bootstrap-server HOST:PORT [options]',
     '',
+    'Example:',
+    '  kafka-client-metrics --bootstrap-server localhost:9092 --list',
+    '',
     'List, describe, create, update, or delete client metrics resources.',
     '',
     'Actions (choose one):',
@@ -45,7 +48,7 @@ function usage(): string {
     '  --metrics PREFIX[,PREFIX...]         Telemetry metric name prefixes',
     '  --match KEY=VALUE[,KEY=VALUE...]     Client selector conditions',
     '  --command-config FILE                Kafka admin client properties',
-    '  --help                               Show this help',
+    '  -h, --help                           Show this help',
     '  --version                            Show the package version',
     '',
   ].join('\n');

@@ -72,6 +72,8 @@ async function main(): Promise<void> {
 function showHelp(): void {
   process.stdout.write(
     'Usage: kafka-storage <command> [options]\n\n' +
+    'Example:\n' +
+    '  kafka-storage random-uuid\n\n' +
     'Commands:\n' +
     '  random-uuid                  Print a random Kafka UUID\n' +
     '  info                         Inspect configured storage directories\n' +

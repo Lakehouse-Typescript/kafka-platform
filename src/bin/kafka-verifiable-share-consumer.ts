@@ -48,6 +48,9 @@ function usage(): string {
   return [
     'Usage: kafka-verifiable-share-consumer --bootstrap-server HOST:PORT[,HOST:PORT] --topic TOPIC --group-id GROUP [options]',
     '',
+    'Example:',
+    '  kafka-verifiable-share-consumer --bootstrap-server localhost:9092 --topic orders --group-id workers --max-messages 10',
+    '',
     'Consume share-group records and emit acknowledgement events as JSON lines.',
     '',
     'Options:',
@@ -57,7 +60,7 @@ function usage(): string {
     '  --ack-pattern accept,release,reject,renew  Cycle acknowledgement outcomes by record offset',
     '  --offset-reset-strategy earliest|latest    Set the share group offset reset strategy',
     '  --command-config FILE                Kafka client properties',
-    '  --help                               Show this help',
+    '  -h, --help                           Show this help',
     '  --version                            Show the package version',
     '',
   ].join('\n');

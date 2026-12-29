@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 import { readFile } from 'node:fs/promises';
 import { parseArgs } from './cli-arguments.js';
-import {
+import type {
   KafkaBrokerServer,
-  type KafkaBrokerServerOptions,
-  type KafkaBrokerTlsOptions,
+  KafkaBrokerServerOptions,
+  KafkaBrokerTlsOptions,
 } from '../broker/server.js';
 import type { KafkaAuthorizerFactory } from '../broker/acl-authorizer.js';
 import { printKafkaServerHelp } from './kafka-server-help.js';
@@ -35,10 +35,7 @@ import { loadModuleExport } from './module-loader.js';
 import { kafkaStorageDirectoriesFromProperties, loadKafkaPropertiesFile } from '../storage/storage-tool.js';
 import { parseKafkaStaticControllerVoters } from '../storage/static-controller-voters.js';
 import { parseKafkaControllerBootstrapServers } from '../storage/controller-bootstrap-servers.js';
-import {
-  kafkaConsumerGroupMigrationPolicies,
-  type KafkaConsumerGroupMigrationPolicy,
-} from '../broker/consumer-group-migration.js';
+import type { KafkaConsumerGroupMigrationPolicy } from '../broker/consumer-group-migration.js';
 
 const parsed = parseArgs({
   tokens: true,
@@ -844,7 +841,7 @@ async function main(): Promise<void> {
     resolveInterBrokerSasl(values, properties, serverValues, listenerOptions, saslMechanisms, processRoles),
   ]);
   const groupConsumerAssignors = parseGroupConsumerAssignors(values['group-consumer-assignors']);
-  const groupConsumerMigrationPolicy = parseGroupConsumerMigrationPolicy(values['group-consumer-migration-policy']);
+  const groupConsumerMigrationPolicy = await parseGroupConsumerMigrationPolicy(values['group-consumer-migration-policy']);
   const groupStreamsAssignors = parseGroupStreamsAssignors(serverValues['group-streams-assignors']);
   const superUsers = parseSuperUsers(values['super-users']);
   const hasCustomAuthorizer = values['authorizer-module'] !== undefined;
@@ -887,6 +884,7 @@ async function main(): Promise<void> {
   );
   let broker: KafkaBrokerServer;
   try {
+    const { KafkaBrokerServer } = await import('../broker/server.js');
     broker = new KafkaBrokerServer({
       ...options,
       ...listenerOptions,
@@ -1127,7 +1125,7 @@ function createBrokerStorageOptions(values: typeof parsed.values): Partial<Kafka
 function createBrokerGroupOptions(
   values: typeof parsed.values,
   groupConsumerAssignors: ReturnType<typeof parseGroupConsumerAssignors>,
-  groupConsumerMigrationPolicy: ReturnType<typeof parseGroupConsumerMigrationPolicy>,
+  groupConsumerMigrationPolicy: KafkaConsumerGroupMigrationPolicy | undefined,
   groupStreamsAssignors: ReturnType<typeof parseGroupStreamsAssignors>,
 ): Partial<KafkaBrokerServerOptions> {
   return {
@@ -1321,7 +1319,7 @@ function createBrokerServerOptions(
   interBrokerSasl: ReturnType<typeof parseInterBrokerSasl>,
   controllerSasl: ReturnType<typeof parseInterBrokerSasl>,
   groupConsumerAssignors: ReturnType<typeof parseGroupConsumerAssignors>,
-  groupConsumerMigrationPolicy: ReturnType<typeof parseGroupConsumerMigrationPolicy>,
+  groupConsumerMigrationPolicy: KafkaConsumerGroupMigrationPolicy | undefined,
   groupStreamsAssignors: ReturnType<typeof parseGroupStreamsAssignors>,
   superUsers: ReturnType<typeof parseSuperUsers>,
   plainSaslAuthenticator: KafkaPlainSaslAuthenticator | undefined,
@@ -1398,10 +1396,11 @@ function parseGroupConsumerAssignors(
   return assignors as ('uniform' | 'range')[];
 }
 
-function parseGroupConsumerMigrationPolicy(value: string | undefined): KafkaConsumerGroupMigrationPolicy | undefined {
+async function parseGroupConsumerMigrationPolicy(value: string | undefined): Promise<KafkaConsumerGroupMigrationPolicy | undefined> {
   if (value === undefined) {
     return undefined;
   }
+  const { kafkaConsumerGroupMigrationPolicies } = await import('../broker/consumer-group-migration.js');
   if (!kafkaConsumerGroupMigrationPolicies.includes(value as KafkaConsumerGroupMigrationPolicy)) {
     throw new Error(`--group-consumer-migration-policy accepts ${kafkaConsumerGroupMigrationPolicies.join(', ')}`);
   }

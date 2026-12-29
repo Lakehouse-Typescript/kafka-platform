@@ -297,6 +297,8 @@ function parseBootstrapAddresses(values: readonly string[]): string[] {
 function showHelp(): void {
   process.stdout.write(
     'Usage: kafka-get-offsets --bootstrap-server <host:port> [options]\n\n' +
+    'Example:\n' +
+    '  kafka-get-offsets --bootstrap-server localhost:9092 --topic orders --time latest\n\n' +
     'Print selected Kafka topic-partition offsets.\n\n' +
     'Options:\n' +
     '  --bootstrap-server <host:port>      Broker address (repeat or comma-separated)\n' +

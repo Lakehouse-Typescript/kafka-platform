@@ -1,6 +1,6 @@
-# Kafka Platform — Apache Kafka broker and client for TypeScript
+# Kafka Platform
 
-Run a Kafka broker in Node.js, publish messages and consume them with a TypeScript client. Use Kafka Streams for joins and windows, or connect to an existing cluster.
+Publish and consume Kafka messages from TypeScript. Start a broker in Node.js or connect to an existing Apache Kafka cluster. Kafka Streams lets you join records and group them into time windows.
 
 Node.js 22.15+ · [`kafka-platform` on npm](https://www.npmjs.com/package/kafka-platform) · [Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/kafka-platform/blob/main/FEATURES.md) · [Guide](https://github.com/Lakehouse-Typescript/kafka-platform/blob/main/GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
 
@@ -12,7 +12,7 @@ Node.js 22.15+ · [`kafka-platform` on npm](https://www.npmjs.com/package/kafka-
 npm install kafka-platform
 ```
 
-Save this as `example.mjs` and run `node example.mjs`. Keep port `9093` free for the controller. The broker uses an available loopback port and a temporary log directory.
+Save this as `example.mjs`. It starts a broker, sends an order and then subscribes a new consumer group. Leave port `9093` free for the controller. The broker picks a free loopback port and stores its logs in a temporary directory.
 
 ```js
 import { randomBytes } from 'node:crypto';
@@ -57,7 +57,9 @@ try {
 }
 ```
 
-The consumer prints `Order created` and commits the offset. With `autoOffsetReset: 'earliest'`, the new group reads the order sent before it subscribed. The example then closes the broker and removes its temporary files.
+Run `node example.mjs`. The consumer prints `Order created` even though it subscribed after the order arrived. With `autoOffsetReset: 'earliest'`, a new group starts at the beginning of the topic.
+
+The consumer commits its offset before the script closes the broker and removes the temporary files.
 
 ## Guides
 

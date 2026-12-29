@@ -86,6 +86,9 @@ function usage(): string {
   return [
     'Usage: kafka-metadata-shell --snapshot FILE',
     '',
+    'Example:',
+    '  kafka-metadata-shell --snapshot ./00000000000000000042-0000000001.checkpoint',
+    '',
     'Browse a Kafka 4.4 KRaft metadata snapshot as a read-only file tree.',
     '',
     'Commands:',

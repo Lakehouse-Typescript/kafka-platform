@@ -49,6 +49,9 @@ function usage(): string {
   return [
     'Usage: kafka-share-consumer-perf-test --bootstrap-server HOST:PORT --topic TOPIC (--num-records COUNT | --messages COUNT) [options]',
     '',
+    'Example:',
+    '  kafka-share-consumer-perf-test --bootstrap-server localhost:9092 --topic bench --num-records 1000',
+    '',
     'Options:',
     '  --group ID                       Share group ID (default: perf-share-consumer)',
     '  --threads COUNT                  Share consumer members (default: 1)',

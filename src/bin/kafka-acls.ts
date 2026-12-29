@@ -105,6 +105,8 @@ async function main(): Promise<void> {
 function showHelp(): void {
   process.stdout.write(
     'Usage: kafka-acls --bootstrap-server <host:port> [options]\n\n' +
+    'Example:\n' +
+    '  kafka-acls --bootstrap-server localhost:9092 --list --topic orders\n\n' +
     'List, add, or remove Kafka ACLs. Resource patterns include topics, groups,\n' +
     'clusters, transactional IDs, delegation tokens, users, and client metrics.\n\n' +
     'Actions (choose one):\n' +

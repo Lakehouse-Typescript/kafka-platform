@@ -515,6 +515,8 @@ async function mapConcurrent<Input, Output>(
 function showHelp(): void {
   process.stdout.write(
     'Usage: kafka-topics --bootstrap-server <host:port> [command] [options]\n\n' +
+    'Example:\n' +
+    '  kafka-topics --bootstrap-server localhost:9092 --list\n\n' +
     'Commands:\n' +
     '  --list                       List topics\n' +
     '  --describe                   Describe selected topics (all topics when --topic is omitted)\n' +

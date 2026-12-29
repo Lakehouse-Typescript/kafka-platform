@@ -27,6 +27,9 @@ function usage(): string {
   return [
     'Usage: kafka-verifiable-producer --bootstrap-server HOST:PORT[,HOST:PORT] --topic TOPIC [options]',
     '',
+    'Example:',
+    '  kafka-verifiable-producer --bootstrap-server localhost:9092 --topic orders --max-messages 10',
+    '',
     'Produce increasing integer values and print one JSON event for each send.',
     '',
     'Options:',
@@ -40,7 +43,7 @@ function usage(): string {
     '  --transaction-duration-ms MS   Commit transactions at this interval',
     '  --command-config FILE          Kafka producer properties',
     '  --producer.config FILE         Compatibility alias for --command-config',
-    '  --help                         Show this help',
+    '  -h, --help                     Show this help',
     '  --version                      Show the package version',
     '',
   ].join('\n');

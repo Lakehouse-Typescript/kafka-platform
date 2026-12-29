@@ -113,6 +113,9 @@ function usage(): string {
   return [
     'Usage: kafka-e2e-latency --bootstrap-server HOST:PORT --topic TOPIC --num-records COUNT --producer-acks 1|all --record-size BYTES [options]',
     '',
+    'Example:',
+    '  kafka-e2e-latency --bootstrap-server localhost:9092 --topic bench --num-records 100 --producer-acks all --record-size 256',
+    '',
     'Measure produce acknowledgement and consume latency for each record.',
     '',
     'Options:',
@@ -121,7 +124,7 @@ function usage(): string {
     '  --record-header-key-size BYTES   Header key size (default: 0)',
     '  --record-header-size BYTES       Header value size; use -1 for null (default: 0)',
     '  --command-config FILE            Kafka producer, consumer, and admin properties',
-    '  --help                           Show this help',
+    '  -h, --help                       Show this help',
     '  --version                        Show the package version',
     '',
   ].join('\n');

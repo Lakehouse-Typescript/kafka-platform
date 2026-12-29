@@ -114,6 +114,8 @@ async function main(): Promise<void> {
 function showHelp(): void {
   process.stdout.write(
     'Usage: kafka-configs --bootstrap-server <host:port> [options]\n\n' +
+    'Example:\n' +
+    '  kafka-configs --bootstrap-server localhost:9092 --describe --entity-type topics --entity-name orders\n\n' +
     'List resources, describe configurations, or alter resource configs and quotas.\n\n' +
     'Actions (choose one):\n' +
     '  --list                              List configurable resources\n' +

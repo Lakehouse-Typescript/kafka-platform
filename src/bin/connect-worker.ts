@@ -4,8 +4,14 @@ import { launchKafkaConnectWorker } from '../connect/worker.js';
 
 function showHelp(mode: KafkaConnectWorkerMode): void {
   const tail = mode === 'standalone' ? ' [connector-config ...]' : ' [options]';
+  const example = {
+    standalone: './connect-standalone.properties ./orders.properties',
+    distributed: './connect-distributed.properties',
+    'mirror-maker': './mirror-maker.properties',
+  }[mode];
   process.stdout.write(
     `Usage: ${commandName} <worker-config>${tail}\n\n` +
+    `Example:\n  ${commandName} ${example}\n\n` +
     'Start the Apache Kafka Connect worker from the Kafka distribution in KAFKA_CONNECT_HOME.\n' +
     'All arguments after the worker config are passed to the distribution launcher.\n\n' +
     '  -h, --help  Show this help\n' +

@@ -31,6 +31,12 @@ async function reservePort() {
   return address.port;
 }
 
+test('server help runs before native broker dependencies load', async () => {
+  const { stdout, stderr } = await execute(process.execPath, ['--no-addons', cli, '--help']);
+  assert.equal(stderr, '');
+  assert.match(stdout, /kafka-server --config .+server\.properties/u);
+});
+
 test('server CLI closes after a storage startup failure', { timeout: 60_000 }, async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'kafka-server-cli-storage-'));
   t.after(() => rm(root, { recursive: true, force: true }));

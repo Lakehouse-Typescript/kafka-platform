@@ -97,6 +97,8 @@ function isFeatureCommand(command: FeatureCommand | undefined): command is Featu
 function showHelp(): void {
   process.stdout.write(
     'Usage: kafka-features [connection options] <command> [options]\n\n' +
+    'Example:\n' +
+    '  kafka-features version-mapping --release-version 4.4\n\n' +
     'Commands:\n' +
     '  describe            Show supported and finalized feature levels\n' +
     '  upgrade             Upgrade one or more feature levels\n' +

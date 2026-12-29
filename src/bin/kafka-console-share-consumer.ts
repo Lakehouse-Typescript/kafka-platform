@@ -292,6 +292,9 @@ async function main(): Promise<void> {
     process.stdout.write([
       'Usage: kafka-console-share-consumer --bootstrap-server HOST:PORT --topic TOPIC [options]',
       '',
+      'Example:',
+      '  kafka-console-share-consumer --bootstrap-server localhost:9092 --topic orders --group workers --max-messages 10',
+      '',
       'Common options:',
       '  --group ID                Join a share group',
       '  --max-messages N          Stop after N messages',
