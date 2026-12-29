@@ -162,6 +162,18 @@ test('Kafka LZ4 leaves enough room for strict decoders at block ends', () => {
   }
 });
 
+test('Kafka LZ4 handles incompressible blocks across the 64 KiB boundary', () => {
+  let seed = 47;
+  const payload = Uint8Array.from({ length: 65537 }, () => {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    return seed >>> 24;
+  });
+  for (const n of [254, 255, 256, 65535, 65536, 65537]) {
+    const input = payload.subarray(0, n);
+    assert.deepEqual(decodeKafkaLz4(encodeKafkaLz4(input), n), input);
+  }
+});
+
 test('Kafka LZ4 frames round-trip empty, compressed, uncompressed, and multi-block input', () => {
   for (const input of [
     new Uint8Array(),

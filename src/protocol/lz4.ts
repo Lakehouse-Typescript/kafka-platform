@@ -1,4 +1,3 @@
-import { compressBound } from 'lz4js';
 import { KafkaProtocolError } from '../errors.js';
 
 const lz4FrameMagic = 0x184d2204;
@@ -460,7 +459,8 @@ function compressKafkaLz4Block(
   hashHeads: Int32Array,
   previousPositions: Int32Array,
 ): Uint8Array {
-  const output = new Uint8Array(compressBound(bytes.byteLength));
+  // Reserve the LZ4 worst case for literal lengths and block overhead.
+  const output = new Uint8Array(bytes.length + Math.floor(bytes.length / 255) + 16);
   hashHeads.fill(-1);
   previousPositions.fill(-1);
   const searchDepth = 1 + (compressionLevel - 1) * 8;
