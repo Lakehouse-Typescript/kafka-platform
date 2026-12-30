@@ -2,7 +2,7 @@
 
 Publish and consume Kafka messages from TypeScript. Start a broker in Node.js or connect to an existing Apache Kafka cluster. Kafka Streams lets you join records and group them into time windows.
 
-Node.js 22.15+ · [`kafka-platform` on npm](https://www.npmjs.com/package/kafka-platform) · [Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/kafka-platform/blob/main/FEATURES.md) · [Guide](https://github.com/Lakehouse-Typescript/kafka-platform/blob/main/GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
+Node.js 22.15+ · [`kafka-platform` on npm](https://www.npmjs.com/package/kafka-platform) · [Quick start](#quick-start) · [CLI](#command-line) · [Features](https://github.com/Lakehouse-Typescript/kafka-platform/blob/main/FEATURES.md) · [Guide](https://github.com/Lakehouse-Typescript/kafka-platform/blob/main/GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
 
 <a id="quickstart"></a>
 
@@ -60,6 +60,12 @@ try {
 Run `node example.mjs`. The consumer prints `Order created` even though it subscribed after the order arrived. With `autoOffsetReset: 'earliest'`, a new group starts at the beginning of the topic.
 
 The consumer commits its offset before the script closes the broker and removes the temporary files.
+
+## Command line
+
+Use `npx kafka-server --help` for options and `npx kafka-server --version` to check the installed version.
+
+Use `npx kafka-topics --help` for topic operations, `npx kafka-console-producer --help` to send records and `npx kafka-console-consumer --help` to read them. The [table sink example](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs/blob/main/docs/guides/kafka-to-lakehouse.md) follows offsets into a committed table.
 
 ## Guides
 
