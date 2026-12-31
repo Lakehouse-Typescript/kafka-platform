@@ -63,6 +63,8 @@ export abstract class KafkaConsumerBase {
 
   protected readonly fetchMaxWaitMs: number;
 
+  protected readonly fetchRetryTimeoutMs: number;
+
   protected readonly fetchMinBytes: number;
 
   protected readonly fetchMaxBytes: number;
@@ -213,6 +215,7 @@ export abstract class KafkaConsumerBase {
     this.joinGroupMinimumTimeoutMs = validated.joinGroupMinimumTimeoutMs;
     this.heartbeatIntervalMs = validated.heartbeatIntervalMs;
     this.fetchMaxWaitMs = validated.fetchMaxWaitMs;
+    this.fetchRetryTimeoutMs = validated.fetchRetryTimeoutMs;
     this.fetchMinBytes = validated.fetchMinBytes;
     this.fetchMaxBytes = validated.fetchMaxBytes;
     this.partitionFetchMaxBytes = validated.partitionFetchMaxBytes;

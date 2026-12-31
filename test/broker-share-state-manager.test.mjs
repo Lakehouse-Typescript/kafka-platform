@@ -3,7 +3,7 @@ import test from 'node:test';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { KafkaShareStateManager, shareCoordinatorPartition } from '../dist/broker/share-state-manager.js';
+import { KafkaShareStateManager, shareCoordinatorPartition, shareGroupStateTopic } from '../dist/broker/share-state-manager.js';
 import { encodeRecordBatch } from '../dist/protocol/produce.js';
 import { KafkaLogManager } from '../dist/storage/log-manager.js';
 import { formatKafkaStorage } from '../dist/storage/storage-format.js';
@@ -23,6 +23,35 @@ async function openLogManager(root) {
     logRetentionCheckIntervalMs: 60_000,
   });
 }
+
+test('share state creates the topic with its retention settings in one commit', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'kafka-share-create-'));
+  const logs = await openLogManager(root);
+  t.after(async () => { await logs.close(); await rm(root, { recursive: true, force: true }); });
+  logs.alterTopicConfigs = () => assert.fail('new topics must already have the required configs');
+  const manager = await KafkaShareStateManager.open(logs, 1, true);
+  await manager.close();
+  const configs = logs.getTopicConfigValues(shareGroupStateTopic);
+  assert.equal(configs.get('retention.ms'), '-1');
+  assert.equal(configs.get('cleanup.policy'), 'delete');
+});
+
+test('share state starts as a follower when metadata leadership changes during initialization', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'kafka-share-step-down-'));
+  const logs = await openLogManager(root);
+  t.after(async () => { await logs.close(); await rm(root, { recursive: true, force: true }); });
+  logs.setLeaderEpoch(2, false);
+  const follower = await KafkaShareStateManager.open(logs, 1, true);
+  await follower.close();
+  assert.equal(logs.getTopic(shareGroupStateTopic), undefined);
+
+  logs.setLeaderEpoch(3, true);
+  await logs.createTopicIfAbsent(shareGroupStateTopic, 1, 1000, 1, undefined, new Map([['retention.ms', '60000']]));
+  logs.setLeaderEpoch(4, false);
+  const reopened = await KafkaShareStateManager.open(logs, 1, true);
+  await reopened.close();
+  assert.equal(logs.getTopicConfigValues(shareGroupStateTopic).get('retention.ms'), '60000');
+});
 
 async function createFixture(t) {
   const root = await mkdtemp(join(tmpdir(), 'kafka-share-state-manager-'));

@@ -43,6 +43,7 @@ test('sticky assignor ignores malformed topic partitions and generations', () =>
 
 test('consumer options enforce protocol, timing, assignment and listener constraints', () => {
   assert.equal(validateKafkaConsumerOptions({ groupId: 'g' }).autoCommitEnabled, true);
+  assert.equal(validateKafkaConsumerOptions({ groupId: 'g' }).fetchRetryTimeoutMs, 30_000);
   assert.equal(validateKafkaConsumerOptions({ groupProtocol: 'consumer', groupId: 'g', groupRemoteAssignor: 'uniform' }).groupRemoteAssignor, 'uniform');
   const custom = { name: 'custom', subscriptionUserData() {}, assign() {} };
   assert.equal(validateKafkaConsumerOptions({ groupId: 'g', classicGroupAssignor: custom }).classicGroupAssignor, custom);
@@ -51,7 +52,7 @@ test('consumer options enforce protocol, timing, assignment and listener constra
     { groupProtocol: 'other' }, { groupProtocol: 'consumer', sessionTimeoutMs: 5000 },
     { groupRemoteAssignor: 'uniform' }, { groupId: 'g', rackId: '' },
     { heartbeatIntervalMs: 100, sessionTimeoutMs: 100 }, { maxPollIntervalMs: 0 },
-    { fetchMaxWaitMs: -1 }, { maxPollRecords: 0 }, { isolationLevel: 'other' },
+    { fetchMaxWaitMs: -1 }, { fetchRetryTimeoutMs: -1 }, { maxPollRecords: 0 }, { isolationLevel: 'other' },
     { rebalanceListener: null }, { rebalanceListener: { onPartitionsAssigned: 1 } },
     { partitionAssignmentStrategy: 'range', partitionAssignmentStrategies: ['range'] },
     { partitionAssignmentStrategies: [] }, { partitionAssignmentStrategies: ['range', 'range'] },

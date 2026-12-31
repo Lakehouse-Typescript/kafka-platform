@@ -3,7 +3,7 @@ import type { KafkaBroker, KafkaMetadata, KafkaPartitionMetadata } from '../prot
 import { offsetOutOfRange } from '../protocol/error-codes.js';
 import { brokerError, decodeFetchResponse, encodeFetchRequest, fetchApiKey } from '../protocol/consumer.js';
 import { decodeRecordSetWithPosition } from '../protocol/record-batch.js';
-import { appendFetchedBatchRecords, compareKafkaConsumerRecords, groupAssignedFetchPartitions, partitionKey, retriableFetchErrorCodes, throwIfAborted, waitForAbort } from './kafka-consumer-shared.js';
+import { appendFetchedBatchRecords, compareKafkaConsumerRecords, groupAssignedFetchPartitions, isKafkaTransportFailure, partitionKey, retriableFetchErrorCodes, throwIfAborted, waitForAbort } from './kafka-consumer-shared.js';
 import type { AssignedFetchPartition, KafkaConsumerBrokerFetchResult, KafkaConsumerFetchRecordCursor, KafkaConsumerPartition, KafkaConsumerPollOptions, KafkaConsumerRecord, KafkaDecodedFetchPartitionResponse, KafkaDecodedFetchResponse, KafkaDecodedRecordSet, NamedKafkaMetadataTopic } from './kafka-consumer-shared.js';
 import { KafkaConsumerOffsets } from './kafka-consumer-offsets.js';
 import { performance } from 'node:perf_hooks';
@@ -263,6 +263,44 @@ export abstract class KafkaConsumerFetch extends KafkaConsumerOffsets {
     return operation;
   }
 
+  private async retryFetch(failure: unknown, signal?: AbortSignal): Promise<KafkaConsumerFetchBatch> {
+    throwIfAborted(signal);
+    if (this.fetchRetryTimeoutMs === 0) {
+      throw failure;
+    }
+    const deadline = new AbortController();
+    const signals = [deadline.signal, this.closeController.signal];
+    if (signal) {signals.push(signal);}
+    if (this.client.disconnectSignal) {signals.push(this.client.disconnectSignal);}
+    const retrySignal = AbortSignal.any(signals);
+    const timer = setTimeout(() => deadline.abort(failure), this.fetchRetryTimeoutMs);
+    let delayMs = 0;
+    try {
+      while (isKafkaTransportFailure(failure) ||
+        (failure instanceof KafkaBrokerError && retriableFetchErrorCodes.has(failure.errorCode))) {
+        throwIfAborted(retrySignal);
+        try {
+          if (delayMs > 0) {
+            await waitForTimer(delayMs, undefined, { signal: retrySignal });
+          }
+          await waitForAbort(
+            this.client.fetchMetadata([...new Set(this.currentAssignment.map(({ topic }) => topic))]),
+            retrySignal,
+          );
+          throwIfAborted(retrySignal);
+          return await this.fetchAssignedPartitionsWithCurrentMetadata(retrySignal);
+        } catch (cause) {
+          throwIfAborted(retrySignal);
+          failure = cause;
+          delayMs = Math.min(delayMs * 2 || 50, 500);
+        }
+      }
+      throw failure;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   protected async fetchAssignedPartitions(
     signal?: AbortSignal,
     timestampOrder = false,
@@ -273,16 +311,11 @@ export abstract class KafkaConsumerFetch extends KafkaConsumerOffsets {
     try {
       batch = await this.fetchAssignedPartitionsWithCurrentMetadata(signal);
     } catch (cause) {
-      throwIfAborted(signal);
-      if (!(cause instanceof KafkaTransportError) &&
-        (!(cause instanceof KafkaBrokerError) || !retriableFetchErrorCodes.has(cause.errorCode))) {
-        throw cause;
+      batch = await this.retryFetch(cause, signal);
+      if (!this.manualAssignmentActive && (this.needsRejoin || this.pendingConsumerGroupAssignment !== undefined)) {
+        // The coordinator changed during recovery. Rejoin before delivering more records.
+        return [];
       }
-      await waitForAbort(
-        this.client.fetchMetadata([...new Set(this.currentAssignment.map(({ topic }) => topic))]),
-        signal,
-      );
-      batch = await this.fetchAssignedPartitionsWithCurrentMetadata(signal);
     }
     for (const records of batch.recordsByPartition.values()) {
       this.recordsFetchedCount += records.length;

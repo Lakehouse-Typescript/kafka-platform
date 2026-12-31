@@ -1,6 +1,6 @@
-import { coordinatorNotAvailable, fencedLeaderEpoch, fencedStateEpoch, invalidRequest, notCoordinator, requestTimedOut, unknownTopicOrPartition } from '../protocol/error-codes.js';
+import { coordinatorNotAvailable, fencedLeaderEpoch, fencedStateEpoch, invalidRequest, notController, notCoordinator, requestTimedOut, unknownTopicOrPartition } from '../protocol/error-codes.js';
 import { debuglog } from 'node:util';
-import { KafkaMetadataCommitTimeoutError, KafkaProduceError, KafkaProtocolError } from '../errors.js';
+import { KafkaBrokerError, KafkaMetadataCommitTimeoutError, KafkaProduceError, KafkaProtocolError } from '../errors.js';
 import {
   decodeKafkaShareStateRecord,
   encodeKafkaShareStateKey,
@@ -27,10 +27,29 @@ export const defaultShareStateTopicPruneIntervalMs = 300_000;
 export const defaultShareStateColdPartitionSnapshotIntervalMs = 300_000;
 export const defaultShareStateWriteTimeoutMs = 5_000;
 
-
-
-
-
+async function ensureShareStateTopic(logManager: KafkaLogManager): Promise<void> {
+  const configs = new Map([['cleanup.policy', 'delete'], ['retention.ms', '-1']]);
+  const result = await logManager.createTopicIfAbsent(
+    shareGroupStateTopic, defaultShareGroupStatePartitions, undefined, undefined, undefined, configs,
+  );
+  if (!result.committed) {
+    throw new KafkaMetadataCommitTimeoutError(shareGroupStateTopic);
+  }
+  if (result.created) {
+    return;
+  }
+  const effective = logManager.getTopicConfigValues(shareGroupStateTopic);
+  const updates = new Map([...configs].filter(([key, value]) => effective.get(key) !== value));
+  if (updates.size > 0) {
+    const status = await logManager.alterTopicConfigs(shareGroupStateTopic, updates);
+    if (status === 'timeout') {
+      throw new KafkaMetadataCommitTimeoutError(shareGroupStateTopic);
+    }
+    if (status !== 'updated') {
+      throw new KafkaProtocolError('Kafka share state topic configuration could not be committed');
+    }
+  }
+}
 
 const shareStateDebug = debuglog('kafka:share-state');
 
@@ -112,27 +131,17 @@ export class KafkaShareStateManager {
     isControllerLeader: boolean,
     options: KafkaShareStateManagerOptions = {},
   ): Promise<KafkaShareStateManager> {
-    let statePartitions = logManager.getTopic(shareGroupStateTopic);
     if (isControllerLeader) {
-      statePartitions = await logManager.ensureTopic(shareGroupStateTopic, defaultShareGroupStatePartitions);
-      const effectiveConfigs = logManager.getTopicConfigValues(shareGroupStateTopic);
-      const configUpdates = new Map<string, string>();
-      if (effectiveConfigs.get('cleanup.policy') !== 'delete') {
-        configUpdates.set('cleanup.policy', 'delete');
-      }
-      if (effectiveConfigs.get('retention.ms') !== '-1') {
-        configUpdates.set('retention.ms', '-1');
-      }
-      if (configUpdates.size > 0) {
-        const configResult = await logManager.alterTopicConfigs(shareGroupStateTopic, configUpdates);
-        if (configResult === 'timeout') {
-          throw new KafkaMetadataCommitTimeoutError(shareGroupStateTopic);
-        }
-        if (configResult !== 'updated') {
-          throw new KafkaProtocolError('Kafka share state topic configuration could not be committed');
+      try {
+        await ensureShareStateTopic(logManager);
+      } catch (cause) {
+        // Leadership can change while the metadata commit is in flight.
+        if (!(cause instanceof KafkaBrokerError) || cause.errorCode !== notController) {
+          throw cause;
         }
       }
     }
+    const statePartitions = logManager.getTopic(shareGroupStateTopic);
     const manager = new KafkaShareStateManager(logManager, nodeId, statePartitions ?? [], options);
     try {
       for (let partition = 0; partition < manager.statePartitions.length; partition += 1) {

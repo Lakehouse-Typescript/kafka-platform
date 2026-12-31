@@ -517,6 +517,53 @@ test('a timed-out metadata response cannot replace the current snapshot later', 
   assert.equal(client.metadataSnapshot, snapshot);
 });
 
+test('a late request failure does not evict a replacement broker connection', async () => {
+  for (const connectionScope of [undefined, {}]) {
+    const client = new KafkaClient({ brokers: ['127.0.0.1:9092'] });
+    const broker = { nodeId: 1, host: '127.0.0.1', port: 9092 };
+    const connections = connectionScope ? new Map() : client.nodeConnections;
+    if (connectionScope) {client.scopedNodeConnections.set(connectionScope, connections);}
+    const replacement = { connection: { connected: true, close() {} } };
+    const failure = new KafkaTransportError('old socket closed');
+    client.connect = async () => {};
+    client.connectionForBroker = async () => ({
+      apiVersions: [{ apiKey: 3, minVersion: 0, maxVersion: 0 }],
+      connection: {
+        connected: false,
+        async request() {
+          connections.set(broker.nodeId, replacement);
+          throw failure;
+        },
+      },
+    });
+    await assert.rejects(client.requestBrokerWithVersion(
+      broker, 3, { minimum: 0, maximum: 0 }, () => new Uint8Array(), { connectionScope },
+    ), (cause) => cause === failure);
+    assert.equal(connections.get(broker.nodeId), replacement);
+    client.disconnect();
+  }
+});
+
+test('reconnecting bootstrap keeps an existing broker socket tracked until disconnect', async (t) => {
+  const fixture = metadataApiServer((id, port) => metadataResponse(id, port));
+  const port = await listen(fixture.server);
+  fixture.setPort(port);
+  const client = new KafkaClient({ brokers: [`127.0.0.1:${port}`], metadataRefreshIntervalMs: 0 });
+  t.after(async () => {
+    client.disconnect();
+    for (const socket of fixture.sockets) {socket.destroy();}
+    await closeServer(fixture.server);
+  });
+
+  // A metadata fallback already opened this broker before bootstrap reconnected.
+  const broker = { nodeId: 1, host: '127.0.0.1', port };
+  const existing = await client.connectionForBroker(broker);
+  await client.connect();
+  assert.equal(existing.connection.connected, true);
+  client.disconnect();
+  assert.equal(existing.connection.connected, false);
+});
+
 test('broker connection setup replaces stale sockets and reuses an in-flight connection', async (t) => {
   const fixture = apiVersionsServer([
     { apiKey: 3, minVersion: 0, maxVersion: 0 },
@@ -743,11 +790,12 @@ test('client reports failed bootstrap routes and missing broker responses', asyn
 
   const lostBrokerConnection = new KafkaClient({ brokers: ['127.0.0.1:9092'] });
   lostBrokerConnection.connect = async () => {};
-  lostBrokerConnection.connectionForBroker = async () => ({
+  const failedBroker = {
     apiVersions: [{ apiKey: 55, minVersion: 0, maxVersion: 0 }],
     connection: { connected: false, async request() { throw new Error('connection closed'); } },
-  });
-  lostBrokerConnection.nodeConnections.set(broker.nodeId, { stale: true });
+  };
+  lostBrokerConnection.connectionForBroker = async () => failedBroker;
+  lostBrokerConnection.nodeConnections.set(broker.nodeId, failedBroker);
   await assert.rejects(lostBrokerConnection.requestBrokerWithVersion(broker, 55, { minimum: 0, maximum: 0 }, () => new Uint8Array()),
     /connection closed/u);
   assert.equal(lostBrokerConnection.nodeConnections.has(broker.nodeId), false);

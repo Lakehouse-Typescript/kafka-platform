@@ -282,6 +282,8 @@ function makeAssignedConsumer({
   resetOffset = 3n,
   isolationLevel = 'read_uncommitted',
   metadataValue = metadata(1),
+  fetchRetryTimeoutMs,
+  enableAutoCommit,
 } = {}) {
   const requests = [];
   let fetchCount = 0;
@@ -311,7 +313,9 @@ function makeAssignedConsumer({
       throw new Error(`Unexpected API key ${apiKey}`);
     },
   };
-  const consumer = new KafkaConsumer(client, { groupId: 'group-a', isolationLevel, autoOffsetReset: 'earliest' });
+  const consumer = new KafkaConsumer(client, {
+    groupId: 'group-a', isolationLevel, autoOffsetReset: 'earliest', fetchRetryTimeoutMs, enableAutoCommit,
+  });
   consumer.currentCoordinator = broker;
   consumer.currentAssignment = [{ topic: 'orders', partition: 0 }];
   consumer.assignmentRevision = 1;
@@ -1809,12 +1813,115 @@ test('consumer poll consumes a heartbeat failure before trying to rejoin', async
   await consumer.close();
 });
 
+test('classic heartbeat transport failures discard the coordinator and request a rejoin', async () => {
+  const { consumer, client } = makeAssignedConsumer({ enableAutoCommit: false });
+  consumer.needsRejoin = false;
+  consumer.memberId = 'member-a';
+  consumer.generationId = 1;
+  client.requestBroker = async () => { throw new KafkaTransportError('coordinator disconnected'); };
+  await consumer.sendHeartbeat();
+  assert.equal(consumer.currentCoordinator, undefined);
+  assert.equal(consumer.heartbeatError, undefined);
+  assert.equal(consumer.needsRejoin, true);
+});
+
+test('a rebalance during fetch recovery defers delivery until the next poll', async () => {
+  const { consumer, client } = makeAssignedConsumer({
+    fetchResponse: () => encodeFetchResponse(16, [{ topicId, partitions: [{
+      partitionIndex: 0, errorCode: 0, highWatermark: 1n, lastStableOffset: 1n, abortedTransactions: null,
+      records: encodeRecordBatch([{ value: 'ready' }], 1024, { baseOffset: 0n, baseTimestamp: 1 }),
+    }] }]),
+  });
+  consumer.needsRejoin = false;
+  const request = client.requestBrokerWithVersion;
+  client.requestBrokerWithVersion = async () => {
+    client.requestBrokerWithVersion = request;
+    throw new KafkaTransportError('disconnected');
+  };
+  client.fetchMetadata = async () => {
+    consumer.needsRejoin = true;
+    return client.metadataSnapshot;
+  };
+  assert.deepEqual(await consumer.fetchAssignedPartitions(), []);
+  assert.equal(consumer.positions.get('orders\u00000'), 0n);
+  consumer.needsRejoin = false;
+  assert.deepEqual((await consumer.fetchAssignedPartitions()).map(({ offset }) => offset), [0n]);
+});
+
+test('poll survives a broker election and transient metadata failures without skipping a record', async (t) => {
+  const { client, consumer } = makeAssignedConsumer({
+    enableAutoCommit: false,
+    fetchResponse: () => encodeFetchResponse(16, [{ topicId, partitions: [{
+      partitionIndex: 0, errorCode: 0, highWatermark: 1n, lastStableOffset: 1n, abortedTransactions: null,
+      records: encodeRecordBatch([{ value: 'ready' }], 1024, { baseOffset: 0n, baseTimestamp: 1 }),
+    }] }]),
+  });
+  t.after(() => consumer.close());
+  consumer.manualAssignmentActive = true;
+  consumer.needsRejoin = false;
+  const request = client.requestBrokerWithVersion;
+  const offline = new KafkaTransportError('leader disconnected');
+  let refreshes = 0;
+  client.requestBrokerWithVersion = async (...args) => {
+    if (refreshes === 0) {throw offline;}
+    if (refreshes === 2) {throw new KafkaBrokerError(6, 'stale leader');}
+    return request(...args);
+  };
+  client.fetchMetadata = async () => {
+    assert.equal(consumer.positions.get('orders\u00000'), 0n);
+    if (++refreshes === 1) {throw new AggregateError([offline]);}
+    return client.metadataSnapshot;
+  };
+
+  const records = await consumer.poll();
+  assert.equal(refreshes, 3);
+  assert.deepEqual(records.map(({ offset }) => offset), [0n]);
+  assert.equal(consumer.positions.get('orders\u00000'), 1n);
+});
+
+test('fetch recovery bounds stalled refreshes and preserves the last failure', async () => {
+  const failure = new KafkaBrokerError(5, 'still electing');
+  const { client, consumer } = makeAssignedConsumer({ fetchRetryTimeoutMs: 35 });
+  client.requestBrokerWithVersion = async () => { throw failure; };
+  client.fetchMetadata = () => new Promise(() => {});
+  await assert.rejects(consumer.fetchAssignedPartitions(), (error) => error === failure);
+  assert.equal(consumer.positions.get('orders\u00000'), 0n);
+});
+
+test('fetch recovery stops for abort, close and permanent errors', async () => {
+  for (const action of ['abort', 'close', 'disconnect', 'permanent']) {
+    const { client, consumer } = makeAssignedConsumer({ enableAutoCommit: false });
+    const disconnect = new AbortController();
+    client.disconnectSignal = disconnect.signal;
+    const controller = new AbortController();
+    const failure = new KafkaProtocolError('bad metadata');
+    let attempts = 0;
+    client.requestBrokerWithVersion = async () => {
+      if (++attempts === 2) {
+        if (action === 'permanent') {throw failure;}
+        setImmediate(() => {
+          if (action === 'abort') {controller.abort(failure);}
+          else if (action === 'disconnect') {disconnect.abort(failure);}
+          else {void consumer.close();}
+        });
+      }
+      throw new KafkaTransportError('leader unavailable');
+    };
+    await assert.rejects(consumer.fetchAssignedPartitions(controller.signal),
+      (error) => action === 'close' ? /closed/u.test(error.message) : error === failure);
+    assert.equal(attempts, 2);
+    if (action !== 'close') {
+      assert.equal(consumer.positions.get('orders\u00000'), 0n);
+    }
+  }
+});
+
 test('consumer validates fetch metadata and discards responses after assignment changes', async () => {
   const empty = makeAssignedConsumer();
   empty.consumer.currentAssignment = [];
   assert.deepEqual(await empty.consumer.fetchAssignedPartitions(), []);
 
-  const unavailable = makeAssignedConsumer();
+  const unavailable = makeAssignedConsumer({ fetchRetryTimeoutMs: 0 });
   unavailable.client.metadataSnapshot = undefined;
   await assert.rejects(unavailable.consumer.fetchAssignedPartitions(), KafkaTransportError);
 
@@ -1824,7 +1931,7 @@ test('consumer validates fetch metadata and discards responses after assignment 
 
   const noLeaderMetadata = metadata(1);
   noLeaderMetadata.topics[0].partitions[0].leaderId = -1;
-  const noLeader = makeAssignedConsumer({ metadataValue: noLeaderMetadata });
+  const noLeader = makeAssignedConsumer({ metadataValue: noLeaderMetadata, fetchRetryTimeoutMs: 0 });
   await assert.rejects(noLeader.consumer.fetchAssignedPartitions(),
     (error) => error instanceof KafkaBrokerError && error.errorCode === 5);
 
@@ -1861,6 +1968,7 @@ test('consumer validates fetch metadata and discards responses after assignment 
   assert.equal(stale.consumer.positionLeaderEpochs.get('orders\u00000'), undefined);
 
   const partitionError = makeAssignedConsumer({
+    fetchRetryTimeoutMs: 0,
     fetchResponse: () => encodeFetchResponse(16, [{
       topicId,
       partitions: [{

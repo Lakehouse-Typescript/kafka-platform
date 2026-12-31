@@ -92,6 +92,11 @@ export abstract class KafkaClientConnection extends KafkaClientBase {
 
   protected readonly closeController = new AbortController();
 
+  /** @internal */
+  get disconnectSignal(): AbortSignal {
+    return this.closeController.signal;
+  }
+
   get connected(): boolean {
     return (this.state === 'connected' && this.connection?.connected === true) ||
       this.controllerBootstrapConnection?.connection.connected === true ||
@@ -625,7 +630,7 @@ export abstract class KafkaClientConnection extends KafkaClientBase {
       return { response, apiVersion };
     } catch (cause) {
       if (!brokerConnection.connection.connected) {
-        this.removeBrokerConnection(broker.nodeId, requestOptions.connectionScope);
+        this.removeBrokerConnection(broker.nodeId, brokerConnection.connection, requestOptions.connectionScope);
       }
       throw cause;
     }
@@ -887,7 +892,7 @@ export abstract class KafkaClientConnection extends KafkaClientBase {
       return { response: await brokerConnection.connection.request(request), apiVersion };
     } catch (cause) {
       if (!brokerConnection.connection.connected) {
-        this.removeBrokerConnection(broker.nodeId, requestOptions.connectionScope);
+        this.removeBrokerConnection(broker.nodeId, brokerConnection.connection, requestOptions.connectionScope);
       }
       throw cause;
     }
@@ -1231,11 +1236,12 @@ export abstract class KafkaClientConnection extends KafkaClientBase {
     throw error;
   }
 
-  protected removeBrokerConnection(brokerId: number, connectionScope?: object): void {
-    if (connectionScope === undefined) {
-      this.nodeConnections.delete(brokerId);
-    } else {
-      this.scopedNodeConnections.get(connectionScope)?.delete(brokerId);
+  protected removeBrokerConnection(brokerId: number, failed: KafkaConnection, connectionScope?: object): void {
+    const connections = connectionScope === undefined
+      ? this.nodeConnections
+      : this.scopedNodeConnections.get(connectionScope);
+    if (connections?.get(brokerId)?.connection === failed) {
+      connections.delete(brokerId);
     }
   }
 
@@ -1324,8 +1330,10 @@ export abstract class KafkaClientConnection extends KafkaClientBase {
     for (const broker of metadata.brokers) {
       const matchesBootstrap = bootstrapAddress && broker.port === bootstrapAddress.port &&
         broker.host.toLowerCase() === bootstrapAddress.host.toLowerCase();
-      const matchesCurrent = this.nodeConnections.get(broker.nodeId)?.connection === connection;
-      if (matchesBootstrap || matchesCurrent) {
+      // A metadata fallback may already own a live socket for this broker.
+      // Keep tracking it independently of the new bootstrap connection.
+      const cached = this.nodeConnections.get(broker.nodeId)?.connection;
+      if (cached === connection || (matchesBootstrap && !cached?.connected)) {
         this.nodeConnections.set(broker.nodeId, {
           connection,
           apiVersions: apiVersionsResponse.versions,

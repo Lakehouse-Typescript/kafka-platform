@@ -47,6 +47,36 @@ function readRequests(socket, handler) {
   });
 }
 
+test('close releases the local socket even if the broker keeps its half open', async (t) => {
+  let peer;
+  const server = createServer({ allowHalfOpen: true }, (socket) => {
+    peer = socket;
+    socket.resume();
+  });
+  const connection = makeConnection(await listen(server));
+  t.after(async () => {
+    peer?.destroy();
+    connection.close();
+    await close(server);
+  });
+  await connection.connect();
+  const socket = connection.socket;
+  const closed = new Promise((resolve) => socket.once('close', resolve));
+  connection.close();
+  let timeout;
+  try {
+    await Promise.race([
+      closed,
+      new Promise((_, reject) => {
+        timeout = setTimeout(() => reject(new Error('still waiting for the broker to close')), 1_000);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timeout);
+  }
+  assert.equal(socket.destroyed, true);
+});
+
 test('connection request, send, and close enforce the connection lifecycle', async (t) => {
   const received = [];
   let resolveReceived;

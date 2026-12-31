@@ -22,6 +22,8 @@ export const defaultConsumerCloseTimeoutMs = 30_000;
 
 export const defaultFetchMaxWaitMs = 500;
 
+export const defaultFetchRetryTimeoutMs = 30_000;
+
 export const defaultFetchMinBytes = 1;
 
 export const defaultFetchMaxBytes = 50 * 1024 * 1024;
@@ -194,6 +196,7 @@ export interface KafkaConsumerOptions {
   readonly maxPollIntervalMs?: number;
   readonly heartbeatIntervalMs?: number;
   readonly fetchMaxWaitMs?: number;
+  readonly fetchRetryTimeoutMs?: number;
   readonly fetchMinBytes?: number;
   readonly fetchMaxBytes?: number;
   readonly partitionFetchMaxBytes?: number;
@@ -508,6 +511,7 @@ export function validateConsumerTimingOptions(options: KafkaConsumerOptions) {
 
 export function validateConsumerFetchOptions(options: KafkaConsumerOptions) {
   return {
+    fetchRetryTimeoutMs: nonNegativeOption(options.fetchRetryTimeoutMs ?? defaultFetchRetryTimeoutMs, 'fetchRetryTimeoutMs'),
     fetchMaxWaitMs: nonNegativeOption(options.fetchMaxWaitMs ?? defaultFetchMaxWaitMs, 'fetchMaxWaitMs'),
     fetchMinBytes: nonNegativeOption(options.fetchMinBytes ?? defaultFetchMinBytes, 'fetchMinBytes'),
     fetchMaxBytes: nonNegativeOption(options.fetchMaxBytes ?? defaultFetchMaxBytes, 'fetchMaxBytes'),

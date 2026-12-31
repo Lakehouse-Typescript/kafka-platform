@@ -112,6 +112,8 @@ function deferCooperativeStickyTransfers(
 }
 
 export abstract class KafkaConsumerGroup extends KafkaConsumerBase {
+  protected readonly closeController = new AbortController();
+
   private closeOperation: Promise<void> | undefined;
 
   private unsubscribeOperation: Promise<void> | undefined;
@@ -1102,6 +1104,7 @@ export abstract class KafkaConsumerGroup extends KafkaConsumerBase {
     groupMembershipOperation,
   }: ReturnType<typeof resolveConsumerCloseOptions>): Promise<void> {
     this.closing = true;
+    this.closeController.abort(new KafkaTransportError('Kafka consumer is closed'));
     const retainsMembership = groupMembershipOperation === 'REMAIN_IN_GROUP' ||
       (groupMembershipOperation === 'DEFAULT' && this.groupInstanceId !== null);
     const leavesGroup = groupMembershipOperation === 'LEAVE_GROUP' ||
@@ -1443,8 +1446,8 @@ export abstract class KafkaConsumerGroup extends KafkaConsumerBase {
     if (!this.currentCoordinator || this.memberId.length === 0 || this.generationId < 0 || this.closed) {
       return;
     }
+    let errorCode: number | undefined;
     try {
-      let errorCode: number;
       if (this.groupInstanceId === null) {
         const response = await this.requestBroker(
           this.currentCoordinator,
@@ -1497,6 +1500,11 @@ export abstract class KafkaConsumerGroup extends KafkaConsumerBase {
       }
       this.heartbeatError = brokerError(errorCode, 'Heartbeat');
     } catch (cause) {
+      if (errorCode === undefined && isKafkaTransportFailure(cause)) {
+        this.currentCoordinator = undefined;
+        this.needsRejoin = true;
+        return;
+      }
       this.heartbeatError = cause instanceof Error
         ? cause
         : new KafkaTransportError('Kafka consumer heartbeat failed', { cause });

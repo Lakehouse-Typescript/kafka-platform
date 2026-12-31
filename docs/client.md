@@ -235,6 +235,11 @@ try {
 
 The consumer reads uncompressed, gzip, Snappy, LZ4, and Zstandard batches.
 `fetchMaxWaitMs` defaults to `500`, matching Kafka's default fetch wait.
+After a transient fetch failure, the consumer refreshes metadata immediately and
+retries with a 50 to 500 ms backoff. `fetchRetryTimeoutMs` limits recovery to
+30 seconds by default. Set it to `0` to surface the first failure. The budget
+starts at the first failure and includes metadata refreshes. Aborting the poll
+or closing the consumer stops recovery. This setting does not retry commits.
 When a consumer has no assigned partitions or all its partitions are paused, an empty poll yields for up to 100 ms. Polls remain cancellable with the supplied signal.
 Call `poll()` repeatedly in a long-running worker. It can return an empty
 array. Save the batch's work before calling `commit()`. The commit saves the

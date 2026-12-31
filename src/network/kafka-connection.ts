@@ -354,7 +354,12 @@ export class KafkaConnection {
     this.discardedResponses.clear();
     const socket = this.socket;
     this.socket = undefined;
-    socket?.end();
+    // Flush queued writes, but do not keep the process alive waiting for a peer FIN.
+    if (wasConnecting) {
+      socket?.destroy();
+    } else {
+      socket?.destroySoon();
+    }
   }
 
   private onData(chunk: Uint8Array): void {
