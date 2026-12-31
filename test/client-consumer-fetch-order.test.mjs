@@ -5,6 +5,24 @@ import { KafkaConsumer } from '../dist/client/kafka-consumer.js';
 import { decodeFetchRequest, encodeFetchResponse } from '../dist/protocol/fetch.js';
 import { encodeRecordBatch } from '../dist/protocol/produce.js';
 
+test('poll sorts uneven partition ranges numerically and advances only the yielded iterator prefix', () => {
+  const consumer = new KafkaConsumer({ registerBuiltinTelemetryMetric: () => () => {} }, { maxPollRecords: 5 });
+  for (const [partition, offsets] of [[10, [2n, 6n, 8n]], [2, [1n, 3n, 7n]], [1, [4n]]]) {
+    const records = offsets.map((offset) => ({ topic: 'orders', partition, offset, leaderEpoch: 5 }));
+    consumer.pendingPartitionFetches.set(`orders\0${partition}`, {
+      records, nextRecordIndex: 0, nextOffset: offsets.at(-1) + 1n, nextLeaderEpoch: 5,
+      assignmentRevision: 0, seekRevision: 0,
+    });
+  }
+  const ids = (records) => records.map(({ partition, offset }) => [partition, offset]);
+  const selected = consumer.collectPolledRecords(false, true);
+  assert.deepEqual(ids(selected), [[1, 4n], [2, 1n], [2, 3n], [10, 2n], [10, 6n]]);
+  assert.deepEqual([...consumer.positions.values()], [5n]);
+  const remaining = [...consumer.collectPolledRecords(), ...consumer.collectPolledRecords()];
+  assert.deepEqual(ids(remaining), [[2, 1n], [2, 3n], [10, 2n], [10, 6n], [10, 8n], [2, 7n]]);
+  assert.equal(consumer.pendingPartitionFetches.size, 0);
+});
+
 test('a one-batch Fetch budget lets every busy partition progress across topics', async (t) => {
   const broker = await createKafkaTestBroker({
     brokerOptions: { offsetsTopicPartitions: 1, transactionStateTopicPartitions: 1 },

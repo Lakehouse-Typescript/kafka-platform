@@ -23,6 +23,8 @@ interface BufferedKafkaConsumerPartitionFetch {
   readonly seekRevision: number;
 }
 
+type PollPartition = readonly [key: string, cursor: BufferedKafkaConsumerPartitionFetch];
+
 function emptyFetchResult(): KafkaConsumerBrokerFetchResult {
   return {
     recordsByPartition: new Map(),
@@ -33,7 +35,7 @@ function emptyFetchResult(): KafkaConsumerBrokerFetchResult {
 }
 
 function takeTimestampOrderedRecords(
-  partitions: readonly (readonly [string, BufferedKafkaConsumerPartitionFetch])[],
+  partitions: readonly PollPartition[],
   limit: number,
   endOffsets: ReadonlyMap<string, bigint>,
 ): KafkaConsumerRecord[] {
@@ -851,10 +853,61 @@ export abstract class KafkaConsumerFetch extends KafkaConsumerOffsets {
     return false;
   }
 
+  private takeRoundRobinRecords(partitions: readonly PollPartition[], initialIndex: number): KafkaConsumerRecord[] {
+    const partitionCount = partitions.length;
+    if (partitionCount === 1) {
+      const [, cursor] = partitions[0]!;
+      const end = Math.min(cursor.nextRecordIndex + this.maxPollRecords, cursor.records.length);
+      // Only the prefix before nextRecordIndex can contain released entries.
+      const records = cursor.records.slice(cursor.nextRecordIndex, end) as KafkaConsumerRecord[];
+      cursor.nextRecordIndex = end;
+      return records;
+    }
+    const nextActive = new Uint32Array(partitionCount);
+    for (let index = 0; index < partitionCount; index += 1) {
+      nextActive[index] = (index + 1) % partitionCount;
+    }
+    // Count each partition's share of this poll before copying any records.
+    const selected: { cursor: BufferedKafkaConsumerPartitionFetch; start: number }[] = [];
+    let count = 0;
+    let activeCount = partitionCount;
+    let index = initialIndex;
+    let previous = initialIndex === 0 ? partitionCount - 1 : initialIndex - 1;
+    let last = initialIndex;
+    while (count < this.maxPollRecords && activeCount > 0) {
+      const [, cursor] = partitions[index]!;
+      // Every nonempty partition gets one turn before any gets a second.
+      if (count < partitionCount) {
+        selected.push({ cursor, start: cursor.nextRecordIndex });
+      }
+      cursor.nextRecordIndex += 1;
+      count += 1;
+      last = index;
+      if (cursor.nextRecordIndex === cursor.records.length) {
+        nextActive[previous] = nextActive[index]!;
+        activeCount -= 1;
+      } else {
+        previous = index;
+      }
+      index = nextActive[index]!;
+    }
+    this.nextPollPartitionKey = partitions[(last + 1) % partitionCount]![0];
+    // Each partition is already in offset order. Sort only the selected ranges.
+    selected.sort((a, b) => compareKafkaConsumerRecords(a.cursor.records[a.start]!, b.cursor.records[b.start]!));
+    const records = new Array<KafkaConsumerRecord>(count);
+    let output = 0;
+    for (const { cursor, start } of selected) {
+      for (let i = start; i < cursor.nextRecordIndex; i += 1) {
+        records[output++] = cursor.records[i]!;
+      }
+    }
+    return records;
+  }
+
   private collectPolledRecords(timestampOrder = false, iterating = false): readonly KafkaConsumerRecord[] {
     // Select the batch with independent cursors. An iterator consumes only its first
     // record here, leaving the rest in the shared buffers until each next() call.
-    const availablePartitions: [string, BufferedKafkaConsumerPartitionFetch][] = [];
+    const availablePartitions: PollPartition[] = [];
     for (const [key, buffered] of this.pendingPartitionFetches) {
       if (buffered.nextRecordIndex === buffered.records.length) {
         this.advancePartition(key, buffered, buffered.nextRecordIndex);
@@ -862,47 +915,22 @@ export abstract class KafkaConsumerFetch extends KafkaConsumerOffsets {
         availablePartitions.push([key, { ...buffered }]);
       }
     }
+    if (availablePartitions.length === 0) {
+      return [];
+    }
     availablePartitions.sort(([left], [right]) => left.localeCompare(right));
-    const availableKeys = availablePartitions.map(([key]) => key);
     const initialIndex = this.nextPollPartitionKey === undefined
       ? 0
-      : Math.max(0, availableKeys.indexOf(this.nextPollPartitionKey));
-    let cursor = initialIndex;
-    const partitionCount = availablePartitions.length;
-    const nextActive = new Uint32Array(partitionCount);
-    for (let index = 0; index < partitionCount; index += 1) {
-      nextActive[index] = (index + 1) % partitionCount;
-    }
-    let activeCount = partitionCount;
-    let index = initialIndex;
-    let previous = initialIndex === 0 ? partitionCount - 1 : initialIndex - 1;
-    let polledRecords: KafkaConsumerRecord[] = [];
-    if (timestampOrder && !this.hasUnfetchedTimestampHead()) {
-      polledRecords = takeTimestampOrderedRecords(availablePartitions, this.maxPollRecords, this.endOffsetsByPartition);
-    }
-    while (!timestampOrder && polledRecords.length < this.maxPollRecords && activeCount > 0) {
-      const [, buffered] = availablePartitions[index]!;
-      const record = buffered.records[buffered.nextRecordIndex];
-      if (record) {
-        buffered.nextRecordIndex += 1;
-        polledRecords.push(record);
-        cursor = (index + 1) % partitionCount;
-        if (buffered.nextRecordIndex < buffered.records.length) {
-          previous = index;
-          index = nextActive[index]!;
-          continue;
-        }
+      : Math.max(0, availablePartitions.findIndex(([key]) => key === this.nextPollPartitionKey));
+    this.nextPollPartitionKey = availablePartitions[initialIndex]![0];
+    let polledRecords: KafkaConsumerRecord[];
+    if (timestampOrder) {
+      if (this.hasUnfetchedTimestampHead()) {
+        return [];
       }
-      // Remove exhausted partitions from the round-robin cycle.
-      nextActive[previous] = nextActive[index]!;
-      activeCount -= 1;
-      index = nextActive[index]!;
-    }
-    if (availableKeys.length > 0) {
-      this.nextPollPartitionKey = availableKeys[cursor];
-    }
-    if (!timestampOrder && partitionCount > 1) {
-      polledRecords.sort(compareKafkaConsumerRecords);
+      polledRecords = takeTimestampOrderedRecords(availablePartitions, this.maxPollRecords, this.endOffsetsByPartition);
+    } else {
+      polledRecords = this.takeRoundRobinRecords(availablePartitions, initialIndex);
     }
     if (iterating) {
       const first = polledRecords[0];
