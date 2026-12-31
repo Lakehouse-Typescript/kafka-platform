@@ -80,7 +80,7 @@ test('consumer assignment helpers normalize ordering and reject invalid partitio
   assert.equal(consumerGroupAssignmentsEqual(merged, ids), false);
   assert.equal(consumerGroupAssignmentsEqual(merged, [{ topicId: 'z', partitions: [] }, merged[1]]), false);
   assert.deepEqual(groupAssignedFetchPartitions(input).map(({ topic, partitions }) => [topic, partitions.map((p) => p.partition)]),
-    [['b', [2]], ['a', [0, 1, 1]]]);
+    [['b', [2]], ['a', [1, 0, 1]]]);
   assert.deepEqual([...input].sort(compareKafkaConsumerRecords).map(({ topic, partition }) => [topic, partition]),
     [['a', 0], ['a', 1], ['a', 1], ['b', 2]]);
 });

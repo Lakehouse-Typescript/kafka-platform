@@ -435,6 +435,10 @@ defaults to `45_000` and heartbeat interval to `3_000`.
 fetched records left over are retained for later polls. Consumer positions and
 commits advance only through records returned to the application. Polls select
 records round-robin across active partitions so each partition can make progress.
+The consumer also rotates the order of partitions in Fetch requests when a
+broker returns only part of the backlog. This gives other partitions a turn
+when one busy partition fills `fetchMaxBytes`. Records within each partition
+stay in offset order.
 
 If the poll interval expires, dynamic members leave the group. Static members
 stop heartbeating so Kafka can retain their membership through the session

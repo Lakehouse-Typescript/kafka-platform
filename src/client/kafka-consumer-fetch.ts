@@ -4,7 +4,7 @@ import { offsetOutOfRange } from '../protocol/error-codes.js';
 import { brokerError, decodeFetchResponse, encodeFetchRequest, fetchApiKey } from '../protocol/consumer.js';
 import { decodeRecordSetWithPosition } from '../protocol/record-batch.js';
 import { appendFetchedBatchRecords, compareKafkaConsumerRecords, groupAssignedFetchPartitions, partitionKey, retriableFetchErrorCodes, throwIfAborted, waitForAbort } from './kafka-consumer-shared.js';
-import type { AssignedFetchPartition, KafkaConsumerBrokerFetchResult, KafkaConsumerFetchRecordCursor, KafkaConsumerPartition, KafkaConsumerPollOptions, KafkaConsumerRecord, KafkaDecodedFetchPartitionResponse, KafkaDecodedRecordSet, NamedKafkaMetadataTopic } from './kafka-consumer-shared.js';
+import type { AssignedFetchPartition, KafkaConsumerBrokerFetchResult, KafkaConsumerFetchRecordCursor, KafkaConsumerPartition, KafkaConsumerPollOptions, KafkaConsumerRecord, KafkaDecodedFetchPartitionResponse, KafkaDecodedFetchResponse, KafkaDecodedRecordSet, NamedKafkaMetadataTopic } from './kafka-consumer-shared.js';
 import { KafkaConsumerOffsets } from './kafka-consumer-offsets.js';
 import { performance } from 'node:perf_hooks';
 import { setImmediate as yieldToEventLoop, setTimeout as waitForTimer } from 'node:timers/promises';
@@ -124,9 +124,24 @@ function indexPartitions<Partition extends { readonly partitionIndex: number }>(
   return index;
 }
 
+function indexFetchTopics(
+  topics: KafkaDecodedFetchResponse['topics'],
+): Map<string, readonly KafkaDecodedFetchPartitionResponse[]> {
+  const index = new Map<string, readonly KafkaDecodedFetchPartitionResponse[]>();
+  for (const topic of topics) {
+    const key = topic.name ?? topic.topicId;
+    if (key !== undefined && !index.has(key)) {
+      index.set(key, topic.partitions);
+    }
+  }
+  return index;
+}
+
 export abstract class KafkaConsumerFetch extends KafkaConsumerOffsets {
   private readonly pendingPartitionFetches = new Map<string, BufferedKafkaConsumerPartitionFetch>();
   private readonly preferredReadReplicas = new Map<string, PreferredReadReplica>();
+  private readonly fetchOrder = new Map<string, KafkaConsumerPartition>();
+  private fetchOrderRevision = -1;
 
   private nextPollPartitionKey: string | undefined;
 
@@ -412,8 +427,7 @@ export abstract class KafkaConsumerFetch extends KafkaConsumerOffsets {
     if (assignmentRevision !== this.assignmentRevision) {
       return emptyFetchResult();
     }
-    const assignedKeys = new Set(this.currentAssignment.map(({ topic, partition }) =>
-      partitionKey(topic, partition)));
+    const assignedKeys = this.assignedFetchPartitions();
     for (const [key, offset] of resetOffsets) {
       if (assignedKeys.has(key) &&
         (this.seekRevisions.get(key) ?? 0) === seekRevisionsAtFetch.get(key)) {
@@ -500,40 +514,33 @@ export abstract class KafkaConsumerFetch extends KafkaConsumerOffsets {
     }
     const result = emptyFetchResult();
     const retryOnLeaders = new Map<number, AssignedFetchPartition[]>();
-    const responseIndexes = new Map<string, ReadonlyMap<number, KafkaDecodedFetchPartitionResponse>>();
-    for (const requested of partitions) {
-      let index = responseIndexes.get(requested.topic);
-      let singleResponse: KafkaDecodedFetchPartitionResponse | undefined;
-      if (!index) {
-        const topicId = metadataTopics.get(requested.topic)?.topicId;
-        const topicResponse = decoded.topics.find(({ name, topicId: responseTopicId }) =>
-          name === requested.topic || (topicId !== undefined && responseTopicId === topicId));
-        if (topicResponse) {
-          if (partitions.length === 1) {
-            singleResponse = topicResponse.partitions.find(({ partitionIndex }) =>
-              partitionIndex === requested.partition);
-          } else {
-            index = indexPartitions(topicResponse.partitions);
-            responseIndexes.set(requested.topic, index);
-          }
+    // Fetch v13+ identifies topics by ID. Older responses carry names instead.
+    const usesTopicIds = decoded.topics[0]?.topicId !== undefined;
+    const responseTopics = indexFetchTopics(decoded.topics);
+    for (const { topic, partitions: requestedPartitions } of topics) {
+      const key = usesTopicIds ? metadataTopics.get(topic)?.topicId : topic;
+      const responses = key === undefined ? undefined : responseTopics.get(key);
+      const index = responses && requestedPartitions.length > 1 ? indexPartitions(responses) : undefined;
+      for (const requested of requestedPartitions) {
+        const partitionResponse = index
+          ? index.get(requested.partition)
+          : responses?.find(({ partitionIndex }) => partitionIndex === requested.partition);
+        if (!partitionResponse) {
+          throw new KafkaProtocolError(`Fetch response omitted ${requested.topic} partition ${requested.partition}`);
         }
-      }
-      const partitionResponse = singleResponse ?? index?.get(requested.partition);
-      if (!partitionResponse) {
-        throw new KafkaProtocolError(`Fetch response omitted ${requested.topic} partition ${requested.partition}`);
-      }
-      const retryOnLeader = this.processFetchPartitionResponse(
-        requested,
-        partitionResponse,
-        broker.nodeId,
-        assignmentRevision,
-        seekRevisionsAtFetch,
-        result,
-      );
-      if (retryOnLeader) {
-        const leaderPartitions = retryOnLeaders.get(requested.currentLeaderId) ?? [];
-        leaderPartitions.push(requested);
-        retryOnLeaders.set(requested.currentLeaderId, leaderPartitions);
+        const retryOnLeader = this.processFetchPartitionResponse(
+          requested,
+          partitionResponse,
+          broker.nodeId,
+          assignmentRevision,
+          seekRevisionsAtFetch,
+          result,
+        );
+        if (retryOnLeader) {
+          const leaderPartitions = retryOnLeaders.get(requested.currentLeaderId) ?? [];
+          leaderPartitions.push(requested);
+          retryOnLeaders.set(requested.currentLeaderId, leaderPartitions);
+        }
       }
     }
     if (retryOnLeaders.size > 0) {
@@ -702,10 +709,12 @@ export abstract class KafkaConsumerFetch extends KafkaConsumerOffsets {
 
   protected async fetchAssignedPartitionsWithCurrentMetadata(signal?: AbortSignal): Promise<KafkaConsumerFetchBatch> {
     const assignmentRevision = this.assignmentRevision;
-    const activeAssignment = this.currentAssignment.filter(({ topic, partition }) => {
-      const key = partitionKey(topic, partition);
-      return !this.pausedPartitions.has(key) && !this.pendingPartitionFetches.has(key);
-    });
+    const activeAssignment: KafkaConsumerPartition[] = [];
+    for (const [key, partition] of this.assignedFetchPartitions()) {
+      if (!this.pausedPartitions.has(key) && !this.pendingPartitionFetches.has(key)) {
+        activeAssignment.push(partition);
+      }
+    }
     if (activeAssignment.length === 0) {
       return {
         ...emptyFetchResult(),
@@ -737,20 +746,54 @@ export abstract class KafkaConsumerFetch extends KafkaConsumerOffsets {
         signal,
       )));
     const applied = await this.applyBrokerFetchResults(results, seekRevisionsAtFetch, assignmentRevision, signal);
+    if (assignmentRevision === this.assignmentRevision && applied.nextOffsets.size > 0 &&
+      applied.nextOffsets.size < activeAssignment.length) {
+      for (const { partitions } of partitionsByBroker.values()) {
+        this.rotateFetchOrder(partitions, applied.nextOffsets);
+      }
+    }
     return { ...applied, assignmentRevision, seekRevisionsAtFetch };
+  }
+
+  private assignedFetchPartitions(): ReadonlyMap<string, KafkaConsumerPartition> {
+    if (this.fetchOrderRevision !== this.assignmentRevision || this.fetchOrder.size !== this.currentAssignment.length) {
+      this.fetchOrder.clear();
+      for (const partition of this.currentAssignment) {
+        this.fetchOrder.set(partitionKey(partition.topic, partition.partition), partition);
+      }
+      this.fetchOrderRevision = this.assignmentRevision;
+    }
+    return this.fetchOrder;
+  }
+
+  private rotateFetchOrder(partitions: readonly AssignedFetchPartition[], nextOffsets: ReadonlyMap<string, bigint>): void {
+    // A broker can spend its entire Fetch budget on the first nonempty partition.
+    // Rotate the head even if it's idle. Grouping by topic can otherwise keep
+    // putting a busy sibling ahead of a waiting partition on another topic.
+    for (const requested of partitions) {
+      const key = partitionKey(requested.topic, requested.partition);
+      if (requested !== partitions[0] && !nextOffsets.has(key) &&
+        this.endOffsetsByPartition.get(key) !== requested.fetchOffset) {
+        continue;
+      }
+      const assigned = this.fetchOrder.get(key)!;
+      this.fetchOrder.delete(key);
+      this.fetchOrder.set(key, assigned);
+    }
   }
 
   /** @internal */
   protected override clearPartitionState(): void {
     super.clearPartitionState();
+    this.fetchOrder.clear();
+    this.fetchOrderRevision = -1;
     this.pendingPartitionFetches.clear();
     this.preferredReadReplicas.clear();
     this.nextPollPartitionKey = undefined;
   }
 
   private discardStalePartitionFetches(): void {
-    const assignedKeys = new Set(this.currentAssignment.map(({ topic, partition }) =>
-      partitionKey(topic, partition)));
+    const assignedKeys = this.assignedFetchPartitions();
     for (const [key, buffered] of this.pendingPartitionFetches) {
       if (buffered.assignmentRevision !== this.assignmentRevision || !assignedKeys.has(key) ||
         buffered.seekRevision !== (this.seekRevisions.get(key) ?? 0)) {
@@ -774,8 +817,7 @@ export abstract class KafkaConsumerFetch extends KafkaConsumerOffsets {
       ...batch.nextOffsets.keys(),
       ...batch.nextLeaderEpochs.keys(),
     ]);
-    const assignedKeys = new Set(this.currentAssignment.map(({ topic, partition }) =>
-      partitionKey(topic, partition)));
+    const assignedKeys = this.assignedFetchPartitions();
     for (const key of keys) {
       const seekRevision = batch.seekRevisionsAtFetch.get(key);
       if (!assignedKeys.has(key) || seekRevision === undefined ||

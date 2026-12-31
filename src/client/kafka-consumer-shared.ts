@@ -812,10 +812,8 @@ export function groupAssignedFetchPartitions(
     entries.push(partition);
     groups.set(partition.topic, entries);
   }
-  return [...groups.entries()].map(([topic, topicPartitions]) => ({
-    topic,
-    partitions: topicPartitions.sort((left, right) => left.partition - right.partition),
-  }));
+  // The consumer schedules partitions in Fetch priority order within each topic.
+  return [...groups.entries()].map(([topic, partitions]) => ({ topic, partitions }));
 }
 
 interface TopicRackAssignment {
