@@ -296,7 +296,7 @@ export class KafkaReplicaManager {
     if (worker.topic === undefined || worker.partition === undefined) {
       return Promise.resolve();
     }
-    const metadata = this.options.logManager.getTopicPartitionMetadata(worker.topic)[worker.partition];
+    const metadata = this.options.logManager.getTopicPartitionMetadataForPartition(worker.topic, worker.partition);
     const log = this.options.logManager.getTopic(worker.topic)?.[worker.partition];
     if (!metadata || !log || metadata.leaderId !== worker.leaderId ||
       !metadata.replicas.includes(this.options.nodeId) || !this.brokersById.has(worker.leaderId)) {
@@ -421,12 +421,26 @@ export class KafkaReplicaManager {
   ): { readonly targets: EligibleReplicaTarget[]; readonly activeTargetKeys: Set<string> } {
     const targets: EligibleReplicaTarget[] = [];
     const activeTargetKeys = new Set<string>();
+    // getTopic builds a committed log snapshot. Reuse it only within this
+    // synchronous pass so a log replacement is visible on the next fetch.
+    const logsByTopic = new Map<string, readonly (KafkaPartitionLog | undefined)[]>();
+    const { logManager, nodeId } = this.options;
     for (const target of worker.partitions?.values() ?? []) {
       activeTargetKeys.add(target.key);
-      const metadata = this.options.logManager.getTopicPartitionMetadata(target.topic)[target.partition];
-      const log = this.options.logManager.getTopic(target.topic)?.[target.partition];
-      if (metadata && log && metadata.leaderId === worker.leaderId &&
-        metadata.replicas.includes(this.options.nodeId) && (retryAfter.get(target.key) ?? 0) <= now) {
+      if ((retryAfter.get(target.key) ?? 0) > now) {
+        continue;
+      }
+      const metadata = logManager.getTopicPartitionMetadataForPartition(target.topic, target.partition);
+      if (!metadata || metadata.leaderId !== worker.leaderId || !metadata.replicas.includes(nodeId)) {
+        continue;
+      }
+      let logs = logsByTopic.get(target.topic);
+      if (!logs) {
+        logs = logManager.getTopic(target.topic) ?? [];
+        logsByTopic.set(target.topic, logs);
+      }
+      const log = logs[target.partition];
+      if (log) {
         targets.push({ target, metadata, log });
       }
     }
@@ -631,7 +645,7 @@ export class KafkaReplicaManager {
     fetched: ReturnType<typeof decodeFetchResponse>['topics'][number]['partitions'][number],
   ): Promise<void> {
     const { target, metadata } = candidate;
-    const currentMetadata = this.options.logManager.getTopicPartitionMetadata(target.topic)[target.partition];
+    const currentMetadata = this.options.logManager.getTopicPartitionMetadataForPartition(target.topic, target.partition);
     if (worker.controller.signal.aborted || this.closing || !currentMetadata ||
       currentMetadata.leaderId !== worker.leaderId ||
       currentMetadata.leaderEpoch !== metadata.leaderEpoch ||

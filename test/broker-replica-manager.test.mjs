@@ -40,6 +40,8 @@ test('replica reassignment drops failure history for removed partitions', async 
 });
 
 function createReplicaManager(options) {
+  options.logManager.getTopicPartitionMetadataForPartition ??= (topic, partition) =>
+    options.logManager.getTopicPartitionMetadata(topic)[partition];
   return new KafkaReplicaManager({ onLog: () => {}, ...options });
 }
 
@@ -75,6 +77,73 @@ test('replica fetch reports a top-level broker error and accepts a later respons
   } finally {
     await manager.close();
   }
+});
+
+test('replica selection reads logs once per topic per pass and rechecks the fetched partition', async () => {
+  let reads = 0;
+  let epoch = 1;
+  const metadataReads = [];
+  const logManager = {
+    getTopic() { reads++; return [{}, {}]; },
+    getTopicPartitionMetadata() { assert.fail('unexpected topic-wide metadata scan'); },
+    getTopicPartitionMetadataForPartition(topic, partition) {
+      metadataReads.push([topic, partition]);
+      return { leaderId: 2, leaderEpoch: epoch, replicas: [1, 2] };
+    },
+  };
+  const manager = createReplicaManager({ nodeId: 1, brokers: [], logManager });
+  const targets = ['orders', 'events'].flatMap((topic) =>
+    [0, 1].map((partition) => ({ topic, partition, key: topic + partition })));
+  const worker = {
+    leaderId: 2, controller: new AbortController(),
+    partitions: new Map(targets.map((target) => [target.key, target])),
+  };
+  const selected = manager.collectEligibleReplicaTargets(worker, new Map(), 10);
+  assert.equal(selected.targets.length, 4);
+  assert.equal(reads, 2);
+  assert.equal(metadataReads.length, 4);
+  epoch++;
+  await manager.applyFetchedPartition(worker, selected.targets[1], { errorCode: kafkaStorageError });
+  assert.deepEqual(metadataReads.at(-1), ['orders', 1]);
+  assert.equal(metadataReads.length, 5);
+  const retryAfter = new Map(targets.slice(0, 2).map(({ key }) => [key, 100]));
+  const next = manager.collectEligibleReplicaTargets(worker, retryAfter, 20);
+  assert.equal(next.targets.length, 2);
+  assert.equal(next.activeTargetKeys.size, 4);
+  assert.equal(reads, 3);
+  assert.equal(next.targets[0].metadata.leaderEpoch, 2);
+  await manager.close();
+});
+
+test('idle follower fetches skip config reads and advancing fetches recheck minimum ISR', async () => {
+  const tracker = new KafkaReplicaProgressTracker({ nodeId: 1, minInSyncReplicas: 1 });
+  const log = {
+    logEndOffset: 3n, highWatermark: 3n,
+    async advanceHighWatermark(next) { this.highWatermark = next; },
+  };
+  let reads = 0;
+  let minimum = 2;
+  const manager = {
+    getTopicConfigValues() { reads++; return new Map([['min.insync.replicas', String(minimum)]]); },
+    notifyRecordsAppended() {},
+  };
+  const metadata = { replicas: [1, 2], isr: [1, 2] };
+  const advance = (offset) => tracker.advanceFollowerHighWatermark(
+    'orders', 'key', metadata, log, manager, new Map([[2, offset]]),
+  );
+  await advance(3n);
+  log.logEndOffset = 4n;
+  await advance(3n);
+  assert.equal(reads, 0);
+  metadata.isr = [1];
+  tracker.canReplicaRejoinIsr = () => false;
+  await advance(4n);
+  assert.equal(log.highWatermark, 3n);
+  minimum = 1;
+  await advance(4n);
+  assert.equal(log.highWatermark, 4n);
+  assert.equal(reads, 2);
+  await tracker.stop();
 });
 
 test('stale follower epochs discard progress without advancing the high watermark', async (t) => {
@@ -467,7 +536,7 @@ test('replica worker reports one warning during a continuous fetch failure perio
 
   const warnings = [];
   const log = { logEndOffset: 0n, highWatermark: 0n, logStartOffset: 0n };
-  const manager = new KafkaReplicaManager({
+  const manager = createReplicaManager({
     nodeId: 1,
     brokers: [{ nodeId: 2, host: '127.0.0.1', port: address.port }],
     logManager: {

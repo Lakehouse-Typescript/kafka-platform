@@ -283,6 +283,9 @@ export class KafkaReplicaProgressTracker {
     logManager: KafkaLogManager,
     replicaOffsets: Map<number, bigint>,
   ): Promise<void> {
+    if (partitionLog.logEndOffset <= partitionLog.highWatermark) {
+      return;
+    }
     const offsets = metadata.isr.map((brokerId) => brokerId === this.options.nodeId
       ? partitionLog.logEndOffset
       : replicaOffsets.get(brokerId) ?? 0n);
@@ -298,10 +301,13 @@ export class KafkaReplicaProgressTracker {
       }
     }
     const highWatermark = offsets.reduce((minimum, offset) => offset < minimum ? offset : minimum);
+    if (highWatermark <= partitionLog.highWatermark) {
+      return;
+    }
     const configuredMinimumIsr = Number(logManager.getTopicConfigValues(topic)
       .get('min.insync.replicas') ?? this.options.minInSyncReplicas);
     const minimumIsr = Math.min(configuredMinimumIsr, metadata.replicas.length);
-    if (metadata.isr.length >= minimumIsr && highWatermark > partitionLog.highWatermark) {
+    if (metadata.isr.length >= minimumIsr) {
       await partitionLog.advanceHighWatermark(highWatermark);
       logManager.notifyRecordsAppended();
     }
