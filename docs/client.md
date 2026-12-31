@@ -240,6 +240,11 @@ retries with a 50 to 500 ms backoff. `fetchRetryTimeoutMs` limits recovery to
 30 seconds by default. Set it to `0` to surface the first failure. The budget
 starts at the first failure and includes metadata refreshes. Aborting the poll
 or closing the consumer stops recovery. This setting does not retry commits.
+
+If a heartbeat requests a rebalance while a Fetch is in flight, `poll()`
+returns an empty batch. The consumer discards the old Fetch result and any
+pending offset reset. The next poll handles the rebalance before fetching again.
+
 When a consumer has no assigned partitions or all its partitions are paused, an empty poll yields for up to 100 ms. Polls remain cancellable with the supplied signal.
 Call `poll()` repeatedly in a long-running worker. It can return an empty
 array. Save the batch's work before calling `commit()`. The commit saves the
@@ -285,8 +290,7 @@ await consumer.close({
 
 `KafkaConsumerCloseOptions` accepts `timeoutMs` and `groupMembershipOperation`
 values `DEFAULT`, `LEAVE_GROUP`, and `REMAIN_IN_GROUP`.
-When Fetch encounters a transient network, leader, epoch, or topic ID error,
-`poll()` refreshes metadata and retries that Fetch once.
+
 When `rackId` is configured and Fetch v11 or later is negotiated, the consumer
 sends it to the broker and follows each response's preferred read replica.
 Preferred routes expire when periodic metadata refresh runs; broker errors clear

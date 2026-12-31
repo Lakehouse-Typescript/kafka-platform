@@ -263,7 +263,12 @@ export abstract class KafkaConsumerFetch extends KafkaConsumerOffsets {
     return operation;
   }
 
-  private async retryFetch(failure: unknown, signal?: AbortSignal): Promise<KafkaConsumerFetchBatch> {
+  private rebalancePending(): boolean {
+    // Background heartbeats defer callbacks to poll, so the assignment revision can still look current.
+    return !this.manualAssignmentActive && (this.needsRejoin || this.pendingConsumerGroupAssignment !== undefined);
+  }
+
+  private async retryFetch(failure: unknown, signal?: AbortSignal): Promise<KafkaConsumerFetchBatch | undefined> {
     throwIfAborted(signal);
     if (this.fetchRetryTimeoutMs === 0) {
       throw failure;
@@ -282,6 +287,9 @@ export abstract class KafkaConsumerFetch extends KafkaConsumerOffsets {
         try {
           if (delayMs > 0) {
             await waitForTimer(delayMs, undefined, { signal: retrySignal });
+          }
+          if (this.rebalancePending()) {
+            return undefined;
           }
           await waitForAbort(
             this.client.fetchMetadata([...new Set(this.currentAssignment.map(({ topic }) => topic))]),
@@ -307,22 +315,23 @@ export abstract class KafkaConsumerFetch extends KafkaConsumerOffsets {
     iterating = false,
   ): Promise<readonly KafkaConsumerRecord[]> {
     this.discardStalePartitionFetches();
-    let batch: KafkaConsumerFetchBatch;
+    let batch: KafkaConsumerFetchBatch | undefined;
     try {
       batch = await this.fetchAssignedPartitionsWithCurrentMetadata(signal);
     } catch (cause) {
       batch = await this.retryFetch(cause, signal);
-      if (!this.manualAssignmentActive && (this.needsRejoin || this.pendingConsumerGroupAssignment !== undefined)) {
-        // The coordinator changed during recovery. Rejoin before delivering more records.
-        return [];
+    }
+    let records: readonly KafkaConsumerRecord[];
+    if (!batch || this.rebalancePending()) {
+      records = [];
+    } else {
+      for (const fetched of batch.recordsByPartition.values()) {
+        this.recordsFetchedCount += fetched.length;
       }
+      this.bufferFetchedPartitions(batch);
+      records = this.collectPolledRecords(timestampOrder, iterating);
+      this.recordsDeliveredCount += iterating ? Math.min(1, records.length) : records.length;
     }
-    for (const records of batch.recordsByPartition.values()) {
-      this.recordsFetchedCount += records.length;
-    }
-    this.bufferFetchedPartitions(batch);
-    const records = this.collectPolledRecords(timestampOrder, iterating);
-    this.recordsDeliveredCount += iterating ? Math.min(1, records.length) : records.length;
     if (records.length === 0 && this.currentAssignment.every(({ topic, partition }) =>
       this.pausedPartitions.has(partitionKey(topic, partition)))) {
       try {
@@ -452,14 +461,14 @@ export abstract class KafkaConsumerFetch extends KafkaConsumerOffsets {
     assignmentRevision: number,
     signal?: AbortSignal,
   ): Promise<KafkaConsumerBrokerFetchResult> {
-    if (assignmentRevision !== this.assignmentRevision) {
+    if (assignmentRevision !== this.assignmentRevision || this.rebalancePending()) {
       return emptyFetchResult();
     }
     const resetPartitions = results.flatMap(({ resetPartitions: reset }) => reset);
     const resetOffsets = resetPartitions.length > 0
       ? await this.fetchResetPositions(resetPartitions, signal)
       : new Map<string, bigint>();
-    if (assignmentRevision !== this.assignmentRevision) {
+    if (assignmentRevision !== this.assignmentRevision || this.rebalancePending()) {
       return emptyFetchResult();
     }
     const assignedKeys = this.assignedFetchPartitions();
@@ -578,7 +587,7 @@ export abstract class KafkaConsumerFetch extends KafkaConsumerOffsets {
         }
       }
     }
-    if (retryOnLeaders.size > 0) {
+    if (retryOnLeaders.size > 0 && !this.rebalancePending()) {
       const brokers = new Map(metadata.brokers.map((candidate) => [candidate.nodeId, candidate]));
       const leaderResults = await Promise.all([...retryOnLeaders].map(([leaderId, leaderPartitions]) => {
         const leader = brokers.get(leaderId);
@@ -639,6 +648,9 @@ export abstract class KafkaConsumerFetch extends KafkaConsumerOffsets {
         partitionResponse.errorCode,
         `Fetch for ${requested.topic} partition ${requested.partition}`,
       );
+    }
+    if (this.rebalancePending()) {
+      return false;
     }
     if (partitionResponse.preferredReadReplica >= 0) {
       const refreshIntervalMs = this.client.getMetadataRefreshIntervalMs();
@@ -750,7 +762,7 @@ export abstract class KafkaConsumerFetch extends KafkaConsumerOffsets {
         activeAssignment.push(partition);
       }
     }
-    if (activeAssignment.length === 0) {
+    if (activeAssignment.length === 0 || this.rebalancePending()) {
       return {
         ...emptyFetchResult(),
         assignmentRevision,

@@ -282,6 +282,7 @@ function makeAssignedConsumer({
   resetOffset = 3n,
   isolationLevel = 'read_uncommitted',
   metadataValue = metadata(1),
+  groupProtocol,
   fetchRetryTimeoutMs,
   enableAutoCommit,
 } = {}) {
@@ -314,11 +315,12 @@ function makeAssignedConsumer({
     },
   };
   const consumer = new KafkaConsumer(client, {
-    groupId: 'group-a', isolationLevel, autoOffsetReset: 'earliest', fetchRetryTimeoutMs, enableAutoCommit,
+    groupId: 'group-a', groupProtocol, isolationLevel, autoOffsetReset: 'earliest', fetchRetryTimeoutMs, enableAutoCommit,
   });
   consumer.currentCoordinator = broker;
   consumer.currentAssignment = [{ topic: 'orders', partition: 0 }];
   consumer.assignmentRevision = 1;
+  consumer.needsRejoin = false;
   consumer.positions.set('orders\u00000', 0n);
   return { consumer, requests, client, metadataFetchCount: () => metadataFetchCount };
 }
@@ -1825,14 +1827,103 @@ test('classic heartbeat transport failures discard the coordinator and request a
   assert.equal(consumer.needsRejoin, true);
 });
 
-test('a rebalance during fetch recovery defers delivery until the next poll', async () => {
+test('a rebalance heartbeat while Fetch is in flight defers delivery and preserves the position', async (t) => {
+  const { consumer, client, requests } = makeConsumer({
+    partitionCount: 1, assignedPartitions: [0], enableAutoCommit: false,
+  });
+  t.after(() => consumer.close());
+  await consumer.subscribe(['orders']);
+  const request = client.requestBrokerWithVersion;
+  const requestBroker = client.requestBroker;
+  client.requestBroker = async (...args) => args[1] === 12
+    ? { body: encodeHeartbeatResponse(0, { throttleTimeMs: 0, errorCode: 27 }) }
+    : requestBroker(...args);
+  client.requestBrokerWithVersion = async (...args) => {
+    const response = await request(...args);
+    if (args[1] === 1) {
+      client.requestBrokerWithVersion = request;
+      await consumer.runHeartbeatNow(false);
+      assert.equal(consumer.needsRejoin, true);
+    }
+    return response;
+  };
+
+  const records = await consumer.poll();
+  assert.equal(consumer.positions.get('orders\u00000'), 10n);
+  assert.deepEqual(records, []);
+  assert.deepEqual((await consumer.poll()).map(({ offset }) => offset), [10n]);
+  assert.equal(requests.filter(({ apiKey }) => apiKey === 11).length, 2);
+});
+
+test('a pending consumer group revocation stops leader recovery before refreshing metadata', async (t) => {
+  const { consumer, client, metadataFetchCount } = makeAssignedConsumer({
+    groupProtocol: 'consumer', enableAutoCommit: false,
+  });
+  t.after(() => consumer.close({ groupMembershipOperation: 'REMAIN_IN_GROUP' }));
+  await consumer.subscribe(['orders']);
+  consumer.needsRejoin = false;
+  consumer.requestConsumerGroupHeartbeat = async () => ({
+    errorCode: 0, errorMessage: null, memberId: 'member-a', memberEpoch: 2, heartbeatIntervalMs: 60_000,
+    assignment: { topicPartitions: [] },
+  });
+  const request = client.requestBrokerWithVersion;
+  client.requestBrokerWithVersion = async () => {
+    client.requestBrokerWithVersion = request;
+    await consumer.runHeartbeatNow(false);
+    throw new KafkaBrokerError(6, 'leader changed during revocation');
+  };
+
+  assert.deepEqual(await consumer.poll(), []);
+  assert.deepEqual(consumer.pendingConsumerGroupAssignment, []);
+  assert.equal(consumer.positions.get('orders\u00000'), 0n);
+  assert.equal(metadataFetchCount(), 0);
+});
+
+test('a rebalance stops a preferred replica fallback before fetching from the leader', async () => {
+  const metadataValue = metadata(1);
+  metadataValue.brokers.push({ nodeId: 2, host: 'broker-b', port: 9092 });
+  const { consumer, requests } = makeAssignedConsumer({
+    metadataValue,
+    fetchResponse: () => {
+      consumer.needsRejoin = true;
+      return encodeFetchResponse(16, [{ topicId, partitions: [{
+        partitionIndex: 0, errorCode: 1, highWatermark: 4n, lastStableOffset: 4n,
+        abortedTransactions: null, records: null,
+      }] }]);
+    },
+  });
+  consumer.preferredReadReplicas.set('orders\u00000', { nodeId: 2, expiresAt: Infinity });
+  assert.deepEqual(await consumer.fetchAssignedPartitions(), []);
+  assert.deepEqual(requests.map(({ coordinator }) => coordinator.nodeId), [2]);
+  assert.equal(consumer.positions.get('orders\u00000'), 0n);
+});
+
+test('a rebalance during ListOffsets discards the obsolete Fetch offset reset', async () => {
   const { consumer, client } = makeAssignedConsumer({
+    fetchResponse: () => encodeFetchResponse(16, [{ topicId, partitions: [{
+      partitionIndex: 0, errorCode: 1, highWatermark: 4n, lastStableOffset: 4n, abortedTransactions: null,
+      records: null,
+    }] }]),
+  });
+  const request = client.requestBrokerWithVersion;
+  client.requestBrokerWithVersion = async (...args) => {
+    const response = await request(...args);
+    if (args[1] === 2) {consumer.needsRejoin = true;}
+    return response;
+  };
+  assert.deepEqual(await consumer.fetchAssignedPartitions(), []);
+  assert.equal(consumer.needsRejoin, true);
+  assert.equal(consumer.positions.get('orders\u00000'), 0n);
+  assert.equal(consumer.positionLeaderEpochs.has('orders\u00000'), false);
+});
+
+test('a rebalance during fetch recovery defers delivery until the next poll', async () => {
+  const { consumer, client, requests } = makeAssignedConsumer({
     fetchResponse: () => encodeFetchResponse(16, [{ topicId, partitions: [{
       partitionIndex: 0, errorCode: 0, highWatermark: 1n, lastStableOffset: 1n, abortedTransactions: null,
       records: encodeRecordBatch([{ value: 'ready' }], 1024, { baseOffset: 0n, baseTimestamp: 1 }),
     }] }]),
   });
-  consumer.needsRejoin = false;
   const request = client.requestBrokerWithVersion;
   client.requestBrokerWithVersion = async () => {
     client.requestBrokerWithVersion = request;
@@ -1844,6 +1935,7 @@ test('a rebalance during fetch recovery defers delivery until the next poll', as
   };
   assert.deepEqual(await consumer.fetchAssignedPartitions(), []);
   assert.equal(consumer.positions.get('orders\u00000'), 0n);
+  assert.equal(requests.length, 0, 'must rejoin before retrying Fetch');
   consumer.needsRejoin = false;
   assert.deepEqual((await consumer.fetchAssignedPartitions()).map(({ offset }) => offset), [0n]);
 });
