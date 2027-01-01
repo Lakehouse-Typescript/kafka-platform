@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { setImmediate as nextTurn } from 'node:timers/promises';
 import { createKafkaTestBroker } from 'kafka-platform/testing';
 
 const topic = 'iterator';
@@ -66,6 +67,48 @@ test('explicit commits and interleaved polls share the iterator position and fet
     await consumer.close();
   }
   assert.equal((await iterator.next()).done, true);
+});
+
+test('aborting queued operations leaves the active fetch and its position in order', async (t) => {
+  const { consumer } = await setup(t, { enableAutoCommit: false, maxPollRecords: 1 });
+  const started = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const fetch = consumer.fetchAssignedPartitions.bind(consumer);
+  let fetches = 0;
+  consumer.fetchAssignedPartitions = async (...args) => {
+    fetches++;
+    started.resolve();
+    await release.promise;
+    return fetch(...args);
+  };
+  try {
+    const active = consumer.poll();
+    await started.promise;
+    const controller = new AbortController();
+    const options = { signal: controller.signal };
+    const reason = new Error('cancel queued work');
+    const cancelled = Promise.all([
+      consumer.poll(options),
+      consumer.position(partition, options),
+      consumer.committed([partition], options),
+      consumer.seekToBeginning([partition], options),
+      consumer.seekToEnd([partition], options),
+    ].map((operation) => assert.rejects(operation, (error) => error === reason)));
+    controller.abort(reason);
+    const position = consumer.position(partition);
+    assert.equal(await Promise.race([cancelled.then(() => 'cancelled'), nextTurn('waiting')]), 'cancelled');
+    assert.equal(await Promise.race([position, nextTurn('waiting')]), 'waiting');
+    assert.equal(consumer.pollActivityCount, 1);
+    release.resolve();
+    assert.deepEqual((await active).map((record) => record.offset), [0n]);
+    assert.equal(await position, 1n);
+    assert.equal(fetches, 1);
+    assert.equal(consumer.pollActivityCount, 0);
+    assert.deepEqual((await consumer.poll()).map((record) => record.offset), [1n]);
+  } finally {
+    release.resolve();
+    await consumer.close();
+  }
 });
 
 test('late cancellation drains the current iterator batch one record at a time', async (t) => {

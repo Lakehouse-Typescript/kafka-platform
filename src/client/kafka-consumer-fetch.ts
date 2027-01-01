@@ -172,7 +172,7 @@ export abstract class KafkaConsumerFetch extends KafkaConsumerOffsets {
       throw new KafkaTransportError('Cannot poll while a rebalance callback is running');
     }
     this.beginPollActivity();
-    const operation = this.pollQueue.then(async () => {
+    return this.serializeConsumerOperation(async () => {
       await this.waitForPollTimeout();
       const startedAt = performance.now();
       const previousPollStartedAt = this.lastPollStartedAt;
@@ -200,7 +200,6 @@ export abstract class KafkaConsumerFetch extends KafkaConsumerOffsets {
         await this.maybeAutoCommit(signal);
         return await this.fetchAssignedPartitions(signal, options.timestampOrder === true, iterating);
       } finally {
-        this.endPollActivity();
         const finishedAt = performance.now();
         const pollTimeMs = Math.max(0, finishedAt - startedAt);
         const timeSinceLastPollMs = previousPollStartedAt === undefined
@@ -211,9 +210,7 @@ export abstract class KafkaConsumerFetch extends KafkaConsumerOffsets {
         this.pollIdleObservations += 1;
         this.pollIdleRatioAverage += (ratio - this.pollIdleRatioAverage) / this.pollIdleObservations;
       }
-    });
-    this.pollQueue = operation.then(() => undefined, () => undefined);
-    return operation;
+    }, signal).finally(() => this.endPollActivity());
   }
 
   async *records(options: KafkaConsumerPollOptions = {}): AsyncGenerator<KafkaConsumerRecord> {

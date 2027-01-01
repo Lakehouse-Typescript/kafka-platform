@@ -97,7 +97,7 @@ export abstract class KafkaConsumerOffsets extends KafkaConsumerGroup {
         );
       }
       return offset;
-    });
+    }, options.signal);
   }
 
   currentLag(partition: KafkaConsumerPartition): bigint | null {
@@ -163,7 +163,7 @@ export abstract class KafkaConsumerOffsets extends KafkaConsumerGroup {
           metadata: offset.offset === null ? null : offset.metadata,
         };
       });
-    });
+    }, options.signal);
   }
 
   async beginningOffsets(
@@ -801,12 +801,19 @@ export abstract class KafkaConsumerOffsets extends KafkaConsumerGroup {
     }
   }
 
-  protected async serializeConsumerOperation<Value>(operation: () => Promise<Value>): Promise<Value> {
+  protected async serializeConsumerOperation<Value>(
+    operation: () => Promise<Value>,
+    signal?: AbortSignal,
+  ): Promise<Value> {
     if (this.rebalanceCallbackDepth > 0) {
       return operation();
     }
-    const queued = this.pollQueue.then(operation);
-    this.pollQueue = queued.then(() => undefined, () => undefined);
+    const previous = this.pollQueue;
+    const queued = waitForAbort(previous, signal).then(operation);
+    // Cancellation can finish the caller's wait before the preceding operation releases the queue.
+    this.pollQueue = signal
+      ? Promise.allSettled([previous, queued]).then(() => undefined)
+      : queued.then(() => undefined, () => undefined);
     return queued;
   }
 
@@ -1085,7 +1092,7 @@ export abstract class KafkaConsumerOffsets extends KafkaConsumerGroup {
           result.leaderEpoch ?? -1,
         );
       }
-    });
+    }, signal);
   }
 
   protected async fetchCommittedOffsets(
