@@ -13,12 +13,21 @@ import {
 } from 'kafka-platform/client';
 import {
   KafkaClient as RootKafkaClient,
+  type KafkaConnectTaskId,
+  type KafkaConnectTaskInfo,
+  type KafkaStreamsWindowedKey,
   type KafkaAutoOffsetReset as RootAutoOffsetReset,
   type KafkaDescribeProducersOptions as RootDescribeProducersOptions,
   type KafkaListOffsetsOptions as RootListOffsetsOptions,
   type KafkaProduceMessage as RootProduceMessage,
 } from 'kafka-platform';
 import type { KafkaStreamsGlobalStateStore } from 'kafka-platform/streams';
+
+declare const taskInfo: KafkaConnectTaskInfo;
+const taskId: KafkaConnectTaskId = taskInfo.id;
+declare const windowed: KafkaStreamsWindowedKey<string>;
+const nextWindow: bigint = windowed.window.end;
+void [taskId, nextWindow];
 
 const tls: KafkaTLSOptions = { rejectUnauthorized: true };
 const brokers = { brokers: ['localhost:9092'], tls } satisfies KafkaClientOptions;
