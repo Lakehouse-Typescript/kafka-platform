@@ -825,6 +825,7 @@ export {
   deleteTopicsApiKey,
   deleteTopicsApiVersion,
   encodeCreatePartitionsRequestV1,
+  encodeCreateTopicsRequest,
   encodeCreateTopicsRequestV2,
   encodeDeleteRecordsRequestV1,
   encodeDeleteTopicsRequestV1,

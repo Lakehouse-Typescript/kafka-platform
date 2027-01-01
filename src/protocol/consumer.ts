@@ -226,7 +226,8 @@ const findCoordinatorMaxVersion = 6;
 
 export function encodeFindCoordinatorRequest(apiVersion: number, request: KafkaFindCoordinatorRequest): Uint8Array {
   assertFindCoordinatorVersion(apiVersion);
-  if (!Number.isInteger(request.keyType) || request.keyType < 0 || request.keyType > (apiVersion >= 6 ? 2 : 1) ||
+  if (!Number.isInteger(request.keyType) || request.keyType < 0 || (apiVersion === 0 && request.keyType !== 0) ||
+    request.keyType > (apiVersion >= 6 ? 2 : 1) ||
     request.keys.some((key) => key.length === 0) || (apiVersion < 4 && request.keys.length !== 1)) {
     throw new KafkaProtocolError(`FindCoordinator v${apiVersion} request contains invalid keys or key type`);
   }
@@ -691,6 +692,9 @@ function readClassicGroupArray<T>(
 
 export function encodeJoinGroupRequest(apiVersion: number, request: KafkaJoinGroupRequest): Uint8Array {
   validateClassicGroupVersion('JoinGroup', apiVersion, joinGroupApiMaxVersion);
+  if (apiVersion < 5 && request.groupInstanceId != null) {
+    throw new KafkaProtocolError('JoinGroup static membership requires v5 or later');
+  }
   if (request.protocolType.length === 0 || request.protocols.length === 0 ||
     request.protocols.some(({ name }) => name.length === 0)) {
     throw new KafkaProtocolError('JoinGroup request must include a protocol type and at least one named protocol');
@@ -868,6 +872,9 @@ export function decodeJoinGroupResponseV1(body: Uint8Array): KafkaJoinGroupRespo
 
 export function encodeSyncGroupRequest(apiVersion: number, request: KafkaSyncGroupRequest): Uint8Array {
   validateClassicGroupVersion('SyncGroup', apiVersion, syncGroupApiMaxVersion);
+  if (apiVersion < 3 && request.groupInstanceId != null) {
+    throw new KafkaProtocolError('SyncGroup static membership requires v3 or later');
+  }
   const flexibleVersion = 4;
   const encoder = new KafkaEncoder();
   classicGroupString(encoder, request.groupId, apiVersion, flexibleVersion);
@@ -990,6 +997,9 @@ export function decodeSyncGroupResponseV0(body: Uint8Array): {
 
 export function encodeHeartbeatRequest(apiVersion: number, request: KafkaHeartbeatRequest): Uint8Array {
   validateClassicGroupVersion('Heartbeat', apiVersion, heartbeatApiMaxVersion);
+  if (apiVersion < 3 && request.groupInstanceId != null) {
+    throw new KafkaProtocolError('Heartbeat static membership requires v3 or later');
+  }
   const flexibleVersion = 4;
   const encoder = new KafkaEncoder();
   classicGroupString(encoder, request.groupId, apiVersion, flexibleVersion);
@@ -1081,6 +1091,9 @@ export function encodeLeaveGroupRequest(apiVersion: number, options: {
     throw new KafkaProtocolError(`LeaveGroup request version ${apiVersion} is not supported`);
   }
   const flexible = apiVersion >= 4;
+  if (apiVersion < 3 && options.members?.some((member) => member.groupInstanceId != null)) {
+    throw new KafkaProtocolError('LeaveGroup static membership requires v3 or later');
+  }
   const members = options.members ?? (options.memberId === undefined
     ? undefined
     : [{ memberId: options.memberId }]);

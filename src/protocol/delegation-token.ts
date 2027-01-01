@@ -219,6 +219,9 @@ export function encodeCreateDelegationTokenRequest(
   request: KafkaCreateDelegationTokenRequest,
 ): Uint8Array {
   validateVersion('CreateDelegationToken', version, createDelegationTokenMinVersion, createDelegationTokenMaxVersion);
+  if (version < 3 && (request.ownerPrincipalType != null || request.ownerPrincipalName != null)) {
+    throw new KafkaProtocolError('CreateDelegationToken owner requires v3 or later');
+  }
   const encoder = new KafkaEncoder();
   if (version >= 3) {
     writeNullableString(encoder, version, request.ownerPrincipalType ?? null);

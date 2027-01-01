@@ -65,3 +65,9 @@ test('delegation token codecs reject unsupported versions and negative throttles
     throttleTimeMs: -1, errorCode: 0, expiryTimestampMs: 0n,
   }), /throttle time/);
 });
+
+test('older token requests reject explicit owners', () => {
+  for (const v of [1, 2]) {
+    assert.throws(() => encodeCreateDelegationTokenRequest(v, { ownerPrincipalName: 'user' }), /owner requires/);
+  }
+});

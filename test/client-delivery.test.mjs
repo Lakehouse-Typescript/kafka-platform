@@ -3,7 +3,7 @@ import test from 'node:test';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import { KafkaClient } from '../dist/client/kafka-client.js';
 import { KafkaBrokerConnectionError } from '../dist/client/kafka-client-shared.js';
-import { KafkaBrokerError, KafkaTransportError } from '../dist/errors.js';
+import { KafkaBrokerError, KafkaDeliveryTimeoutError, KafkaTransportError } from '../dist/errors.js';
 
 const record = { topic: 'orders', messages: [{ value: 'order' }] };
 const broker = { nodeId: 1, host: 'broker', port: 9092 };
@@ -117,6 +117,48 @@ for (const stage of ['bootstrap', 'metadata', 'leader']) {
     assert.equal(client.producerBufferedBytes, 0);
   });
 }
+
+for (const idempotent of [true, false]) {
+  test(`delivery exhaustion preserves the last connection failure with idempotent=${idempotent}`, async (t) => {
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1000 });
+    const client = producer(t, { deliveryTimeoutMs: 100, idempotent });
+    const failure = new KafkaBrokerConnectionError(1, new Error('lost acknowledgement'));
+    client.fetchMetadata = async () => client.metadataValue;
+    client.requestToBrokerWithVersion = async () => { throw failure; };
+    const result = observe(client.send(record));
+    await nextTurn();
+    assert.deepEqual(result, {});
+    t.mock.timers.tick(100);
+    await nextTurn();
+    assert.ok(result.error instanceof KafkaDeliveryTimeoutError);
+    assert.ok(result.error instanceof KafkaTransportError);
+    assert.equal(result.error.deliveryTimeoutMs, 100);
+    assert.equal(result.error.outcome, 'unknown');
+    assert.equal(result.error.cause, failure);
+    assert.equal(client.producerBufferedBytes, 0);
+  });
+}
+
+test('coalesced calls share the earliest batch deadline and its cause', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1000 });
+  const client = producer(t, { lingerMs: 20, deliveryTimeoutMs: 100 });
+  const failure = new KafkaBrokerConnectionError(1, new Error('lost acknowledgement'));
+  client.fetchMetadata = async () => client.metadataValue;
+  client.requestToBrokerWithVersion = async () => { throw failure; };
+  const first = observe(client.send(record));
+  await nextTurn();
+  t.mock.timers.tick(10);
+  const second = observe(client.send(record));
+  await nextTurn();
+  t.mock.timers.tick(10);
+  await nextTurn();
+  t.mock.timers.tick(80);
+  await nextTurn();
+  for (const result of [first, second]) {
+    assert.ok(result.error instanceof KafkaDeliveryTimeoutError);
+    assert.equal(result.error.cause, failure);
+  }
+});
 
 for (const acks of [-1, 1, 0]) {
   test(`a stalled leader connection cannot send after the deadline with acks=${acks}`, async (t) => {

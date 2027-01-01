@@ -6,9 +6,9 @@ import { authenticateKafkaConnection, type KafkaSASLOptions } from '../client/sa
 import { requestApiVersions } from '../client/kafka-client-shared.js';
 import {
   createTopicsApiKey,
-  createTopicsApiVersion,
+  createTopicsRequiredVersion,
   decodeCreateTopicsResponseV2,
-  encodeCreateTopicsRequestV2,
+  encodeCreateTopicsRequest,
   type KafkaCreateTopicsRequestTopic,
   type KafkaCreateTopicsResponse,
 } from '../protocol/admin.js';
@@ -132,10 +132,11 @@ export class KafkaRaftPeerClient {
     topics: readonly KafkaCreateTopicsRequestTopic[],
     timeoutMs: number,
   ): Promise<KafkaCreateTopicsResponse> {
+    const version = createTopicsRequiredVersion(topics);
     const body = await this.request(
       createTopicsApiKey,
-      createTopicsApiVersion,
-      encodeCreateTopicsRequestV2(topics, { timeoutMs }),
+      version,
+      encodeCreateTopicsRequest(version, topics, { timeoutMs }),
       timeoutMs + 1_000,
     );
     return decodeCreateTopicsResponseV2(body);

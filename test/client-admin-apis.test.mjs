@@ -44,12 +44,13 @@ test('topic creation allows time for the broker to return its result', async () 
   const requests = [];
   const stop = new Error('request captured');
   client.requestAdminBrokerWithVersion = async (apiKey, versions, body, minimumTimeoutMs) => {
-    requests.push({ apiKey, versions, body: body(2), minimumTimeoutMs });
+    requests.push({ apiKey, versions, body: body(versions.minimum), minimumTimeoutMs });
     throw stop;
   };
   for (const timeoutMs of [0, 30_000, 0x7fff_ffff]) {
     await assert.rejects(client.createTopics({ topics: [{ name: 'orders' }], timeoutMs }), (error) => error === stop);
   }
+  assert.ok(requests.every(({ versions }) => versions.minimum === 4 && versions.maximum === 4));
   assert.deepEqual(requests.map(({ minimumTimeoutMs }) => minimumTimeoutMs), [5_000, 35_000, 0x7fff_ffff]);
   assert.ok(requests.every(({ apiKey, body }) => apiKey === 19 && body.byteLength > 0));
 });

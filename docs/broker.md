@@ -760,3 +760,24 @@ configured. The broker emits per-group increments for the three DLQ metrics
 through `KafkaBrokerServerOptions.onMetric`. On Linux, the same observer receives
 the seven cumulative process I/O counters from `/proc/self/io` every 10 seconds;
 these values cover the combined broker and controller process.
+
+### Prometheus on loopback
+
+Set `metricsPort` on `KafkaBrokerServer` to enable `GET /metrics`. Choose 0 for
+an ephemeral port and read `broker.metricsPort` after startup. The broker counts
+completed requests and reports partition leadership availability. Consumer lag
+uses the local replica high watermark and the committed group offset where both
+are available. Scrape the broker hosting the group coordinator.
+
+For a local Grafana server, set `server.metricsPort` or
+`GRAFANA_TYPESCRIPT_METRICS_PORT`. This Prometheus configuration uses fixed ports.
+
+```yaml
+scrape_configs:
+  - job_name: kafka
+    static_configs:
+      - targets: ['127.0.0.1:9404']
+  - job_name: grafana
+    static_configs:
+      - targets: ['127.0.0.1:9405']
+```

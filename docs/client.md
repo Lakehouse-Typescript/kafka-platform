@@ -171,6 +171,22 @@ lookup, batching, broker connections, and retries. Each broker request uses
 the smaller of `requestTimeoutMs` and the remaining delivery time.
 Idempotent Produce reuses the same producer sequence when retrying a batch.
 
+For a request handler with a short response budget, set a smaller delivery
+window and leave time for the response.
+
+```ts
+const producer = new KafkaClient({
+  brokers: ['localhost:9092'],
+  requestTimeoutMs: 500,
+  deliveryTimeoutMs: 2_000,
+})
+```
+
+When the delivery budget runs out, `send()` reports `KafkaDeliveryTimeoutError`,
+a `KafkaTransportError` with the configured `deliveryTimeoutMs` and the last
+failure in `cause`. The outcome is unknown. A broker can append a record before
+its acknowledgement is lost. Reconcile by event ID before sending a fresh copy.
+
 Set `compression` on `KafkaClient` to `gzip`, `snappy`, `lz4`, or `zstd` to
 compress produced record batches. The default `none` sends uncompressed
 batches. Set `compressionGzipLevel`, `compressionLz4Level`, or

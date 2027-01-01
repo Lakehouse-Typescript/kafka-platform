@@ -11,7 +11,7 @@ import { consumerGroupDescribeApiKey, decodeConsumerGroupDescribeResponse, encod
 import { decodeShareGroupDescribeResponse, decodeShareGroupHeartbeatResponse, encodeShareGroupDescribeRequest, encodeShareGroupHeartbeatRequest, shareGroupDescribeApiKey, shareGroupHeartbeatApiKey, type KafkaShareGroupDescribeRequest, type KafkaShareGroupHeartbeatRequest, type KafkaShareGroupHeartbeatResponse, type KafkaDescribedShareGroup } from '../protocol/share.js';
 import { decodeStreamsGroupHeartbeatResponse, encodeStreamsGroupHeartbeatRequest, decodeStreamsGroupDescribeResponse, encodeStreamsGroupDescribeRequest, decodeStreamsGroupTopologyDescriptionUpdateResponse, encodeStreamsGroupTopologyDescriptionUpdateRequest, streamsGroupHeartbeatApiKey, streamsGroupDescribeApiKey, streamsGroupTopologyDescriptionUpdateApiKey, type KafkaStreamsGroupHeartbeatRequest, type KafkaStreamsGroupHeartbeatResponse, type KafkaStreamsGroupDescribeRequest, type KafkaStreamsGroupDescribedGroup, type KafkaStreamsGroupTopologyDescriptionUpdateRequest, type KafkaStreamsGroupTopologyDescriptionUpdateResponse } from '../protocol/streams-group.js';
 import { alterShareGroupOffsetsApiKey, decodeAlterShareGroupOffsetsResponse, decodeDeleteShareGroupOffsetsResponse, deleteShareGroupOffsetsApiKey, encodeAlterShareGroupOffsetsRequest, encodeDeleteShareGroupOffsetsRequest, type KafkaAlterShareGroupOffsetsRequest, type KafkaAlterShareGroupOffsetsResponse, type KafkaDeleteShareGroupOffsetsRequest, type KafkaDeleteShareGroupOffsetsResponse, type KafkaDescribeShareGroupOffsetsRequest, type KafkaDescribeShareGroupOffsetsResponse } from '../protocol/share-offsets.js';
-import { createPartitionsApiKey, createPartitionsApiVersion, createTopicsApiKey, createTopicsApiVersion, decodeCreatePartitionsResponseV1, decodeCreateTopicsResponseV2, decodeDeleteRecordsResponseV1, decodeDeleteTopicsResponseV1, deleteTopicsApiKey, deleteTopicsApiVersion, deleteRecordsApiKey, deleteRecordsApiVersion, encodeCreatePartitionsRequestV1, encodeCreateTopicsRequestV2, encodeDeleteRecordsRequestV1, encodeDeleteTopicsRequestV1, type KafkaCreatePartitionsResponse, type KafkaCreateTopicsResponse, type KafkaDeleteTopicsResponse, type KafkaDeleteRecordsRequestTopic } from '../protocol/admin.js';
+import { createPartitionsApiKey, createPartitionsApiVersion, createTopicsApiKey, createTopicsRequiredVersion, decodeCreatePartitionsResponseV1, decodeCreateTopicsResponseV2, decodeDeleteRecordsResponseV1, decodeDeleteTopicsResponseV1, deleteTopicsApiKey, deleteTopicsApiVersion, deleteRecordsApiKey, deleteRecordsApiVersion, encodeCreatePartitionsRequestV1, encodeCreateTopicsRequest, encodeDeleteRecordsRequestV1, encodeDeleteTopicsRequestV1, type KafkaCreatePartitionsResponse, type KafkaCreateTopicsResponse, type KafkaDeleteTopicsResponse, type KafkaDeleteRecordsRequestTopic } from '../protocol/admin.js';
 import { type KafkaResponse } from '../network/kafka-connection.js';
 import { alterConfigsApiKey, alterConfigsMaxVersion, alterConfigsMinVersion, decodeAlterConfigsResponse, decodeDescribeConfigsResponse, decodeIncrementalAlterConfigsResponse, describeConfigsApiKey, describeConfigsMaxVersion, describeConfigsMinVersion, encodeAlterConfigsRequest, encodeDescribeConfigsRequest, encodeIncrementalAlterConfigsRequest, incrementalAlterConfigsApiKey, incrementalAlterConfigsMaxVersion, incrementalAlterConfigsMinVersion, type KafkaDescribeConfigsRequest, type KafkaDescribeConfigsResponse, type KafkaAlterConfigsRequest, type KafkaAlterConfigsResponse, type KafkaIncrementalAlterConfigsRequest, type KafkaIncrementalAlterConfigsResponse } from '../protocol/configs.js';
 import { decodeListConfigResourcesResponse, encodeListConfigResourcesRequest, listConfigResourcesApiKey, listConfigResourcesMaxVersion, listConfigResourcesMinVersion, type KafkaListConfigResourcesRequest, type KafkaListConfigResourcesResponse } from '../protocol/config-resources.js';
@@ -531,13 +531,14 @@ export class KafkaAdminApi {
   /** @internal */
   async createTopics(options: KafkaCreateTopicsOptions): Promise<KafkaCreateTopicsResponse> {
     const timeoutMs = options.timeoutMs ?? this.api.requestTimeoutMs;
-    const body = encodeCreateTopicsRequestV2(options.topics, {
+    const version = createTopicsRequiredVersion(options.topics);
+    const body = encodeCreateTopicsRequest(version, options.topics, {
       timeoutMs,
       validateOnly: options.validateOnly ?? false,
     });
     const { response } = await this.api.requestAdminBrokerWithVersion(
       createTopicsApiKey,
-      { minimum: createTopicsApiVersion, maximum: createTopicsApiVersion },
+      { minimum: version, maximum: version },
       () => body,
       Math.min(0x7fff_ffff, timeoutMs + 5_000),
     );

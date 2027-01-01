@@ -107,11 +107,21 @@ export function encodeBrokerRegistrationRequest(
 ): Uint8Array {
   validateApiVersion(apiVersion, brokerRegistrationMinVersion, brokerRegistrationMaxVersion, 'BrokerRegistration');
   if (!Number.isSafeInteger(request.brokerId) || request.brokerId < 0 || request.clusterId.length === 0 ||
-    request.listeners.length === 0 || request.features.length === 0 ||
+    request.listeners.length === 0 ||
     (apiVersion >= 2 && request.logDirs.length === 0) ||
     (apiVersion >= 3 && request.previousBrokerEpoch < -1n)) {
     throw new KafkaProtocolError('BrokerRegistration request contains invalid broker identity or capabilities');
   }
+  for (const feature of request.features) {
+    if (feature.name.length === 0 || !Number.isSafeInteger(feature.minSupportedVersion) ||
+      feature.minSupportedVersion < 0 || feature.minSupportedVersion > 0x7fff ||
+      !Number.isSafeInteger(feature.maxSupportedVersion) ||
+      feature.maxSupportedVersion < feature.minSupportedVersion || feature.maxSupportedVersion > 0x7fff) {
+      throw new KafkaProtocolError('BrokerRegistration request contains an invalid feature range');
+    }
+  }
+  // Match the Java builder for controllers predating the zero minimum.
+  const features = apiVersion < 4 ? request.features.filter((feature) => feature.minSupportedVersion !== 0) : request.features;
   const output = new KafkaEncoder()
     .writeInt32(request.brokerId)
     .writeCompactString(request.clusterId)
@@ -129,13 +139,7 @@ export function encodeBrokerRegistrationRequest(
         .writeInt16(listener.securityProtocol)
         .writeTaggedFields();
     })
-    .writeCompactArray(request.features, (feature, encoder) => {
-      if (feature.name.length === 0 || !Number.isSafeInteger(feature.minSupportedVersion) ||
-        feature.minSupportedVersion < 0 || feature.minSupportedVersion > 0x7fff ||
-        !Number.isSafeInteger(feature.maxSupportedVersion) ||
-        feature.maxSupportedVersion < feature.minSupportedVersion || feature.maxSupportedVersion > 0x7fff) {
-        throw new KafkaProtocolError('BrokerRegistration request contains an invalid feature range');
-      }
+    .writeCompactArray(features, (feature, encoder) => {
       encoder.writeCompactString(feature.name)
         .writeInt16(feature.minSupportedVersion)
         .writeInt16(feature.maxSupportedVersion)
@@ -190,7 +194,7 @@ export function decodeBrokerRegistrationRequest(
   const previousBrokerEpoch = apiVersion >= 3 ? decoder.readInt64() : -1n;
   decoder.readTaggedFields();
   decoder.expectEnd(`BrokerRegistration v${apiVersion} request`);
-  if (brokerId < 0 || clusterId.length === 0 || listeners.length === 0 || features.length === 0 ||
+  if (brokerId < 0 || clusterId.length === 0 || listeners.length === 0 ||
     (apiVersion >= 2 && logDirs.length === 0) || previousBrokerEpoch < -1n ||
     listeners.some(({ name, host, port, securityProtocol }) => name.length === 0 || host.length === 0 ||
       port < 0 || securityProtocol < 0 || securityProtocol > 3) ||

@@ -265,3 +265,17 @@ test('share state rejects malformed keys, values, and batches', () => {
   assert.throws(() => decodeKafkaShareStateValue('update', negativeDeliveryCompleteCount),
     /delivery complete count is outside/u);
 });
+
+test('classic member tag includes the nullable struct marker in its size', () => {
+  const key = { type: 'member-metadata', groupId: 'g', memberId: 'm' };
+  const bytes = encodeConsumerGroupRecordValue({
+    ...key, instanceId: null, rackId: null, clientId: 'c', clientHost: 'h', subscribedTopicNames: [],
+    subscribedTopicRegex: null, rebalanceTimeoutMs: 100, serverAssignor: null,
+    classicMemberMetadata: Uint8Array.of(0, 0, 0, 10, 1, 0),
+  });
+  assert.deepEqual(bytes.slice(-10), Uint8Array.of(1, 0, 7, 1, 0, 0, 0, 10, 1, 0));
+  const legacy = Uint8Array.of(...bytes.slice(0, -10), 1, 0, 6, 0, 0, 0, 10, 1, 0);
+  assert.deepEqual(decodeConsumerGroupRecordValue(key, legacy), decodeConsumerGroupRecordValue(key, bytes));
+  const absent = Uint8Array.of(...bytes.slice(0, -10), 1, 0, 1, 0);
+  assert.equal(decodeConsumerGroupRecordValue(key, absent).classicMemberMetadata, null);
+});

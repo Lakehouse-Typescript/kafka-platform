@@ -61,7 +61,7 @@ export const kafka44MetadataVersions = [
   { featureLevel: 17, releaseVersion: '3.7', version: '3.7-IV2' },
   { featureLevel: 18, releaseVersion: '3.7', version: '3.7-IV3' },
   { featureLevel: 19, releaseVersion: '3.7', version: '3.7-IV4' },
-  { featureLevel: 20, releaseVersion: '3.8', version: '3.8' },
+  { featureLevel: 20, releaseVersion: '3.8', version: '3.8-IV0' },
   { featureLevel: 21, releaseVersion: '3.9', version: '3.9-IV0' },
   { featureLevel: 22, releaseVersion: '4.0', version: '4.0-IV0' },
   { featureLevel: 23, releaseVersion: '4.0', version: '4.0-IV1' },

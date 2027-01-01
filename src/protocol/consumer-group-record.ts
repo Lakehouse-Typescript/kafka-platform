@@ -62,6 +62,23 @@ const keyTypeForRecord = {
 } as const;
 const consumerGroupRecordKeyTypes = new Set<number>(Object.values(keyTypeForRecord));
 
+function readClassicMemberTag(tag: Uint8Array | undefined): Uint8Array | null {
+  if (tag === undefined || (tag.length === 1 && tag[0] === 0)) return null;
+  // Earlier local logs stored the struct directly, beginning with the session timeout.
+  if (tag[0] === 1) {
+    const payload = tag.subarray(1);
+    if (tag.length < 6) return payload;
+    try {
+      decodeConsumerGroupClassicMemberMetadata(payload);
+      return payload;
+    } catch (error) {
+      if (!(error instanceof KafkaProtocolError)) throw error;
+    }
+  }
+  decodeConsumerGroupClassicMemberMetadata(tag);
+  return tag;
+}
+
 export function encodeConsumerGroupClassicMemberMetadata(
   metadata: KafkaConsumerGroupClassicMemberMetadata,
 ): Uint8Array {
@@ -155,7 +172,7 @@ export function encodeConsumerGroupRecordValue(record: KafkaConsumerGroupRecordV
         .writeCompactNullableString(record.serverAssignor);
       const tags = record.classicMemberMetadata === null
         ? new Map<number, Uint8Array>()
-        : new Map([[0, record.classicMemberMetadata]]);
+        : new Map([[0, new KafkaEncoder().writeInt8(1).writeRawBytes(record.classicMemberMetadata).toUint8Array()]]);
       return encoder.writeTaggedFields(tags).toUint8Array();
     }
     case 'current-assignment':
@@ -222,7 +239,7 @@ export function decodeConsumerGroupRecordValue(
         subscribedTopicRegex,
         rebalanceTimeoutMs,
         serverAssignor,
-        classicMemberMetadata: tags.get(0) ?? null,
+        classicMemberMetadata: readClassicMemberTag(tags.get(0)),
       };
     }
     case 'current-assignment': {

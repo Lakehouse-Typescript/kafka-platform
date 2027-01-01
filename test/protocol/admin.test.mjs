@@ -7,6 +7,7 @@ import {
   decodeDeleteRecordsResponseV1,
   decodeDeleteTopicsResponseV1,
   encodeCreatePartitionsRequestV1,
+  encodeCreateTopicsRequest,
   encodeCreateTopicsRequestV2,
   encodeDeleteRecordsRequestV1,
   encodeDeleteTopicsRequestV1,
@@ -15,7 +16,7 @@ import {
 test('topic administration request codecs preserve creation and deletion options', () => {
   const createTopics = encodeCreateTopicsRequestV2([
     {
-      name: 'orders', numPartitions: 2, replicationFactor: 2,
+      name: 'orders',
       assignments: [{ partitionIndex: 0, brokerIds: [1, 2] }, { partitionIndex: 1, brokerIds: [2, 3] }],
       configs: [{ name: 'cleanup.policy', value: 'compact' }, { name: 'retention.ms', value: null }],
     },
@@ -28,7 +29,7 @@ test('topic administration request codecs preserve creation and deletion options
     })),
     configs: input.readArray((config) => ({ name: config.readString(), value: config.readNullableString() })),
   })), [{
-    name: 'orders', numPartitions: 2, replicationFactor: 2,
+    name: 'orders', numPartitions: -1, replicationFactor: -1,
     assignments: [{ partitionIndex: 0, brokerIds: [1, 2] }, { partitionIndex: 1, brokerIds: [2, 3] }],
     configs: [{ name: 'cleanup.policy', value: 'compact' }, { name: 'retention.ms', value: null }],
   }]);
@@ -36,7 +37,7 @@ test('topic administration request codecs preserve creation and deletion options
   assert.equal(createDecoder.readBoolean(), true);
   createDecoder.expectEnd('CreateTopics test request');
 
-  const createDefaults = new KafkaDecoder(encodeCreateTopicsRequestV2([{ name: 'events' }], { timeoutMs: 0 }));
+  const createDefaults = new KafkaDecoder(encodeCreateTopicsRequest(4, [{ name: 'events' }], { timeoutMs: 0 }));
   assert.deepEqual(createDefaults.readArray((input) => ({
     name: input.readString(), partitions: input.readInt32(), replicationFactor: input.readInt16(),
     assignments: input.readArray((assignment) => assignment.readInt32()),
@@ -133,4 +134,13 @@ test('topic administration encoders reject invalid names, timeouts, duplicates, 
   assert.throws(() => encodeCreatePartitionsRequestV1([{ name: 'orders', count: 1 }, { name: 'orders', count: 2 }], { timeoutMs: 1 }), /duplicate topic/);
   assert.throws(() => encodeDeleteTopicsRequestV1(['orders', 'orders'], 1), /duplicate topic/);
   assert.throws(() => encodeDeleteRecordsRequestV1([{ name: 'orders', partitions: [{ partitionIndex: 0, offset: -2n }] }], 1), /invalid partition or offset/);
+});
+
+test('CreateTopics separates manual assignments and broker defaults', () => {
+  const options = { timeoutMs: 200 };
+  assert.throws(() => encodeCreateTopicsRequestV2([{ name: 'events' }], options), /v4/);
+  const assignments = [{ partitionIndex: 0, brokerIds: [1] }];
+  for (const counts of [{ numPartitions: 1 }, { replicationFactor: 1 }]) {
+    assert.throws(() => encodeCreateTopicsRequestV2([{ name: 'events', assignments, ...counts }], options), /manual/);
+  }
 });

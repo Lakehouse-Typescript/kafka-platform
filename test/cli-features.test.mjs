@@ -56,7 +56,7 @@ test('Feature CLI reports release updates and partial failures', async () => {
 test('Feature CLI maps releases and explains feature dependencies', async () => {
   const mapping = await run('', 'version-mapping', '--release-version', '3.8');
   assert.equal(mapping.code, 0, mapping.stderr);
-  assert.match(mapping.stdout, /metadata\.version=20 \(3\.8\)/u);
+  assert.match(mapping.stdout, /metadata\.version=20 \(3\.8-IV0\)/u);
   assert.match(mapping.stdout, /transaction\.version=0/u);
   const latest = await run('', 'version-mapping');
   assert.equal(latest.code, 0, latest.stderr);

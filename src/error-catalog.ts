@@ -7,6 +7,7 @@ export {
   KafkaInvalidRecordError,
   KafkaMetadataCommitTimeoutError,
   KafkaProduceError,
+  KafkaDeliveryTimeoutError,
   KafkaProducerBufferFullError,
   KafkaProtocolError,
   KafkaStreamsApplicationShutdownError,

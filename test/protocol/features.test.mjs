@@ -7,6 +7,8 @@ import {
 } from '../../dist/protocol/features.js';
 
 test('metadata versions resolve exact revisions and the latest release revision', () => {
+  assert.equal(resolveKafka44MetadataVersion('3.8-IV0').featureLevel, 20);
+  assert.equal(resolveKafka44MetadataVersion('3.8').featureLevel, 20);
   for (const version of kafka44MetadataVersions) {
     assert.deepEqual(resolveKafka44MetadataVersion(version.version), version);
     assert.deepEqual(kafka44MetadataVersionForLevel(version.featureLevel), version);

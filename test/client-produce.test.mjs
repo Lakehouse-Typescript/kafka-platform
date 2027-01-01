@@ -3,7 +3,7 @@ import { createServer } from 'node:net';
 import test from 'node:test';
 import { KafkaClient } from '../dist/client/kafka-client.js';
 import { KafkaBrokerConnectionError } from '../dist/client/kafka-client-shared.js';
-import { KafkaBrokerError, KafkaProtocolError, KafkaTransportError } from '../dist/errors.js';
+import { KafkaBrokerError, KafkaDeliveryTimeoutError, KafkaProtocolError, KafkaTransportError } from '../dist/errors.js';
 import { decodeProduceRequest, encodeProduceResponse } from '../dist/protocol/produce.js';
 import { decodeRecordSetWithPosition } from '../dist/protocol/record-batch.js';
 import { negotiateApiVersion } from '../dist/protocol/api-versions.js';
@@ -1334,7 +1334,8 @@ test('client send reports missing topic metadata and preserves transactional fai
   missingTopicClient.fetchMetadata = async () => missingTopicClient.metadataValue;
   t.after(() => missingTopicClient.disconnect());
   await assert.rejects(missingTopicClient.send({ topic: 'missing', messages: [{ value: 'v' }] }),
-    (error) => error instanceof KafkaBrokerError && error.errorCode === 3);
+    (error) => error instanceof KafkaDeliveryTimeoutError &&
+      error.cause instanceof KafkaBrokerError && error.cause.errorCode === 3);
 
   const transactionalClient = new KafkaClient({
     brokers: ['broker-a:9092'],
@@ -1507,7 +1508,8 @@ test('client routes metadata errors and rejects incomplete idempotent Produce ex
   for (const [partitions, expectedError] of [
     [[], /has no partitions/u],
     [[partition(0, 1, 10)], (error) => error instanceof KafkaBrokerError && error.errorCode === 10],
-    [[partition(0, 99)], (error) => error instanceof KafkaBrokerError && error.errorCode === 5],
+    [[partition(0, 99)], (error) => error instanceof KafkaDeliveryTimeoutError &&
+      error.cause instanceof KafkaBrokerError && error.cause.errorCode === 5],
   ]) {
     const { client } = connectedClient(partitions, { deliveryTimeoutMs: 5_000 });
     t.after(() => client.disconnect());

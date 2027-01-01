@@ -41,6 +41,9 @@ export function encodeConsumerGroupHeartbeatRequest(
   request: KafkaConsumerGroupHeartbeatRequest,
 ): Uint8Array {
   assertConsumerGroupHeartbeatVersion(apiVersion);
+  if (apiVersion < 1 && request.subscribedTopicRegex != null) {
+    throw new KafkaProtocolError('ConsumerGroupHeartbeat regex subscriptions require v1 or later');
+  }
   const encoder = new KafkaEncoder()
     .writeCompactString(request.groupId)
     .writeCompactString(request.memberId)

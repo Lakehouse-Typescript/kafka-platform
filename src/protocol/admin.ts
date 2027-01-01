@@ -92,7 +92,21 @@ export interface KafkaDeleteRecordsResponse {
   readonly topics: readonly KafkaDeleteRecordsResponseTopic[];
 }
 
+export function createTopicsRequiredVersion(topics: readonly KafkaCreateTopicsRequestTopic[]): 2 | 4 {
+  return topics.some((topic) => !topic.assignments?.length &&
+    ((topic.numPartitions ?? -1) === -1 || (topic.replicationFactor ?? -1) === -1)) ? 4 : 2;
+}
+
 export function encodeCreateTopicsRequestV2(
+  topics: readonly KafkaCreateTopicsRequestTopic[],
+  options: { readonly timeoutMs: number; readonly validateOnly?: boolean },
+): Uint8Array {
+  return encodeCreateTopicsRequest(2, topics, options);
+}
+
+// Versions 2 through 4 share the same request and response layout.
+export function encodeCreateTopicsRequest(
+  version: 2 | 4,
   topics: readonly KafkaCreateTopicsRequestTopic[],
   options: { readonly timeoutMs: number; readonly validateOnly?: boolean },
 ): Uint8Array {
@@ -100,6 +114,9 @@ export function encodeCreateTopicsRequestV2(
   const seenTopics = new Set<string>();
   for (const topic of topics) {
     validateCreateTopicsTopic(topic, seenTopics);
+  }
+  if (version < createTopicsRequiredVersion(topics)) {
+    throw new KafkaProtocolError('CreateTopics broker defaults require v4 or later');
   }
   const encoder = new KafkaEncoder().writeArray(topics, encodeCreateTopicsTopic)
     .writeInt32(options.timeoutMs).writeBoolean(options.validateOnly ?? false);
@@ -120,6 +137,9 @@ function validateCreateTopicsTopic(
   validateCreateTopicsCounts(topic.name, numPartitions, replicationFactor);
   const assignments = topic.assignments ?? [];
   validateCreateTopicsAssignments(topic.name, assignments, numPartitions);
+  if (assignments.length && (numPartitions !== -1 || replicationFactor !== -1)) {
+    throw new KafkaProtocolError('CreateTopics manual assignments require both counts to be -1');
+  }
   validateCreateTopicsConfigs(topic.name, topic.configs ?? []);
 }
 

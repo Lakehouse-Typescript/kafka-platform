@@ -120,3 +120,11 @@ test('unregister broker codecs preserve request and nullable response fields', (
     .writeTaggedFields()
     .toUint8Array()), /invalid throttle time/u);
 });
+
+test('broker registration omits zero-minimum features before v4, including the last feature', () => {
+  const features = [{ name: 'kraft.version', minSupportedVersion: 0, maxSupportedVersion: 1 }];
+  for (const v of [0, 1, 2, 3, 4]) {
+    const bytes = encodeBrokerRegistrationRequest(v, { ...registration, features });
+    assert.deepEqual(decodeBrokerRegistrationRequest(v, bytes).features, v < 4 ? [] : features);
+  }
+});

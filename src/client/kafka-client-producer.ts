@@ -1,5 +1,5 @@
 import { brokerNotAvailable, duplicateSequenceNumber, kafkaErrorNames as brokerErrorNames, leaderNotAvailable, notController, requestTimedOut, unknownTopicOrPartition } from '../protocol/error-codes.js';
-import { KafkaBrokerError, KafkaProducerBufferFullError, KafkaProtocolError, KafkaTransportError } from '../errors.js';
+import { KafkaBrokerError, KafkaDeliveryTimeoutError, KafkaProducerBufferFullError, KafkaProtocolError, KafkaTransportError } from '../errors.js';
 import { negotiateApiVersion } from '../protocol/api-versions.js';
 import { type KafkaBroker, type KafkaMetadata, type KafkaPartitionMetadata } from '../protocol/metadata.js';
 import type { KafkaResponse } from '../network/kafka-connection.js';
@@ -86,7 +86,21 @@ export abstract class KafkaClientProducer extends KafkaClientConnection {
       this.producerBufferedBytes -= bufferedBytes;
       this.pendingSends.delete(completion);
     });
-    return operation;
+    try {
+      return await operation;
+    } catch (cause) {
+      throw this.deliveryFailure(cause, deliveryDeadlineMs);
+    }
+  }
+
+  private deliveryFailure(cause: unknown, deadlineMs: number): unknown {
+    // Keep the original errors inside the retry and transaction state machines.
+    if (cause instanceof KafkaDeliveryTimeoutError || this.closeController.signal.aborted ||
+        Date.now() < deadlineMs || !(cause instanceof Error)) return cause;
+    return isRetriableIdempotentError(cause) ||
+      (cause instanceof KafkaBrokerError && retryableProduceErrors.has(cause.errorCode))
+      ? new KafkaDeliveryTimeoutError(this.deliveryTimeoutMs, cause)
+      : cause;
   }
 
   private reserveProducerBuffer(messages: readonly KafkaProduceMessage[]) {
@@ -781,10 +795,11 @@ export abstract class KafkaClientProducer extends KafkaClientConnection {
           if (this.transactionalId !== undefined) {
             this.transactionFailure = cause instanceof Error ? cause : new Error(String(cause));
           }
+          const failure = this.deliveryFailure(cause, scheduledBatch.deliveryDeadlineMs);
           for (const pendingCall of scheduledBatch.calls) {
-            pendingCall.reject(cause);
+            pendingCall.reject(failure);
           }
-          throw cause;
+          throw failure;
         } finally {
           if (scheduledBatch.timer !== undefined) {
             clearTimeout(scheduledBatch.timer);

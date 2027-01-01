@@ -39,6 +39,16 @@ export class KafkaTransportError extends Error {
   }
 }
 
+/** A broker may have committed the batch before its acknowledgement was lost. */
+export class KafkaDeliveryTimeoutError extends KafkaTransportError {
+  readonly outcome = 'unknown';
+
+  constructor(readonly deliveryTimeoutMs: number, cause: Error) {
+    super('Kafka Produce delivery deadline expired', { cause });
+    this.name = 'KafkaDeliveryTimeoutError';
+  }
+}
+
 export class KafkaProducerBufferFullError extends Error {
   constructor(readonly requestedBytes: number, readonly availableBytes: number) {
     super(`Kafka producer buffer needs ${requestedBytes} bytes with ${availableBytes} bytes available`);

@@ -74,7 +74,7 @@ test('consumer API keys and coordinator requests cover classic and flexible form
   );
 
   for (const version of [0, 1, 2, 3, 4, 5, 6]) {
-    const request = { keys: ['group-a', ...(version >= 4 ? ['group-b'] : [])], keyType: version === 6 ? 2 : 1 };
+    const request = { keys: ['group-a', ...(version >= 4 ? ['group-b'] : [])], keyType: version === 6 ? 2 : Number(version > 0) };
     const decoded = decodeFindCoordinatorRequest(version, encodeFindCoordinatorRequest(version, request));
     assert.deepEqual(decoded, version === 0 ? { keys: ['group-a'], keyType: 0 } : request);
   }
@@ -190,7 +190,7 @@ test('JoinGroup request and response codecs exercise classic, flexible, and newe
     reason: 'rejoin',
   };
   for (const version of [0, 1, 2, 5, 6, 7, 8, 9]) {
-    const decoded = decodeJoinGroupRequest(version, encodeJoinGroupRequest(version, requestBase));
+    const decoded = decodeJoinGroupRequest(version, encodeJoinGroupRequest(version, { ...requestBase, groupInstanceId: version >= 5 ? requestBase.groupInstanceId : null }));
     assert.equal(decoded.groupId, 'group-a');
     assert.equal(decoded.rebalanceTimeoutMs, version === 0 ? 10_000 : 20_000);
     assert.equal(decoded.groupInstanceId, version >= 5 ? 'instance-a' : undefined);
@@ -222,7 +222,7 @@ test('JoinGroup request and response codecs exercise classic, flexible, and newe
     errorCode: 0, generationId: 1, protocolName: 'range', leader: 'm', memberId: 'm', members: [],
   })).generationId, 1);
   assert.throws(() => encodeJoinGroupRequest(10, requestBase), /not supported/);
-  assert.throws(() => encodeJoinGroupRequest(1, { ...requestBase, protocolType: '', protocols: [] }), /must include/);
+  assert.throws(() => encodeJoinGroupRequest(5, { ...requestBase, protocolType: '', protocols: [] }), /must include/);
   const noProtocols = new KafkaEncoder().writeString('g').writeInt32(1).writeInt32(1).writeString('m')
     .writeString('consumer').writeArray([], () => {}).toUint8Array();
   assert.throws(() => decodeJoinGroupRequest(1, noProtocols), /no supported protocols/);
@@ -377,4 +377,13 @@ test('Offset wrapper codecs preserve topic, group, and committed offset structur
   assert.throws(() => encodeOffsetCommitRequest(11, {
     groupId: 'g', generationId: 1, memberId: 'm', topics: [],
   }), KafkaProtocolError);
+});
+
+test('older group requests reject identity changes', () => {
+  const member = { groupId: 'g', memberId: 'm', groupInstanceId: 'i', generationId: 1 };
+  assert.throws(() => encodeFindCoordinatorRequest(0, { keys: ['txn'], keyType: 1 }), /key type/);
+  assert.throws(() => encodeJoinGroupRequest(4, member), /static membership/);
+  assert.throws(() => encodeSyncGroupRequest(2, member), /static membership/);
+  assert.throws(() => encodeHeartbeatRequest(2, member), /static membership/);
+  assert.throws(() => encodeLeaveGroupRequest(2, { groupId: 'g', members: [member] }), /static membership/);
 });

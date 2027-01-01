@@ -81,3 +81,7 @@ test('ConsumerGroupHeartbeat validates versions, UUIDs, assignment presence, and
   }
   assert.throws(() => decodeConsumerGroupHeartbeatRequest(0, Uint8Array.of(0)), KafkaProtocolError);
 });
+
+test('v0 rejects regex subscriptions', () => {
+  assert.throws(() => encodeConsumerGroupHeartbeatRequest(0, { subscribedTopicRegex: 'events.*' }), /regex subscriptions/);
+});

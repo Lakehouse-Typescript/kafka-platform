@@ -100,6 +100,7 @@ export {
   KafkaBrokerError,
   KafkaBootstrapResolutionError,
   KafkaProtocolError,
+  KafkaDeliveryTimeoutError,
   KafkaProducerBufferFullError,
   KafkaTransportError,
   type KafkaBrokerErrorOptions,

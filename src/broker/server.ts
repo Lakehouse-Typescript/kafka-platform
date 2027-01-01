@@ -1,3 +1,4 @@
+import { brokerMetrics } from './prometheus.js';
 import { clusterAuthorizationFailed, coordinatorNotAvailable, groupAuthorizationFailed, inconsistentGroupProtocol, invalidRequest, leaderNotAvailable, requestTimedOut, topicAuthorizationFailed, transactionalIdAuthorizationFailed, unknownTopicId, unknownTopicOrPartition } from '../protocol/error-codes.js';
 import type { KafkaCompressionType } from '../protocol/compression.js';
 import { createServer, type Server, type Socket } from 'node:net';
@@ -311,6 +312,7 @@ export interface KafkaBrokerServerOptions extends KafkaBrokerLogFlushOptions {
   readonly clientTelemetryExporter?: KafkaClientTelemetryExporter;
   readonly onRequest?: (event: KafkaBrokerRequestEvent) => void;
   readonly onLog?: KafkaLogHandler;
+  readonly metricsPort?: number;
   readonly onMetric?: KafkaBrokerMetricObserver;
   readonly tls?: KafkaBrokerTlsOptions;
   readonly controllerTls?: KafkaBrokerTlsOptions;
@@ -394,6 +396,12 @@ interface BrokerStartupResources {
 }
 
 export class KafkaBrokerServer {
+  private metricsServer: Server | undefined;
+  private requests = 0;
+  get metricsPort(): number | undefined {
+    const address = this.metricsServer?.address();
+    return address && typeof address !== 'string' ? address.port : undefined;
+  }
   private readonly brokerLoggerManager = new KafkaBrokerLoggerManager();
   private readonly options: KafkaBrokerServerOptions;
   private readonly runtime: KafkaBrokerServerRuntime;
@@ -837,7 +845,12 @@ export class KafkaBrokerServer {
         : this.brokerListeners).find(({ name }) => name === listenerName)?.saslMechanisms ?? [],
       clientQuotaManager: this.clientQuotaManager,
       clientTelemetryManager: this.clientTelemetryManager,
-      ...(options.onRequest === undefined ? {} : { onRequest: options.onRequest }),
+      ...(options.onRequest === undefined && options.metricsPort === undefined ? {} : {
+        onRequest: (event: KafkaBrokerRequestEvent) => {
+          if (event.listener === 'broker') {this.requests++;}
+          return options.onRequest?.(event);
+        },
+      }),
       shouldLogRequest: () => this.brokerLoggerManager.isLevelEnabled('kafka.request.logger', 'debug'),
       onRequestLog: (event) => emitKafkaLog(this.options.onLog, {
         level: 'debug',
@@ -1075,6 +1088,10 @@ export class KafkaBrokerServer {
       if (!address) {
         throw new KafkaProtocolError('Kafka server failed to acquire a listening address');
       }
+      if (this.options.metricsPort !== undefined) {
+        this.metricsServer = brokerMetrics(logManager, this.groupCoordinator, () => this.requests);
+        await listen(this.metricsServer, this.options.metricsPort, '127.0.0.1');
+      }
       emitKafkaLog(this.options.onLog, {
         level: 'info',
         component: 'broker',
@@ -1085,6 +1102,7 @@ export class KafkaBrokerServer {
       return address;
     } catch (cause) {
       brokerStartupDebug('broker %d startup failed after %d ms: %O', this.nodeId, Date.now() - startupStartedAt, cause);
+      await closeListeningServer(this.metricsServer);
       this.linuxIoMetricsReporter?.stop();
       this.linuxIoMetricsReporter = undefined;
       await this.runtime.stopReplicaIsrRefresh();
@@ -1558,6 +1576,7 @@ export class KafkaBrokerServer {
   private async closeServer(): Promise<void> {
     if (this.startTask) {await this.startTask;}
     await closeResourcesInOrder([
+      () => closeListeningServer(this.metricsServer),
       () => {
         try {
           this.linuxIoMetricsReporter?.stop();

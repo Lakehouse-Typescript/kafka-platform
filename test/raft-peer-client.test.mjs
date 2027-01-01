@@ -299,3 +299,16 @@ test('Raft peer frames both epoch requests for static and dynamic quorums', asyn
     assert.equal((await peer.endQuorumEpoch(request)).errorCode, 0);
   }
 });
+
+test('controller requests use CreateTopics v4 for defaults and v2 for explicit counts', async (t) => {
+  const client = new KafkaRaftPeerClient({ endpoint: { host: 'localhost', port: 9093 } });
+  const versions = [];
+  t.mock.method(client, 'request', async (key, version) => {
+    assert.equal(key, 19);
+    versions.push(version);
+    return new KafkaEncoder().writeInt32(0).writeInt32(0).toUint8Array();
+  });
+  await client.createTopics([{ name: 'defaults' }], 100);
+  await client.createTopics([{ name: 'explicit', numPartitions: 1, replicationFactor: 1 }], 100);
+  assert.deepEqual(versions, [4, 2]);
+});
