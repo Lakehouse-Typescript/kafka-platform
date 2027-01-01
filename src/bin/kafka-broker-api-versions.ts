@@ -18,7 +18,7 @@ function usage(): string {
     '  --bootstrap-server ADDRESS[,ADDRESS...]  Broker address (repeat or comma-separate)',
     '  --command-config FILE                    Kafka client connection properties',
     '  -h, --help                               Show this help',
-    '  --version                                Show the package version',
+    '  --version                                Print the installed version',
     '',
   ].join('\n');
 }

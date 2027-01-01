@@ -1,5 +1,7 @@
 # Kafka Connect client
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [CLI](../README.md#command-line) · [Features](../FEATURES.md) · [Guide](../GUIDE.md)
+
 Use `KafkaConnectRestClient` to manage connectors through a Kafka Connect
 worker's REST API. It works alongside `KafkaClient`, so an application can
 administer its Kafka cluster and its connector workers from the same TypeScript

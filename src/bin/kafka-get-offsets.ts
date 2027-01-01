@@ -308,7 +308,7 @@ function showHelp(): void {
     '  --topic-partitions <patterns>       Topic and partition patterns\n' +
     '  --time <mode|timestamp>             latest, earliest, max-timestamp, earliest-local, latest-tiered, earliest-pending-upload, or a timestamp\n' +
     '  --exclude-internal-topics           Exclude internal topics\n' +
-    '  --version                           Print the package version\n' +
+    '  --version                           Print the installed version\n' +
     '  -h, --help                          Show this help\n',
   );
 }

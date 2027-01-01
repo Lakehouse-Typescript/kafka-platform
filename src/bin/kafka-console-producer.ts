@@ -284,7 +284,7 @@ function parseConsoleProducerArgs() {
       '  --batch-size N            Set the producer batch size',
       '  --command-config FILE     Read client properties from FILE',
       '  -h, --help                Show this help',
-      '  --version                 Print the package version',
+      '  --version                 Print the installed version',
       '',
     ].join('\n'));
     return undefined;

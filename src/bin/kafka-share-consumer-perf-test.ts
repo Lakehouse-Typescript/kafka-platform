@@ -66,7 +66,7 @@ function usage(): string {
     '  --command-property KEY=VALUE...  Override client properties',
     '  --consumer.config FILE           Compatibility alias for --command-config',
     '  --print-metrics                  Print client request metrics after the run',
-    '  --version                        Print the package version',
+    '  --version                        Print the installed version',
     '  -h, --help                       Show this help',
     '',
   ].join('\n');

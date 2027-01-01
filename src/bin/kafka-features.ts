@@ -117,7 +117,7 @@ function showHelp(): void {
     '  --metadata <release-version>         Deprecated metadata.version shortcut\n' +
     '  --dry-run                            Validate an update without applying it\n' +
     '  --unsafe                             Allow an unsafe downgrade\n' +
-    '  --version                            Print the package version\n' +
+    '  --version                            Print the installed version\n' +
     '  -h, --help                           Show this help\n',
   );
 }

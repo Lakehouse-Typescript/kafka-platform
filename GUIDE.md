@@ -1,6 +1,6 @@
 # Kafka brokers, clients and deployment
 
-[Project overview and quick start](README.md)
+[Project overview](README.md) · [Quick start](README.md#quick-start) · [CLI](README.md#command-line) · [Features](FEATURES.md)
 
 - [Features](#features)
 - [Local broker settings](#local-broker-settings)

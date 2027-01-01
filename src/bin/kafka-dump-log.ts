@@ -50,7 +50,7 @@ function usage(): string {
     '  --cluster-metadata-decoder    Decode KRaft metadata log records',
     '  --skip-record-metadata        Print payload fields without record metadata',
     `  --max-message-size BYTES      Maximum batch size (default: ${defaultMaximumMessageSize})`,
-    '  --version                     Print the package version',
+    '  --version                     Print the installed version',
     '  -h, --help                    Show this help',
     '',
   ].join('\n');

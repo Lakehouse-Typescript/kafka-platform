@@ -124,7 +124,7 @@ function showHelp(): void {
     '  --replica-alter-log-dirs-throttle <bytes-per-second>  Limit log directory moves\n' +
     '  --timeout <milliseconds>            Wait limit for replica directory moves (default: 10000)\n' +
     '  --preserve-throttles                Keep throttle configs after verification or cancellation\n' +
-    '  --version                          Print the package version\n' +
+    '  --version                          Print the installed version\n' +
     '  -h, --help                         Show this help\n',
   );
 }

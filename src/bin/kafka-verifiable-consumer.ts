@@ -67,7 +67,7 @@ function usage(): string {
     '  --command-config FILE               Kafka consumer properties',
     '  --consumer.config FILE              Compatibility alias for --command-config',
     '  -h, --help                          Show this help',
-    '  --version                           Show the package version',
+    '  --version                           Print the installed version',
     '',
   ].join('\n');
 }

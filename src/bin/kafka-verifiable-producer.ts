@@ -44,7 +44,7 @@ function usage(): string {
     '  --command-config FILE          Kafka producer properties',
     '  --producer.config FILE         Compatibility alias for --command-config',
     '  -h, --help                     Show this help',
-    '  --version                      Show the package version',
+    '  --version                      Print the installed version',
     '',
   ].join('\n');
 }

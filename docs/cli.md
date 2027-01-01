@@ -1,5 +1,7 @@
 # Kafka command line
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [CLI](../README.md#command-line) · [Features](../FEATURES.md) · [Guide](../GUIDE.md)
+
 Install `kafka-platform` to use its Kafka command line tools. Commands connect
 to brokers with `--bootstrap-server`; `--command-config` loads TLS and SASL
 settings from a Kafka properties file.

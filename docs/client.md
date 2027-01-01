@@ -1,5 +1,7 @@
 # TypeScript client
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [CLI](../README.md#command-line) · [Features](../FEATURES.md) · [Guide](../GUIDE.md)
+
 Use `KafkaClient` to send and read records, manage consumers, and administer a
 Kafka cluster. The [quickstart](../README.md#quickstart) installs the published
 package in an application directory and runs the broker and client from there.

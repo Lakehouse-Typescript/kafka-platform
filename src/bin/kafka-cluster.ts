@@ -68,7 +68,7 @@ function showHelp(): void {
     '  --config <path>                          Deprecated alias for --command-config\n' +
     '  --id, -i <id>                            Broker or controller ID to unregister\n' +
     '  --include-fenced-brokers                 Include fenced brokers in list-endpoints\n' +
-    '  --version                                Print the package version\n' +
+    '  --version                                Print the installed version\n' +
     '  -h, --help                               Show this help\n',
   );
 }

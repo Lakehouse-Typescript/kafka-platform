@@ -945,7 +945,7 @@ function showHelp(): void {
     '  --export                       Write preview offsets as CSV\n' +
     '  --command-config <path>        Kafka client connection properties\n' +
     '  --bootstrap-server <address>   Broker address (repeat or comma-separated)\n' +
-    '  --version                      Print the package version\n' +
+    '  --version                      Print the installed version\n' +
     '  -h, --help                     Show this help\n',
   );
 }

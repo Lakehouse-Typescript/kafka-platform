@@ -98,7 +98,7 @@ function showHelp(): void {
     '  --controller-directory-id, -d <id>  Controller metadata directory UUID\n' +
     '  --dry-run                            Show the proposed change without applying it\n' +
     '  --unregister                         Unregister the controller after voter removal\n' +
-    '  --version                            Print the package version\n' +
+    '  --version                            Print the installed version\n' +
     '  -h, --help                           Show this help\n',
   );
 }

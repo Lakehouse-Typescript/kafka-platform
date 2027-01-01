@@ -1,5 +1,9 @@
 # TypeScript Streams
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [CLI](../README.md#command-line) · [Features](../FEATURES.md) · [Guide](../GUIDE.md)
+
+[Define a topology](#define-a-topology) · [Keep 64-bit JSON IDs exact](#keep-64-bit-json-ids-exact) · [Handle deserialization errors](#handle-deserialization-errors) · [Run and stop](#run-and-stop) · [Interactive query routing](#interactive-query-routing) · [Processing guarantees](#processing-guarantees) · [Stateful processing](#stateful-processing) · [Global tables](#global-tables) · [Java Streams interoperability](#java-streams-interoperability)
+
 Build and run typed Kafka processing topologies with the kafka-platform/streams
 entry point. A topology reads source topics, applies record operators, and writes
 to sink topics through Kafka Platform's Kafka client.

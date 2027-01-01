@@ -89,7 +89,7 @@ function usage(): string {
     '  --bootstrap-server HOST:PORT    Broker address (default: localhost:9092)',
     '  --command-config FILE           Kafka client properties',
     '  --config-file FILE              Alias for --command-config',
-    '  --version                       Show package version',
+    '  --version                       Print the installed version',
     '  -h, --help                      Show this help',
     '',
     'The reset applies offsets to the application.id group, deletes selected',

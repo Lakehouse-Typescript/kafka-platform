@@ -1,5 +1,7 @@
 # Kafka protocol
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [CLI](../README.md#command-line) · [Features](../FEATURES.md) · [Guide](../GUIDE.md)
+
 Use this reference to check listener support and understand how a request is
 handled. For setup and runnable examples, see [Run a broker](broker.md) and
 [TypeScript client](client.md).

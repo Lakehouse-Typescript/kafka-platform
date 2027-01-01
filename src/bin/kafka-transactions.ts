@@ -102,7 +102,7 @@ function showHelp(): void {
     '  --coordinator-epoch <epoch>   Coordinator epoch for abort on older brokers\n' +
     '  --command-config <path>       Kafka client TLS and SASL properties\n' +
     '  -h, --help                    Show this help\n' +
-    '  -v, --version                 Show the package version\n',
+    '  -v, --version                 Print the installed version\n',
   );
 }
 

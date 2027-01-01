@@ -302,7 +302,7 @@ async function main(): Promise<void> {
       '  --reject | --release      Reject or release records instead of accepting them',
       '  --command-config FILE     Read client properties from FILE',
       '  -h, --help                Show this help',
-      '  --version                 Print the package version',
+      '  --version                 Print the installed version',
       '',
     ].join('\n'));
     return;

@@ -148,7 +148,7 @@ function parseConsoleConsumerArgs() {
       '  --timeout-ms MS           Stop after MS without a message',
       '  --command-config FILE     Read client properties from FILE',
       '  -h, --help                Show this help',
-      '  --version                 Print the package version',
+      '  --version                 Print the installed version',
       '',
     ].join('\n'));
     return undefined;

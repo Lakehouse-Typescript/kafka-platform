@@ -137,7 +137,7 @@ function showHelp(): void {
     '  --scram                             Select SCRAM credential management for a user\n' +
     '  --password-file <path>              Read an SCRAM password from a file\n' +
     '  --command-config <path>             Kafka client TLS and SASL properties\n' +
-    '  --version                           Print the package version\n' +
+    '  --version                           Print the installed version\n' +
     '  -h, --help                          Show this help\n\n' +
     'Quota entity types include users, clients, and IPs. Describe SCRAM credentials\n' +
     'with --scram, --entity-type users, and optionally --entity-name <user>.\n',

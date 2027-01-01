@@ -1,5 +1,9 @@
 # Remote log storage
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [CLI](../README.md#command-line) · [Features](../FEATURES.md) · [Guide](../GUIDE.md)
+
+[Broker-managed uploads](#broker-managed-uploads) · [Segment files](#segment-files) · [Metadata lifecycle](#metadata-lifecycle) · [Topic deletion](#topic-deletion) · [Provider contract](#provider-contract)
+
 Use this API to store Kafka log segments outside the broker and read them later.
 It includes a filesystem provider and a metadata manager that stores segment
 state in the replicated Kafka metadata log. Providers can upload, read, and list

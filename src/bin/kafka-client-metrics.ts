@@ -49,7 +49,7 @@ function usage(): string {
     '  --match KEY=VALUE[,KEY=VALUE...]     Client selector conditions',
     '  --command-config FILE                Kafka admin client properties',
     '  -h, --help                           Show this help',
-    '  --version                            Show the package version',
+    '  --version                            Print the installed version',
     '',
   ].join('\n');
 }

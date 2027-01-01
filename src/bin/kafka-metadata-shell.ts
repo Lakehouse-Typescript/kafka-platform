@@ -102,7 +102,7 @@ function usage(): string {
     '',
     'Options:',
     '  --snapshot FILE KRaft metadata snapshot file',
-    '  --version       Print the package version',
+    '  --version       Print the installed version',
     '  -h, --help      Show this help',
     '',
   ].join('\n');

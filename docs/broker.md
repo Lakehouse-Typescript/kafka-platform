@@ -1,5 +1,7 @@
 # Run a broker
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [CLI](../README.md#command-line) · [Features](../FEATURES.md) · [Guide](../GUIDE.md)
+
 The [local quickstart](../README.md#quickstart) starts one broker and one
 KRaft controller in the same process. The broker serves client requests and
 stores records. The controller manages topics, replicas, and cluster metadata.

@@ -87,7 +87,7 @@ function showHelp(): void {
     '  --election-type <preferred|unclean>  Election type\n' +
     '  --command-config <path>              Kafka TLS and SASL properties\n' +
     '  --admin.config <path>                Deprecated alias for --command-config\n' +
-    '  --version                            Print the package version\n' +
+    '  --version                            Print the installed version\n' +
     '  -h, --help                           Show this help\n',
   );
 }

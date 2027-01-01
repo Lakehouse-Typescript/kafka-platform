@@ -57,7 +57,7 @@ function usage(): string {
     '  --producer.config FILE           Compatibility alias for --command-config',
     '  --producer-props KEY=VALUE...    Compatibility alias for --command-property',
     '  --print-metrics                  Print client request metrics after the run',
-    '  --version                        Print the package version',
+    '  --version                        Print the installed version',
     '  -h, --help                       Show this help',
     '',
   ].join('\n');

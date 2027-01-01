@@ -1,5 +1,9 @@
 # TypeScript API reference
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [CLI](../README.md#command-line) · [Features](../FEATURES.md) · [Guide](../GUIDE.md)
+
+[Client](#client) · [Broker](#broker) · [Advanced entry points](#advanced-entry-points) · [Errors](#errors)
+
 The package root provides the client, consumer, broker, security, and error APIs
 from `kafka-platform`. Advanced storage and wire-protocol APIs have dedicated
 entry points at `kafka-platform/storage` and `kafka-platform/protocol`.

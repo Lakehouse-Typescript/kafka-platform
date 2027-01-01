@@ -125,7 +125,7 @@ function usage(): string {
     '  --record-header-size BYTES       Header value size; use -1 for null (default: 0)',
     '  --command-config FILE            Kafka producer, consumer, and admin properties',
     '  -h, --help                       Show this help',
-    '  --version                        Show the package version',
+    '  --version                        Print the installed version',
     '',
   ].join('\n');
 }

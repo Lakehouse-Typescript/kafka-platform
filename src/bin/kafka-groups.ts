@@ -161,7 +161,7 @@ function showHelp(): void {
     '  --consumer                      Include classic and modern consumer groups\n' +
     '  --share                         Include share groups\n' +
     '  --streams                       Include Streams groups\n' +
-    '  --version                       Show the package version\n' +
+    '  --version                       Print the installed version\n' +
     '  -h, --help                      Show this help\n',
   );
 }

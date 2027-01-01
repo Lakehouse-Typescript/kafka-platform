@@ -1002,7 +1002,7 @@ function showHelp(): void {
     '  --to-datetime <datetime>          Reset to the offset at a timestamp\n' +
     '  --from-file <path>                Read a 3- or 4-column offset CSV file\n' +
     '  --timeout <ms>                    Request timeout (default: 30000)\n' +
-    '  --version                         Print the package version\n' +
+    '  --version                         Print the installed version\n' +
     '  -h, --help                        Show this help\n',
   );
 }

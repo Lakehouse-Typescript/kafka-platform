@@ -137,7 +137,7 @@ function showHelp(): void {
     '  --idempotent                         Include cluster IdempotentWrite with --producer\n' +
     '  --force                              Apply removals without prompting\n' +
     '  --command-config <path>              Kafka client TLS and SASL properties\n' +
-    '  --version                            Print the package version\n' +
+    '  --version                            Print the installed version\n' +
     '  -h, --help                           Show this help\n',
   );
 }

@@ -15,7 +15,7 @@ function showHelp(mode: KafkaConnectWorkerMode): void {
     'Start the Apache Kafka Connect worker from the Kafka distribution in KAFKA_CONNECT_HOME.\n' +
     'All arguments after the worker config are passed to the distribution launcher.\n\n' +
     '  -h, --help  Show this help\n' +
-    '  --version   Print the package version\n',
+    '  --version   Print the installed version\n',
   );
 }
 

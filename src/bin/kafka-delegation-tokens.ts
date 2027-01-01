@@ -78,7 +78,7 @@ function showHelp(): void {
     '  --expiry-time-period <ms>           Expiry period in ms; -1 expires immediately\n' +
     '  --hmac <base64>                     Token HMAC for renewal or expiry\n' +
     '  --command-config <path>             Kafka client TLS and SASL properties\n' +
-    '  --version                           Print the package version\n' +
+    '  --version                           Print the installed version\n' +
     '  -h, --help                          Show this help\n',
   );
 }

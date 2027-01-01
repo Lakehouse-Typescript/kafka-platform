@@ -68,7 +68,7 @@ function showHelp(): void {
     '  --bootstrap-server <host:port>  Broker address (repeat or comma-separate)\n' +
     '  --offset-json-file <path>       Partition offsets to delete\n' +
     '  --command-config <path>         Kafka TLS and SASL properties\n' +
-    '  --version                       Print the package version\n' +
+    '  --version                       Print the installed version\n' +
     '  -h, --help                      Show this help\n',
   );
 }

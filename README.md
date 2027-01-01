@@ -8,11 +8,13 @@ Node.js 22.15+ · [`kafka-platform` on npm](https://www.npmjs.com/package/kafka-
 
 ## Quick start
 
+Start a local broker, send an order and read it back with a new consumer group.
+
 ```sh
 npm install kafka-platform
 ```
 
-Save this as `example.mjs`. It starts a broker, sends an order and then subscribes a new consumer group. Leave port `9093` free for the controller. The broker picks a free loopback port and stores its logs in a temporary directory.
+Save this as `example.mjs`. Leave port `9093` free for the controller. The broker picks a free loopback port and stores its logs in a temporary directory.
 
 ```js
 import { randomBytes } from 'node:crypto';
@@ -63,13 +65,30 @@ The consumer commits its offset before the script closes the broker and removes 
 
 ## Command line
 
-Use `npx kafka-server --help` for options and `npx kafka-server --version` to check the installed version.
+Run `npx kafka-server --help` to see available options. Run `npx kafka-server --version` to check the installed version.
 
 Use `npx kafka-topics --help` for topic operations, `npx kafka-console-producer --help` to send records and `npx kafka-console-consumer --help` to read them. The [table sink example](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs/blob/main/docs/guides/kafka-to-lakehouse.md) follows offsets into a committed table.
 
+## Run the example locally
+
+From the repository root, run `npm run demo` after installing dependencies to try the [local example](examples/quickstart.mjs). Keep port 9093 free for the controller. The consumer prints `Order created`.
+
 ## Install from source
 
-From the repository root, install this checkout in a temporary project. The last command prints the version of the installed `kafka-server` CLI.
+### Run the local CLI
+
+After `npm install` and `npm run build` in the repository root, use these commands to see the options and version for `kafka-server`.
+
+```sh
+npm run --silent cli -- --help
+npm run --silent cli -- --version
+```
+
+Run `npm run` to list the other tools. For example, `npm run --silent cli:kafka-topics -- --help` shows the options for `kafka-topics`.
+
+### Test the npm archive
+
+Pack the checkout and install the archive in a temporary project. The final command prints the version of `kafka-server` from that project.
 
 ```sh
 npm install

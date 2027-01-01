@@ -1,5 +1,7 @@
 # Secure a broker
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [CLI](../README.md#command-line) · [Features](../FEATURES.md) · [Guide](../GUIDE.md)
+
 TLS encrypts network traffic. SCRAM, PLAIN, OAUTHBEARER, and GSSAPI authenticate
 clients, and ACLs control which actions each principal can take. This guide
 covers broker client connections and controller peer connections. The

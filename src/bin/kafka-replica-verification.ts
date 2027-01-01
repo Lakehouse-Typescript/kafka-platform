@@ -80,7 +80,7 @@ function usage(): string {
     '  --report-interval-ms MS             Lag report interval (default 30000)',
     '  --command-config FILE               Kafka TLS and SASL properties',
     '  -h, --help                          Show this help',
-    '  --version                           Show the package version',
+    '  --version                           Print the installed version',
     '',
   ].join('\n');
 }

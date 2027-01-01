@@ -61,7 +61,7 @@ function usage(): string {
     '  --offset-reset-strategy earliest|latest    Set the share group offset reset strategy',
     '  --command-config FILE                Kafka client properties',
     '  -h, --help                           Show this help',
-    '  --version                            Show the package version',
+    '  --version                            Print the installed version',
     '',
   ].join('\n');
 }

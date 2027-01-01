@@ -94,7 +94,7 @@ function showHelp(): void {
     '  --describe                       Describe log directories\n' +
     '  --broker-list <ids>              Broker IDs (comma-separated; default: all)\n' +
     '  --topic-list <topics>            Topic names (comma-separated; default: all)\n' +
-    '  --version                        Print the package version\n' +
+    '  --version                        Print the installed version\n' +
     '  -h, --help                       Show this help\n',
   );
 }

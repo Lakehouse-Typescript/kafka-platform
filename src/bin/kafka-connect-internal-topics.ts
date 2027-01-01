@@ -59,7 +59,7 @@ function showHelp(): void {
     'Create the compacted internal topics for a Kafka Connect distributed worker.\n\n' +
     'Options:\n' +
     '  --worker-config <path>  Kafka Connect worker properties file (required)\n' +
-    '  --version               Print the package version\n' +
+    '  --version               Print the installed version\n' +
     '  -h, --help              Show this help\n',
   );
 }

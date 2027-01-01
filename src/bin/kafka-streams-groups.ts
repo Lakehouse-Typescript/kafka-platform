@@ -117,7 +117,7 @@ function usage(): string {
     '',
     '  --command-config FILE         Kafka client properties',
     '  --timeout MS                  Request timeout (default: 30000)',
-    '  --version                     Show package version',
+    '  --version                     Print the installed version',
     '  -h, --help                    Show this help',
     '',
   ].join('\n');
