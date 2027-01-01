@@ -348,8 +348,8 @@ transactional offset commits.
 and `groupMembershipOperation` can be `DEFAULT`, `LEAVE_GROUP`, or
 `REMAIN_IN_GROUP`.
 `clientInstanceId(timeoutMs)` returns the broker-assigned telemetry ID; its
-timeout defaults to `requestTimeoutMs`, and the result is `null` when telemetry
-is unavailable. `KafkaShareConsumer` exposes the same method.
+timeout defaults to `requestTimeoutMs`, and it returns `null` if telemetry
+is disabled or the broker has yet to supply an ID. `KafkaShareConsumer` exposes the same method.
 
 ```ts
 class KafkaConsumer {

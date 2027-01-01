@@ -162,32 +162,32 @@ broker settings from the properties file. Common supported broker keys include
 defaults to 100 MiB and controls the complete request frame independently.
 Set `message.max.bytes` dynamically with the broker config resource. An empty
 resource name sets the cluster default; a broker ID sets that broker's value.
-Topics without a `max.message.bytes` override inherit the effective broker
-value. `log.segment.bytes` and `log.roll.ms` support the same dynamic scope and
+Topics inherit the effective broker value by default. Use `max.message.bytes`
+to override it for one topic. `log.segment.bytes` and `log.roll.ms` support the same dynamic scope and
 update existing topics that inherit `segment.bytes` or `segment.ms`. Log
 retention, local retention, and remote-copy lag defaults are dynamic as well;
-committed updates refresh topics without matching topic-level overrides.
-`log.roll.jitter.ms` also supplies a dynamic broker default for topics without
-`segment.jitter.ms`. Each active segment keeps its sampled jitter; changed
+committed updates refresh topics that inherit those settings.
+`log.roll.jitter.ms` supplies the dynamic default for `segment.jitter.ms`.
+Each active segment keeps its sampled jitter. Changed
 defaults apply as new segments are created.
 `log.index.interval.bytes` and `log.index.size.max.bytes` supply dynamic
-defaults for topics without `index.interval.bytes` or `segment.index.bytes`.
+defaults for the topic settings `index.interval.bytes` and `segment.index.bytes`.
 The broker refreshes those topic defaults after committed config changes and
 rolls a segment when either sparse index reaches its configured capacity.
 `log.cleaner.delete.retention.ms`, `log.cleaner.min.cleanable.ratio`,
 `log.cleaner.min.compaction.lag.ms`, and
-`log.cleaner.max.compaction.lag.ms` supply defaults for compacted topics
-without those topic-level settings. Changes to the compaction ratio and lag
+`log.cleaner.max.compaction.lag.ms` supply defaults for compacted topics.
+Topic-level settings take precedence. Changes to the compaction ratio and lag
 update existing partition logs.
-`log.cleanup.policy` sets the default policy for user topics without a topic
-override. Coordinator-managed topics keep their required cleanup policies.
+`log.cleanup.policy` sets the default policy for user topics. A topic
+override takes precedence. Coordinator-managed topics keep their required cleanup policies.
 `min.insync.replicas` also accepts a dynamic cluster default and per-broker
-override; topics without an explicit value use that effective default for
-`acks=all` writes.
+override. For `acks=all` writes, topics inherit this default unless they
+set their own value.
 `unclean.leader.election.enable` defaults to `false` and can be set in the
 properties file, with `--unclean-leader-election-enable`, or through the
 cluster broker config resource. Topics can override the setting. When enabled,
-the controller checks every five minutes for partitions with no available ISR
+the controller checks every five minutes for partitions with an empty set of active in-sync replicas
 and promotes an active assigned replica, marking it as recovering. An explicit
 admin `unclean` election is available immediately and follows Kafka's admin
 election behavior.
@@ -240,8 +240,8 @@ with `KAFKA_REPLICA_HIGH_WATERMARK_CHECKPOINT_INTERVAL_MS`, or with
 `--replica-high-watermark-checkpoint-interval-ms`. DescribeConfigs reports the
 effective interval.
 `compression.type` also accepts dynamic cluster-default and per-broker updates.
-Topics without an explicit value inherit the effective default, which the
-broker applies when each data batch is written.
+Topics inherit this default unless they specify their own value. The broker
+applies the effective setting as it writes each data batch.
 `compression.gzip.level`, `compression.lz4.level`, and
 `compression.zstd.level` set codec levels for topic re-encoding. Their defaults
 are `-1`, `9`, and `3`, with valid ranges of `-1` or `1–9`, `1–17`, and
@@ -250,7 +250,7 @@ are `-1`, `9`, and `3`, with valid ranges of `-1` or `1–9`, `1–17`, and
 `--compression-zstd-level`; `KAFKA_COMPRESSION_GZIP_LEVEL`,
 `KAFKA_COMPRESSION_LZ4_LEVEL`, and `KAFKA_COMPRESSION_ZSTD_LEVEL` provide
 environment-variable values. Topic settings override broker defaults, and
-cluster-wide dynamic config updates apply to topics without explicit overrides.
+cluster-wide updates apply to topics that inherit the broker settings.
 The `KafkaClient` and console producer also accept the three level settings for
 producer-side compression.
 
@@ -534,16 +534,16 @@ configured timeout when their request queue is clear. Set the matching
 
 | Group settings | Consumer groups | Share groups | Streams groups |
 | --- | --- | --- | --- |
-| Classic initial rebalance delay | 3 seconds | — | — |
+| Classic initial rebalance delay | 3 seconds | N/A | N/A |
 | Heartbeat interval | 5 seconds | 5 seconds | 5 seconds |
 | Session timeout | 45 seconds | 45 seconds | 2,147,483,639 ms (about 68 years) |
 | Assignors | `uniform,range` | `simple` | `sticky` |
 | Maximum group size | 2,147,483,647 | 200 | 2,147,483,647 |
-| Delivery attempts | — | 5 | — |
-| Record lock duration | — | 30 seconds | — |
-| Record locks per partition | — | 2,000 | — |
-| Share sessions per broker | — | 2,000 | — |
-| Standby task replicas | — | — | 0 (maximum 2) |
+| Delivery attempts | N/A | 5 | N/A |
+| Record lock duration | N/A | 30 seconds | N/A |
+| Record locks per partition | N/A | 2,000 | N/A |
+| Share sessions per broker | N/A | 2,000 | N/A |
+| Standby task replicas | N/A | N/A | 0 (maximum 2) |
 
 Use `--group-consumer-heartbeat-interval-ms`,
 `--group-consumer-session-timeout-ms`, `--group-consumer-assignors`, and

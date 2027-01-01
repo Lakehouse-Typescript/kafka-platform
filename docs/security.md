@@ -338,7 +338,7 @@ const server = new KafkaBrokerServer({
 await server.start();
 ```
 
-Without a custom authenticator, the broker maps the authenticated Kerberos
+The default authenticator maps the authenticated Kerberos
 principal to `User:<principal>`. Configure a matching Kerberos service
 principal and ticket for each advertised broker hostname.
 
@@ -416,13 +416,13 @@ with `--acl-authorizer` or a custom policy with `--authorizer-module`. Module
 paths are resolved from the current working directory.
 
 SCRAM authenticates clients as `User:<username>`. PLAIN uses the principal
-returned by its authenticator. A connection without SASL uses
+returned by its authenticator. A connection with SASL disabled uses
 `User:ANONYMOUS`. The built-in ACL policy lets super users administer the
 cluster and bypass ACL checks. Set multiple super users with a value such as
 `'User:admin;User:broker'`.
 
 Under the built-in default policy, an ACL grants access to a resource. To allow
-access to a resource with no ACL entries, enable
+access to a resource whose ACL is empty, enable
 `--allow-everyone-if-no-acl-found` or
 `KAFKA_ALLOW_EVERYONE_IF_NO_ACL_FOUND=true`. ACLs are stored in the KRaft
 metadata log. [Grant write access to a topic](protocol.md#acl-administration)

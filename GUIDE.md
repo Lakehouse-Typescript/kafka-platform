@@ -147,15 +147,15 @@ The service listens at `0.0.0.0:8081`. See the
 
 ## Guides
 
-- [Client](docs/client.md) — connect, produce, and consume.
-- [Streams](docs/streams.md) — build stream-processing apps.
-- [Broker](docs/broker.md) — configure and run brokers.
-- [Command line](docs/cli.md) — administer Kafka from a terminal.
-- [Kafka Connect](docs/connect.md) — manage connectors and MirrorMaker 2.
-- [Storage](docs/storage.md) — configure local and remote log storage.
-- [Security](docs/security.md) — configure TLS, SASL, and access control.
-- [Protocol](docs/protocol.md) — check supported Kafka APIs.
-- [API reference](docs/api.md) — find classes, methods, and types.
+- [Client](docs/client.md) · connect, produce, and consume.
+- [Streams](docs/streams.md) · build stream-processing apps.
+- [Broker](docs/broker.md) · configure and run brokers.
+- [Command line](docs/cli.md) · administer Kafka from a terminal.
+- [Kafka Connect](docs/connect.md) · manage connectors and MirrorMaker 2.
+- [Storage](docs/storage.md) · configure local and remote log storage.
+- [Security](docs/security.md) · configure TLS, SASL, and access control.
+- [Protocol](docs/protocol.md) · check supported Kafka APIs.
+- [API reference](docs/api.md) · find classes, methods, and types.
 - [Contributing](CONTRIBUTING.md) · [Security policy](SECURITY.md)
 
 ## Distinguish a large batch from a temporary outage

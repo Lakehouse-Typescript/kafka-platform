@@ -42,8 +42,8 @@ file settings as the TypeScript client.
 
 ## API versions by listener
 
-The table shows request versions handled by each listener. A dash means the
-API is unavailable on that listener. For librdkafka compatibility,
+Each row lists the request versions for the listeners that handle the API.
+Send requests to a listener with a version in the range your client uses. For librdkafka compatibility,
 ApiVersions advertises Produce v0 as its minimum while request handling
 starts at v3. The broker advertises GetTelemetrySubscriptions and
 PushTelemetry when a telemetry exporter is configured. Fetch on the
@@ -54,24 +54,24 @@ controller listener reads the KRaft metadata log.
 | API | Key | Broker | Controller |
 | --- | --- | --- | --- |
 | ApiVersions | 18 | v0–v5 | v0–v5 |
-| Metadata | 3 | v0–v13 | — |
-| DescribeTopicPartitions | 75 | v0 | — |
+| Metadata | 3 | v0–v13 | N/A |
+| DescribeTopicPartitions | 75 | v0 | N/A |
 | DescribeCluster | 60 | v0–v2 | v0–v2 |
 | DescribeQuorum | 55 | v0–v2 | v0–v2 |
 | UpdateFeatures | 57 | v0–v2 | v0–v2 |
-| BrokerRegistration | 62 | — | v0–v4 |
-| BrokerHeartbeat | 63 | — | v0–v2 |
+| BrokerRegistration | 62 | N/A | v0–v4 |
+| BrokerHeartbeat | 63 | N/A | v0–v2 |
 | UnregisterBroker | 64 | v0 | v0 |
-| ControllerRegistration | 70 | — | v0 |
+| ControllerRegistration | 70 | N/A | v0 |
 | UnregisterController | 94 | v0 | v0 |
-| Vote | 52 | — | v0–v2 |
-| BeginQuorumEpoch | 53 | — | v0–v1 |
-| EndQuorumEpoch | 54 | — | v0–v1 |
-| FetchSnapshot | 59 | — | v0–v1 |
+| Vote | 52 | N/A | v0–v2 |
+| BeginQuorumEpoch | 53 | N/A | v0–v1 |
+| EndQuorumEpoch | 54 | N/A | v0–v1 |
+| FetchSnapshot | 59 | N/A | v0–v1 |
 | AddRaftVoter | 80 | v0–v1 | v0–v1 |
 | RemoveRaftVoter | 81 | v0 | v0 |
-| UpdateRaftVoter | 82 | — | v0 |
-| Envelope | 58 | — | v0 |
+| UpdateRaftVoter | 82 | N/A | v0 |
+| Envelope | 58 | N/A | v0 |
 
 ### Topics and replicas
 
@@ -81,16 +81,16 @@ controller listener reads the KRaft metadata log.
 | CreatePartitions | 37 | v0–v3 | v0–v3 |
 | DeleteTopics | 20 | v1–v6 | v1–v6 |
 | ElectLeaders | 43 | v0–v2 | v0–v2 |
-| AlterPartition | 56 | — | v2–v3 |
+| AlterPartition | 56 | N/A | v2–v3 |
 | AlterPartitionReassignments | 45 | v0–v1 | v0–v1 |
 | ListPartitionReassignments | 46 | v0 | v0 |
-| DescribeLogDirs | 35 | v1–v5 | — |
-| AlterReplicaLogDirs | 34 | v1–v2 | — |
-| AssignReplicasToDirs | 73 | — | v0 |
+| DescribeLogDirs | 35 | v1–v5 | N/A |
+| AlterReplicaLogDirs | 34 | v1–v2 | N/A |
+| AssignReplicasToDirs | 73 | N/A | v0 |
 | DescribeConfigs | 32 | v1–v4 | v1–v4 |
 | AlterConfigs | 33 | v0–v2 | v0–v2 |
 | IncrementalAlterConfigs | 44 | v0–v1 | v0–v1 |
-| ListConfigResources | 74 | v0–v1 | — |
+| ListConfigResources | 74 | v0–v1 | N/A |
 
 AlterPartition v3 carries broker epochs for ISR members, allowing the controller to validate replica registrations while v2 remains available for older interbroker peers. Replica Fetch v15 and later supplies each follower’s registered broker epoch to the leader.
 
@@ -98,54 +98,54 @@ AlterPartition v3 carries broker epochs for ISR members, allowing the controller
 
 | API | Key | Broker | Controller |
 | --- | --- | --- | --- |
-| Produce | 0 | v3–v13 | — |
+| Produce | 0 | v3–v13 | N/A |
 | Fetch | 1 | v4–v18 | v4–v18 |
-| ListOffsets | 2 | v1–v11 | — |
-| OffsetForLeaderEpoch | 23 | v2–v4 | — |
-| DeleteRecords | 21 | v0–v2 | — |
-| DescribeProducers | 61 | v0 | — |
-| AllocateProducerIds | 67 | — | v0 |
-| InitProducerId | 22 | v0–v6 | — |
-| AddPartitionsToTxn | 24 | v0–v5 | — |
-| AddOffsetsToTxn | 25 | v0–v4 | — |
-| TxnOffsetCommit | 28 | v0–v6 | — |
-| EndTxn | 26 | v0–v5 | — |
-| WriteTxnMarkers | 27 | v1–v2 | — |
-| DescribeTransactions | 65 | v0 | — |
-| ListTransactions | 66 | v0–v2 | — |
+| ListOffsets | 2 | v1–v11 | N/A |
+| OffsetForLeaderEpoch | 23 | v2–v4 | N/A |
+| DeleteRecords | 21 | v0–v2 | N/A |
+| DescribeProducers | 61 | v0 | N/A |
+| AllocateProducerIds | 67 | N/A | v0 |
+| InitProducerId | 22 | v0–v6 | N/A |
+| AddPartitionsToTxn | 24 | v0–v5 | N/A |
+| AddOffsetsToTxn | 25 | v0–v4 | N/A |
+| TxnOffsetCommit | 28 | v0–v6 | N/A |
+| EndTxn | 26 | v0–v5 | N/A |
+| WriteTxnMarkers | 27 | v1–v2 | N/A |
+| DescribeTransactions | 65 | v0 | N/A |
+| ListTransactions | 66 | v0–v2 | N/A |
 
 ### Consumer, share, and Streams groups
 
 | API | Key | Broker | Controller |
 | --- | --- | --- | --- |
-| FindCoordinator | 10 | v0–v6 | — |
-| JoinGroup | 11 | v0–v9 | — |
-| SyncGroup | 14 | v0–v5 | — |
-| Heartbeat | 12 | v0–v4 | — |
-| LeaveGroup | 13 | v0–v5 | — |
-| OffsetCommit | 8 | v2–v10 | — |
-| OffsetFetch | 9 | v1–v10 | — |
-| OffsetDelete | 47 | v0 | — |
-| DescribeGroups | 15 | v0–v6 | — |
-| ListGroups | 16 | v0–v5 | — |
-| DeleteGroups | 42 | v0–v3 | — |
-| ConsumerGroupHeartbeat | 68 | v0–v1 | — |
-| ConsumerGroupDescribe | 69 | v0–v1 | — |
-| ShareGroupHeartbeat | 76 | v1 | — |
-| ShareGroupDescribe | 77 | v1 | — |
-| ShareFetch | 78 | v1–v2 | — |
-| ShareAcknowledge | 79 | v1–v2 | — |
-| InitializeShareGroupState | 83 | v0 | — |
-| ReadShareGroupState | 84 | v0 | — |
-| WriteShareGroupState | 85 | v0–v1 | — |
-| DeleteShareGroupState | 86 | v0 | — |
-| ReadShareGroupStateSummary | 87 | v0–v1 | — |
-| DescribeShareGroupOffsets | 90 | v0–v1 | — |
-| AlterShareGroupOffsets | 91 | v0 | — |
-| DeleteShareGroupOffsets | 92 | v0 | — |
-| StreamsGroupHeartbeat | 88 | v0–v1 | — |
-| StreamsGroupDescribe | 89 | v0–v1 | — |
-| StreamsGroupTopologyDescriptionUpdate | 93 | v0 | — |
+| FindCoordinator | 10 | v0–v6 | N/A |
+| JoinGroup | 11 | v0–v9 | N/A |
+| SyncGroup | 14 | v0–v5 | N/A |
+| Heartbeat | 12 | v0–v4 | N/A |
+| LeaveGroup | 13 | v0–v5 | N/A |
+| OffsetCommit | 8 | v2–v10 | N/A |
+| OffsetFetch | 9 | v1–v10 | N/A |
+| OffsetDelete | 47 | v0 | N/A |
+| DescribeGroups | 15 | v0–v6 | N/A |
+| ListGroups | 16 | v0–v5 | N/A |
+| DeleteGroups | 42 | v0–v3 | N/A |
+| ConsumerGroupHeartbeat | 68 | v0–v1 | N/A |
+| ConsumerGroupDescribe | 69 | v0–v1 | N/A |
+| ShareGroupHeartbeat | 76 | v1 | N/A |
+| ShareGroupDescribe | 77 | v1 | N/A |
+| ShareFetch | 78 | v1–v2 | N/A |
+| ShareAcknowledge | 79 | v1–v2 | N/A |
+| InitializeShareGroupState | 83 | v0 | N/A |
+| ReadShareGroupState | 84 | v0 | N/A |
+| WriteShareGroupState | 85 | v0–v1 | N/A |
+| DeleteShareGroupState | 86 | v0 | N/A |
+| ReadShareGroupStateSummary | 87 | v0–v1 | N/A |
+| DescribeShareGroupOffsets | 90 | v0–v1 | N/A |
+| AlterShareGroupOffsets | 91 | v0 | N/A |
+| DeleteShareGroupOffsets | 92 | v0 | N/A |
+| StreamsGroupHeartbeat | 88 | v0–v1 | N/A |
+| StreamsGroupDescribe | 89 | v0–v1 | N/A |
+| StreamsGroupTopologyDescriptionUpdate | 93 | v0 | N/A |
 
 ### Security, quotas, and telemetry
 
@@ -162,10 +162,10 @@ AlterPartition v3 carries broker epochs for ISR members, allowing the controller
 | RenewDelegationToken | 39 | v1–v2 | v1–v2 |
 | ExpireDelegationToken | 40 | v1–v2 | v1–v2 |
 | DescribeDelegationToken | 41 | v1–v3 | v1–v3 |
-| DescribeClientQuotas | 48 | v0–v1 | — |
+| DescribeClientQuotas | 48 | v0–v1 | N/A |
 | AlterClientQuotas | 49 | v0–v1 | v0–v1 |
-| GetTelemetrySubscriptions | 71 | v0 | — |
-| PushTelemetry | 72 | v0 | — |
+| GetTelemetrySubscriptions | 71 | v0 | N/A |
+| PushTelemetry | 72 | v0 | N/A |
 
 ## Controller quorum
 
@@ -373,8 +373,8 @@ Set `cleanup.policy` to `delete`, `compact`, `delete,compact`, or an empty
 value. The broker persists topic settings as Kafka `ConfigRecord` entries
 and restores them with the metadata log.
 The topic's `max.message.bytes` override controls the largest record batch
-accepted for that topic; without an override, the broker's `message.max.bytes`
-setting applies. Network request size remains controlled separately by
+accepted for that topic. The broker’s `message.max.bytes` setting supplies
+the default. Network request size remains controlled separately by
 `maxRequestBytes`.
 
 Compaction runs on the cleanup interval, five minutes by default. It
@@ -385,21 +385,22 @@ codecs. It rolls segments when required by the maximum compaction lag.
 
 DescribeConfigs v1–v4 reports effective values, config sources, supported topic
 config metadata, and dynamic broker defaults through an empty broker resource
-name. Broker `message.max.bytes` accepts dynamic cluster defaults and per-broker
-overrides; topics without `max.message.bytes` use the effective broker value.
-`log.segment.bytes` and `log.roll.ms` use the same dynamic scopes and update
-topics without their corresponding segment overrides. Log retention, local
-retention, and remote-copy lag defaults also update topics without corresponding
-topic overrides. Dynamic log cleaner defaults cover tombstone retention,
-compaction ratio, and minimum and maximum compaction lag for topics without
-corresponding topic overrides. `log.cleanup.policy` sets the default policy
-for user topics without an explicit cleanup policy; coordinator-managed topics
-keep their required policies. `min.insync.replicas` accepts dynamic cluster
-defaults and per-broker overrides and applies to topics without an explicit
-topic value.
-`log.index.interval.bytes` and `log.index.size.max.bytes` supply dynamic
-defaults for topics without their matching topic-level settings and update live
-partition logs after the metadata change commits.
+name. Topics inherit the effective broker defaults. An explicit topic setting
+takes precedence over the corresponding default.
+
+- Broker `message.max.bytes` accepts dynamic cluster defaults and per-broker
+  overrides. Use `max.message.bytes` to set the value on a topic.
+- `log.segment.bytes` and `log.roll.ms` use the same dynamic scopes and
+  update topics that inherit those settings.
+- Log retention, local retention and remote-copy lag defaults also update
+  topics that inherit them. Dynamic log cleaner defaults cover tombstone
+  retention, compaction ratio, and minimum and maximum compaction lag.
+- `log.cleanup.policy` sets the user topic default. Coordinator-managed topics
+  keep their required policies.
+- `min.insync.replicas` accepts dynamic cluster defaults and per-broker overrides.
+- `log.index.interval.bytes` and `log.index.size.max.bytes` supply dynamic
+  defaults and update live partition logs after the metadata change commits.
+
 IncrementalAlterConfigs v0–v1 supports SET and DELETE
 for the topic settings accepted by CreateTopics, including validate-only
 requests. Updates are recorded as Kafka `ConfigRecord` entries and applied to
@@ -528,10 +529,10 @@ boolean results. Each call includes `KafkaAuthorizerRequestContext` with the API
 key and version, client ID, connection ID, listener identity, and security
 protocol. A policy may
 implement `close()` for shutdown cleanup. SCRAM sessions use `User:<username>`
-principals. Connections without SASL use `User:ANONYMOUS`.
+principals. Connections with SASL disabled use `User:ANONYMOUS`.
 Configure `superUsers` for administrative principals. The default policy
 requires a matching ACL. `allowEveryoneIfNoAclFound` grants access to a
-resource when it has no ACL entries.
+resource when its ACL is empty.
 
 ## Client quota administration
 
@@ -558,8 +559,8 @@ handling time, excluding Fetch long-poll and Produce replication waits.
 Connection-creation quotas apply to matching IP addresses and resolved hostnames
 over a one-second window.
 Controller-mutation quotas count created partitions, added partitions, and
-partitions removed with their topic. Validate-only requests perform validation
-without consuming mutation tokens. CreateTopics v6+, CreatePartitions v3+, and
+partitions removed with their topic. Validate-only requests check the changes
+and preserve the mutation token balance. CreateTopics v6+, CreatePartitions v3+, and
 DeleteTopics v5+ return `THROTTLING_QUOTA_EXCEEDED` when the mutation quota is
 exhausted, while earlier versions report the throttle time and complete the
 operation.
@@ -708,7 +709,7 @@ committed leader epochs, while v3 adds group member, generation, and instance
 identity fields with Kafka-compatible membership validation. Version 6 carries
 topic IDs in place of names, resolved through broker metadata and client metadata
 lookup. The broker stores the real topic ID in the `OffsetCommitValue` v4
-tagged field. Clients use v5 topic names for metadata entries without IDs and
+tagged field. Clients use v5 topic names when metadata omits the topic ID and
 refresh metadata before retrying an `UNKNOWN_TOPIC_ID` response. Produce
 requests use versions through v13, including topic IDs in v13.
 Producer clients use AddPartitionsToTxn v0–v3 to enlist partitions before
@@ -769,7 +770,7 @@ Version 16 reports current leader endpoints, and version 18 carries replica
 high-watermark information. The native client negotiates the highest common
 Fetch version, sends the configured rack ID, and supplies topic IDs and leader
 epochs when available. It caches a preferred read replica until metadata
-refresh and returns to the leader when that route is unavailable. Fetch waits
+refresh and falls back to the leader on a routing failure. Fetch waits
 up to the requested maximum wait for the minimum response size.
 
 `read_committed` fetches stop at the last stable offset. Consumers use the
@@ -797,8 +798,8 @@ stored leader epoch at or below the requested epoch. Current leader epochs fence
 requests with stale or future metadata. Version 3 carries the requesting replica
 ID, and version 4 uses flexible encoding. The broker serves locally hosted
 leader logs and permits requests authorized by cluster `CLUSTER_ACTION` or topic
-`DESCRIBE`. When an epoch offset is unavailable, the response uses Kafka's `-1`
-sentinels. A request for the current leader epoch returns the local log end
+`DESCRIBE`. Kafka’s `-1` sentinels identify an absent epoch offset in
+the response. A request for the current leader epoch returns the local log end
 offset.
 
 DeleteRecords v0–v2 advances the persistent log start offset up to the high
@@ -944,7 +945,7 @@ locality where placements can be exchanged cleanly.
 ListGroups returns classic groups with active members or committed offsets.
 DescribeGroups reports group state, protocol, member metadata, and member
 assignments. Version 3+ includes the authorized-operations field, version 4+
-includes group instance IDs, and version 6 reports group ID not found errors.
+includes group instance IDs, and version 6 reports errors for unknown group IDs.
 ListGroups v4 filters by state, and v5 adds group type filters. The response
 includes state from v4 and group type from v5. Both APIs support flexible
 serialization in their latest versions.

@@ -46,8 +46,8 @@ The stream method accepts one topic or a list of topics. Built-in serdes encode
 bytes, strings, and JSON values. Implement KafkaStreamsSerde<T> for application
 formats such as Avro or Protocol Buffers.
 Source and sink serdes receive record headers as the optional second argument to
-`deserialize` and `serialize`. State-store operations can call serdes without
-headers.
+`deserialize` and `serialize`. State-store operations can omit the
+headers argument.
 
 ## Keep 64-bit JSON IDs exact
 
@@ -497,7 +497,7 @@ Use the same application ID for instances that share the topology. Kafka assigns
 source partitions across the instances. Call `close()` to wait for a graceful
 stop, or pass a timeout in milliseconds to receive `true` when shutdown
 finishes within that time and `false` when the wait expires. A zero timeout
-starts shutdown without waiting. `run()` also accepts an AbortSignal and resolves
+starts shutdown and returns immediately. `run()` also accepts an AbortSignal and resolves
 after a graceful stop.
 
 The classic group protocol uses Kafka's `StreamsPartitionAssignor` metadata and
@@ -643,7 +643,7 @@ After `run()` starts, retrieve client telemetry IDs with `clientInstanceIds()`.
 The result contains the admin client ID and consumer and producer maps keyed by
 their Streams thread role. The optional timeout defaults
 to the configured Kafka request timeout. The admin ID is `null` when telemetry
-is disabled or unavailable; maps include clients that reported an ID.
+is disabled or the ID is absent. The maps include clients that reported an ID.
 
 ~~~ts
 const running = streams.run();
@@ -1171,8 +1171,8 @@ default). Per-store `logConfig` values can override these topic defaults.
 
 Join a stream to a table with `join()` or `leftJoin()`. Stream
 records trigger the lookup and output; table records update the lookup state.
-`join()` emits matching records, while `leftJoin()` also emits stream records
-without a table value and passes `null` to the joiner. The table and stream must
+`join()` emits matching records. For an unmatched stream record, `leftJoin()`
+emits the record and passes `null` to the joiner. The table and stream must
 come from the same builder. When the stream key or partition count needs
 alignment, the topology creates a repartition topic to match the table.
 
@@ -1382,7 +1382,7 @@ profileAddresses.toStream().to('profile-addresses');
 Join tables by a foreign key with `join()` or `leftJoin()`. Pass the right table,
 a function that extracts its key from each left row, and a joiner. `join()` emits
 matching rows; `leftJoin()` keeps every left row and passes `null` when the
-foreign key has no matching right row. A null foreign key is treated as an
+foreign key is unmatched on the right. A null foreign key is treated as an
 unmatched row by `leftJoin()`. Updates to a right row recalculate every left row
 that references it, and updates to a left row move its subscription when the
 extracted key changes.

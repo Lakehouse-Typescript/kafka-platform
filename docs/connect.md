@@ -88,8 +88,8 @@ worker's message response; pass `null` for an offset to clear one partition.
 Logger administration returns current levels and their `last_modified` times.
 `setLoggerLevel` defaults to the current worker; pass `{ scope: 'cluster' }` to
 apply the level across a distributed Connect cluster. The returned list names
-the loggers changed on the current worker; cluster-scoped changes return no
-body.
+the loggers changed on the current worker. Cluster-scoped changes return an
+empty response body.
 
 The client also exposes worker routes for task status, active connector topics,
 and source offsets. Offset and topic reset operations are available when the

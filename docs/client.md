@@ -40,8 +40,8 @@ topic-scoped refreshes retain metadata for other cached topics.
 
 Set `bootstrapResolveTimeoutMs` to opt into asynchronous bootstrap DNS
 resolution. Its default is `0`; a positive value retries DNS resolution until
-the timeout expires. If no bootstrap address resolves within that budget, the
-client raises `KafkaBootstrapResolutionError` on subsequent operations. Close
+the timeout expires. If the budget expires before the first address resolves,
+the client raises `KafkaBootstrapResolutionError` on subsequent operations. Close
 the client and create a new one after the DNS records become available.
 
 ```js
@@ -144,8 +144,8 @@ expected metadata. Advance the source checkpoint after the check succeeds.
 A missing receipt means the outcome is uncertain. Keep the batch and its IDs
 until reconciliation, and make downstream writes idempotent across replays.
 
-An idempotent retry can be acknowledged without the original batch offset
-metadata. In that case, `baseOffset` is `null`.
+An acknowledgement for an idempotent retry sets `baseOffset` to `null` when
+the original batch offset metadata is absent.
 
 Keys and values can be strings, bytes, or `null`. Use the same key to route
 records to the same partition while the partition count stays fixed. Pass
@@ -239,13 +239,13 @@ After a transient fetch failure, the consumer refreshes metadata immediately and
 retries with a 50 to 500 ms backoff. `fetchRetryTimeoutMs` limits recovery to
 30 seconds by default. Set it to `0` to surface the first failure. The budget
 starts at the first failure and includes metadata refreshes. Aborting the poll
-or closing the consumer stops recovery. This setting does not retry commits.
+or closing the consumer stops recovery. This retry policy covers fetches only. Handle commit retries separately.
 
 If a heartbeat requests a rebalance while a Fetch is in flight, `poll()`
 returns an empty batch. The consumer discards the old Fetch result and any
 pending offset reset. The next poll handles the rebalance before fetching again.
 
-When a consumer has no assigned partitions or all its partitions are paused, an empty poll yields for up to 100 ms. Polls remain cancellable with the supplied signal.
+While the assignment is empty or every partition is paused, an empty poll yields for up to 100 ms. Polls remain cancellable with the supplied signal.
 Call `poll()` repeatedly in a long-running worker. It can return an empty
 array. Save the batch's work before calling `commit()`. The commit saves the
 next position for each assigned partition. If the process restarts before the
@@ -318,7 +318,7 @@ Counters are cumulative for the consumer instance. `commitLatency` reports
 `count`, `failures`, `totalMs`, `averageMs`, and `maxMs` across broker-backed
 commit attempts.
 `committed(partitions)` returns the stored offset, leader epoch, and metadata for
-each requested partition; its `offset` is `null` when Kafka has no stored value.
+each requested partition. An absent stored value gives `offset: null`.
 `beginningOffsets(partitions)` and `endOffsets(partitions)` query retained
 boundaries for any partitions. `offsetsForTimes(queries)` finds the first offset
 at or after each requested timestamp and includes the timestamp Kafka returned.
@@ -340,16 +340,16 @@ await consumer.commit([
 
 Each committed offset is the next record position to consume, and each entry
 must identify a currently assigned partition. Explicit commits can include
-`leaderEpoch` and `metadata`; the no-argument `commit()` continues to save the
-consumer's current position for every assigned partition.
+`leaderEpoch` and `metadata`. Calling `commit()` with an empty argument list
+saves the current position for every assigned partition.
 
 The default `autoOffsetReset` is `'latest'`. Use `'earliest'` to start from
-the first retained record when a partition has no usable committed offset, or
+the first retained record when the committed offset is absent or out of range, or
 `'none'` to require a usable committed offset for every assigned partition.
 Use Kafka's `by_duration` policy, such as `'by_duration:PT15M'`, to start at the
 first retained record whose timestamp is at or after the 15-minute lookback.
-This policy applies when a partition lacks a committed offset or its offset
-falls outside the retained range. Specify a non-negative ISO-8601 duration.
+This policy applies when a partition’s committed offset is absent or outside
+the retained range. Specify a non-negative ISO-8601 duration.
 An empty lookback window starts the consumer at the current end offset. The `kafka-console-consumer`
 command accepts the same policy through `auto.offset.reset` in its consumer
 properties.
@@ -459,7 +459,7 @@ assignments change. `onPartitionsRevoked(partitions)` runs while the previous
 assignment and positions are available, so it can await `consumer.commit()`.
 `onPartitionsAssigned(partitions)` runs after the new assignment is installed.
 `onPartitionsLost(partitions)` reports ownership that expired or was fenced;
-use it to clear local state without committing those offsets. The callbacks
+use it to clear local state and leave those offsets uncommitted. The callbacks
 receive the partitions affected by each event. Assignment changes and their
 callbacks are delivered during `poll()`, so rebalance work runs on the same
 consumer flow as record processing.
@@ -467,7 +467,7 @@ Use `consumer.listTopics()` to inspect available topic metadata, or
 `consumer.partitionsFor(topic)` to inspect one topic. Both return snapshots and
 accept `KafkaConsumerMetadataOptions` for a request timeout and abort signal.
 `partitionsFor()` returns an empty array when the topic is unknown.
-Set `allowAutoTopicCreation: false` to look up a topic without creating it.
+Set `allowAutoTopicCreation: false` for a read-only topic lookup.
 The same setting is available as the third argument to `fetchMetadata()` and
 requires Metadata v4 or later.
 An explicit `requestTimeoutMs` passed to `fetchMetadata()` bounds the refresh
@@ -637,7 +637,7 @@ await producer.completeTransaction(savedPreparedState);
 ```
 
 `KafkaPreparedTxnState.toString()` returns the portable `producerId:epoch`
-form, and an empty string represents no retained transaction.
+form. It returns an empty string after the transaction state is cleared.
 
 ## Manage topics and groups
 

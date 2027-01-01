@@ -149,7 +149,7 @@ kafka-console-consumer --bootstrap-server localhost:9092 --topic orders \
   --formatter-property print.offset=true
 ```
 
-`--timeout-ms` ends a read after the selected interval without a record.
+`--timeout-ms` ends a read when the consumer stays idle for the selected interval.
 `--command-config` and `--command-property` configure TLS, SASL, and Kafka
 client properties for both commands. The producer also accepts compression,
 batch size, acknowledgement, throughput, and synchronous-send options.
@@ -203,9 +203,9 @@ kafka-verifiable-producer --bootstrap-server localhost:9092 --topic latency \
 
 The event stream includes successful sends, send errors, shutdown, and final
 sent and acknowledged counts. Use `--transactional-id`, `transactional.id` in
-`--command-config`, or `--transaction-duration-ms` to enable transactions. A
-generated ID is used when transactions are enabled without an explicit ID;
-transaction batches commit every 3000 ms by default. Successful send events
+`--command-config`, or `--transaction-duration-ms` to enable transactions. By
+default, the tool generates a transaction ID and commits transaction batches
+every 3000 ms. An explicit ID takes precedence. Successful send events
 report broker acknowledgements, and `read_committed` consumers see records
 after their transaction commits. Transaction mode requires `acks=all`, and
 `transaction.timeout.ms` must exceed the commit interval. Use `--command-config`
@@ -231,8 +231,8 @@ partitions through rebalances. The same list can be set with
 `partition.assignment.strategy` in `--command-config`. Set
 `--enable-autocommit` to use background commits;
 otherwise the tool reports the result of each synchronous commit. Use
-`--reset-policy by_duration:PT15M` to look back 15 minutes when a partition
-lacks a committed offset or its offset falls outside the retained range. Use `--command-config` for TLS,
+`--reset-policy by_duration:PT15M` to look back 15 minutes when a partition’s
+committed offset is absent or falls outside the retained range. Use `--command-config` for TLS,
 SASL, and client properties.
 
 Run the verifiable share consumer to emit JSON events for share group startup,
@@ -254,8 +254,8 @@ to the next pattern entry when Kafka redelivers the record. Use
 ## Measure producer and consumer throughput
 
 Send a fixed number of records with generated values, payload files, or
-monotonically increasing values. Choose `--throughput -1` to run without rate
-limiting. Producer reports include throughput and sampled latency percentiles:
+monotonically increasing values. Choose `--throughput -1` for unrestricted
+throughput. Producer reports include throughput and sampled latency percentiles:
 
 ```sh
 kafka-producer-perf-test --bootstrap-server localhost:9092 --topic orders \\
@@ -566,8 +566,8 @@ kafka-metadata-quorum --bootstrap-server localhost:9092 remove-controller \
 ## Elect partition leaders
 
 Run preferred leader elections across eligible partitions or select a single
-partition. Unclean election is also available when a partition has no eligible
-leader:
+partition. Unclean election is also available when the set of eligible
+leaders is empty.
 
 ```sh
 kafka-leader-election --bootstrap-server localhost:9092 \
@@ -664,8 +664,8 @@ kafka-storage format --config server.properties --cluster-id="$CLUSTER_ID" \
 
 Choose a dynamic quorum during formatting with `--standalone` for one
 controller, `--initial-controllers` for a shared controller list, or
-`--no-initial-controllers` to initialize dynamic metadata without initial
-voters. `--initial-controllers` accepts comma-separated
+`--no-initial-controllers` to initialize dynamic metadata with an empty
+voter list. `--initial-controllers` accepts comma-separated
 `id@host:port:directory-id` entries; use the same list when formatting each
 controller.
 
@@ -925,8 +925,8 @@ kafka-configs --bootstrap-server localhost:9092 --alter --broker-logger 0 \
 
 Use `--entity-default` to inspect or update the dynamic default broker
 configuration. Pass config assignments with `--add-config` or read a Kafka
-properties file with `--add-config-file`. `--validate-only` checks an alter
-request and reports its result without applying it.
+properties file with `--add-config-file`. `--validate-only` previews an alter
+request and preserves the current configuration.
 Broker logger levels accept `ALL`, `TRACE`, `DEBUG`, `INFO`, `WARN`, `ERROR`,
 `FATAL`, and `OFF`. Overrides apply to the selected broker's running process
 and reset when it restarts. Supported logger names are `root`, `kafka.client`,
