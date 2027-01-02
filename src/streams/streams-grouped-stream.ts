@@ -1,3 +1,4 @@
+import type { KafkaStreamsPath } from './stream-path.js';
 import { KafkaProtocolError } from '../errors.js';
 import { kafkaStreamsLongSerde, type KafkaStreamsSerde } from './serde.js';
 import { KafkaKTable } from './streams-table.js';
@@ -10,13 +11,11 @@ import {
   KafkaStreamsSlidingWindows,
   KafkaStreamsTimeWindows,
 } from './streams-windows.js';
-import {
-  KafkaKStream,
-  type KafkaStreamsAggregateOptions,
-  type KafkaStreamsBuilder,
-  type KafkaStreamsOperation,
-  type KafkaStreamsPath,
-  type KafkaStreamsRecordContext,
+import type {
+  KafkaStreamsAggregateOptions,
+  KafkaStreamsBuilder,
+  KafkaStreamsOperation,
+  KafkaStreamsRecordContext,
 } from './streams-builder.js';
 import {
   appendOperationToPaths,
@@ -180,18 +179,7 @@ export class KafkaKGroupedStream<Key, Value> {
       ),
     };
     const paths = appendOperationToPaths(aggregatePaths, operation, true);
-    const firstPath = paths[0]!;
-    const stream = new KafkaKStream(
-      this.builder,
-      sourceTopicsForPaths(paths),
-      firstPath.sourceKeySerde,
-      firstPath.sourceValueSerde,
-      this.keySerde,
-      options.valueSerde,
-      firstPath.operations,
-      paths.every((path) => path.keyPartitioned),
-      paths,
-    );
+    const stream = this.builder.streamFromPaths(paths, this.keySerde, options.valueSerde);
     return new KafkaKTable(stream, stateStore);
   }
 

@@ -1,4 +1,4 @@
-# Kafka Platform
+# Kafka Platform - Run a Kafka broker and process streams in TypeScript
 
 Publish and consume Kafka messages from TypeScript. Start a broker in Node.js or connect to an existing Apache Kafka cluster. Kafka Streams lets you join records and group them into time windows.
 

@@ -80,6 +80,8 @@ import {
   type KafkaStreamsWindowJoinOptions,
   type KafkaStreamsWindowJoinType,
 } from './streams-types.js';
+import type { KafkaStreamsPath } from './stream-path.js';
+export type { KafkaStreamsPath } from './stream-path.js';
 
 export type {
   KafkaStreamsAggregateOptions,
@@ -138,16 +140,6 @@ export type { KafkaStreamsPrintOptions } from './streams-print-runtime.js';
 type UntypedRecord = KafkaStreamsRecord<unknown, unknown>;
 type MaybePromise<Value> = Value | Promise<Value>;
 
-export interface KafkaStreamsPath {
-  readonly sourceTopics: readonly string[];
-  readonly sourceTopicPatterns?: readonly string[];
-  readonly sourceGroupId?: number;
-  readonly sourceKeySerde: KafkaStreamsSerde<unknown>;
-  readonly sourceValueSerde: KafkaStreamsSerde<unknown>;
-  readonly operations: readonly KafkaStreamsOperation[];
-  readonly keyPartitioned: boolean;
-}
-
 export class KafkaStreamsBuilder {
   private readonly branches: KafkaStreamsTopologyBranch[] = [];
   private readonly stateBranches: KafkaStreamsTopologyBranch[] = [];
@@ -159,6 +151,32 @@ export class KafkaStreamsBuilder {
   private nextSourceGroupId = 0;
   private nextStateStoreId = 0;
   private nextRepartitionId = 0;
+
+  /** @internal */
+  ownsGroupedStream(value: unknown): boolean {
+    return value instanceof KafkaKGroupedStream && value.belongsToBuilder(this);
+  }
+
+  /** @internal */
+  streamFromPaths<Key, Value>(
+    paths: readonly KafkaStreamsPath[],
+    keySerde: KafkaStreamsSerde<Key>,
+    valueSerde: KafkaStreamsSerde<Value>,
+  ): KafkaKStream<Key, Value> {
+    const first = paths[0];
+    if (!first) throw new KafkaProtocolError('Kafka Streams require at least one source path');
+    return new KafkaKStream(
+      this,
+      sourceTopicsForPaths(paths),
+      first.sourceKeySerde,
+      first.sourceValueSerde,
+      keySerde,
+      valueSerde,
+      first.operations,
+      paths.every((path) => path.keyPartitioned),
+      paths,
+    );
+  }
 
   stream<Key = Uint8Array, Value = Uint8Array>(
     topics: KafkaStreamsTopicSelector | readonly KafkaStreamsTopicSelector[],

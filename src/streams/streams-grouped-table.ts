@@ -1,3 +1,4 @@
+import type { KafkaStreamsPath } from './stream-path.js';
 import { KafkaProtocolError } from '../errors.js';
 import { kafkaStreamsLongSerde, type KafkaStreamsSerde } from './serde.js';
 import { KafkaKTable } from './streams-table.js';
@@ -6,12 +7,10 @@ import type {
   KafkaStreamsTableGroupedOptions,
   KafkaStreamsBuilder,
   KafkaStreamsOperation,
-  KafkaStreamsPath,
   KafkaStreamsRecordContext,
 } from './streams-builder.js';
 import type { KafkaStreamsKeyValue, KafkaStreamsTableGroupChange } from './streams-types.js';
-import { KafkaKStream } from './streams-builder.js';
-import { sourceTopicPatternsForPaths } from './streams-topology-utils.js';
+import { sourceTopicPatternsForPaths, sourceTopicsForPaths } from './streams-topology-utils.js';
 
 type MaybePromise<Value> = Value | Promise<Value>;
 
@@ -99,10 +98,6 @@ function kafkaStreamsTableGroupChangeSerde<Value>(
       return pair === null ? null : { oldValue: pair[0], newValue: pair[1] };
     },
   };
-}
-
-function sourceTopicsForPaths(paths: readonly KafkaStreamsPath[]): readonly string[] {
-  return [...new Set(paths.flatMap(({ sourceTopics }) => sourceTopics))];
 }
 
 export function createKafkaKGroupedTable<Key, Value, GroupKey, GroupValue>(input: {
@@ -266,17 +261,7 @@ export class KafkaKGroupedTable<Key, Value> {
       operations: [operation],
       keyPartitioned: true,
     }];
-    const stream = new KafkaKStream(
-      this.builder,
-      [topic],
-      this.keySerde as KafkaStreamsSerde<unknown>,
-      changeSerde as KafkaStreamsSerde<unknown>,
-      this.keySerde,
-      options.valueSerde,
-      [operation],
-      true,
-      paths,
-    );
+    const stream = this.builder.streamFromPaths(paths, this.keySerde, options.valueSerde);
     return new KafkaKTable(stream, stateStore);
   }
 

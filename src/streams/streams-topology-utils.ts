@@ -1,6 +1,6 @@
-import type { KafkaStreamsOperation, KafkaStreamsPath } from './streams-builder.js';
+import type { KafkaStreamsPath } from './stream-path.js';
 import type { KafkaStreamsSerde } from './serde.js';
-import type { KafkaStreamsStateStore, KafkaStreamsTopologyBranch } from './streams-types.js';
+import type { KafkaStreamsOperation, KafkaStreamsStateStore, KafkaStreamsTopologyBranch } from './streams-types.js';
 
 export function isStateBranchCovered(
   branch: KafkaStreamsTopologyBranch,

@@ -1,5 +1,6 @@
+import type { KafkaStreamsPath } from './stream-path.js';
 import { KafkaProtocolError } from '../errors.js';
-import { KafkaKStream, type KafkaStreamsBuilder, type KafkaStreamsPath } from './streams-builder.js';
+import type { KafkaStreamsBuilder } from './streams-builder.js';
 import type { KafkaStreamsCogroupInput } from './streams-cogrouped-builder.js';
 import { KafkaKTable } from './streams-table.js';
 import {
@@ -14,7 +15,7 @@ import type {
   KafkaStreamsSessionMerger,
   KafkaStreamsWindowedKey,
 } from './streams-types.js';
-import { sourceTopicPatternsForPaths } from './streams-topology-utils.js';
+import { appendOperationToPaths, sourceTopicPatternsForPaths, sourceTopicsForPaths } from './streams-topology-utils.js';
 import {
   kafkaStreamsWindowedKeySerde,
   KafkaStreamsSlidingWindows,
@@ -24,20 +25,6 @@ import type { KafkaStreamsSessionWindows } from './streams-windows.js';
 
 type MaybePromise<Value> = Value | Promise<Value>;
 type CogroupedWindows = KafkaStreamsTimeWindows | KafkaStreamsSessionWindows | KafkaStreamsSlidingWindows;
-
-function sourceTopicsForPaths(paths: readonly KafkaStreamsPath[]): readonly string[] {
-  return [...new Set(paths.flatMap(({ sourceTopics }) => sourceTopics))];
-}
-
-function appendWindowedAggregateToPaths(
-  paths: readonly KafkaStreamsPath[],
-  operation: KafkaStreamsOperation,
-): KafkaStreamsPath[] {
-  return paths.map((path) => ({
-    ...path,
-    operations: [...path.operations, paths.length > 1 ? { ...operation } : operation],
-  }));
-}
 
 function createWindowedCoGroupTable<Key, AggregateValue>(
   builder: KafkaStreamsBuilder,
@@ -115,22 +102,11 @@ function createWindowedCoGroupTable<Key, AggregateValue>(
       sourceTopicsForPaths(paths),
       sessionMerger,
     );
-    aggregatePaths.push(...appendWindowedAggregateToPaths(paths, operation));
+    aggregatePaths.push(...appendOperationToPaths(paths, operation, true));
   }
   builder.registerCoPartitionGroup(coPartitionTopics);
 
-  const firstPath = aggregatePaths[0]!;
-  const stream = new KafkaKStream(
-    builder,
-    sourceTopicsForPaths(aggregatePaths),
-    firstPath.sourceKeySerde,
-    firstPath.sourceValueSerde,
-    windowedKeySerde,
-    options.valueSerde,
-    firstPath.operations,
-    aggregatePaths.every((path) => path.keyPartitioned),
-    aggregatePaths,
-  );
+  const stream = builder.streamFromPaths(aggregatePaths, windowedKeySerde, options.valueSerde);
   return new KafkaKTable(stream, stateStore);
 }
 

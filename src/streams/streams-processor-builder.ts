@@ -1,8 +1,9 @@
+import type { KafkaStreamsPath } from './stream-path.js';
 import { KafkaProtocolError } from '../errors.js';
 import type { KafkaStreamsSerde } from './serde.js';
 import { kafkaStreamsLongSerde, kafkaStreamsStringSerde } from './serde.js';
 import { validateStreamsTopicName } from './streams-options-validation.js';
-import type { KafkaStreamsBuilder, KafkaStreamsPath } from './streams-builder.js';
+import type { KafkaStreamsBuilder } from './streams-builder.js';
 import type { KafkaStreamsOperation, KafkaStreamsProcessOptions } from './streams-types.js';
 import { sourceTopicPatternsForPaths, sourceTopicsForPaths } from './streams-topology-utils.js';
 

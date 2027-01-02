@@ -1,5 +1,6 @@
+import type { KafkaStreamsPath } from './stream-path.js';
 import { KafkaProtocolError } from '../errors.js';
-import { KafkaKStream, type KafkaStreamsBuilder, type KafkaStreamsPath } from './streams-builder.js';
+import type { KafkaStreamsBuilder } from './streams-builder.js';
 import { KafkaKTable } from './streams-table.js';
 import {
   kafkaStreamsLongSerde,
@@ -14,24 +15,9 @@ import type {
   KafkaStreamsSessionMerger,
   KafkaStreamsWindowedKey,
 } from './streams-types.js';
-import { sourceTopicPatternsForPaths } from './streams-topology-utils.js';
+import { appendOperationToPaths, sourceTopicPatternsForPaths, sourceTopicsForPaths } from './streams-topology-utils.js';
 
 type MaybePromise<Value> = Value | Promise<Value>;
-
-function sourceTopicsForPaths(paths: readonly KafkaStreamsPath[]): readonly string[] {
-  return [...new Set(paths.flatMap(({ sourceTopics }) => sourceTopics))];
-}
-
-function appendOperationToPaths(
-  paths: readonly KafkaStreamsPath[],
-  operation: KafkaStreamsOperation,
-): KafkaStreamsPath[] {
-  return paths.map((path) => ({
-    ...path,
-    operations: [...path.operations, paths.length > 1 ? { ...operation } : operation],
-    keyPartitioned: false,
-  }));
-}
 
 export class KafkaKSessionWindowedStream<Key, Value> {
   constructor(
@@ -120,18 +106,11 @@ export class KafkaKSessionWindowedStream<Key, Value> {
         context,
       ),
     };
-    const paths = appendOperationToPaths(aggregatePaths, operation);
-    const firstPath = paths[0]!;
-    const stream = new KafkaKStream(
-      this.builder,
-      sourceTopicsForPaths(paths),
-      firstPath.sourceKeySerde,
-      firstPath.sourceValueSerde,
+    const paths = appendOperationToPaths(aggregatePaths, operation, false);
+    const stream = this.builder.streamFromPaths(
+      paths,
       windowedKeySerde as KafkaStreamsSerde<KafkaStreamsWindowedKey<Key>>,
       options.valueSerde,
-      firstPath.operations,
-      false,
-      paths,
     );
     return new KafkaKTable(stream, stateStore);
   }

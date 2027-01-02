@@ -1,5 +1,6 @@
+import type { KafkaStreamsPath } from './stream-path.js';
 import { KafkaProtocolError } from '../errors.js';
-import type { KafkaKStream, KafkaStreamsPath } from './streams-builder.js';
+import type { KafkaKStream } from './streams-builder.js';
 import type {
   KafkaStreamsOperation,
   KafkaStreamsRecord,

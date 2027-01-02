@@ -1,6 +1,7 @@
+import type { KafkaStreamsPath } from './stream-path.js';
 import { KafkaProtocolError } from '../errors.js';
-import { KafkaKGroupedStream } from './streams-grouped-stream.js';
-import { KafkaKStream, type KafkaStreamsBuilder, type KafkaStreamsPath } from './streams-builder.js';
+import type { KafkaKGroupedStream } from './streams-grouped-stream.js';
+import type { KafkaStreamsBuilder } from './streams-builder.js';
 import { KafkaKTable } from './streams-table.js';
 import { KafkaKSessionWindowedCoGroupedStream, KafkaKSlidingWindowedCoGroupedStream, KafkaKTimeWindowedCoGroupedStream } from './streams-cogrouped-windowed-builder.js';
 import type { KafkaStreamsSerde } from './serde.js';
@@ -14,7 +15,7 @@ import {
   KafkaStreamsSlidingWindows,
   KafkaStreamsTimeWindows,
 } from './streams-windows.js';
-import { sourceTopicPatternsForPaths } from './streams-topology-utils.js';
+import { appendOperationToPaths, sourceTopicPatternsForPaths, sourceTopicsForPaths } from './streams-topology-utils.js';
 
 type MaybePromise<Value> = Value | Promise<Value>;
 
@@ -30,20 +31,6 @@ export interface KafkaStreamsCogroupInput<Key, AggregateValue> {
     aggregate: AggregateValue | null,
     context: KafkaStreamsRecordContext | null,
   ) => MaybePromise<AggregateValue | null>;
-}
-
-function sourceTopicsForPaths(paths: readonly KafkaStreamsPath[]): readonly string[] {
-  return [...new Set(paths.flatMap(({ sourceTopics }) => sourceTopics))];
-}
-
-function appendAggregateToPaths(
-  paths: readonly KafkaStreamsPath[],
-  operation: KafkaStreamsOperation,
-): KafkaStreamsPath[] {
-  return paths.map((path) => ({
-    ...path,
-    operations: [...path.operations, paths.length > 1 ? { ...operation } : operation],
-  }));
 }
 
 export class KafkaKCoGroupedStream<Key, AggregateValue> {
@@ -62,7 +49,7 @@ export class KafkaKCoGroupedStream<Key, AggregateValue> {
       context: KafkaStreamsRecordContext | null,
     ) => MaybePromise<AggregateValue | null>,
   ): KafkaKCoGroupedStream<Key, AggregateValue> {
-    if (!(groupedStream instanceof KafkaKGroupedStream) || !groupedStream.belongsToBuilder(this.builder)) {
+    if (!this.builder.ownsGroupedStream(groupedStream)) {
       throw new KafkaProtocolError('Kafka Streams cogroup requires grouped streams from the same builder');
     }
     if (typeof aggregator !== 'function') {
@@ -161,22 +148,11 @@ export class KafkaKCoGroupedStream<Key, AggregateValue> {
           context,
         ),
       };
-      aggregatePaths.push(...appendAggregateToPaths(paths, operation));
+      aggregatePaths.push(...appendOperationToPaths(paths, operation, true));
     }
     this.builder.registerCoPartitionGroup(coPartitionTopics);
 
-    const firstPath = aggregatePaths[0]!;
-    const stream = new KafkaKStream(
-      this.builder,
-      sourceTopicsForPaths(aggregatePaths),
-      firstPath.sourceKeySerde,
-      firstPath.sourceValueSerde,
-      keySerde,
-      options.valueSerde,
-      firstPath.operations,
-      aggregatePaths.every((path) => path.keyPartitioned),
-      aggregatePaths,
-    );
+    const stream = this.builder.streamFromPaths(aggregatePaths, keySerde, options.valueSerde);
     return new KafkaKTable(stream, stateStore);
   }
 }
