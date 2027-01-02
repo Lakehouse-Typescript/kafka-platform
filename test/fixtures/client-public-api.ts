@@ -21,7 +21,13 @@ import {
   type KafkaListOffsetsOptions as RootListOffsetsOptions,
   type KafkaProduceMessage as RootProduceMessage,
 } from 'kafka-platform';
-import type { KafkaStreamsGlobalStateStore } from 'kafka-platform/streams';
+import {
+  KafkaKCoGroupedStream,
+  KafkaKTimeWindowedCoGroupedStream,
+  KafkaKSlidingWindowedCoGroupedStream,
+  KafkaKSessionWindowedCoGroupedStream,
+  type KafkaStreamsGlobalStateStore,
+} from 'kafka-platform/streams';
 
 declare const taskInfo: KafkaConnectTaskInfo;
 const taskId: KafkaConnectTaskId = taskInfo.id;
@@ -66,3 +72,12 @@ const offsets: KafkaListOffsetsOptions & RootListOffsetsOptions = {
 type GlobalStoreName = KafkaStreamsGlobalStateStore['name'];
 const storeName: GlobalStoreName = 'orders';
 void [rootClient, topics, missingBootstrap, message, offsetReset, response, abort, offsets, storeName];
+
+// @ts-expect-error The grouped stream provides the builder and first input.
+new KafkaKCoGroupedStream();
+// @ts-expect-error windowedBy supplies the time windows.
+new KafkaKTimeWindowedCoGroupedStream();
+// @ts-expect-error windowedBy supplies the sliding windows.
+new KafkaKSlidingWindowedCoGroupedStream();
+// @ts-expect-error windowedBy supplies the session windows.
+new KafkaKSessionWindowedCoGroupedStream();

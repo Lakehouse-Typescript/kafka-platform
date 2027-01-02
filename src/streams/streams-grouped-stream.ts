@@ -46,7 +46,7 @@ export class KafkaKGroupedStream<Key, Value> {
     if (typeof aggregator !== 'function') {
       throw new KafkaProtocolError('Kafka Streams cogroup requires an aggregator function');
     }
-    return new KafkaKCoGroupedStream(this.builder, [this.toCogroupInput(aggregator)]);
+    return KafkaKCoGroupedStream.fromInputs(this.builder, [this.toCogroupInput(aggregator)]);
   }
 
   /** @internal */

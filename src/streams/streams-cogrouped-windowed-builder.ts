@@ -152,7 +152,15 @@ function createWindowedAggregateOperation<Key, AggregateValue>(
 
 export class KafkaKTimeWindowedCoGroupedStream<Key, AggregateValue> {
   /** @internal */
-  constructor(
+  static fromInputs<Key, AggregateValue>(
+    builder: KafkaStreamsBuilder,
+    inputs: readonly KafkaStreamsCogroupInput<Key, AggregateValue>[],
+    windows: KafkaStreamsTimeWindows,
+  ): KafkaKTimeWindowedCoGroupedStream<Key, AggregateValue> {
+    return new KafkaKTimeWindowedCoGroupedStream<Key, AggregateValue>(builder, inputs, windows);
+  }
+
+  private constructor(
     private readonly builder: KafkaStreamsBuilder,
     private readonly inputs: readonly KafkaStreamsCogroupInput<Key, AggregateValue>[],
     private readonly windows: KafkaStreamsTimeWindows,
@@ -168,7 +176,15 @@ export class KafkaKTimeWindowedCoGroupedStream<Key, AggregateValue> {
 
 export class KafkaKSlidingWindowedCoGroupedStream<Key, AggregateValue> {
   /** @internal */
-  constructor(
+  static fromInputs<Key, AggregateValue>(
+    builder: KafkaStreamsBuilder,
+    inputs: readonly KafkaStreamsCogroupInput<Key, AggregateValue>[],
+    windows: KafkaStreamsSlidingWindows,
+  ): KafkaKSlidingWindowedCoGroupedStream<Key, AggregateValue> {
+    return new KafkaKSlidingWindowedCoGroupedStream<Key, AggregateValue>(builder, inputs, windows);
+  }
+
+  private constructor(
     private readonly builder: KafkaStreamsBuilder,
     private readonly inputs: readonly KafkaStreamsCogroupInput<Key, AggregateValue>[],
     private readonly windows: KafkaStreamsSlidingWindows,
@@ -184,7 +200,15 @@ export class KafkaKSlidingWindowedCoGroupedStream<Key, AggregateValue> {
 
 export class KafkaKSessionWindowedCoGroupedStream<Key, AggregateValue> {
   /** @internal */
-  constructor(
+  static fromInputs<Key, AggregateValue>(
+    builder: KafkaStreamsBuilder,
+    inputs: readonly KafkaStreamsCogroupInput<Key, AggregateValue>[],
+    windows: KafkaStreamsSessionWindows,
+  ): KafkaKSessionWindowedCoGroupedStream<Key, AggregateValue> {
+    return new KafkaKSessionWindowedCoGroupedStream<Key, AggregateValue>(builder, inputs, windows);
+  }
+
+  private constructor(
     private readonly builder: KafkaStreamsBuilder,
     private readonly inputs: readonly KafkaStreamsCogroupInput<Key, AggregateValue>[],
     private readonly windows: KafkaStreamsSessionWindows,

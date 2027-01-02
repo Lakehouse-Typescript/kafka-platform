@@ -35,7 +35,14 @@ export interface KafkaStreamsCogroupInput<Key, AggregateValue> {
 
 export class KafkaKCoGroupedStream<Key, AggregateValue> {
   /** @internal */
-  constructor(
+  static fromInputs<Key, AggregateValue>(
+    builder: KafkaStreamsBuilder,
+    inputs: readonly KafkaStreamsCogroupInput<Key, AggregateValue>[],
+  ): KafkaKCoGroupedStream<Key, AggregateValue> {
+    return new KafkaKCoGroupedStream<Key, AggregateValue>(builder, inputs);
+  }
+
+  private constructor(
     private readonly builder: KafkaStreamsBuilder,
     private readonly inputs: readonly KafkaStreamsCogroupInput<Key, AggregateValue>[],
   ) {}
@@ -70,13 +77,13 @@ export class KafkaKCoGroupedStream<Key, AggregateValue> {
     KafkaKSlidingWindowedCoGroupedStream<Key, AggregateValue> |
     KafkaKSessionWindowedCoGroupedStream<Key, AggregateValue> {
     if (windows instanceof KafkaStreamsTimeWindows) {
-      return new KafkaKTimeWindowedCoGroupedStream(this.builder, this.inputs, windows);
+      return KafkaKTimeWindowedCoGroupedStream.fromInputs(this.builder, this.inputs, windows);
     }
     if (windows instanceof KafkaStreamsSlidingWindows) {
-      return new KafkaKSlidingWindowedCoGroupedStream(this.builder, this.inputs, windows);
+      return KafkaKSlidingWindowedCoGroupedStream.fromInputs(this.builder, this.inputs, windows);
     }
     if (windows instanceof KafkaStreamsSessionWindows) {
-      return new KafkaKSessionWindowedCoGroupedStream(this.builder, this.inputs, windows);
+      return KafkaKSessionWindowedCoGroupedStream.fromInputs(this.builder, this.inputs, windows);
     }
     throw new KafkaProtocolError('Kafka Streams cogroup windowedBy requires a supported window definition');
   }
