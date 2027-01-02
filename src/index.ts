@@ -236,4 +236,14 @@ export {
   type KafkaConnectWorkerLaunchOptions,
   type KafkaConnectWorkerMode,
 } from './connect/worker.js';
-export { isKafkaBrokerError } from './error-definitions.js';
+export {
+  isKafkaBrokerError,
+  isKafkaBootstrapResolutionError,
+  isKafkaProtocolError,
+  isKafkaDeliveryTimeoutError,
+  isKafkaProducerBufferFullError,
+  isKafkaTransportError,
+  isKafkaStreamsTopologyDescriptionPermanentFailure,
+  isKafkaStreamsTopologyDescriptionTransientFailure,
+  isKafkaConnectRestError,
+} from './error-definitions.js';

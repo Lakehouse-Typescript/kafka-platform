@@ -1,3 +1,4 @@
+/// <reference lib="esnext.disposable" preserve="true" />
 import { createHash, randomBytes } from 'node:crypto';
 import type { BigIntStats } from 'node:fs';
 import { mkdir, open, readFile, readdir, realpath, rename, rm, stat } from 'node:fs/promises';
@@ -496,6 +497,10 @@ export class KafkaFileSystemRemoteLogStorage implements KafkaRemoteLogStoragePro
 
   async close(): Promise<void> {
     this.verifiedChunkFingerprints.clear();
+  }
+
+  [Symbol.asyncDispose](): Promise<void> {
+    return this.close();
   }
 
   private validateSources(files: KafkaRemoteLogSegmentSources): readonly [KafkaRemoteLogSegmentFileName, KafkaRemoteLogSegmentFileSource][] {

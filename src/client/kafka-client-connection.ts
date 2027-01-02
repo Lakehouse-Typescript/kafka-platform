@@ -864,7 +864,7 @@ export abstract class KafkaClientConnection extends KafkaClientBase {
       this.observeConnectionCreation(brokerConnection.connection, requestOptions.connectionRole);
     } catch (cause) {
       if (requestOptions.signal?.aborted) {
-        throw requestOptions.signal.reason ?? cause;
+        throw requestOptions.signal.reason;
       }
       if (cause instanceof KafkaTransportError) {
         throw new KafkaBrokerConnectionError(broker.nodeId, cause);

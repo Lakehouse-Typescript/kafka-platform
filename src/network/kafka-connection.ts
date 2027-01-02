@@ -206,7 +206,7 @@ export class KafkaConnection {
       return Promise.reject(new KafkaProtocolError('Kafka request timeout must be a positive INT32'));
     }
     if (options.signal?.aborted) {
-      return Promise.reject(options.signal.reason ?? new KafkaTransportError('Kafka request aborted'));
+      return Promise.reject(options.signal.reason);
     }
     const requestTimeoutMs = options.timeoutMs ?? Math.max(this.options.requestTimeoutMs, minimumTimeoutMs);
     const correlationId = this.nextCorrelationId();
@@ -232,7 +232,7 @@ export class KafkaConnection {
           this.pending.delete(correlationId);
           this.clearPendingRequest(pending);
           this.discardedResponses.add(correlationId);
-          pending.reject(pending.signal?.reason ?? new KafkaTransportError('Kafka request aborted'));
+          pending.reject(pending.signal?.reason);
           if (this.discardedResponses.size > maxDiscardedResponses) {
             this.fail(new KafkaTransportError('Kafka connection has too many discarded responses'));
           }
@@ -268,7 +268,7 @@ export class KafkaConnection {
       return Promise.reject(new KafkaTransportError('Kafka connection is not ready'));
     }
     if (options.signal?.aborted) {
-      return Promise.reject(options.signal.reason ?? new KafkaTransportError('Kafka request aborted'));
+      return Promise.reject(options.signal.reason);
     }
     const correlationId = this.nextCorrelationId();
     const frame = this.encodeRequestFrame(options, correlationId);
@@ -480,12 +480,12 @@ function waitForAbort<T>(operation: Promise<T>, signal?: AbortSignal): Promise<T
   }
   if (signal.aborted) {
     void operation.catch(() => undefined);
-    return Promise.reject(signal.reason ?? new KafkaTransportError('Kafka request aborted'));
+    return Promise.reject(signal.reason);
   }
   return new Promise((resolve, reject) => {
     const onAbort = (): void => {
       signal.removeEventListener('abort', onAbort);
-      reject(signal.reason ?? new KafkaTransportError('Kafka request aborted'));
+      reject(signal.reason);
     };
     signal.addEventListener('abort', onAbort, { once: true });
     operation.then((value) => {

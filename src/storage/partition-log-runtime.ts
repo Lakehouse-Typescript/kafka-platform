@@ -1,8 +1,13 @@
+/// <reference lib="esnext.disposable" preserve="true" />
 import { type FileHandle, KafkaProtocolError } from './partition-log-internal.js';
 import { PartitionLogStateBase } from './partition-log-state.js';
 import type { KafkaPartitionLog } from './partition-log.js';
 
 export class PartitionLogRuntime extends PartitionLogStateBase {
+  [Symbol.asyncDispose](): Promise<void> {
+    return this.close();
+  }
+
   async close(): Promise<void> {
     if (this.isClosed) {
       return;

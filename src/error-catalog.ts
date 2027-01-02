@@ -16,6 +16,22 @@ export {
   KafkaStreamsTopologyDescriptionTransientFailure,
   KafkaTransportError,
   RetryableMetadataSnapshotFetchError,
+  isKafkaBootstrapResolutionError,
+  isKafkaProtocolError,
+  isKafkaDeliveryTimeoutError,
+  isKafkaProducerBufferFullError,
+  isKafkaTransportError,
+  isKafkaStreamsTopologyDescriptionPermanentFailure,
+  isKafkaStreamsTopologyDescriptionTransientFailure,
+  isKafkaConnectRestError,
+  isKafkaBrokerConnectionError,
+  isKafkaCorruptMessageError,
+  isKafkaInvalidRecordError,
+  isKafkaMetadataCommitTimeoutError,
+  isKafkaProduceError,
+  isKafkaStreamsApplicationShutdownError,
+  isKafkaStreamsTaskMigrationError,
+  isRetryableMetadataSnapshotFetchError,
 } from './error-definitions.js';
 export type { KafkaBrokerErrorOptions } from './error-definitions.js';
 export { isKafkaBrokerError } from './error-definitions.js';

@@ -91,12 +91,12 @@ export function waitForAbort<T>(operation: Promise<T>, signal?: AbortSignal): Pr
   }
   if (signal.aborted) {
     void operation.catch(() => undefined);
-    return Promise.reject(signal.reason ?? new KafkaTransportError('Kafka operation aborted'));
+    return Promise.reject(signal.reason);
   }
   return new Promise((resolve, reject) => {
     const onAbort = () => {
       signal.removeEventListener('abort', onAbort);
-      reject(signal.reason ?? new KafkaTransportError('Kafka operation aborted'));
+      reject(signal.reason);
     };
     signal.addEventListener('abort', onAbort, { once: true });
     operation.then((value) => {

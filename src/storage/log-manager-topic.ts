@@ -1,3 +1,4 @@
+/// <reference lib="esnext.disposable" preserve="true" />
 import { type KafkaPartitionLog, KafkaProtocolError, type KafkaRemoveTopicRecord, type KafkaTopicCreationResult, type KafkaTopicDeletionResult, validateTopicName } from './log-manager-internal.js';
 import { KafkaLogManagerMetadataLog } from './log-manager-metadata-log.js';
 import { isKafkaTopicName } from '../utils/topic-name.js';
@@ -153,6 +154,10 @@ export abstract class KafkaLogManagerTopic extends KafkaLogManagerMetadataLog {
         committed,
       };
     });
+  }
+
+  [Symbol.asyncDispose](): Promise<void> {
+    return this.close();
   }
 
   override async close(): Promise<void> {

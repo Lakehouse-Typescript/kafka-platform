@@ -201,3 +201,72 @@ export function isKafkaBrokerError(
   return error instanceof KafkaBrokerError &&
     (codes.length === 0 || codes.includes(error.errorCode));
 }
+
+export function isKafkaBootstrapResolutionError(error: unknown): error is KafkaBootstrapResolutionError {
+  return error instanceof KafkaBootstrapResolutionError;
+}
+
+export function isKafkaProtocolError(error: unknown): error is KafkaProtocolError {
+  return error instanceof KafkaProtocolError;
+}
+
+export function isKafkaDeliveryTimeoutError(error: unknown): error is KafkaDeliveryTimeoutError {
+  return error instanceof KafkaDeliveryTimeoutError;
+}
+
+export function isKafkaProducerBufferFullError(error: unknown): error is KafkaProducerBufferFullError {
+  return error instanceof KafkaProducerBufferFullError;
+}
+
+export function isKafkaTransportError(error: unknown): error is KafkaTransportError {
+  return error instanceof KafkaTransportError;
+}
+
+export function isKafkaStreamsTopologyDescriptionPermanentFailure(error: unknown): error is KafkaStreamsTopologyDescriptionPermanentFailure {
+  return error instanceof KafkaStreamsTopologyDescriptionPermanentFailure;
+}
+
+export function isKafkaStreamsTopologyDescriptionTransientFailure(error: unknown): error is KafkaStreamsTopologyDescriptionTransientFailure {
+  return error instanceof KafkaStreamsTopologyDescriptionTransientFailure;
+}
+
+export function isKafkaConnectRestError<Value extends KafkaConnectRestError['status']>(
+  error: unknown, status: Value, ...others: Value[]
+): error is KafkaConnectRestError & { readonly status: Value };
+export function isKafkaConnectRestError(error: unknown, ...statuses: KafkaConnectRestError['status'][]): error is KafkaConnectRestError;
+export function isKafkaConnectRestError(error: unknown, ...statuses: KafkaConnectRestError['status'][]): error is KafkaConnectRestError {
+  return error instanceof KafkaConnectRestError &&
+    (statuses.length === 0 || statuses.includes(error.status));
+}
+
+export function isKafkaBrokerConnectionError(error: unknown): error is KafkaBrokerConnectionError {
+  return error instanceof KafkaBrokerConnectionError;
+}
+
+export function isKafkaCorruptMessageError(error: unknown): error is KafkaCorruptMessageError {
+  return error instanceof KafkaCorruptMessageError;
+}
+
+export function isKafkaInvalidRecordError(error: unknown): error is KafkaInvalidRecordError {
+  return error instanceof KafkaInvalidRecordError;
+}
+
+export function isKafkaMetadataCommitTimeoutError(error: unknown): error is KafkaMetadataCommitTimeoutError {
+  return error instanceof KafkaMetadataCommitTimeoutError;
+}
+
+export function isKafkaProduceError(error: unknown): error is KafkaProduceError {
+  return error instanceof KafkaProduceError;
+}
+
+export function isKafkaStreamsApplicationShutdownError(error: unknown): error is KafkaStreamsApplicationShutdownError {
+  return error instanceof KafkaStreamsApplicationShutdownError;
+}
+
+export function isKafkaStreamsTaskMigrationError(error: unknown): error is KafkaStreamsTaskMigrationError {
+  return error instanceof KafkaStreamsTaskMigrationError;
+}
+
+export function isRetryableMetadataSnapshotFetchError(error: unknown): error is RetryableMetadataSnapshotFetchError {
+  return error instanceof RetryableMetadataSnapshotFetchError;
+}

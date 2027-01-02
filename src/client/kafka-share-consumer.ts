@@ -1421,7 +1421,7 @@ function compareShareRecords(left: KafkaShareConsumerRecord, right: KafkaShareCo
 
 function throwIfAborted(signal: AbortSignal): void {
   if (signal.aborted) {
-    throw signal.reason instanceof Error ? signal.reason : new KafkaTransportError('Kafka share poll was aborted');
+    throw signal.reason;
   }
 }
 
@@ -1438,7 +1438,7 @@ function waitForSharePoll(milliseconds: number, signal: AbortSignal): Promise<vo
     };
     const abort = () => {
       cleanup();
-      reject(signal.reason instanceof Error ? signal.reason : new KafkaTransportError('Kafka share poll was aborted'));
+      reject(signal.reason);
     };
     timer = setTimeout(() => {
       cleanup();

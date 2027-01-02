@@ -1,3 +1,4 @@
+/// <reference lib="esnext.disposable" preserve="true" />
 import { illegalGeneration, memberIdRequired, rebalanceInProgress, unknownMemberId } from '../protocol/error-codes.js';
 import { KafkaBrokerError, KafkaProtocolError, KafkaTransportError } from '../errors.js';
 import type { KafkaMetadata } from '../protocol/metadata.js';
@@ -1075,6 +1076,10 @@ export abstract class KafkaConsumerGroup extends KafkaConsumerBase {
     if (errorCode !== 0 && errorCode !== 25) {
       throw brokerError(errorCode, 'LeaveGroup');
     }
+  }
+
+  [Symbol.asyncDispose](): Promise<void> {
+    return this.close();
   }
 
   async close(options: KafkaConsumerCloseOptions = {}): Promise<void> {
