@@ -905,6 +905,35 @@ export abstract class KafkaConsumerFetch extends KafkaConsumerOffsets {
       cursor.nextRecordIndex = end;
       return records;
     }
+    if (partitionCount === 2) {
+      const [firstKey, first] = partitions[initialIndex]!;
+      const [secondKey, second] = partitions[1 - initialIndex]!;
+      const firstAvailable = first.records.length - first.nextRecordIndex;
+      const secondAvailable = second.records.length - second.nextRecordIndex;
+      const count = Math.min(this.maxPollRecords, firstAvailable + secondAvailable);
+      // Alternate starting with first, then give any unused turns to the other partition.
+      const firstCount = Math.min(firstAvailable, Math.max(Math.ceil(count / 2), count - secondAvailable));
+      const secondCount = count - firstCount;
+      this.nextPollPartitionKey = firstCount > secondCount ? secondKey : firstKey;
+
+      // Preserve the same output ordering as the general range sort below.
+      const firstBeforeSecond = compareKafkaConsumerRecords(
+        first.records[first.nextRecordIndex]!,
+        second.records[second.nextRecordIndex]!,
+      ) <= 0;
+      const records = new Array<KafkaConsumerRecord>(count);
+      const firstStart = firstBeforeSecond ? 0 : secondCount;
+      const secondStart = firstBeforeSecond ? firstCount : 0;
+      for (let i = 0; i < firstCount; i += 1) {
+        records[firstStart + i] = first.records[first.nextRecordIndex + i]!;
+      }
+      for (let i = 0; i < secondCount; i += 1) {
+        records[secondStart + i] = second.records[second.nextRecordIndex + i]!;
+      }
+      first.nextRecordIndex += firstCount;
+      second.nextRecordIndex += secondCount;
+      return records;
+    }
     const nextActive = new Uint32Array(partitionCount);
     for (let index = 0; index < partitionCount; index += 1) {
       nextActive[index] = (index + 1) % partitionCount;
