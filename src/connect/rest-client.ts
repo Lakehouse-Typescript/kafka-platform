@@ -12,7 +12,7 @@ export type KafkaConnectConnectorState =
 
 export interface KafkaConnectRestClientOptions {
   readonly baseUrl: string | URL;
-  readonly headers?: HeadersInit;
+  readonly headers?: NonNullable<RequestInit['headers']>;
   readonly fetch?: typeof globalThis.fetch;
 }
 
