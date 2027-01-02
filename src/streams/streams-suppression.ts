@@ -348,27 +348,27 @@ function encodeSuppressionRecordContext(
   ];
 }
 
-function encodeSuppressionHeaders(headers: readonly KafkaRecordHeader[]): Uint8Array[] {
-  if (headers.length > maximumInt32) {
-    throw new KafkaProtocolError('Kafka Streams suppression header count exceeds the INT32 limit');
-  }
-  const parts = [encodeInt32(headers.length)];
+const nullHeaderTag = Uint8Array.of(0);
+const stringHeaderTag = Uint8Array.of(1);
+const bytesHeaderTag = Uint8Array.of(2);
+
+function appendSuppressionHeaders(parts: Uint8Array[], headers: readonly KafkaRecordHeader[]): void {
+  parts.push(encodeInt32(headers.length));
   for (const header of headers) {
     if (header === null || typeof header !== 'object' || typeof header.key !== 'string') {
       throw new KafkaProtocolError('Kafka Streams suppression record headers have invalid fields');
     }
     parts.push(encodeLengthPrefixed(encoder.encode(header.key)));
     if (header.value === null) {
-      parts.push(new Uint8Array([0]));
+      parts.push(nullHeaderTag);
     } else if (typeof header.value === 'string') {
-      parts.push(new Uint8Array([1]), encodeLengthPrefixed(encoder.encode(header.value)));
+      parts.push(stringHeaderTag, encodeLengthPrefixed(encoder.encode(header.value)));
     } else if (header.value instanceof Uint8Array) {
-      parts.push(new Uint8Array([2]), encodeLengthPrefixed(header.value));
+      parts.push(bytesHeaderTag, encodeLengthPrefixed(header.value));
     } else {
       throw new KafkaProtocolError('Kafka Streams suppression record header value must be a string, bytes, or null');
     }
   }
-  return parts;
 }
 
 export function kafkaStreamsSuppressionStateSerde<Value>(
@@ -400,7 +400,7 @@ export function kafkaStreamsSuppressionStateSerde<Value>(
         encodeLengthPrefixed(valueBytes),
       ];
       parts.push(...encodeSuppressionRecordContext(state.recordContext));
-      parts.push(...encodeSuppressionHeaders(state.headers));
+      appendSuppressionHeaders(parts, state.headers);
       return concatenate(parts);
     },
     deserialize(bytes) {

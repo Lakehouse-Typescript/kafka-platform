@@ -80,3 +80,9 @@ test('console formatter preserves unknown and incomplete separator escapes', () 
     'print.key': 'true', 'key.separator': '\\q', 'line.separator': '\\u12',
   }), 'key\\qvalue\\u12');
 });
+
+test('console formatter handles large header lists without splitting the record', () => {
+  const headers = Array(70000).fill({ key: 'x', value: null });
+  assert.equal(format({ ...record, headers }, { 'print.headers': 'true' }),
+    'x:null,'.repeat(headers.length - 1) + 'x:null\tvalue\n');
+});

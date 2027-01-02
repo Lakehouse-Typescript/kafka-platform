@@ -213,13 +213,12 @@ function formatMetadata(record: KafkaConsumerRecord & { readonly deliveryCount?:
       hasContentAfterHeaders ? options.keySeparator : options.lineSeparator);
   }
   if (options.printHeaders) {
-    parts.push(...formatHeaders(record, options, hasContentAfterHeaders));
+    appendHeaders(parts, record, options, hasContentAfterHeaders);
   }
   return parts;
 }
 
-function formatHeaders(record: KafkaConsumerRecord, options: FormatterOptions, hasFollowing: boolean): Buffer[] {
-  const parts: Buffer[] = [];
+function appendHeaders(parts: Buffer[], record: KafkaConsumerRecord, options: FormatterOptions, hasFollowing: boolean): void {
   if (record.headers.length === 0) {
     parts.push(Buffer.from('NO_HEADERS', 'utf8'));
   } else {
@@ -236,11 +235,9 @@ function formatHeaders(record: KafkaConsumerRecord, options: FormatterOptions, h
     }
   }
   parts.push(hasFollowing ? options.keySeparator : options.lineSeparator);
-  return parts;
 }
 
-function formatPayload(record: KafkaConsumerRecord, options: FormatterOptions): Buffer[] {
-  const parts: Buffer[] = [];
+function appendPayload(parts: Buffer[], record: KafkaConsumerRecord, options: FormatterOptions): void {
   if (options.printKey) {
     parts.push(valueBytes(record.key, options.keyDeserializer, options.nullLiteral));
     if (options.printValue) {
@@ -253,13 +250,13 @@ function formatPayload(record: KafkaConsumerRecord, options: FormatterOptions): 
     parts.push(valueBytes(record.value, options.valueDeserializer, options.nullLiteral));
     parts.push(options.lineSeparator);
   }
-  return parts;
 }
 
 export function formatRecord(
   record: KafkaConsumerRecord & { readonly deliveryCount?: number },
   options: FormatterOptions,
 ): Buffer {
-  const parts = [...formatMetadata(record, options), ...formatPayload(record, options)];
+  const parts = formatMetadata(record, options);
+  appendPayload(parts, record, options);
   return Buffer.concat(parts);
 }

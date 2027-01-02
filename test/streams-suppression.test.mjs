@@ -218,3 +218,12 @@ test('suppression drops queue entries removed from the state store', () => {
     ['late', 'late value'], ['removed', 'new'],
   ]);
 });
+
+test('suppression state round-trips large header lists', () => {
+  const serde = kafkaStreamsSuppressionStateSerde(kafkaStreamsStringSerde);
+  const state = {
+    pending: true, timestamp: 1n, bufferTimeMs: 1n, recordContext: null, value: null,
+    headers: Array(70000).fill({ key: 'x', value: null }),
+  };
+  assert.deepEqual(serde.deserialize(serde.serialize(state)), state);
+});
